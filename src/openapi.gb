@@ -123,7 +123,7 @@ class SchemaNames {
     }
 
     func add(any cls): void {
-        if (cls == null) {
+        if (schemaClass(cls) == null) {
             return;
         }
         string k = this.key(cls);
@@ -154,7 +154,14 @@ class SchemaNames {
     }
 }
 
-func typedSchema(string t, any cls, any elementCls, SchemaNames names): dict<string, any> {
+/* Built-in classes such as http.Request have no schema of their own. */
+func schemaClass(any cls): any {
+    return cls != null && reflect.isBuiltin(cls) ? null : cls;
+}
+
+func typedSchema(string t, any declaredCls, any declaredElementCls, SchemaNames names): dict<string, any> {
+    let cls = schemaClass(declaredCls);
+    let elementCls = schemaClass(declaredElementCls);
     bool nullable = t.startsWith("?");
     if (cls != null) {
         dict<string, any> ref = {"$ref": "#/components/schemas/" + names.nameOf(cls)};
@@ -175,15 +182,14 @@ func typedSchema(string t, any cls, any elementCls, SchemaNames names): dict<str
     return schemaFor(t);
 }
 
-/* A response object, `any` or a dict says nothing about the body, so no schema is claimed. */
-func opaqueReturnType(string t): bool {
+/* A built-in response object, `any` or a dict says nothing about the body, so no schema is claimed. */
+func opaqueReturn(string t, dict<string, any> returned): bool {
     string base = types.baseTypeName(t);
     if (base == "any" || base == "dict" || base.startsWith("dict<")) {
         return true;
     }
-    int dot = base.lastIndexOf(".");
-    string bare = dot < 0 ? base : base.substring(dot + 1, base.length());
-    return bare == "Response";
+    let cls = returned["class"];
+    return cls != null && reflect.isBuiltin(cls);
 }
 
 func responseSchemaClass(dict<string, any> response): any {
@@ -359,7 +365,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
     let returned = reflect.returnClass(handler) as dict<string, any>;
     if (returnType == "void") {
         responses["204"] = {"description": "No Content"};
-    } else if (returned["class"] == null && returned["elementClass"] == null && opaqueReturnType(returnType)) {
+    } else if (opaqueReturn(returnType, returned)) {
         responses["200"] = {"description": "OK"};
     } else {
         responses["200"] = {

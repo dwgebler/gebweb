@@ -1,0 +1,61 @@
+/**
+ * @title Built-in classes in reflected signatures
+ * @summary Reflection reports built-in classes such as http.Response (which
+ * gebweb.Response names); OpenAPI, user-parameter detection and validation
+ * treat them as having no schema.
+ */
+import test;
+import reflect;
+import http;
+import gebweb;
+import gebweb.auth as authmod;
+import gebweb.validation as validation;
+
+class EchoBody {
+    string text = "";
+}
+
+class EchoController extends gebweb.Controller {
+    func EchoController() {
+        parent();
+    }
+
+    @Post("/echo")
+    func echo(gebweb.Request req, EchoBody body): gebweb.Response {
+        return this.json({"text": body.text});
+    }
+}
+
+class BuiltinReflectedClassesTest extends test.Test {
+    @test
+    func signaturesReflectBuiltinClasses(): void {
+        let handler = EchoController().echo;
+        this.assertTrue(reflect.isBuiltin(reflect.returnClass(handler)["class"]));
+        let parameters = reflect.parameters(handler);
+        this.assertFalse(reflect.isBuiltin(parameters[0]["class"]));
+        this.assertFalse(reflect.isBuiltin(parameters[1]["class"]));
+    }
+
+    @test
+    func openApiGivesBuiltinClassesNoSchema(): void {
+        let client = gebweb.TestClient(gebweb.app([EchoController()]));
+        let spec = client.get("/openapi.json").json() as dict<string, any>;
+        let schemas = (spec["components"] as dict<string, any>)["schemas"] as dict<string, any>;
+        this.assertTrue(schemas.contains("EchoBody"));
+        this.assertFalse(schemas.contains("Request"));
+        this.assertFalse(schemas.contains("Response"));
+        let post = ((spec["paths"] as dict<string, any>)["/echo"] as dict<string, any>)["post"] as dict<string, any>;
+        this.assertEquals({"description": "OK"}, (post["responses"] as dict<string, any>)["200"]);
+        this.assertEquals("hi", client.post("/echo", {"text": "hi"}).json()["text"]);
+    }
+
+    @test
+    func builtinParameterIsNotTheUser(): void {
+        this.assertFalse(authmod.isUserParameter({"type": "http.Request", "class": http.Request}, "app.users.User"));
+    }
+
+    @test
+    func validationDoesNotDescendIntoBuiltinClasses(): void {
+        this.assertEquals(null, validation.classForMetadata({"type": "http.Request", "class": http.Request}));
+    }
+}

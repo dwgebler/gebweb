@@ -164,8 +164,8 @@ constraint in the spec; see [Validation](05-validation.md).
 ### Documenting error responses
 
 A `void` handler infers a 204 response. Other handlers infer 200; a typed class
-or primitive return documents its body, while `gebweb.Response`, `any` and dict
-returns leave the body schema unspecified. Use `@ApiResponse` when returning a
+or primitive return documents its body, while `gebweb.Response` (or any other
+built-in class), `any` and dict returns leave the body schema unspecified. Use `@ApiResponse` when returning a
 response object with a known body, as the 201 example above does.
 
 Without `schema`, an annotation changes the description and preserves an

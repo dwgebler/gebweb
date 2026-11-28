@@ -228,6 +228,7 @@ false
 | `from` | `""` | Default sender, used unless the message overrides it. |
 | `startTLS` | `true` | Request a STARTTLS upgrade. |
 | `tls` | `false` | Connect using implicit TLS; setting it to `true` disables STARTTLS. |
+| `requireTLS` | `true` | Fail instead of sending over an unencrypted connection. Loopback hosts are exempt; set `false` for a plain-text relay elsewhere. |
 
 `gebweb.smtpMailer` forwards these listed options only. Select the TLS mode and
 port required by your SMTP service; the port alone does not choose the mode.

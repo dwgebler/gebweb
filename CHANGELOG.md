@@ -1,5 +1,36 @@
 # Gebweb changelog
 
+## 1.11.2
+
+Requires Geblang 1.47.0 or later.
+
+### Fixed
+
+- A template call whose name is a filter, built in or added with
+  `addFilter`, always runs the filter. A context callable with the same
+  name, such as `upper` or `date`, previously replaced the filter's call
+  form. Context helpers with other names are unchanged.
+- The streaming example in `examples/responses.gb` pauses with
+  `time.sleep(1000)`; it passed `1.0`, which `time.sleep` rejects.
+- With Geblang 1.47.1, a request whose path exists only for other methods
+  answers `405 Method Not Allowed` with an `Allow` header instead of `404`
+  (including `HEAD` on a POST-only route, a plain `OPTIONS`, and methods a
+  resource's `operations` list excludes), and a fixed route segment beats a
+  `:parameter` regardless of registration order.
+- With Geblang 1.47.1, reflection reports built-in classes such as
+  `http.Response` instead of `null`. OpenAPI generation, user-parameter
+  detection, validation and dependency injection skip them as before, so
+  specs are unchanged; a handler returning any built-in class now documents
+  a `200` with no schema rather than guessing one from the type name.
+- `gebweb.smtpMailer` forwards a `requireTLS` option. With Geblang 1.47.1,
+  SMTP delivery to a non-loopback host fails rather than falling back to
+  plain text when the server offers no STARTTLS; pass `"requireTLS": false`
+  for a plain-text relay.
+- `jwt.verifyAt` passes its clock to the engine's token check, so a token
+  verified against an explicit time is judged at that time rather than the
+  system clock (needed with Geblang 1.47.1, which checks `exp` and `nbf` in
+  `crypt.jwtVerify`).
+
 ## 1.11.1
 
 Requires Geblang 1.47.0 or later.

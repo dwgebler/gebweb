@@ -277,10 +277,11 @@ This supports the request-bound [`t(key, args)` translation helper](30-i18n.md).
 Returned strings use normal HTML escaping unless the helper explicitly returns
 a safe value.
 
-`safe(...)` remains reserved. For other function-call names, a context callable
-takes precedence over filter shorthand; a non-callable context value leaves
-filter calls unchanged. Pipe filters such as `value | upper` still use the
-registered filter.
+`safe(...)` remains reserved. A call whose name is a filter, built in or
+registered with `addFilter`, always runs the filter, so a context value named
+`upper` or `date` cannot replace it; pick a helper name that is not a filter.
+Other call names resolve to the context callable. Pipe filters such as
+`value | upper` always use the registered filter.
 
 ## Rendering functions
 

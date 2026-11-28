@@ -184,11 +184,12 @@ Output:
 ```text
 {"method":"GET","term":"sales"}
 {"method":"POST","term":"returns"}
-404
+405
 ```
 
-A request with a method the route does not list gets a 404, as if the path
-were unknown.
+A request with a method the route does not list gets `405 Method Not
+Allowed`, with an `Allow` header naming the methods that path does serve
+(`Allow: GET, POST` here). A path no route matches gets `404`.
 
 ## Path parameters
 
