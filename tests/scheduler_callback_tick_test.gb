@@ -1,0 +1,26 @@
+import test;
+import jobs as core;
+import db;
+import gebweb.scheduler as schedmod;
+
+dict<string, any> _fired = {"count": 0};
+
+class EveryMinuteTask {
+    @Scheduled("* * * * *")
+    func run(): void {
+        _fired["count"] = (_fired["count"] as int) + 1;
+    }
+}
+
+class SchedulerCallbackTickTest extends test.Test {
+    @test
+    func workerSchedulerTickRunsScheduledTasks(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        let config = schedmod.newConfig(conn, {"workerId": "w"});
+        schedmod.registerTasks(config, [EveryMinuteTask()]);
+        _fired["count"] = 0;
+        let scheduler = schedmod.workerScheduler(config, core.Queue(conn, {"namespace": "gebweb"}));
+        this.assertEquals(0, scheduler.tick());
+        this.assertEquals(1, _fired["count"]);
+    }
+}

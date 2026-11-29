@@ -10,6 +10,9 @@ Requires Geblang 1.47.0 or later.
   `addFilter`, always runs the filter. A context callable with the same
   name, such as `upper` or `date`, previously replaced the filter's call
   form. Context helpers with other names are unchanged.
+- A worker's scheduler tick runs the scheduled tasks; it previously failed with
+  `unknown method CallbackScheduler.callback` whenever `workerCli` started a
+  scheduler.
 - The streaming example in `examples/responses.gb` pauses with
   `time.sleep(1000)`; it passed `1.0`, which `time.sleep` rejects.
 - With Geblang 1.47.1, a request whose path exists only for other methods
@@ -17,6 +20,8 @@ Requires Geblang 1.47.0 or later.
   (including `HEAD` on a POST-only route, a plain `OPTIONS`, and methods a
   resource's `operations` list excludes), and a fixed route segment beats a
   `:parameter` regardless of registration order.
+- With Geblang 1.47.1, JSON responses write a dict's keys in the order the
+  handler built it instead of alphabetically.
 - With Geblang 1.47.1, reflection reports built-in classes such as
   `http.Response` instead of `null`. OpenAPI generation, user-parameter
   detection, validation and dependency injection skip them as before, so

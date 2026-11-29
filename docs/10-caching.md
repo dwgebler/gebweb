@@ -43,9 +43,9 @@ io.println(client.get("/catalog?category=tools").text());
 Output:
 
 ```text
-{"built":1,"category":"all"}
-{"built":1,"category":"all"}
-{"built":2,"category":"tools"}
+{"category":"all","built":1}
+{"category":"all","built":1}
+{"category":"tools","built":2}
 ```
 
 The second request was answered from the cache without running the handler.
@@ -268,8 +268,8 @@ io.println("${changed.status} ${missing.status} charges=${charges.get("count")}"
 Output:
 
 ```text
-201 {"amount":500,"charge":"ch_1"}
-201 {"amount":500,"charge":"ch_1"} replayed=true
+201 {"charge":"ch_1","amount":500}
+201 {"charge":"ch_1","amount":500} replayed=true
 422 400 charges=1
 ```
 

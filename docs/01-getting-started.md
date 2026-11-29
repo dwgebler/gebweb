@@ -327,7 +327,7 @@ Output:
 201 /notes/1 {"id":1,"text":"buy milk"}
 [{"id":1,"text":"buy milk"}]
 404 no note 99
-422 [{"code": "notBlank", "field": "text", "message": "must not be blank"}]
+422 [{"field": "text", "code": "notBlank", "message": "must not be blank"}]
 ```
 
 Error responses use the RFC 9457 Problem Details format, so clients get a

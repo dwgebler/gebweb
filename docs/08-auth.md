@@ -520,7 +520,7 @@ io.println("ada reads zz:     ${client.request("GET", "/docs/zz", null, ada).sta
 Output:
 
 ```text
-ada reads d2:     {"canEdit":false,"title":"Lin's notes"}
+ada reads d2:     {"title":"Lin's notes","canEdit":false}
 ada renames d1:   200
 ada renames d2:   403
 ada creates:      201

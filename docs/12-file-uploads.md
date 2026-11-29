@@ -69,7 +69,7 @@ io.println(client.multipart("/documents", {"title": "Empty"}, {}).json()["detail
 Output:
 
 ```text
-201 {"bytes":14,"shared":true,"stored":"documents/9d110ff73528.txt"}
+201 {"stored":"documents/9d110ff73528.txt","bytes":14,"shared":true}
 Agenda: budget
 only PDF and text files are accepted
 422

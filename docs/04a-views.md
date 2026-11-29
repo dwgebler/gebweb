@@ -153,7 +153,7 @@ Output:
 ```text
 <p>&lt;b&gt;hi&lt;/b&gt;</p>
 <div><em>trusted</em></div>
-<script>const comment = {"html":"\u003cem\u003etrusted\u003c/em\u003e","text":"\u003cb\u003ehi\u003c/b\u003e"};</script>
+<script>const comment = {"text":"\u003cb\u003ehi\u003c/b\u003e","html":"\u003cem\u003etrusted\u003c/em\u003e"};</script>
 ```
 
 Use `raw` only for HTML your application generated, such as rendered

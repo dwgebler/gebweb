@@ -103,7 +103,7 @@ io.println(client.request("GET", "/whoami", null, {"Host": "unknown.example.test
 ```
 
 ```text
-{"name":"Acme","tenant":"acme","user":"ada"}
+{"user":"ada","tenant":"acme","name":"Acme"}
 403
 401
 400

@@ -66,7 +66,7 @@ Output:
 ```text
 /data/book 200 {"id":1,"title":"Dune"}
 /data/books 200 [{"id":1,"title":"Dune"},{"id":2,"title":"Emma"}]
-/data/stats 200 {"books":2,"status":"ok"}
+/data/stats 200 {"status":"ok","books":2}
 /data/count 200 2
 /data/nothing 204 
 ```
@@ -147,7 +147,7 @@ Output:
 ```text
 201 /invites/7 no-store
 invited=1; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax
-{"email":"ada@example.com","id":7}
+{"id":7,"email":"ada@example.com"}
 301 /invites
 ```
 
@@ -201,8 +201,8 @@ Output:
 
 ```text
 404 application/problem+json
-{"detail":"no account 404","status":404,"title":"Not Found","type":"about:blank"}
-{"detail":"account 1 is locked for audit","status":423,"title":"Locked","type":"about:blank"}
+{"type":"about:blank","title":"Not Found","status":404,"detail":"no account 404"}
+{"type":"about:blank","title":"Locked","status":423,"detail":"account 1 is locked for audit"}
 ```
 
 Catch `errors.HttpException` to handle every HTTP exception at once; each
@@ -355,7 +355,7 @@ region,units
 North,120
 South,95
 application/xml -> 406 application/problem+json
-{"detail":"this endpoint produces: application/json, text/csv","status":406,"title":"Not Acceptable","type":"about:blank"}
+{"type":"about:blank","title":"Not Acceptable","status":406,"detail":"this endpoint produces: application/json, text/csv"}
 ```
 
 - Formats can be named `json`, `csv` and `xml`, or by MIME type

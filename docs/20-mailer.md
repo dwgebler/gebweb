@@ -318,7 +318,7 @@ gebweb.send(app, welcome_mail.WelcomeMail("cy@example.test", "Cy"));
 ```
 
 ```text
-{"from":"","html":"<p>Hi Cy, welcome aboard!</p>","subject":"Welcome, Cy","to":"cy@example.test"}
+{"to":"cy@example.test","subject":"Welcome, Cy","html":"<p>Hi Cy, welcome aboard!</p>","from":""}
 ```
 
 A remote transport must check its provider's response and throw when delivery

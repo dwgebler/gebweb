@@ -61,13 +61,13 @@ io.println("${invalid.status} ${invalid.json()["errors"]}");
 Output:
 
 ```text
-{"author":null,"lang":null,"page":1,"post":7,"tag":[]}
-{"author":"ada","lang":"en","page":2,"post":7,"tag":["go","web"]}
+{"post":7,"page":1,"author":null,"tag":[],"lang":null}
+{"post":7,"page":2,"author":"ada","tag":["go","web"],"lang":"en"}
 201
-201 {"author":"grace","post":7}
+201 {"post":7,"author":"grace"}
 400 invalid JSON body: expected string key in object
 400 invalid JSON body: cannot assign int to string field NewComment.author
-422 [{"code": "notBlank", "field": "author", "message": "must not be blank"}]
+422 [{"field": "author", "code": "notBlank", "message": "must not be blank"}]
 ```
 
 - `postId` matches the `{postId}` path segment and is converted to `int`.

@@ -145,9 +145,9 @@ io.println(json.stringify(openapi.schemaFor("list<set<string>>")));
 Output:
 
 ```text
-{"items":{"type":"integer"},"type":"array"}
-{"items":{"type":["integer","null"]},"type":["array","null"]}
-{"items":{"items":{"type":"string"},"type":"array"},"type":"array"}
+{"type":"array","items":{"type":"integer"}}
+{"type":["array","null"],"items":{"type":["integer","null"]}}
+{"type":"array","items":{"type":"array","items":{"type":"string"}}}
 ```
 
 Handler class references are resolved in their declaring module, including
