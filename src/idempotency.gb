@@ -22,9 +22,9 @@ export class MemoryIdempotencyStore {
     /* Atomic claim: returns true only if the key was absent (or expired). */
     func putIfAbsent(string key, any value, int ttl): bool {
         string token = secrets.randomHex(16);
-        int exp = time.now() + ttl * 1000;
+        int exp = time.monotonic() + ttl * 1000;
         let entry = {"token": token, "value": value, "expiresAt": exp};
-        int now = time.now();
+        int now = time.monotonic();
         let stored = (this.s).update(key, func(any old): any {
             if (old == null || ((old as dict<string, any>)["expiresAt"] as int) <= now) {
                 return entry;
@@ -35,7 +35,7 @@ export class MemoryIdempotencyStore {
     }
 
     func set(string key, any value, int ttl): void {
-        int exp = time.now() + ttl * 1000;
+        int exp = time.monotonic() + ttl * 1000;
         (this.s).set(key, {"token": "set", "value": value, "expiresAt": exp});
     }
 
@@ -43,7 +43,7 @@ export class MemoryIdempotencyStore {
         let raw = (this.s).get(key);
         if (raw == null) { return null; }
         let e = raw as dict<string, any>;
-        if ((e["expiresAt"] as int) <= time.now()) {
+        if ((e["expiresAt"] as int) <= time.monotonic()) {
             (this.s).delete(key);
             return null;
         }

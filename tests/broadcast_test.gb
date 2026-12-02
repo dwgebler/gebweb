@@ -8,6 +8,9 @@ import test;
 import gebweb.broadcast as bcast;
 import async;
 import async.sync as sync;
+import async.channel as ch;
+import async.atomic as atomic;
+import time;
 
 class FakeConn {
     string label;
@@ -31,6 +34,7 @@ class BroadcastHubTest extends test.Test {
         hub.join(b);
         let sent = hub.broadcast("hello");
         this.assertEquals(2, sent);
+        hub.close();
         this.assertEquals(1, a.received.length());
         this.assertEquals("hello", a.received[0]);
         this.assertEquals("hello", b.received[0]);
@@ -47,6 +51,7 @@ class BroadcastHubTest extends test.Test {
         hub.join(c);
         let sent = hub.broadcastExcept("private", subA);
         this.assertEquals(2, sent);
+        hub.close();
         this.assertEquals(0, a.received.length());
         this.assertEquals("private", b.received[0]);
         this.assertEquals("private", c.received[0]);
@@ -63,6 +68,7 @@ class BroadcastHubTest extends test.Test {
         hub.leave(subA);
         this.assertEquals(1, hub.size());
         hub.broadcast("second");
+        hub.close();
         this.assertEquals(1, a.received.length());
         this.assertEquals(2, b.received.length());
         this.assertEquals("second", b.received[1]);
@@ -99,5 +105,106 @@ class BroadcastHubTest extends test.Test {
         }
         wg.wait();
         this.assertEquals(0, hub.size());
+    }
+
+    @test
+    func slowSubscriberIsDroppedAndClosedWhenItsQueueFills(): void {
+        let hub = bcast.newHub({"queueSize": 2});
+        let gate = ch.Channel<bool>(0);
+        let slow = StalledConn(gate);
+        let fast = CountingConn();
+        hub.join(slow);
+        hub.join(fast);
+        int queued = 0;
+        for (i in 0..<5) {
+            queued = queued + hub.broadcast("m" + (i as string));
+            while (fast.count.load() < i + 1) {
+                time.sleep(1);
+            }
+        }
+        this.assertTrue(slow.closed.load() == 1);
+        this.assertEquals(1, hub.size());
+        this.assertTrue(queued < 10);
+        gate.close();
+        hub.close();
+        this.assertEquals(5, fast.count.load());
+        this.assertTrue(slow.sent.load() <= 1);
+    }
+
+    @test
+    func failingSendDropsTheSubscriber(): void {
+        let hub = bcast.newHub();
+        hub.join(BrokenConn());
+        this.assertEquals(1, hub.broadcast("x"));
+        while (hub.size() > 0) {
+            time.sleep(1);
+        }
+        this.assertEquals(0, hub.broadcast("y"));
+    }
+
+    @test
+    func zeroQueueSizeSendsSynchronously(): void {
+        let hub = bcast.newHub({"queueSize": 0});
+        let a = FakeConn("a");
+        hub.join(a);
+        hub.join(BrokenConn());
+        this.assertEquals(1, hub.broadcast("now"));
+        this.assertEquals(["now"], a.received);
+        this.assertEquals(1, hub.size());
+        this.assertThrows(func(): void { bcast.newHub({"queueSize": -1}); });
+    }
+
+    @test
+    func broadcastingWhileJoiningIsRaceFree(): void {
+        let hub = bcast.newHub();
+        let wg = sync.WaitGroup();
+        for (let int i = 0; i < 20; i++) {
+            wg.add(2);
+            async.run(func(): void {
+                hub.join(FakeConn("j"));
+                wg.done();
+            });
+            async.run(func(): void {
+                hub.broadcast("tick");
+                wg.done();
+            });
+        }
+        wg.wait();
+        this.assertEquals(20, hub.size());
+        hub.close();
+        this.assertEquals(0, hub.size());
+    }
+}
+
+class StalledConn {
+    ch.Channel<bool> gate;
+    atomic.AtomicInt sent = atomic.AtomicInt();
+    atomic.AtomicInt closed = atomic.AtomicInt();
+
+    func StalledConn(ch.Channel<bool> gate) {
+        this.gate = gate;
+    }
+
+    func sendText(string msg): void {
+        this.gate.recv();
+        this.sent.add(1);
+    }
+
+    func close(): void {
+        this.closed.store(1);
+    }
+}
+
+class CountingConn {
+    atomic.AtomicInt count = atomic.AtomicInt();
+
+    func sendText(string msg): void {
+        this.count.add(1);
+    }
+}
+
+class BrokenConn {
+    func sendText(string msg): void {
+        throw IOError("connection reset");
     }
 }

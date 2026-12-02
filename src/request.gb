@@ -338,3 +338,69 @@ func escapeStrayPercents(string s): string {
 func isHexDigit(string ch): bool {
     return ch.length() == 1 && "0123456789abcdefABCDEF".contains(ch);
 }
+
+/**
+ * The path and query of the request's `Referer` when it is a local path or
+ * has the request's own scheme, host and port (proxy-aware); otherwise
+ * `fallback`. The result is always a local path, never an external URL.
+ */
+export func sameOriginReferer(dict<string, any> request, string fallback): string {
+    let referer = (Request(request).header("Referer") ?? "") as string;
+    if (referer.isEmpty()) {
+        return fallback;
+    }
+    if (referer.startsWith("/")) {
+        return isLocalPath(referer) ? referer : fallback;
+    }
+    let sep = referer.indexOf("://");
+    if (sep <= 0) {
+        return fallback;
+    }
+    string scheme = referer.substring(0, sep).lower();
+    string rest = referer.substring(sep + 3);
+    let slash = rest.indexOf("/");
+    string authority = slash < 0 ? rest : rest.substring(0, slash);
+    string path = slash < 0 ? "/" : rest.substring(slash);
+    let hash = path.indexOf("#");
+    if (hash >= 0) {
+        path = path.substring(0, hash);
+    }
+    if (authority.indexOf("?") >= 0) {
+        path = "/" + authority.substring(authority.indexOf("?"));
+        authority = authority.substring(0, authority.indexOf("?"));
+    }
+    string requestScheme = ((request["scheme"] ?? "http") as string).lower();
+    string requestHost = (request["host"] ?? "") as string;
+    if (requestHost.isEmpty()) {
+        requestHost = (Request(request).header("Host") ?? "") as string;
+    }
+    if (scheme != requestScheme || requestHost.isEmpty() || authority.contains("@")) {
+        return fallback;
+    }
+    if (normalizeAuthority(authority, scheme) != normalizeAuthority(requestHost, scheme)) {
+        return fallback;
+    }
+    return isLocalPath(path) ? path : fallback;
+}
+
+/* "//host" and "/\host" are protocol-relative to browsers. */
+func isLocalPath(string p): bool {
+    if (!p.startsWith("/") || p.startsWith("//") || p.contains("\\")) {
+        return false;
+    }
+    for (bad in ["\r", "\n", "\t"]) {
+        if (p.contains(bad)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func normalizeAuthority(string authority, string scheme): string {
+    string a = authority.lower();
+    string defaultPort = scheme == "https" ? ":443" : ":80";
+    if (a.endsWith(defaultPort)) {
+        a = a.substring(0, a.length() - defaultPort.length());
+    }
+    return a;
+}

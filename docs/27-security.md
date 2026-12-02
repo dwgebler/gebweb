@@ -11,7 +11,8 @@ request filtering; it does not replace those controls or input validation.
 |---------|-------|
 | Authentication and route authorization | [Authentication](40-authentication.md) |
 | Cross-site form submissions | [CSRF](23-csrf.md) |
-| Session cookies and form data | [Flash and sessions](24-flash.md), [Forms](25-forms.md) |
+| Session cookies and form data | [Flash and sessions](24-flash.md), [Session stores](24a-session-stores.md), [Forms](25-forms.md) |
+| Expiring links in emails and downloads | [Signed URLs](27b-signed-urls.md) |
 | Payload filtering, IP rules and bans | [Web application firewall](27a-waf.md) |
 | Rate limits, probe blocking and admission | [Middleware](09-middleware.md) |
 | Static files and untrusted uploads | [Assets](26-assets.md), [Storage](21-storage.md) |

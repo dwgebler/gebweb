@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.11.2 with Geblang 1.47.0 or later. Consult the
+This manual documents Gebweb 1.12.0 with Geblang 1.48.0 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 
@@ -57,6 +57,9 @@ topic without renumbering existing links.
 | [Repositories and `@ApiResource`](06-repositories.md) | Repository contracts, generated CRUD routes and pagination. |
 | [Dependency injection](06a-dependency-injection.md) | Constructor wiring, lifetimes, interfaces, parameters and test dependencies. |
 | [Database connections and concurrency](06b-database-connections.md) | Pool ownership, sizing, admission limits, workers and shutdown. |
+| [Request transactions](06c-transactions.md) | `@Transactional`, commit and rollback rules, joining repositories and jobs, test rollback. |
+| [Entities and repositories](06d-entities.md) | Raw SQL mapped to classes, `@Entity`, `SqlRepository<T>`, criteria, paging, relations, transactions and `@ApiResource`. |
+| [Factories and seeders](06e-factories-and-seeders.md) | `Factory<T>` definitions, states, sequences and related rows, seeders, `gebweb db seed` and test rollback. |
 | [Serialization groups](07-serialization-groups.md) | Read/write field filtering and resource defaults. |
 | [Authentication, JWTs and authorization](08-auth.md) | Authenticators, user injection, signed tokens, roles and policies. |
 | [Middleware](09-middleware.md) | Request/response hooks, ordering, compression, rate limits and timing. |
@@ -65,9 +68,9 @@ topic without renumbering existing links.
 | [File uploads](12-file-uploads.md) | Multipart inputs, typed uploads and storage boundaries. |
 | [OpenAPI and SwaggerUI](13-openapi.md) | Generated schemas, metadata, protected docs and interactive requests. |
 | [Testing](14-testing.md) | TestClient, cookies, multipart bodies, client identity and both runtimes. |
-| [The `gebweb` CLI](15-cli.md) | Project creation, dev, build, routes, generators, migrations, workers and secrets. |
+| [The `gebweb` CLI](15-cli.md) | Project creation, dev, build, routes, generators, migrations, seeding, workers and secrets. |
 | [Plugins](16-plugins.md) | Typed plugins, setup order and application extension points. |
-| [Database migrations](17-migrations.md) | Versioned SQL with SQLite, PostgreSQL and MySQL. |
+| [Database migrations](17-migrations.md) | Versioned SQL with SQLite, PostgreSQL and MySQL, and migrations generated from entities. |
 | [Background jobs](18-background-jobs.md) | Durable jobs, retry policy, workers, schedules and ownership. |
 | [Events](19-events.md) | Synchronous subscribers, lifecycle hooks and error handling. |
 | [Mailer](20-mailer.md) | Typed mail, test transports, provider setup and queued delivery. |
@@ -75,10 +78,12 @@ topic without renumbering existing links.
 | [Message brokers](22-messaging.md) | Queue/topic configuration, handlers, workers and delivery semantics. |
 | [CSRF protection](23-csrf.md) | Token cookies, form fields, request headers and route exemptions. |
 | [Flash messages](24-flash.md) | Session-backed messages, response-aware updates and one-shot rendering. |
+| [Session stores](24a-session-stores.md) | Built-in stores, the memory and encrypted cookie stores, configuration and custom stores. |
 | [Forms](25-forms.md) | Validation redirects, field errors, old input and multipart text fields. |
 | [Asset pipeline](26-assets.md) | Fingerprints, manifests, templates, reload modes and root containment. |
 | [Security](27-security.md) | Browser headers, CSP, HSTS, request limits and related security guides. |
 | [Web application firewall](27a-waf.md) | Rules, exclusions, body limits, client identity, logging and bans. |
+| [Signed URLs](27b-signed-urls.md) | Expiring HMAC-signed links, `@ValidSignature`, key rotation and absolute links. |
 | [LLM integration](28-llm.md) | Provider configuration, typed results, test backends and request ownership. |
 | [services.yaml: parameters, services, bindings, secrets](29-services-yaml.md) | Configuration markers, environment overlays, DI and the secrets vault. |
 | [Internationalisation](30-i18n.md) | Locale negotiation, catalogs, translation helpers, formatting and caching. |

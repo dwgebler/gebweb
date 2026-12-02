@@ -1,0 +1,49 @@
+/**
+ * @title OIDC publicBaseUrl
+ * @summary With `publicBaseUrl` set, the OIDC redirect_uri is built from it
+ * instead of the request's Host and scheme, so a spoofed Host header cannot
+ * steer the provider callback; a trailing slash is dropped and a relative
+ * value is rejected.
+ */
+import gebweb;
+import test;
+
+func oidcApp(dict<string, any> extra): gebweb.GebwebApp {
+    let app = gebweb.app([], {"docs": false});
+    dict<string, any> opts = {
+        "providers": [gebweb.oidcGithub("example-client", "example-secret")],
+        "stateSecret": "example-state-secret",
+        "userResolver": func(dict<string, any> claims, gebweb.OidcProvider provider): dict<string, any> {
+            return {"id": claims["sub"]};
+        },
+    };
+    for (k, v in extra) {
+        opts[k] = v;
+    }
+    gebweb.useOidc(app, opts);
+    return app;
+}
+
+class OidcPublicBaseUrlTest extends test.Test {
+    @test
+    func publicBaseUrlWinsOverTheHostHeader(): void {
+        let app = oidcApp({"publicBaseUrl": "https://app.example.test/"});
+        let request = {"scheme": "http", "host": "evil.example.test", "headers": {"Host": "evil.example.test"}};
+        string url = gebweb.oidcLoginUrl(app, "github", request)["url"] as string;
+        this.assertContains(url, "redirect_uri=https%3A%2F%2Fapp.example.test%2Fauth%2Fgithub%2Fcallback");
+        this.assertFalse(url.contains("evil"));
+    }
+
+    @test
+    func withoutPublicBaseUrlTheRequestHostIsUsed(): void {
+        let app = oidcApp({});
+        let request = {"scheme": "https", "host": "app.example.test", "headers": {}};
+        string url = gebweb.oidcLoginUrl(app, "github", request)["url"] as string;
+        this.assertContains(url, "redirect_uri=https%3A%2F%2Fapp.example.test%2Fauth%2Fgithub%2Fcallback");
+    }
+
+    @test
+    func relativePublicBaseUrlIsRejected(): void {
+        this.assertThrows(func(): void { oidcApp({"publicBaseUrl": "app.example.test"}); });
+    }
+}

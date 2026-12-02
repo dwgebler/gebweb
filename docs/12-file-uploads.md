@@ -109,6 +109,10 @@ is checked for upload forms as it is for any other form.
   `@MaxBody(bytes)` lowers the limit for one route and
   `gebweb.useMaxBodyBytes(app, bytes)` changes it for the app; a larger
   request answers 413 before the handler runs.
+- **Allow time for large uploads.** A request has 15 seconds by default to
+  send its whole body, or it answers 408. Raise `readBodyTimeoutMs` in the
+  server options (see [Deployment](37-deployment.md)) when clients upload
+  large files over slow links.
 - **Store files outside the web root**, through a storage backend or a
   directory that static file serving does not expose.
 

@@ -354,6 +354,11 @@ export func rateLimitClientKey(string ip): string {
 }
 
 export func rateLimit(dict<string, any> opts): callable {
+    return rateLimitWithClock(opts, monotonicClock);
+}
+
+/** rateLimit with an injectable millisecond clock, for deterministic tests. */
+export func rateLimitWithClock(dict<string, any> opts, callable clock): callable {
     int perSecond = 10;
     if (opts.contains("perSecond")) {
         perSecond = opts["perSecond"] as int;
@@ -387,12 +392,10 @@ export func rateLimit(dict<string, any> opts): callable {
     let sweepCounter = store.Store();
     return func(any request): ?http.Response {
         string key = keyFn(request);
-        int now = time.now();
+        int now = clock() as int;
         if (staleAfterMs > 0 && sweepCounter.incr("n") % sweepEvery == 0) {
             sweepStaleBuckets(buckets, now, staleAfterMs);
         }
-        /* `time.now()` returns Unix milliseconds; refill = elapsed
-         * seconds * perSecond. */
         dict<string, any> result = buckets.update(key, func(any old): any {
             dict<string, any> b = (old == null)
                 ? {"tokens": burst, "lastRefill": now}
@@ -477,7 +480,9 @@ export func sweepStaleBuckets(store.Store buckets, int now, int staleAfterMs): v
  *
  * opts:
  *  - "banSeconds" (int, default 3600): how long a banned IP stays blocked.
- *  - "threshold" (int, default 1): probes from an IP before it is banned.
+ *  - "threshold" (int, default 3): probes from an IP within the window before
+ *    it is banned.
+ *  - "windowSeconds" (int, default 600): probes older than this stop counting.
  *  - "badPaths" (list<string>): extra case-insensitive path substrings treated
  *    as probes, merged with the built-in credential/exploit list.
  *  - "allowIps" (list<string>): keys (IPs) that are never banned.
@@ -486,12 +491,26 @@ export func sweepStaleBuckets(store.Store buckets, int now, int staleAfterMs): v
  *  - "keyFn" (callable): receives the request, returns the identity key to ban
  *    on; default is the client IP. An empty key is never banned.
  *
+ * Requests a browser marks as cross-site (`Sec-Fetch-Site: cross-site`) or as a
+ * subresource load (`Sec-Fetch-Dest` image, script, style, font, audio, video,
+ * track or embed) never count as probes, so a third-party page embedding a
+ * probe URL cannot get its visitors banned. A banned client is still refused.
+ *
  * The client IP honours the server's trustedProxies setting, same as rateLimit,
  * so a direct client cannot spoof it.
  */
 export func abuseGuard(dict<string, any> opts): callable {
+    return abuseGuardWithClock(opts, monotonicClock);
+}
+
+/** abuseGuard with an injectable millisecond clock, for deterministic tests. */
+export func abuseGuardWithClock(dict<string, any> opts, callable clock): callable {
     int banSeconds = opts.contains("banSeconds") ? (opts["banSeconds"] as int) : 3600;
-    int threshold = opts.contains("threshold") ? (opts["threshold"] as int) : 1;
+    int threshold = opts.contains("threshold") ? (opts["threshold"] as int) : 3;
+    int windowMs = (opts.contains("windowSeconds") ? (opts["windowSeconds"] as int) : 600) * 1000;
+    if (threshold < 1 || windowMs <= 0) {
+        throw ValueError("abuseGuard: threshold and windowSeconds must be positive");
+    }
     string message = opts.contains("message") ? (opts["message"] as string) : "forbidden";
     any onBan = opts.contains("onBan") ? opts["onBan"] : null;
     ?net.IpSet blocklist = opts.contains("blocklist") ? (opts["blocklist"] as net.IpSet) : null;
@@ -516,8 +535,8 @@ export func abuseGuard(dict<string, any> opts): callable {
         string id = keyFn(request);
         if (id.isEmpty() || allow.contains(id)) { return null; }
         string key = customKey ? id : wafmod.networkKey(id);
-        int now = time.now();
-        if (sweepCounter.incr("n") % sweepEvery == 0) { sweepExpiredAbuse(state, now); }
+        int now = clock() as int;
+        if (sweepCounter.incr("n") % sweepEvery == 0) { sweepExpiredAbuse(state, now, windowMs); }
 
         let cur = state.get(key);
         if (cur != null && ((cur as dict<string, any>)["banUntil"] as int) > now) {
@@ -529,14 +548,20 @@ export func abuseGuard(dict<string, any> opts): callable {
         for (pat in badPaths) {
             if (path.contains(pat)) { probe = true; break; }
         }
-        if (!probe) { return null; }
+        if (!probe || isEmbeddedOrCrossSite(request)) { return null; }
 
         dict<string, any> updated = state.update(key, func(any old): any {
-            dict<string, any> s = (old == null) ? {"score": 0, "banUntil": 0} : (old as dict<string, any>);
-            int score = (s["score"] as int) + 1;
+            dict<string, any> s = (old == null) ? {"score": 0, "banUntil": 0, "windowStart": now} : (old as dict<string, any>);
+            int windowStart = (s["windowStart"] ?? now) as int;
+            int score = s["score"] as int;
+            if (now - windowStart >= windowMs) {
+                windowStart = now;
+                score = 0;
+            }
+            score = score + 1;
             int banUntil = s["banUntil"] as int;
             if (score >= threshold) { banUntil = now + banSeconds * 1000; }
-            return {"score": score, "banUntil": banUntil};
+            return {"score": score, "banUntil": banUntil, "windowStart": windowStart};
         }) as dict<string, any>;
 
         if ((updated["banUntil"] as int) > now) {
@@ -559,14 +584,26 @@ func defaultAbusePaths(): list<string> {
     ];
 }
 
-/** Drops abuse records whose ban has lapsed, bounding memory under IP churn. */
-func sweepExpiredAbuse(store.Store state, int now): void {
+/** Drops abuse records whose ban and probe window have both lapsed, bounding memory under IP churn. */
+func sweepExpiredAbuse(store.Store state, int now, int windowMs): void {
     for (k in state.keys()) {
         let s = state.get(k);
-        if (s != null && ((s as dict<string, any>)["banUntil"] as int) <= now) {
+        if (s == null) {
+            continue;
+        }
+        let record = s as dict<string, any>;
+        if ((record["banUntil"] as int) <= now && ((record["windowStart"] ?? 0) as int) + windowMs <= now) {
             state.delete(k);
         }
     }
+}
+
+let subresourceDests = ["image", "script", "style", "font", "audio", "video", "track", "embed"];
+
+func isEmbeddedOrCrossSite(any request): bool {
+    string site = ((request.header("Sec-Fetch-Site") ?? "") as string).trim().lower();
+    string dest = ((request.header("Sec-Fetch-Dest") ?? "") as string).trim().lower();
+    return site == "cross-site" || subresourceDests.contains(dest);
 }
 
 func abuseForbidden(string message): http.Response {
@@ -603,7 +640,12 @@ func joinStrings(any value, string sep): string {
  * route share one bucket per client key.
  */
 export func wrapRouteRateLimit(callable adapter, int perSecond, int burst): callable {
-    return wrapRouteRateLimitWithClock(adapter, perSecond, burst, func(): int { return time.now(); });
+    return wrapRouteRateLimitWithClock(adapter, perSecond, burst, monotonicClock);
+}
+
+/* Wall-clock steps (NTP, VM time sync) must not stretch or shrink in-process windows, bans and refills. */
+func monotonicClock(): int {
+    return time.monotonic();
 }
 
 export func wrapRouteRateLimitWithClock(callable adapter, int perSecond, int burst, callable clock): callable {

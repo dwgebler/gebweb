@@ -1,0 +1,106 @@
+/**
+ * @title SqlRepository on PostgreSQL and MySQL
+ * @summary Generated ids (RETURNING on PostgreSQL, the last insert id on
+ * MySQL), identifier quoting, criteria, cursor paging and relations against
+ * live servers. Gated on GEBLANG_PG_DSN / GEBLANG_MYSQL_DSN.
+ */
+import test;
+import db;
+import sys;
+import gebweb;
+import gebweb.query as q;
+import gebweb.repository as repository;
+
+@Entity("orm_owners")
+class Owner {
+    @Id
+    ?int id = null;
+
+    string name = "";
+
+    @Column("is_active")
+    bool active = true;
+
+    @Transient
+    list<Pet> pets = [];
+}
+
+@Entity("orm_pets")
+class Pet {
+    @Id
+    ?int id = null;
+
+    int ownerId = 0;
+
+    string name = "";
+}
+
+class EntitiesLiveTest extends test.Test {
+    func exercise(db.Connection conn): void {
+        let owners = gebweb.SqlRepository<Owner>(conn, Owner);
+        let pets = gebweb.SqlRepository<Pet>(conn, Pet);
+        for (name in ["Ada", "Bob", "Cy"]) {
+            let o = Owner();
+            o.name = name;
+            owners.save(o);
+            this.assertNotNull(o.id);
+        }
+        let bob = owners.findOneBy({"name": "Bob"}) as Owner;
+        bob.active = false;
+        owners.save(bob);
+        this.assertEquals(3, owners.count());
+        this.assertFalse((owners.find("${bob.id}") as Owner).active);
+        this.assertEquals(2, owners.count({"active": true}));
+        this.assertEquals(1, owners.findBy(q.like("name", "C%")).length());
+        for (pair in [[1, "Rex"], [1, "Tom"], [3, "Kit"]]) {
+            let p = Pet();
+            p.ownerId = (owners.findAll()[(pair[0] as int) - 1] as Owner).id as int;
+            p.name = pair[1] as string;
+            pets.save(p);
+        }
+        let all = owners.findAll();
+        owners.loadMany(all, "pets", Pet, "ownerId");
+        this.assertEquals([2, 0, 1], all.map(func(Owner o): int { return o.pets.length(); }));
+        let page = owners.listByCursor(repository.makeCursor("", 2, "-name"));
+        this.assertEquals("Cy", page.items[0].name);
+        let rest = owners.listByCursor(repository.makeCursor(page.nextCursor as string, 2, "-name"));
+        this.assertEquals("Ada", rest.items[0].name);
+        this.assertEquals(1, pets.deleteBy({"name": "Kit"}));
+        this.assertTrue(owners.delete(bob));
+    }
+
+    func reset(db.Connection conn, string idColumn): void {
+        conn.exec("drop table if exists orm_pets");
+        conn.exec("drop table if exists orm_owners");
+        conn.exec(
+            "create table orm_owners (id " + idColumn + ", name varchar(40) not null, is_active boolean not null)"
+        );
+        conn.exec(
+            "create table orm_pets (id " + idColumn + ", owner_id integer not null, name varchar(40) not null)"
+        );
+    }
+
+    @test
+    func postgres(): void {
+        let dsn = sys.getenv("GEBLANG_PG_DSN") ?? "";
+        if (dsn == "") {
+            this.skip("GEBLANG_PG_DSN not set");
+        }
+        let conn = db.Connection("postgres", dsn);
+        defer conn.close();
+        this.reset(conn, "serial primary key");
+        this.exercise(conn);
+    }
+
+    @test
+    func mysql(): void {
+        let dsn = sys.getenv("GEBLANG_MYSQL_DSN") ?? "";
+        if (dsn == "") {
+            this.skip("GEBLANG_MYSQL_DSN not set");
+        }
+        let conn = db.Connection("mysql", dsn);
+        defer conn.close();
+        this.reset(conn, "integer primary key auto_increment");
+        this.exercise(conn);
+    }
+}

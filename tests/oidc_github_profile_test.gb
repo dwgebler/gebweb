@@ -89,6 +89,44 @@ class GithubProfileTest extends test.Test {
     }
 
     @test
+    func callbackRotatesAPreLoginSession(): void {
+        let sessions = session.fileSessionStore(this.directory, 3600);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useSession(app, sessions);
+        gebweb.useOidc(app, {
+            "providers": [this.provider],
+            "stateSecret": "example-state-secret",
+            "successRedirect": "/account",
+            "userResolver": func(dict<string, any> claims, gebweb.OidcProvider provider): dict<string, any> {
+                return {"id": claims["sub"]};
+            },
+        });
+        let anonSaved = sessions.save({}, {"cart": 1}, {}) as dict<string, any>;
+        string anon = (anonSaved["headers"]["Set-Cookie"] as string).split(";")[0];
+        let login = oidc.loginUrl(this.provider, "http://localhost/auth/github/callback", "example-state-secret");
+        string cookie = login["stateCookie"] as string;
+        let response = gebweb.TestClient(app).request(
+            "GET",
+            "/auth/github/callback?code=example-code&state=" + cookie.split(".")[0],
+            null,
+            {"Cookie": "geb_oidc=" + cookie + "; " + anon}
+        );
+
+        response.assertStatus(302);
+        string sessionCookie = "";
+        let raw = response.headers["Set-Cookie"];
+        for (entry in raw instanceof list ? raw as list<any> : [raw]) {
+            if ((entry as string).startsWith("geb_sid=")) {
+                sessionCookie = (entry as string).split(";")[0];
+            }
+        }
+        this.assertNotEquals(anon, sessionCookie);
+        this.assertEquals({}, sessions.load({"headers": {"Cookie": anon}}));
+        this.assertEquals("123", sessions.load({"headers": {"Cookie": sessionCookie}})["id"]);
+        this.assertEquals(1, io.listDir(this.directory).length());
+    }
+
+    @test
     func missingOrInvalidIdsCannotBecomeSubjects(): void {
         for (profile in [{"login": "ada"}, {"id": null}, {"id": false}, {"id": ""}]) {
             this.state.set("profile", profile);

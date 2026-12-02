@@ -138,13 +138,16 @@ same options:
 | `issuer` | Require this exact `iss`. |
 | `audience` | Require `aud` to equal this string, or to be a list containing it. |
 | `requiredClaims` | Claims that must be present and non-null; the authenticator defaults to `["sub", "exp"]`. |
+| `requireExp` | Reject a token without `exp`; default `true`. Set `false` only for tokens that are meant never to expire. |
 | `leewaySeconds` | Tolerance for clock skew on `exp` and `nbf`; default 0. |
 | `maxAgeSeconds` | Require `iat` and reject tokens older than this. |
 
-Expiry is checked when `exp` is present; require it with `requiredClaims`. A
-valid signature alone does not show the token was meant for your API, which is
-why `issuer` and `audience` matter. The authenticator reads the
-`Authorization: Bearer` header only, never a URL or query parameter.
+A token without `exp` is rejected unless `requireExp` is `false`, and an `exp` in
+the past is always rejected. A token issued with a TTL of 0 has no `exp`, so it
+only verifies with `{"requireExp": false}`. A valid signature alone does not
+show the token was meant for your API, which is why `issuer` and `audience`
+matter. The authenticator reads the `Authorization: Bearer` header only, never
+a URL or query parameter.
 `gebweb.jwt.decode` reads a token without verifying it; never treat decoded
 claims as proof of anything.
 
@@ -576,9 +579,17 @@ class name; a policy for a base class does not cover subclasses.
 ## Browser sessions and CSRF
 
 A browser signs in once and is then identified by a session cookie. The login
-handler checks the password, starts a fresh session, and sets an `HttpOnly`
-cookie with `Secure` and `SameSite` set for your deployment; logout destroys
-the server-side session and expires the cookie. Because browsers send cookies
+handler checks the password, starts a session under a new id with
+`session.regenerate(store, response, data, gebweb.sessionCookieOptions(app, request), request)`
+so a pre-login id cannot carry over, and sets an `HttpOnly` cookie with
+`Secure` and `SameSite` set for your deployment; logout calls
+`store.clear(response, request)`, which destroys the server-side session and
+expires the cookie. Other saves (flash messages, form state) keep the id. A
+login handler that only calls `store.save` is protected too: when a response
+keeps the session id but the identity keys (`user`, `id`, `userId`, `user_id`,
+`sub`, or the `identityKeys` given to `useSession`) changed, Gebweb moves the
+session to a new id; see
+[Session stores](24a-session-stores.md#rotation-when-the-signed-in-user-changes). Because browsers send cookies
 automatically, every state-changing request authenticated by a cookie needs
 [CSRF protection](23-csrf.md), even when the cookie holds a JWT.
 [Building authentication](40-authentication.md) walks through a complete

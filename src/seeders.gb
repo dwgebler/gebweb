@@ -1,0 +1,104 @@
+module gebweb.seeders;
+
+/**
+ * Seeders fill a database with known rows. A seeder extends `Seeder` and
+ * implements `run(database)`; seeders are built through the app's DI
+ * container, so constructors can ask for repositories or factories.
+ */
+
+import reflect;
+import gebweb.app as appmod;
+import gebweb.transactions as txmod;
+
+export class Seeder {
+    func Seeder() {}
+
+    /** Seeders run in ascending order, then by class name. */
+    func order(): int {
+        return 0;
+    }
+
+    func run(txmod.Database database): void {
+        throw RuntimeError("${reflect.className(this)} must implement run(database)");
+    }
+}
+
+func isSeederClass(any cls): bool {
+    if (cls == Seeder) {
+        return false;
+    }
+    let current = reflect.parentClass(cls);
+    while (current != null) {
+        if (current == Seeder) {
+            return true;
+        }
+        current = reflect.parentClass(current);
+    }
+    return false;
+}
+
+/** Every loaded `Seeder` subclass. */
+export func seederClasses(): list<any> {
+    list<any> out = [];
+    for (cls in reflect.classes()) {
+        if (isSeederClass(cls)) {
+            out.push(cls);
+        }
+    }
+    return out;
+}
+
+/**
+ * Runs seeders on the app's database: `classes`, or every loaded seeder,
+ * narrowed to the class named `only` when it is not empty. Returns the
+ * class names in the order they ran.
+ */
+export func runSeeders(appmod.GebwebApp app, ?list<any> classes = null, string only = ""): list<string> {
+    list<any> chosen = [];
+    for (cls in classes ?? seederClasses()) {
+        if (!isSeederClass(cls)) {
+            throw ValueError("${reflect.className(cls)} does not extend gebweb.Seeder");
+        }
+        if (only.isEmpty() || reflect.className(cls) == only) {
+            chosen.push(cls);
+        }
+    }
+    if (!only.isEmpty() && chosen.isEmpty()) {
+        throw ValueError("no seeder named '${only}'");
+    }
+    list<dict<string, any>> ordered = [];
+    for (cls in chosen) {
+        let seeder = appmod.resolve(app, cls) as Seeder;
+        ordered.push({
+            "seeder": seeder,
+            "order": seeder.order(),
+            "name": reflect.className(cls) as string,
+        });
+    }
+    ordered = ordered.sortBy(func(dict<string, any> entry): string {
+        return sortKey(entry["order"] as int) + "|" + (entry["name"] as string);
+    });
+    let database = appmod.repositoryDatabase(app);
+    list<string> ran = [];
+    let work = func(): void {
+        for (entry in ordered) {
+            (entry["seeder"] as Seeder).run(database);
+            ran.push(entry["name"] as string);
+        }
+    };
+    if (app.transactionConfig == null) {
+        work();
+    } else {
+        txmod.runWork(app.transactionConfig as txmod.TransactionConfig, work);
+    }
+    return ran;
+}
+
+/* Fixed-width keys so negative and positive orders sort numerically as text. */
+func sortKey(int order): string {
+    string digits = "${order + 1000000000}";
+    while (digits.length() < 12) {
+        digits = "0" + digits;
+    }
+    return digits;
+}

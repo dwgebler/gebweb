@@ -1,0 +1,430 @@
+/**
+ * @title Automatic session rotation
+ * @summary When a response keeps the request's session id but the
+ * signed-in identity keys in the session changed (sign-in, sign-out or a
+ * different user through a plain store.save), the framework moves the data
+ * to a new id, deletes the old record, keeps the handler's cookie
+ * attributes and rotates the CSRF nonce. Other saves keep the id.
+ */
+import test;
+import io;
+import crypt;
+import gebweb;
+import web.session as wsess;
+import gebweb.testclient as testclientmod;
+
+any rotationApp;
+any rotationStore;
+
+class Member {
+    string name;
+
+    func Member(string name) {
+        this.name = name;
+    }
+}
+
+func redirect(): dict<string, any> {
+    return {"status": 303, "headers": {"Location": "/"}, "body": ""};
+}
+
+func currentData(gebweb.Request request): dict<string, any> {
+    return rotationStore.load(request.toDict()) as dict<string, any>;
+}
+
+class RotationPages {
+    @Get("/form")
+    func form(gebweb.Request request): string {
+        return request.csrfToken() ?? "";
+    }
+
+    @Post("/login")
+    func login(gebweb.Request request): dict<string, any> {
+        let data = currentData(request);
+        data["user"] = "ada";
+        let options = gebweb.sessionCookieOptions(rotationApp, request);
+        options["maxAge"] = 1209600;
+        return rotationStore.save(redirect(), data, options, request.toDict()) as dict<string, any>;
+    }
+
+    @Get("/magic")
+    func magic(gebweb.Request request): dict<string, any> {
+        return rotationStore.save(redirect(), {"user": "lin"}, gebweb.sessionCookieOptions(rotationApp, request), request.toDict()) as dict<string, any>;
+    }
+
+    @Post("/switch")
+    func switchUser(gebweb.Request request): dict<string, any> {
+        let data = currentData(request);
+        data["user"] = "lin";
+        return rotationStore.save(redirect(), data, gebweb.sessionCookieOptions(rotationApp, request), request.toDict()) as dict<string, any>;
+    }
+
+    @Post("/logout")
+    func logout(gebweb.Request request): dict<string, any> {
+        let data = currentData(request);
+        data.delete("user");
+        return rotationStore.save(redirect(), data, gebweb.sessionCookieOptions(rotationApp, request), request.toDict()) as dict<string, any>;
+    }
+
+    @Post("/cart")
+    func cart(gebweb.Request request): dict<string, any> {
+        let data = currentData(request);
+        data["cart"] = ((data["cart"] ?? 0) as int) + 1;
+        return rotationStore.save(redirect(), data, gebweb.sessionCookieOptions(rotationApp, request), request.toDict()) as dict<string, any>;
+    }
+
+    @Post("/account")
+    func account(gebweb.Request request): dict<string, any> {
+        let data = currentData(request);
+        data["account"] = "acme";
+        return rotationStore.save(redirect(), data, gebweb.sessionCookieOptions(rotationApp, request), request.toDict()) as dict<string, any>;
+    }
+
+    @Post("/note")
+    func note(gebweb.Request request): dict<string, any> {
+        return gebweb.flash(rotationApp, request.toDict(), redirect(), "success", "Saved");
+    }
+
+    @Post("/regenerate")
+    func regenerate(gebweb.Request request): dict<string, any> {
+        return wsess.regenerate(
+            rotationStore,
+            redirect(),
+            {"user": "ada"},
+            gebweb.sessionCookieOptions(rotationApp, request),
+            request.toDict()
+        );
+    }
+
+    @Get("/me")
+    @Auth
+    func me(Member member): string {
+        return member.name;
+    }
+}
+
+/* Predates SessionStore: keeps the id through save and has clear, but no regenerate. */
+class ClearOnlyStore {
+    any inner;
+
+    func ClearOnlyStore(any inner) {
+        this.inner = inner;
+    }
+
+    func load(dict<string, any> request): dict<string, any> {
+        return this.inner.load(request) as dict<string, any>;
+    }
+
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        return this.inner.save(response, data, options, request) as dict<string, any>;
+    }
+
+    func clear(dict<string, any> response, dict<string, any> request): dict<string, any> {
+        return this.inner.clear(response, request) as dict<string, any>;
+    }
+}
+
+class SaveOnlyStore {
+    any inner;
+
+    func SaveOnlyStore(any inner) {
+        this.inner = inner;
+    }
+
+    func load(dict<string, any> request): dict<string, any> {
+        return this.inner.load(request) as dict<string, any>;
+    }
+
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        return this.inner.save(response, data, options, request) as dict<string, any>;
+    }
+}
+
+func cookieEntries(any headers, string name): list<string> {
+    let raw = (headers as dict<string, any>)["Set-Cookie"];
+    list<string> out = [];
+    if (raw == null) {
+        return out;
+    }
+    for (entry in raw instanceof list ? raw as list<any> : [raw]) {
+        if ((entry as string).startsWith(name + "=")) {
+            out.push(entry as string);
+        }
+    }
+    return out;
+}
+
+func cookieValue(any headers, string name): string {
+    let entries = cookieEntries(headers, name);
+    if (entries.isEmpty()) {
+        return "";
+    }
+    return entries[entries.length() - 1].split(";")[0].substring(name.length() + 1);
+}
+
+func nonceOf(string token): string {
+    return (crypt.jwtDecode(token)["payload"] as dict<string, any>)["csrf"] as string;
+}
+
+class SessionAutoRotationTest extends test.Test {
+    string tmpdir;
+    testclientmod.TestClient client;
+
+    func setUp(): void {
+        this.tmpdir = io.tempDir("gebweb-session-rotation-*");
+        rotationStore = wsess.fileSessionStore(this.tmpdir, 3600);
+        this.build({}, false);
+    }
+
+    func build(dict<string, any> opts, bool csrf): void {
+        let app = gebweb.app([RotationPages()], {"docs": false});
+        gebweb.useSessionAuth(app, rotationStore, Member, func(dict<string, any> data): ?Member {
+            return data.contains("user") ? Member(data["user"] as string) : null;
+        }, opts);
+        if (csrf) {
+            gebweb.useCsrf(app, {"secret": "rotation-secret-32bytes-AAAAAAAAAA"});
+        }
+        rotationApp = app;
+        this.client = gebweb.TestClient(app);
+    }
+
+    func tearDown(): void {
+        for (name in io.listDir(this.tmpdir)) {
+            io.remove(this.tmpdir + "/" + (name as string));
+        }
+        io.remove(this.tmpdir);
+    }
+
+    func session(dict<string, any> data): string {
+        let saved = rotationStore.save({}, data, {}) as dict<string, any>;
+        return cookieValue(saved["headers"], "geb_sid");
+    }
+
+    func load(string sid): dict<string, any> {
+        return rotationStore.load({"headers": {"Cookie": "geb_sid=" + sid}}) as dict<string, any>;
+    }
+
+    func post(string path, string sid): testclientmod.TestResponse {
+        return this.client.request("POST", path, "", {"Cookie": "geb_sid=" + sid});
+    }
+
+    func fileCount(): int {
+        return io.listDir(this.tmpdir).length();
+    }
+
+    @test
+    func plainSaveSignInRotatesAndDeletesThePreLoginRecord(): void {
+        string anon = this.session({"cart": 2});
+        let response = this.post("/login", anon);
+        let entries = cookieEntries(response.headers, "geb_sid");
+        this.assertEquals(1, entries.length());
+        string sid = cookieValue(response.headers, "geb_sid");
+        this.assertNotEquals(anon, sid);
+        this.assertEquals({}, this.load(anon));
+        this.assertEquals({"cart": 2, "user": "ada"}, this.load(sid));
+        this.assertContains(entries[0], "; Max-Age=1209600");
+        this.assertContains(entries[0], "; HttpOnly");
+        this.assertEquals(1, this.fileCount());
+        this.assertEquals(
+            "ada",
+            this.client.request("GET", "/me", null, {"Cookie": "geb_sid=" + sid}).json()
+        );
+        this.assertEquals(
+            401,
+            this.client.request("GET", "/me", null, {"Cookie": "geb_sid=" + anon}).status
+        );
+    }
+
+    @test
+    func signInOnAGetRequestRotatesToo(): void {
+        string anon = this.session({"visited": true});
+        let response = this.client.request("GET", "/magic", null, {"Cookie": "geb_sid=" + anon});
+        string sid = cookieValue(response.headers, "geb_sid");
+        this.assertNotEquals(anon, sid);
+        this.assertEquals({}, this.load(anon));
+        this.assertEquals("lin", this.load(sid)["user"]);
+    }
+
+    @test
+    func switchingUserRotates(): void {
+        string ada = this.session({"user": "ada"});
+        string sid = cookieValue(this.post("/switch", ada).headers, "geb_sid");
+        this.assertNotEquals(ada, sid);
+        this.assertEquals({}, this.load(ada));
+        this.assertEquals("lin", this.load(sid)["user"]);
+    }
+
+    @test
+    func signOutBySaveRotates(): void {
+        string ada = this.session({"user": "ada", "cart": 1});
+        string sid = cookieValue(this.post("/logout", ada).headers, "geb_sid");
+        this.assertNotEquals(ada, sid);
+        this.assertEquals({}, this.load(ada));
+        this.assertEquals({"cart": 1}, this.load(sid));
+        this.assertEquals(
+            401,
+            this.client.request("GET", "/me", null, {"Cookie": "geb_sid=" + ada}).status
+        );
+    }
+
+    @test
+    func cartAndFlashSavesKeepTheIdForParallelRequests(): void {
+        string ada = this.session({"user": "ada"});
+        this.assertEquals(ada, cookieValue(this.post("/cart", ada).headers, "geb_sid"));
+        this.assertEquals(ada, cookieValue(this.post("/note", ada).headers, "geb_sid"));
+        this.assertEquals(ada, cookieValue(this.post("/cart", ada).headers, "geb_sid"));
+        let data = this.load(ada);
+        this.assertEquals(2, data["cart"]);
+        this.assertEquals(1, (data["flashes"] as list<any>).length());
+        this.assertEquals(
+            "ada",
+            this.client.request("GET", "/me", null, {"Cookie": "geb_sid=" + ada}).json()
+        );
+        this.assertEquals(1, this.fileCount());
+    }
+
+    @test
+    func explicitRegenerateIsNotRotatedAgain(): void {
+        string anon = this.session({"visited": true});
+        let response = this.post("/regenerate", anon);
+        this.assertEquals(1, cookieEntries(response.headers, "geb_sid").length());
+        string sid = cookieValue(response.headers, "geb_sid");
+        this.assertNotEquals(anon, sid);
+        this.assertEquals("ada", this.load(sid)["user"]);
+        this.assertEquals(1, this.fileCount());
+    }
+
+    @test
+    func requestsWithoutASessionCookieGetAFreshId(): void {
+        let response = this.client.request("POST", "/login", "", {});
+        string sid = cookieValue(response.headers, "geb_sid");
+        this.assertNotEquals("", sid);
+        this.assertEquals("ada", this.load(sid)["user"]);
+        this.assertEquals(1, this.fileCount());
+    }
+
+    @test
+    func identityKeysAreConfigurable(): void {
+        this.build({"identityKeys": ["account"]}, false);
+        string ada = this.session({"user": "ada"});
+        this.assertEquals(ada, cookieValue(this.post("/switch", ada).headers, "geb_sid"));
+        string sid = cookieValue(this.post("/account", ada).headers, "geb_sid");
+        this.assertNotEquals(ada, sid);
+        this.assertEquals({"user": "lin", "account": "acme"}, this.load(sid));
+        this.build({"identityKeys": []}, false);
+        string other = this.session({"visited": true});
+        this.assertEquals(other, cookieValue(this.post("/login", other).headers, "geb_sid"));
+        this.assertThrows(func(): void {
+            this.build({"identityKeys": "user"}, false);
+        });
+        this.assertThrows(func(): void {
+            this.build({"identityKeys": [""]}, false);
+        });
+    }
+
+    @test
+    func identityKeysComeFromTheSessionConfigSection(): void {
+        let app = gebweb.app([RotationPages()], {"docs": false});
+        app.sessionConfig = {"driver": "memory", "identityKeys": ["account"]};
+        gebweb.useSession(app);
+        this.assertEquals(["account"], app.sessionIdentityKeys);
+    }
+
+    @test
+    func plainSaveSignInRotatesTheCsrfNonce(): void {
+        this.build({}, true);
+        string anon = this.session({"cart": 1});
+        let page = this.client.request("GET", "/form", null, {"Cookie": "geb_sid=" + anon});
+        string token = cookieValue(page.headers, "geb_csrf");
+        let login = this.client.request("POST", "/login", "", {
+            "Cookie": "geb_sid=" + anon + "; geb_csrf=" + token,
+            "X-CSRF-Token": token,
+        });
+        this.assertEquals(303, login.status);
+        string sid = cookieValue(login.headers, "geb_sid");
+        string rotated = cookieValue(login.headers, "geb_csrf");
+        this.assertNotEquals(anon, sid);
+        this.assertNotEquals("", rotated);
+        this.assertNotEquals(nonceOf(token), nonceOf(rotated));
+        let stale = this.client.request("POST", "/cart", "", {
+            "Cookie": "geb_sid=" + sid + "; geb_csrf=" + rotated,
+            "X-CSRF-Token": token,
+        });
+        this.assertEquals(403, stale.status);
+        let fresh = this.client.request("POST", "/cart", "", {
+            "Cookie": "geb_sid=" + sid + "; geb_csrf=" + rotated,
+            "X-CSRF-Token": rotated,
+        });
+        this.assertEquals(303, fresh.status);
+        this.assertEquals(sid, cookieValue(fresh.headers, "geb_sid"));
+    }
+
+    @test
+    func signInOnAGetRebindsTheCsrfToken(): void {
+        this.build({}, true);
+        string anon = this.session({"visited": true});
+        string token = cookieValue(
+            this.client.request("GET", "/form", null, {"Cookie": "geb_sid=" + anon}).headers,
+            "geb_csrf"
+        );
+        let response = this.client.request("GET", "/magic", null, {
+            "Cookie": "geb_sid=" + anon + "; geb_csrf=" + token,
+        });
+        string sid = cookieValue(response.headers, "geb_sid");
+        string rotated = cookieValue(response.headers, "geb_csrf");
+        this.assertNotEquals(nonceOf(token), nonceOf(rotated));
+        let ok = this.client.request("POST", "/cart", "", {
+            "Cookie": "geb_sid=" + sid + "; geb_csrf=" + rotated,
+            "X-CSRF-Token": rotated,
+        });
+        this.assertEquals(303, ok.status);
+    }
+
+    @test
+    func memoryStoresRotateToo(): void {
+        rotationStore = wsess.memorySessionStore(3600);
+        this.build({}, false);
+        string anon = this.session({"visited": true});
+        string sid = cookieValue(this.post("/login", anon).headers, "geb_sid");
+        this.assertNotEquals(anon, sid);
+        this.assertEquals({}, this.load(anon));
+        this.assertEquals(1, (rotationStore as wsess.MemorySessionStore).size());
+        this.assertEquals(sid, cookieValue(this.post("/cart", sid).headers, "geb_sid"));
+    }
+
+    @test
+    func cookieStoresNeedNoRotation(): void {
+        rotationStore = wsess.cookieSessionStore(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        this.build({}, false);
+        string anon = this.session({"visited": true});
+        let response = this.post("/login", anon);
+        this.assertEquals(1, cookieEntries(response.headers, "geb_sid").length());
+        this.assertEquals("ada", this.load(cookieValue(response.headers, "geb_sid"))["user"]);
+    }
+
+    @test
+    func customStoresWithClearButNoRegenerateRotate(): void {
+        let inner = rotationStore;
+        rotationStore = ClearOnlyStore(inner);
+        this.build({}, false);
+        string anon = this.session({"visited": true});
+        let response = this.post("/login", anon);
+        string sid = cookieValue(response.headers, "geb_sid");
+        this.assertNotEquals(anon, sid);
+        this.assertEquals({}, this.load(anon));
+        this.assertEquals("ada", this.load(sid)["user"]);
+        this.assertEquals(1, this.fileCount());
+    }
+
+    @test
+    func customStoresWithoutClearKeepTheirId(): void {
+        rotationStore = SaveOnlyStore(rotationStore);
+        this.build({}, false);
+        string anon = this.session({"visited": true});
+        let response = this.post("/login", anon);
+        this.assertEquals(anon, cookieValue(response.headers, "geb_sid"));
+        this.assertEquals("ada", this.load(anon)["user"]);
+    }
+}

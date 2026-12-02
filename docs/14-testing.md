@@ -298,7 +298,7 @@ ada@example.com
 | `body` | `any` | Raw body value. |
 | `json()` | `any` | Parse a string body as JSON; otherwise return the body unchanged. |
 | `text()` | `string` | String body as-is, bytes converted to a string, other values JSON-encoded. |
-| `assertStatus(want)` | `void` | Throw `RuntimeError` if the status differs. |
+| `assertStatus(want)` | `void` | Throw `AssertionError` if the status differs. |
 
 Prefer assertions on meaningful fields to snapshots of an entire response
 whose unrelated fields can change. Avoid depending on JSON object key order.
@@ -439,7 +439,11 @@ for connection examples.
 ## Reference
 
 - `gebweb.TestClient(app, opts = {}): TestClient`, where `opts.clientIp` defaults
-  to `127.0.0.1`.
+  to `127.0.0.1` and `opts.transaction: true` runs the client's requests in a
+  test transaction that `client.rollback()` discards; see
+  [Request transactions](06c-transactions.md#testing-with-rollback). Build
+  test rows with factories and seeders; see
+  [Factories and seeders](06e-factories-and-seeders.md).
 - Requests: `get`, `post`, `put`, `patch`, `delete`, `request`, `send`, `multipart`.
 - Results: `TestResponse.status`, `headers`, `body`, `json()`, `text()` and
   `assertStatus(want)`.

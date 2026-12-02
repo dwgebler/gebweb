@@ -17,7 +17,7 @@ worker loop.
 
 ## Status
 
-Version 1.11.2. Stable public API. Requires Geblang 1.47.0 or later.
+Version 1.12.0. Stable public API. Requires Geblang 1.48.0 or later.
 
 ## Install
 
@@ -31,11 +31,11 @@ worker). They install independently.
 Add the package as a dependency of your project:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.11.2
+geblang install github.com/dwgebler/gebweb@v1.12.0
 ```
 
 Use `@latest` to track the newest release tag, or pin to a
-specific version (e.g. `@v1.11.2`).
+specific version (e.g. `@v1.12.0`).
 
 Then `import gebweb;` from your code. This is all you need to write
 and run Gebweb applications via `geblang src/main.gb` or
@@ -52,7 +52,7 @@ Or build it from this repo's Go source, one of:
 
 ```sh
 # Easiest: install straight from the module path.
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.11.2
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.12.0
 ```
 
 ```sh
@@ -66,7 +66,7 @@ sudo install -m 0755 gebweb /usr/local/bin/gebweb
 Verify:
 
 ```sh
-gebweb --version    # gebweb 1.11.2
+gebweb --version    # gebweb 1.12.0
 gebweb --help       # list subcommands
 ```
 
@@ -101,7 +101,7 @@ gebweb new myapp                  # interactive
 gebweb new myapp --type api --db postgres --yes
 
 cd myapp
-geblang install github.com/dwgebler/gebweb@v1.11.2
+geblang install github.com/dwgebler/gebweb@v1.12.0
 gebweb dev                        # hot-reloading dev server
 geblang test src/                 # run the generated TestClient suite
 ```
@@ -224,18 +224,21 @@ must be publicly resolvable). For a flag-driven entrypoint (`--port`,
 
 ### Docs in production
 
-The `/openapi.json` (spec) and `/docs` (SwaggerUI) routes mount by default. An
-explicit `gebweb.app` option turns them off and always wins over the
-environment:
+The `/openapi.json` (spec) and `/docs` (SwaggerUI) routes mount only when
+`GEBWEB_ENV` is `dev` or `test`, or when configured with `{"docs": true}` or
+`GEBWEB_DOCS=on`; an unset `GEBWEB_ENV` counts as production. `gebweb dev`
+sets `GEBWEB_ENV=dev` unless it is already set, so the docs are on locally. An
+explicit `gebweb.app` option always wins over the environment:
 
 ```gb
+gebweb.app(controllers, {"docs": true});        # both on, in any environment
 gebweb.app(controllers, {"docs": false});       # both off
 gebweb.app(controllers, {"swaggerUi": false});  # keep the spec, drop the UI
 gebweb.app(controllers, {"openapi": false});    # both off (the UI needs the spec)
 ```
 
-Or disable them via the environment with `GEBWEB_DOCS=off` or
-`GEBWEB_ENV=production`. To keep the routes but require authentication, use
+Or disable them via the environment with `GEBWEB_DOCS=off` or by leaving
+`GEBWEB_ENV` unset or `production`. To keep the routes but require authentication, use
 `gebweb.useDocsAuth(app, guard)`. Pass a controller list to `gebweb.app([...])`
 only to register controllers explicitly instead of by discovery.
 
@@ -317,6 +320,8 @@ Run any of them with `geblang examples/<name>.gb`.
 Larger, multi-file projects (each its own package with `geblang.yaml`,
 `src/`, and tests):
 
+- [`bookmarks/`](examples/bookmarks/README.md) - SQLite-backed HTML forms and
+  JSON routes, with CSRF, sessions and standalone-build verification.
 - `feature_tour/` - a broad tour: API-key auth, cursor pagination,
   background jobs, scheduled cleanup, events, mailer, storage.
 - `server_rendered_blog/` - server-rendered UX: views, CSRF, flash,

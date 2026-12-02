@@ -27,16 +27,19 @@ the view decides which categories to display and how to style them:
 ```
 
 This application acknowledges a submitted name and redirects with two
-notifications. It uses a file session store. The small wrapper applies the same
-cookie policy on every save, including the framework's later flash consumption.
-Put it in `src/notice_app.gb`:
+notifications. It uses a file session store. The small wrapper sets `Secure` on
+every save, including the framework's later flash consumption, for a deployment
+whose TLS ends at a proxy the app does not trust. Its `save` accepts the
+request and forwards it so the store keeps the request's session id, and its
+`regenerate` forwards the same way for sign-in. Put it in
+`src/notice_app.gb`:
 
 <!-- doctest:file notice_app.gb -->
 ```gb
 import gebweb;
 import web.session as session;
 
-class BrowserSessions {
+class BrowserSessions implements session.SessionStore {
     session.FileSessionStore inner;
     bool secureCookies;
 
@@ -49,12 +52,16 @@ class BrowserSessions {
         return this.inner.load(request);
     }
 
-    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options): dict<string, any> {
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
         let cookieOptions = options.copy();
-        cookieOptions["httpOnly"] = true;
-        cookieOptions["sameSite"] = "Lax";
         cookieOptions["secure"] = this.secureCookies;
-        return this.inner.save(response, data, cookieOptions);
+        return this.inner.save(response, data, cookieOptions, request);
+    }
+
+    func regenerate(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        let cookieOptions = options.copy();
+        cookieOptions["secure"] = this.secureCookies;
+        return this.inner.regenerate(response, data, cookieOptions, request);
     }
 
     func clear(dict<string, any> response, dict<string, any> request): dict<string, any> {
@@ -225,24 +232,41 @@ class ProfileNotices {
 }
 ```
 
-The optional dictionary is forwarded to the session store's `save`, rather than
-being a global flash configuration. The built-in stores use lower-camel-case
-cookie option keys; these differ from `useCsrf`'s cookie options:
+The optional dictionary overrides cookie attributes for that save. The keys are
+lower camel case and differ from `useCsrf`'s cookie options:
 
-| Option | Built-in store default | Effect |
-|--------|------------------------|--------|
+| Option | Default | Effect |
+|--------|---------|--------|
 | `path` | `"/"` | Cookie path. |
 | `maxAge` | Store TTL | Browser retention in seconds. |
 | `domain` | Omitted | Cookie domain. |
-| `sameSite` | Omitted | SameSite attribute, such as `Lax`. |
-| `secure` | Omitted/false | HTTPS-only cookie when enabled. |
-| `httpOnly` | Omitted/false | Hide the cookie from JavaScript when enabled. |
+| `sameSite` | `"Lax"` | SameSite attribute. |
+| `secure` | `true` when the request is HTTPS | HTTPS-only cookie. |
+| `httpOnly` | `true` | Hide the cookie from JavaScript. |
 
-A per-flash options dictionary applies to that save only. Automatic flash
-consumption performs another save with an empty options dictionary. Apply
-persistent cookie policy in the store, as `BrowserSessions` does, so it survives
-both writes. Do not assume flags set on the redirect persist automatically on
-the next session cookie.
+Every session cookie the framework writes (flash, form state, their automatic
+consumption, OIDC sign-in) uses these defaults. The request scheme is the one
+the engine resolved, so behind a proxy listed in `trustedProxies` an
+`X-Forwarded-Proto: https` request gets `Secure`. For a persistent policy, pass
+`{"cookie": {...}}` as the third argument of `gebweb.useSession` (or the fifth
+of `useSessionAuth`); those keys apply to every framework save, and a per-flash
+dictionary applies on top for that save only. In your own handlers, pass
+`gebweb.sessionCookieOptions(app, request)` as the options for the same
+attributes.
+
+Flash and form-state saves keep the session id: the store overwrites the
+record in place and sets the same cookie again, so a request still in flight
+with that cookie (a second tab, a slow XHR) keeps the session and its flashes.
+A new id is issued only when there is no live session yet. The id changes when
+the signed-in identity does: sign in with
+`session.regenerate(store, response, data, gebweb.sessionCookieOptions(app, request), request)`,
+which saves under a new id and deletes the pre-login record, and sign out with
+`store.clear(response, request)`. OIDC sign-in does this for you, and a plain
+save that changes the signed-in user is moved to a new id automatically (see
+[Session stores](24a-session-stores.md#rotation-when-the-signed-in-user-changes)). See
+[Authentication](08-auth.md#browser-sessions-and-csrf). A custom store
+whose `save` takes only `(response, data, options)` still works; it decides
+its own ids.
 
 ## Rendering and consumption
 
@@ -298,16 +322,19 @@ For the normal one-shot browser flow, retain the response's latest session cooki
 
 ## Session backends and lower-level access
 
-The framework accepts a store with `load(request)` and
-`save(response, data, options)`. The source-distributed `web.session` module
-provides file, Redis and database stores. Authentication/logout integrations
-may also need `clear(response, request)`.
+The store implements `web.session.SessionStore` (`load`, `save`,
+`regenerate` and `clear`); `useSession` rejects a value that does not. The
+`web.session` module provides file, Redis, database, memory and encrypted
+cookie stores, and `gebweb.useSession(app)` can choose one from configuration.
+[Session stores](24a-session-stores.md) compares them.
 
 | Store factory | Required configuration |
 |---------------|------------------------|
 | `session.fileSessionStore(directory, ttl, cookieName = "geb_sid")` | Application-owned directory and TTL in seconds. |
 | `session.redisSessionStore(client, prefix, ttl, cookieName = "geb_sid")` | Redis client, key prefix and TTL. |
 | `session.databaseSessionStore(conn, table, ttl, cookieName = "geb_sid")` | Database handle, table and TTL; initialize its table before use. |
+| `session.memorySessionStore(ttl = 3600, maxSessions = 10000)` | Nothing; per process, not shared between instances. |
+| `session.cookieSessionStore(keys, ttl = 3600)` | One or more 32-byte keys; data is limited to about 4 KiB. |
 
 Use shared persistence for browser sessions that must work across application
 instances. Session data can expire before a user follows a redirect. Do not
@@ -332,7 +359,7 @@ you manage the flow manually.
 
 | API | Purpose |
 |-----|---------|
-| `gebweb.useSession(app, store)` | Register session storage and one-shot view-state handling. |
+| `gebweb.useSession(app, store = null, opts = {})` | Register session storage and one-shot view-state handling; with no store, use the `session:` configuration section. `opts`: `cookie`, `identityKeys`. |
 | `gebweb.flash(app, request, response, category, message, options = {})` | Append a flash and return an updated response dictionary. |
 | `Controller.flash`, `Controller.redirectWithFlash` | Bound-controller helpers accepting rich or raw requests. |
 | `flashes` | Grouped view context for request-aware rendering. |

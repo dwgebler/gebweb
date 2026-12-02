@@ -113,21 +113,21 @@ HTTP flags and graceful shutdown; see [Deployment](37-deployment.md).
 
 ## Install
 
-Gebweb 1.11.2 requires Geblang 1.47.0 or later. Install the Geblang toolchain
+Gebweb 1.12.0 requires Geblang 1.48.0 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.11.2
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.12.0
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.11.2`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.12.0`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
@@ -192,8 +192,15 @@ so the dev server serves them from disk.
 The watcher restarts on `.gb` and `.yaml` changes under the directories it
 watches in `src/`. It does not watch project-root configuration or compile
 assets again on each save. View-template reload is a separate framework policy;
-see [Templates](04a-views.md). `dev` does not itself set `GEBWEB_ENV=dev`;
-configure that environment when you want development error details and profiling.
+see [Templates](04a-views.md).
+
+`gebweb dev` runs the app with `GEBWEB_ENV=dev` unless `GEBWEB_ENV` is already
+set to a non-blank value, and prints the value it uses in its start line. So
+locally the API docs (`/openapi.json`, `/docs`), development error details, the
+request log and a mounted [profiler bar](36-profiler-bar.md) are on. Set
+`GEBWEB_ENV=prod` (or `test`) before `gebweb dev` to run another environment.
+A deployed app is not started through `gebweb dev`, so an unset `GEBWEB_ENV`
+there still counts as production and keeps those off.
 
 ## `gebweb build`
 
@@ -291,12 +298,17 @@ Emits boilerplate under `src/`:
 
     gebweb generate controller User    # src/user_controller.gb
     gebweb generate dto User           # src/user_dto.gb
-    gebweb generate repository User    # src/user_repository.gb
+    gebweb generate repository User    # src/user_repository.gb: entity + SqlRepository
     gebweb generate resource Widget    # full bundle: controller + dto + repository + test
 
 `Name` must be PascalCase. The snippets are starting points: replace placeholder
 fields and persistence logic before using them in an application.
 The CLI refuses to overwrite an existing file.
+
+`generate repository OrderLine` writes `src/order_line_repository.gb` with an
+`@Entity("order_lines")` class and an `OrderLineRepository` that extends
+`gebweb.SqlRepository`; a comment gives the `CREATE TABLE` statement it
+expects. See [Entities and repositories](06d-entities.md).
 
 ## `gebweb generate client <spec> <Name>`
 
@@ -352,7 +364,7 @@ Regenerate from the source spec; the generated file carries a "do
 not edit" header. The CLI refuses to overwrite an existing file,
 so delete the old output first when re-running.
 
-## `gebweb migrate <create|up|down|status>`
+## `gebweb migrate <create|up|down|status|diff>`
 
 Applies versioned SQL migrations to the database in `DATABASE_URL`.
 See [Database migrations](17-migrations.md) for the file format
@@ -362,6 +374,26 @@ and the full subcommand reference.
     gebweb migrate up                   # applies all pending
     gebweb migrate down --steps 1       # rolls back the most recent
     gebweb migrate status               # prints applied / pending
+    gebweb migrate diff --name orders   # writes a migration from @Entity changes
+
+`diff` runs the entry (`src/main.gb`, or `--entry PATH`) up to `gebweb.cli` or
+`gebweb.serve` to read the app's `@Entity` classes, compares them with the live
+schema and writes a new migration without applying it. Destructive and
+type-changing statements are written commented out for review. See
+[Generating a migration from entities](17-migrations.md#generating-a-migration-from-entities).
+
+## `gebweb db seed`
+
+Runs the app's seeders: every loaded `gebweb.Seeder` subclass, in ascending
+`order()` and then by class name, in one transaction on the app's database.
+
+    gebweb db seed                      # every seeder
+    gebweb db seed --class TeamSeeder   # one seeder
+    gebweb db seed --entry src/main.gb  # the default entry
+
+Like `routes`, it runs the entry with an environment variable set, here
+`GEBWEB_SEED`, and `gebweb.cli` or `gebweb.serve` seeds instead of serving. See
+[Factories and seeders](06e-factories-and-seeders.md).
 
 ## `gebweb secrets <init|edit|set|get|list>`
 
@@ -455,7 +487,8 @@ when the app configures its own job engine.
 | `gebweb docker` | Release; generate Dockerfile + compose.yaml. |
 | `gebweb routes` | CI / debugging; static dump of the routes table. |
 | `gebweb generate` | Boilerplate; emit a new class skeleton. |
-| `gebweb migrate` | Schema versioning; apply / roll back SQL. |
+| `gebweb migrate` | Schema versioning; apply / roll back SQL, generate it from entities. |
+| `gebweb db seed` | Development and demos; fill the database from seeders. |
 | `gebweb worker` | Long-running; drain the background-job queue. |
 | `gebweb secrets` | One-off; manage the encrypted secrets file (see [services.yaml](29-services-yaml.md)). |
 
@@ -483,7 +516,7 @@ cp -r .claude/skills/gebweb ~/.claude/skills/gebweb
 | `gebweb help [COMMAND]` | Help for all commands or one command. |
 | `gebweb version` | Installed CLI version. |
 | `gebweb licenses` | Third-party attribution notices. |
-| `gebweb dev`, `gebweb routes` | Run `src/main.gb`; override with `--entry PATH`. |
+| `gebweb dev`, `gebweb routes`, `gebweb migrate diff`, `gebweb db seed` | Run `src/main.gb`; override with `--entry PATH`. |
 | `gebweb build` | Build `src/main.gb` to `build/app`. |
 | `gebweb worker --entry MODULE` | Pass worker operations to the module entry point. |
 

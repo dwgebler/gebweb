@@ -1,0 +1,208 @@
+/**
+ * @title Session store selection and validation
+ * @summary `useSession` accepts any `web.session.SessionStore` and legacy
+ * load/save stores, rejects anything else, and with no store builds one from
+ * the `session:` configuration section. The memory and encrypted cookie
+ * stores work end to end with flash messages and CSRF re-binding.
+ */
+import test;
+import db;
+import io;
+import sys;
+import gebweb;
+import web.session as wsess;
+
+any pagesApp;
+
+class SessionPages {
+    @Get("/form")
+    func form(gebweb.Request request): string {
+        return request.csrfToken() ?? "";
+    }
+
+    @Post("/login")
+    func login(gebweb.Request request): dict<string, any> {
+        let store = (pagesApp as gebweb.GebwebApp).sessionStore as wsess.SessionStore;
+        return store.regenerate({"status": 303, "headers": {"Location": "/"}, "body": ""}, {"user": "ada"}, gebweb.sessionCookieOptions(pagesApp, request), request.toDict());
+    }
+
+    @Post("/note")
+    func note(gebweb.Request request): dict<string, any> {
+        return gebweb.flash(pagesApp, request.toDict(), {"status": 303, "headers": {"Location": "/"}, "body": ""}, "success", "Saved");
+    }
+
+    @Get("/whoami")
+    func whoami(gebweb.Request request): dict<string, any> {
+        let store = (pagesApp as gebweb.GebwebApp).sessionStore as wsess.SessionStore;
+        return store.load(request.toDict());
+    }
+}
+
+class LegacyStore {
+    dict<string, dict<string, any>> records = {};
+    func load(dict<string, any> request): dict<string, any> {
+        return {};
+    }
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options): dict<string, any> {
+        return response;
+    }
+}
+
+class LoadOnly {
+    func load(dict<string, any> request): dict<string, any> {
+        return {};
+    }
+}
+
+class WrongShape {
+    func load(): dict<string, any> {
+        return {};
+    }
+    func save(dict<string, any> response): dict<string, any> {
+        return response;
+    }
+}
+
+func cookieValue(any headers, string name): string {
+    let raw = (headers as dict<string, any>)["Set-Cookie"];
+    if (raw == null) {
+        return "";
+    }
+    string found = "";
+    for (entry in raw instanceof list ? raw as list<any> : [raw]) {
+        let pair = (entry as string).split(";")[0];
+        if (pair.startsWith(name + "=")) {
+            found = pair.substring(name.length() + 1);
+        }
+    }
+    return found;
+}
+
+func errorMessage(callable fn): string {
+    try {
+        fn();
+    } catch (Error e) {
+        return e.message;
+    }
+    return "";
+}
+
+let cookieKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+class SessionStoreSelectionTest extends test.Test {
+    string tmpdir;
+
+    func setUp(): void {
+        this.tmpdir = io.tempDir("gebweb-session-stores-*");
+    }
+
+    func tearDown(): void {
+        for (name in io.listDir(this.tmpdir)) {
+            io.remove(this.tmpdir + "/" + (name as string));
+        }
+        io.remove(this.tmpdir);
+    }
+
+    func writeConfig(string yaml): string {
+        string path = this.tmpdir + "/services.yaml";
+        io.writeText(path, yaml);
+        return path;
+    }
+
+    @test
+    func storesAreValidated(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useSession(app, wsess.memorySessionStore());
+        gebweb.useSession(app, LegacyStore());
+        this.assertTrue(app.sessionStore instanceof LegacyStore);
+        this.assertContains(errorMessage(func(): void { gebweb.useSession(app, {"load": 1}); }), "must implement web.session.SessionStore, got dict");
+        this.assertContains(errorMessage(func(): void { gebweb.useSession(app, LoadOnly()); }), "it has no save method");
+        this.assertContains(errorMessage(func(): void { gebweb.useSession(app, WrongShape()); }), "load takes (request)");
+        this.assertContains(errorMessage(func(): void { gebweb.useSession(app, wsess.memorySessionStore(), {"cookie": "strict"}); }), "cookie options must be a dictionary");
+        this.assertContains(errorMessage(func(): void { gebweb.useSession(gebweb.app([], {"docs": false})); }), "no session section");
+    }
+
+    @test
+    func theConfigurationSectionChoosesTheStore(): void {
+        sys.setenv("GEBWEB_TEST_SESSION_KEY", cookieKey);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, this.writeConfig("session:\n  driver: cookie\n  keys:\n    - \"%env(GEBWEB_TEST_SESSION_KEY)%\"\n  ttl: 120\n  cookie:\n    sameSite: Strict\n"));
+        gebweb.useSession(app);
+        sys.setenv("GEBWEB_TEST_SESSION_KEY", "");
+        let store = app.sessionStore;
+        this.assertTrue(store instanceof wsess.CookieSessionStore);
+        this.assertEquals(120, (store as wsess.CookieSessionStore).ttl);
+        this.assertEquals("Strict", app.sessionCookieOptions["sameSite"]);
+    }
+
+    @test
+    func badConfigurationIsReported(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, this.writeConfig("session:\n  driver: memory\n  directory: /tmp\n"));
+        this.assertContains(errorMessage(func(): void { gebweb.useSession(app); }), "unknown option 'directory' for driver 'memory'");
+        let listed = gebweb.app([], {"docs": false});
+        this.assertContains(errorMessage(func(): void { gebweb.loadConfig(listed, this.writeConfig("session: memory\n")); }), "must be a mapping");
+    }
+
+    @test
+    func databaseDriverResolvesItsConnection(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.registerInstance(app, db.Connection, conn);
+        let store = gebweb.sessionStoreFromConfig(app, {"driver": "database", "table": "web_sessions", "install": true});
+        let saved = store.save({}, {"u": 1}, {});
+        this.assertEquals(1, store.load({"headers": {"Cookie": "geb_sid=" + cookieValue(saved["headers"], "geb_sid")}})["u"]);
+        let bare = gebweb.app([], {"docs": false});
+        this.assertContains(errorMessage(func(): void { gebweb.sessionStoreFromConfig(bare, {"driver": "database"}); }), "registered db.Connection");
+        this.assertContains(errorMessage(func(): void { gebweb.sessionStoreFromConfig(bare, {"driver": "database", "connection": "@missing"}); }), "unknown service id 'missing'");
+    }
+
+    @test
+    func fileDriverFromConfig(): void {
+        let app = gebweb.app([], {"docs": false});
+        let store = gebweb.sessionStoreFromConfig(app, {"driver": "file", "directory": this.tmpdir, "cookie": {"secure": true}});
+        this.assertTrue(store instanceof wsess.FileSessionStore);
+    }
+}
+
+class SessionStoreFlowTest extends test.Test {
+    func build(any store): gebweb.TestClient {
+        let app = gebweb.app([SessionPages()], {"docs": false});
+        gebweb.useSession(app, store);
+        gebweb.useCsrf(app, {"secret": "session-store-flow-secret-AAAAAAAA"});
+        pagesApp = app;
+        return gebweb.TestClient(app);
+    }
+
+    func flow(any store): void {
+        let client = this.build(store);
+        string name = (pagesApp as gebweb.GebwebApp).sessionStore.cookieName as string;
+        string token = cookieValue(client.get("/form").headers, "geb_csrf");
+        let login = client.request("POST", "/login", "", {"Cookie": "geb_csrf=" + token, "X-CSRF-Token": token});
+        this.assertEquals(303, login.status);
+        string sid = cookieValue(login.headers, name);
+        string rotated = cookieValue(login.headers, "geb_csrf");
+        this.assertNotEquals("", sid);
+        this.assertNotEquals("", rotated);
+        let note = client.request("POST", "/note", "", {"Cookie": name + "=" + sid + "; geb_csrf=" + rotated, "X-CSRF-Token": rotated});
+        this.assertEquals(303, note.status);
+        string afterNote = cookieValue(note.headers, name);
+        string csrfAfterNote = cookieValue(note.headers, "geb_csrf");
+        string carried = csrfAfterNote.isEmpty() ? rotated : csrfAfterNote;
+        let who = client.request("GET", "/whoami", null, {"Cookie": name + "=" + (afterNote.isEmpty() ? sid : afterNote)});
+        this.assertEquals("ada", who.json()["user"]);
+        this.assertEquals("Saved", (who.json()["flashes"] as list<any>)[0]["message"]);
+        let again = client.request("POST", "/note", "", {"Cookie": name + "=" + (afterNote.isEmpty() ? sid : afterNote) + "; geb_csrf=" + carried, "X-CSRF-Token": rotated});
+        this.assertEquals(303, again.status);
+    }
+
+    @test
+    func memoryStoreFlow(): void {
+        this.flow(wsess.memorySessionStore(600));
+    }
+
+    @test
+    func cookieStoreFlow(): void {
+        this.flow(wsess.cookieSessionStore(cookieKey, 600));
+    }
+}

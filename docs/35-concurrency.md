@@ -205,8 +205,9 @@ database pool together; see [database connections](06b-database-connections.md).
 
 The rate limiter uses a Store update for each bucket's refill-and-consume
 operation. `MemoryStorage` uses a Store for its entries. The WebSocket broadcast
-Hub locks membership changes and snapshots subscribers under the lock before
-sending. These are specific synchronization mechanisms, rather than a promise
+Hub locks membership changes, copies the subscriber list under the lock and
+hands each message to a bounded per-subscriber queue drained by its own task.
+These are specific synchronization mechanisms, rather than a promise
 that arbitrary application state or callbacks are safe to mutate concurrently.
 
 ## Reference

@@ -1,0 +1,581 @@
+/**
+ * @title Entities and SqlRepository
+ * @summary `@Entity` classes map to tables through the engine row mapper.
+ * `SqlRepository<T>` inserts or updates on save, fills generated ids, finds by
+ * id, criteria and query builder, pages by offset and cursor, loads relations
+ * in one query per relation, joins request transactions, backs `@ApiResource`
+ * and is injectable as `gebweb.SqlRepository<T>`.
+ */
+import test;
+import db;
+import gebweb;
+import gebweb.di as di;
+import gebweb.errors as errors;
+import gebweb.query as q;
+import gebweb.repository as repository;
+import gebweb.transactions as txmod;
+import entities_donor as donor;
+
+enum Plan: string {
+    Free = "free",
+    Pro = "pro"
+}
+
+class Settings {
+    bool darkMode = false;
+}
+
+@Entity("members")
+class Member {
+    @Id
+    ?int id = null;
+
+    @Column("full_name")
+    string name = "";
+
+    ?string email = null;
+
+    Plan plan = Plan.Free;
+
+    Settings settings = Settings();
+
+    @Column(insertable: false, updatable: false)
+    ?string createdAt = null;
+
+    @Column(updatable: false)
+    string source = "web";
+
+    @Transient
+    int visits = 0;
+}
+
+@Entity("tags")
+class Tag {
+    @Id
+    string code = "";
+
+    string label = "";
+}
+
+@Entity
+class NoId {
+    int value = 0;
+}
+
+@Entity
+class LogEntry {
+    @Id
+    int id = 0;
+}
+
+class NotAnEntity {
+    @Id
+    int id = 0;
+}
+
+@Entity("pairs")
+class TwoIds {
+    @Id
+    int a = 0;
+
+    @Id
+    int b = 0;
+}
+
+@Entity("members")
+class MemberWithMissingColumn {
+    @Id
+    int id = 0;
+
+    string nickname;
+}
+
+class CountingDatabase extends gebweb.Database {
+    int queries = 0;
+
+    func CountingDatabase(db.Connection conn) {
+        parent(conn, txmod.TransactionContext());
+    }
+
+    func query(string sql, any ... args): db.Rows {
+        this.queries += 1;
+        return parent.query(sql, ...args);
+    }
+}
+
+func memberConn(): db.Connection {
+    let conn = db.Connection("sqlite", ":memory:");
+    conn.exec(
+        "create table members (id integer primary key autoincrement, full_name text not null, email text, plan text not null, settings text not null, created_at text default 'now', source text not null)"
+    );
+    conn.exec("create table tags (code text primary key, label text not null)");
+    return conn;
+}
+
+func bookConn(): db.Connection {
+    let conn = db.Connection("sqlite", ":memory:");
+    conn.exec("create table authors (id integer primary key autoincrement, name text not null)");
+    conn.exec(
+        "create table books (id integer primary key autoincrement, author_id integer not null, title text not null)"
+    );
+    return conn;
+}
+
+func member(string name, Plan plan = Plan.Free): Member {
+    let m = Member();
+    m.name = name;
+    m.plan = plan;
+    return m;
+}
+
+func names(list<Member> members): list<string> {
+    list<string> out = [];
+    for (m in members) {
+        out.push(m.name);
+    }
+    return out;
+}
+
+func seedBooks(db.Connection conn): void {
+    conn.exec("insert into authors (name) values ('Ada'), ('Grace'), ('Linus')");
+    conn.exec(
+        "insert into books (author_id, title) values (1, 'Notes'), (2, 'Compilers'), (1, 'Engines'), (2, 'Cobol')"
+    );
+}
+
+@Entity("widgets")
+@ApiResource("/widgets")
+class Widget {
+    @Groups("read")
+    @Id
+    ?int id = null;
+
+    @Groups("read", "write")
+    @Assert.notBlank
+    string name = "";
+
+    @Groups("read", "write")
+    int size = 0;
+
+    static func repositoryClass(): any {
+        return gebweb.SqlRepository;
+    }
+}
+
+@Entity("gadgets")
+@ApiResource("/gadgets")
+class Gadget {
+    @Id
+    ?int id = null;
+
+    string name = "";
+
+    static func repositoryClass(): any {
+        return GadgetRepository;
+    }
+}
+
+class GadgetRepository extends gebweb.SqlRepository<Gadget> {
+    func GadgetRepository(gebweb.Database database) {
+        parent(database, Gadget);
+    }
+
+    func listCursor(repository.Cursor cursor): repository.CursorPage<Gadget> {
+        return this.listByCursor(cursor);
+    }
+}
+
+class NewBook {
+    int authorId;
+    string title;
+}
+
+@Controller("/library")
+class LibraryController extends gebweb.Controller {
+    gebweb.SqlRepository<donor.Author> authors;
+    donor.BookRepository books;
+
+    func LibraryController(gebweb.SqlRepository<donor.Author> authors, donor.BookRepository books) {
+        this.authors = authors;
+        this.books = books;
+    }
+
+    @Get("/authors")
+    func list(): list<dict<string, any>> {
+        let all = this.authors.findAll();
+        this.authors.loadMany(all, "books", donor.Book, "authorId");
+        list<dict<string, any>> out = [];
+        for (a in all) {
+            out.push({"name": a.name, "books": a.books.length()});
+        }
+        return out;
+    }
+
+    @Post("/books")
+    @Transactional
+    func add(NewBook body): gebweb.Response {
+        let book = donor.Book();
+        book.authorId = body.authorId;
+        book.title = body.title;
+        this.books.save(book);
+        if (book.title == "") {
+            return this.json({"error": "title required"}, 422);
+        }
+        return this.json({"id": book.id}, 201);
+    }
+
+    @Get("/books/{authorId}")
+    func byAuthor(int authorId): dict<string, int> {
+        return {"count": this.books.byAuthor(authorId).length()};
+    }
+}
+
+func libraryApp(db.Connection conn): gebweb.GebwebApp {
+    let app = gebweb.app([], {"docs": false});
+    gebweb.useTransactions(app, conn);
+    gebweb.useRepository(app, donor.Author);
+    gebweb.addControllers(app, [LibraryController]);
+    return app;
+}
+
+class EntitiesTest extends test.Test {
+    @test
+    func saveInsertsThenUpdatesAndFillsTheGeneratedId(): void {
+        let conn = memberConn();
+        let members = gebweb.SqlRepository<Member>(conn, Member);
+        let ada = member("Ada");
+        this.assertEquals(1, members.save(ada).id);
+        this.assertEquals(1, ada.id);
+        ada.name = "Ada L";
+        ada.plan = Plan.Pro;
+        members.save(ada);
+        this.assertEquals(1, members.count());
+        let loaded = members.find(1) as Member;
+        this.assertEquals("Ada L", loaded.name);
+        this.assertEquals(Plan.Pro, loaded.plan);
+        this.assertEquals(2, members.save(member("Bob")).id);
+    }
+
+    @test
+    func columnsEnumsJsonAndFlags(): void {
+        let conn = memberConn();
+        let members = gebweb.SqlRepository<Member>(conn, Member);
+        let ada = member("Ada", Plan.Pro);
+        ada.settings.darkMode = true;
+        ada.createdAt = "ignored";
+        ada.visits = 9;
+        members.save(ada);
+        let row = conn.queryOne("select * from members where id = 1") as dict<string, any>;
+        this.assertEquals("Ada", row["full_name"]);
+        this.assertEquals("pro", row["plan"]);
+        this.assertEquals("now", row["created_at"]);
+        this.assertContains(row["settings"] as string, "darkMode");
+        ada.source = "api";
+        members.update(ada);
+        let loaded = members.find(1) as Member;
+        this.assertEquals("web", loaded.source);
+        this.assertTrue(loaded.settings.darkMode);
+        this.assertEquals(0, loaded.visits);
+    }
+
+    @test
+    func assignedStringIdsInsertThenUpdate(): void {
+        let conn = memberConn();
+        let tags = gebweb.SqlRepository<Tag>(conn, Tag);
+        let tag = Tag();
+        tag.code = "gb";
+        tag.label = "Geblang";
+        tags.save(tag);
+        tag.label = "Geblang 1";
+        tags.save(tag);
+        this.assertEquals(1, tags.count());
+        this.assertEquals("Geblang 1", (tags.find("gb") as Tag).label);
+        this.assertTrue(tags.exists("gb"));
+        this.assertTrue(tags.delete(tag));
+        this.assertFalse(tags.exists("gb"));
+    }
+
+    @test
+    func findAcceptsIntAndTextIds(): void {
+        let conn = memberConn();
+        let members = gebweb.SqlRepository<Member>(conn, Member);
+        members.save(member("Ada"));
+        this.assertEquals("Ada", (members.find("1") as Member).name);
+        this.assertNull(members.find("one"));
+        this.assertNull(members.find(5));
+        this.assertFalse(members.exists("x"));
+    }
+
+    @test
+    func criteriaDictsWhereClausesAndCounts(): void {
+        let conn = memberConn();
+        let members = gebweb.SqlRepository<Member>(conn, Member);
+        members.save(member("Ada", Plan.Pro));
+        members.save(member("Bob"));
+        let grace = member("Grace", Plan.Pro);
+        grace.email = "g@example.com";
+        members.save(grace);
+        this.assertEquals(["Ada", "Grace"], names(members.findBy({"plan": Plan.Pro})));
+        this.assertEquals(["Ada", "Grace"], names(members.findBy({"plan": "pro"})));
+        this.assertEquals(["Ada", "Bob"], names(members.findBy({"email": null})));
+        this.assertEquals(["Ada", "Bob"], names(members.findBy({"id": ["1", 2]})));
+        this.assertEquals(["Grace"], names(members.findBy(q.like("full_name", "G%"))));
+        this.assertEquals("Bob", (members.findOneBy({"name": "Bob"}) as Member).name);
+        this.assertNull(members.findOneBy({"name": "Zed"}));
+        this.assertEquals(2, members.count({"plan": "pro"}));
+        this.assertTrue(members.exists({"name": "Ada"}));
+        this.assertEquals(
+            ["Bob"],
+            names(members.findAll(members.builder().where(q.eq("plan", "free"))))
+        );
+        this.assertThrows(func(): void {
+            members.findBy({"nickname": "x"});
+        }, "no persisted field 'nickname'");
+        this.assertThrows(func(): void {
+            members.findBy({"id": "abc"});
+        }, "invalid value 'abc'");
+    }
+
+    @test
+    func offsetPagesSortByFieldThenId(): void {
+        let conn = memberConn();
+        let members = gebweb.SqlRepository<Member>(conn, Member);
+        for (name in ["Cy", "Ada", "Bob", "Ada"]) {
+            members.save(member(name));
+        }
+        this.assertEquals(
+            ["Ada", "Ada"],
+            names(members.list(repository.makePage(0, 2, "name", "asc")))
+        );
+        this.assertEquals(
+            ["Bob", "Ada"],
+            names(members.list(repository.makePage(1, 2, "name", "desc")))
+        );
+        this.assertEquals(["Cy", "Ada", "Bob", "Ada"], names(members.list(repository.Page())));
+        try {
+            members.list(repository.makePage(0, 2, "secret", "asc"));
+            this.fail("expected a bad request");
+        } catch (errors.BadRequestError e) {
+            this.assertContains(e.detail, "secret");
+        }
+    }
+
+    @test
+    func cursorPagesByIdAndByFieldWithTies(): void {
+        let conn = memberConn();
+        let members = gebweb.SqlRepository<Member>(conn, Member);
+        for (name in ["Cy", "Ada", "Bob", "Ada", "Dee"]) {
+            members.save(member(name));
+        }
+        let first = members.listByCursor(repository.makeCursor("", 2, ""));
+        this.assertEquals(["Cy", "Ada"], names(first.items));
+        let second = members.listByCursor(repository.makeCursor(first.nextCursor as string, 2, ""));
+        let third = members.listByCursor(repository.makeCursor(second.nextCursor as string, 2, ""));
+        this.assertEquals(["Bob", "Ada"], names(second.items));
+        this.assertEquals(["Dee"], names(third.items));
+        this.assertNull(third.nextCursor);
+        list<string> byName = [];
+        string after = "";
+        while (true) {
+            let page = members.listByCursor(repository.makeCursor(after, 2, "name"));
+            for (m in page.items) {
+                byName.push("${m.name}${m.id}");
+            }
+            if (page.nextCursor == null) {
+                break;
+            }
+            after = page.nextCursor as string;
+        }
+        this.assertEquals(["Ada2", "Ada4", "Bob3", "Cy1", "Dee5"], byName);
+        let desc = members.listByCursor(repository.makeCursor("", 3, "-name"));
+        this.assertEquals(["Dee", "Cy", "Bob"], names(desc.items));
+        this.assertEquals(
+            ["Ada", "Ada"],
+            names(
+                members.listByCursor(repository.makeCursor(desc.nextCursor as string, 3, "-name")).items
+            )
+        );
+        this.assertThrows(func(): void {
+            members.listByCursor(repository.makeCursor("bm90IGpzb24=", 2, ""));
+        }, "invalid cursor");
+        this.assertThrows(func(): void {
+            members.listByCursor(repository.makeCursor("", 2, "settings"));
+        }, "cannot page");
+    }
+
+    @test
+    func deleteByEntityIdTextAndCriteria(): void {
+        let conn = memberConn();
+        let members = gebweb.SqlRepository<Member>(conn, Member);
+        let ada = members.save(member("Ada"));
+        members.save(member("Bob"));
+        members.save(member("Cy", Plan.Pro));
+        members.save(member("Dee", Plan.Pro));
+        this.assertTrue(members.delete(ada));
+        this.assertTrue(members.delete("2"));
+        this.assertFalse(members.delete(2));
+        this.assertFalse(members.delete("nope"));
+        this.assertEquals(2, members.deleteBy({"plan": "pro"}));
+        this.assertEquals(0, members.count());
+    }
+
+    @test
+    func rawSqlMapsOntoTheEntity(): void {
+        let conn = memberConn();
+        let members = gebweb.SqlRepository<Member>(conn, Member);
+        members.save(member("Ada"));
+        members.save(member("Bob"));
+        this.assertEquals(
+            ["Bob"],
+            names(members.query("select * from members where full_name like ?", "B%"))
+        );
+        this.assertEquals(
+            "Ada",
+            (members.queryOne("select * from members where id = ?", 1) as Member).name
+        );
+        this.assertNull(members.queryOne("select * from members where id = ?", 9));
+    }
+
+    @test
+    func relationsLoadInOneQueryEach(): void {
+        let conn = bookConn();
+        seedBooks(conn);
+        let database = CountingDatabase(conn);
+        let authors = gebweb.SqlRepository<donor.Author>(database, donor.Author);
+        let books = gebweb.SqlRepository<donor.Book>(database, donor.Book);
+        let allAuthors = authors.findAll();
+        let allBooks = books.findAll();
+        database.queries = 0;
+        authors.loadMany(allAuthors, "books", donor.Book, "authorId");
+        this.assertEquals(1, database.queries);
+        list<string> shelf = [];
+        for (a in allAuthors) {
+            shelf.push("${a.name}:${a.books.length()}");
+        }
+        this.assertEquals(["Ada:2", "Grace:2", "Linus:0"], shelf);
+        this.assertEquals("Engines", allAuthors[0].books[1].title);
+        database.queries = 0;
+        books.loadOne(allBooks, "author", donor.Author, "authorId");
+        this.assertEquals(1, database.queries);
+        this.assertEquals("Grace", (allBooks[3].author as donor.Author).name);
+        database.queries = 0;
+        authors.loadMany([], "books", donor.Book, "authorId");
+        this.assertEquals(0, database.queries);
+        let orphan = donor.Book();
+        orphan.authorId = 99;
+        books.loadOne([orphan], "author", donor.Author, "authorId");
+        this.assertNull(orphan.author);
+    }
+
+    @test
+    func metadataErrors(): void {
+        let conn = memberConn();
+        this.assertThrows(func(): void {
+            gebweb.SqlRepository<NoId>(conn, NoId);
+        }, "entity NoId has no @Id field");
+        this.assertThrows(func(): void {
+            gebweb.entityInfo(NotAnEntity);
+        }, "NotAnEntity is not an entity");
+        this.assertThrows(func(): void {
+            gebweb.entityInfo(TwoIds);
+        }, "more than one @Id");
+        this.assertThrows(func(): void {
+            gebweb.SqlRepository<Member>("nope", Member);
+        }, "needs a gebweb.Database or a db.Connection");
+        let broken = gebweb.SqlRepository<MemberWithMissingColumn>(conn, MemberWithMissingColumn);
+        this.assertThrows(func(): void {
+            broken.findAll();
+        }, "nickname");
+        let info = gebweb.entityInfo(Member);
+        this.assertEquals("members", info.table);
+        this.assertEquals("id", info.id.name);
+        this.assertEquals("full_name", info.field("name").column);
+        this.assertFalse(info.byName.contains("visits"));
+        this.assertEquals("log_entry", gebweb.entityInfo(LogEntry).table);
+    }
+
+    @test
+    func apiResourceOverSqlRepository(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        conn.exec(
+            "create table widgets (id integer primary key autoincrement, name text not null, size integer not null)"
+        );
+        conn.exec("create table gadgets (id integer primary key autoincrement, name text not null)");
+        let app = gebweb.app([Widget, Gadget], {"docs": false});
+        gebweb.useTransactions(app, conn);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(
+            201,
+            client.post("/widgets", {"id": 50, "name": "Bolt", "size": 3}).status
+        );
+        client.post("/widgets", {"name": "Nut", "size": 1});
+        client.post("/widgets", {"name": "Gear", "size": 2});
+        this.assertEquals(
+            "{\"id\":1,\"name\":\"Bolt\",\"size\":3}",
+            client.get("/widgets/1").text()
+        );
+        let page = client.get("/widgets?sort=size&limit=2").json();
+        this.assertEquals(3, page["total"]);
+        this.assertEquals("Nut", page["items"][0]["name"]);
+        this.assertEquals(1, client.get("/widgets?filter=size:2").json()["total"]);
+        this.assertEquals(400, client.get("/widgets?filter=size:big").status);
+        this.assertEquals(400, client.get("/widgets?sort=secret").status);
+        this.assertEquals(404, client.get("/widgets/x").status);
+        this.assertEquals(5, client.request("PATCH", "/widgets/2", {"size": 5}, {}).json()["size"]);
+        this.assertEquals(200, client.put("/widgets/9", {"name": "Cog", "size": 4}).status);
+        this.assertEquals("Cog", (gebweb.repositoryFor(app, Widget).find(9) as Widget).name);
+        this.assertEquals(422, client.post("/widgets", {"name": "", "size": 1}).status);
+        this.assertEquals(204, client.delete("/widgets/1").status);
+        this.assertEquals(404, client.get("/widgets/1").status);
+        for (name in ["a", "b", "c"]) {
+            client.post("/gadgets", {"name": name});
+        }
+        let first = client.get("/gadgets?limit=2").json();
+        this.assertEquals(2, (first["items"] as list<any>).length());
+        let rest = client.get("/gadgets?limit=2&after=${first["nextCursor"]}").json();
+        this.assertEquals("c", rest["items"][0]["name"]);
+        this.assertNull(rest["nextCursor"]);
+    }
+
+    @test
+    func injectionCrossModuleEntitiesAndRequestTransactions(): void {
+        let conn = bookConn();
+        seedBooks(conn);
+        let client = gebweb.TestClient(libraryApp(conn));
+        this.assertEquals(
+            "[{\"name\":\"Ada\",\"books\":2},{\"name\":\"Grace\",\"books\":2},{\"name\":\"Linus\",\"books\":0}]",
+            client.get("/library/authors").text()
+        );
+        this.assertEquals(
+            201,
+            client.post("/library/books", {"authorId": 3, "title": "Kernels"}).status
+        );
+        this.assertEquals(422, client.post("/library/books", {"authorId": 3, "title": ""}).status);
+        this.assertEquals(1, client.get("/library/books/3").json()["count"]);
+        this.assertEquals(
+            5,
+            (conn.queryOne("select count(*) as n from books") as dict<string, any>)["n"]
+        );
+    }
+
+    @test
+    func genericKeysDropModuleQualifiers(): void {
+        this.assertEquals("SqlRepository<User>", di.genericKey("gebweb.SqlRepository<models.User>"));
+        this.assertEquals("Pair<User,dict<string,Tag>>", di.genericKey("lib.Pair<a.User, dict<string, b.Tag>>"));
+    }
+
+    @test
+    func testTransactionsDiscardRepositoryWrites(): void {
+        let conn = bookConn();
+        seedBooks(conn);
+        let app = libraryApp(conn);
+        let client = gebweb.TestClient(app, {"transaction": true});
+        client.post("/library/books", {"authorId": 1, "title": "Draft"});
+        this.assertEquals(3, client.get("/library/books/1").json()["count"]);
+        client.rollback();
+        this.assertEquals(
+            4,
+            (conn.queryOne("select count(*) as n from books") as dict<string, any>)["n"]
+        );
+    }
+}

@@ -46,7 +46,7 @@ func runMigrate(args []string) int {
 		return 0
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: gebweb migrate <create|up|down|status> [args]")
+		fmt.Fprintln(os.Stderr, "usage: gebweb migrate <create|up|down|status|diff> [args]")
 		return 2
 	}
 	sub, rest := args[0], args[1:]
@@ -59,8 +59,10 @@ func runMigrate(args []string) int {
 		return runMigrateDown(rest)
 	case "status":
 		return runMigrateStatus(rest)
+	case "diff":
+		return runMigrateDiff(rest)
 	default:
-		fmt.Fprintf(os.Stderr, "gebweb migrate: unknown subcommand %q (create|up|down|status)\n", sub)
+		fmt.Fprintf(os.Stderr, "gebweb migrate: unknown subcommand %q (create|up|down|status|diff)\n", sub)
 		return 2
 	}
 }

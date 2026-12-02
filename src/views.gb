@@ -1253,10 +1253,13 @@ func error(string message): any {
  *  wrapped via `safe(...)`) is unwrapped before printing.
  * --------------------------------------------------------------- */
 
-/** Returned by filters / safe(...) to opt out of auto-escape. */
-/* Escapes characters that could end a <script> block or an attribute, keeping the output valid JSON. */
+/* Escapes what could end a <script> block; structural quotes remain, so attributes need |json|e. */
 func scriptSafeJson(any v): string {
+    /* stringify never emits a raw NUL, so it can stand in for escaped backslashes. */
     return json.stringify(v)
+        .replace("\\\\", "\u{0}")
+        .replace("\\\"", "\\u0022")
+        .replace("\u{0}", "\\\\")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
@@ -1265,6 +1268,7 @@ func scriptSafeJson(any v): string {
         .replace("\u{2029}", "\\u2029");
 }
 
+/** Returned by filters / safe(...) to opt out of auto-escape. */
 class SafeString {
     string value;
 
@@ -2135,7 +2139,7 @@ func invokeFilter(callable fn, any value, list<any> args): any {
 
 func builtinFilters(): dict<string, callable> {
     dict<string, callable> f = {};
-    f["escape"] = func(any v): any { return encoding.htmlEscape(toStringValue(v)); };
+    f["escape"] = func(any v): any { return SafeString(encoding.htmlEscape(toStringValue(v))); };
     f["e"] = f["escape"];
     f["raw"] = func(any v): any { return SafeString(toStringValue(v)); };
     f["safe"] = f["raw"];

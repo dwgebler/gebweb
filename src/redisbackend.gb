@@ -9,7 +9,6 @@ import async.channel as ch;
 import http;
 import io;
 import json;
-import time;
 import gebweb.waf as wafmod;
 
 let SET_NX_PX = "if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return 1 else return 0 end";
@@ -126,8 +125,8 @@ export func redisCacheStore(dict<string, any> opts): RedisCacheStore {
     return RedisCacheStore(opts);
 }
 
-/* Atomic token-bucket: ARGV=rate,burst,now(ms),req; returns 1=allow 0=deny. */
-let TOKEN_BUCKET = "local rate=tonumber(ARGV[1])\nlocal burst=tonumber(ARGV[2])\nlocal now=tonumber(ARGV[3])\nlocal req=tonumber(ARGV[4])\nlocal d=redis.call('HMGET',KEYS[1],'tokens','ts')\nlocal tokens=tonumber(d[1])\nlocal ts=tonumber(d[2])\nif tokens==nil then tokens=burst; ts=now end\nlocal elapsed=now-ts\nif elapsed<0 then elapsed=0 end\ntokens=math.min(burst, tokens+(elapsed/1000.0)*rate)\nlocal allowed=0\nif tokens>=req then tokens=tokens-req; allowed=1 end\nredis.call('HMSET',KEYS[1],'tokens',tokens,'ts',now)\nredis.call('PEXPIRE',KEYS[1], math.ceil((burst/rate)*1000)+1000)\nreturn allowed";
+/* Atomic token-bucket timed by the Redis server clock so skewed instances agree; ARGV=rate,burst,req; 1=allow 0=deny. */
+let TOKEN_BUCKET = "if redis.replicate_commands then redis.replicate_commands() end\nlocal rate=tonumber(ARGV[1])\nlocal burst=tonumber(ARGV[2])\nlocal req=tonumber(ARGV[3])\nlocal t=redis.call('TIME')\nlocal now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)\nlocal d=redis.call('HMGET',KEYS[1],'tokens','ts')\nlocal tokens=tonumber(d[1])\nlocal ts=tonumber(d[2])\nif tokens==nil then tokens=burst; ts=now end\nlocal elapsed=now-ts\nif elapsed<0 then elapsed=0 end\ntokens=math.min(burst, tokens+(elapsed/1000.0)*rate)\nlocal allowed=0\nif tokens>=req then tokens=tokens-req; allowed=1 end\nredis.call('HMSET',KEYS[1],'tokens',tokens,'ts',now)\nredis.call('PEXPIRE',KEYS[1], math.ceil((burst/rate)*1000)+1000)\nreturn allowed";
 
 /** Distributed token-bucket rate limiter middleware backed by Redis.
  * Opts: address, poolSize, password, db (or pool for a shared RedisPool), perSecond (10), burst (perSecond*2),
@@ -157,11 +156,9 @@ export func redisRateLimit(dict<string, any> opts): callable {
 
     return func(any request): any {
         string key = _prefix + _keyFn(request);
-        int now = time.now();
         try {
             let allowed = _pool.withClient(func(any c): any {
-                return c.eval(TOKEN_BUCKET, [key],
-                    [_ps as string, _burst as string, now as string, "1"]);
+                return c.eval(TOKEN_BUCKET, [key], [_ps as string, _burst as string, "1"]);
             }) as int;
             if (allowed == 0) { return rlResponse(_message, 429); }
             return null;

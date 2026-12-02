@@ -2,9 +2,11 @@
  * @title JWT issue + verify
  * @summary HS256 JWT round-trip, expiry / nbf checking, signature
  * mismatch rejection, malformed-token handling, decode-without-
- * verify.
+ * verify, exp required unless requireExp is false.
  */
 import test;
+import crypt;
+import gebweb;
 import gebweb.jwt as jwt;
 
 class JwtRoundTripTest extends test.Test {
@@ -22,7 +24,7 @@ class JwtRoundTripTest extends test.Test {
     @test
     func iatAlwaysSet(): void {
         let token = jwt.issue("secret", {"sub": "x"}, 0);
-        let claims = jwt.verify("secret", token) as dict<string, any>;
+        let claims = jwt.verify("secret", token, {"requireExp": false}) as dict<string, any>;
         this.assertTrue(claims.contains("iat"));
         this.assertTrue((claims["iat"] as int) > 0);
     }
@@ -38,7 +40,7 @@ class JwtRoundTripTest extends test.Test {
     @test
     func expOmittedWhenTtlIsZero(): void {
         let token = jwt.issue("secret", {"sub": "x"}, 0);
-        let claims = jwt.verify("secret", token) as dict<string, any>;
+        let claims = jwt.verify("secret", token, {"requireExp": false}) as dict<string, any>;
         this.assertTrue(!claims.contains("exp"));
     }
 
@@ -67,10 +69,10 @@ class JwtRoundTripTest extends test.Test {
     func nbfRespected(): void {
         let token = jwt.issue("secret", {"sub": "x", "nbf": 9999999999}, 0);
         /* nbf is far in the future - verifying "now" rejects it. */
-        let claims = jwt.verifyAt("secret", token, 1000000);
+        let claims = jwt.verifyAt("secret", token, 1000000, {"requireExp": false});
         this.assertTrue(claims == null);
         /* Verifying AFTER nbf succeeds. */
-        let later = jwt.verifyAt("secret", token, 99999999999);
+        let later = jwt.verifyAt("secret", token, 99999999999, {"requireExp": false});
         this.assertTrue(later != null);
     }
 
@@ -105,5 +107,27 @@ class JwtRoundTripTest extends test.Test {
         this.assertEquals(2, scopes.length());
         let meta = claims["meta"] as dict<string, any>;
         this.assertEquals("platform", meta["team"]);
+    }
+
+    @test
+    func tokensWithoutExpAreRejectedByDefault(): void {
+        let issued = jwt.issue("secret", {"sub": "x"}, 0);
+        this.assertNull(jwt.verify("secret", issued));
+        this.assertNull(jwt.verify("secret", crypt.jwtSign({"sub": "x"}, "secret")));
+        this.assertNull(jwt.verifyAt("secret", crypt.jwtSign({"sub": "x", "iat": 1}, "secret"), 100));
+        this.assertNotNull(jwt.verify("secret", issued, {"requireExp": false}));
+        this.assertNotNull(jwt.verify("secret", jwt.issue("secret", {"sub": "x"}, 60), {"requireExp": true}));
+    }
+
+    @test
+    func requireExpMustBeABool(): void {
+        let token = jwt.issue("secret", {"sub": "x"}, 60);
+        this.assertThrows(func(): void { jwt.verify("secret", token, {"requireExp": "no"}); });
+    }
+
+    @test
+    func facadeVerifyRequiresExpToo(): void {
+        this.assertNull(gebweb.jwtVerify("secret", gebweb.jwtIssue("secret", {"sub": "x"}, 0)));
+        this.assertNotNull(gebweb.jwtVerify("secret", gebweb.jwtIssue("secret", {"sub": "x"}, 60)));
     }
 }

@@ -201,7 +201,8 @@ func computeDedupeKey(JobConfig config, string name, dict<string, any> payload, 
     return key;
 }
 
-export func enqueue(JobConfig config, string name, dict<string, any> payload, dict<string, any> opts): string {
+/** With `tx` open on the queue's connection the job is written in that transaction. */
+export func enqueue(JobConfig config, string name, dict<string, any> payload, dict<string, any> opts, ?db.Transaction tx = null): string {
     string priority = "default";
     if (config.handlers.contains(name)) {
         priority = config.handlers[name]["priority"] as string;
@@ -216,6 +217,9 @@ export func enqueue(JobConfig config, string name, dict<string, any> payload, di
             throw ValueError("gebweb: invalid runAt");
         }
         effective["runAtMs"] = seconds * 1000;
+    }
+    if (tx != null && (tx as db.Transaction)._connection is config.conn) {
+        return config.engine.enqueueIn(tx as db.Transaction, name, payload, effective);
     }
     return config.engine.enqueue(name, payload, effective);
 }

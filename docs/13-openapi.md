@@ -275,9 +275,14 @@ Options belong to `gebweb.app(controllers, opts)`, not to `setInfo`:
 
 An explicit option wins over `docs`, which wins over the environment default.
 `GEBWEB_DOCS=off`, `false`, `no` or `0` disables the routes; another nonempty
-value enables them. Without that override, explicitly setting
-`GEBWEB_ENV=prod` or `production` disables them. An unset environment leaves
-them enabled. An enabled spec is public unless protected with a docs guard.
+value enables them. Without that override, the routes are mounted only when
+`GEBWEB_ENV` is explicitly `dev` (or `development`) or `test`. An unset
+`GEBWEB_ENV`, which the configuration treats as production, does not mount
+them, nor does `prod` or any other value; pass `{"docs": true}` to mount them
+anyway. `gebweb dev` sets `GEBWEB_ENV=dev` for the app unless it is already
+set, so the routes are mounted in the local loop
+([CLI](15-cli.md#gebweb-dev)). An enabled spec is public unless protected with
+a docs guard.
 
 <!-- doctest:run -->
 ```gb
@@ -299,7 +304,10 @@ Output:
 
 ### Offline assets in a built binary
 
-When serving source, SwaggerUI loads its CSS and JavaScript from a pinned CDN.
+When serving source, SwaggerUI loads its CSS and JavaScript from a pinned
+`swagger-ui-dist` version on the jsDelivr CDN. The `<link>` and `<script>` tags
+carry Subresource Integrity hashes for exactly those files, so the browser
+refuses a modified copy. The page still depends on the CDN being reachable.
 `gebweb build` downloads the pinned assets once into the user cache, embeds
 them, and serves them from local `/docs/...` routes so the built docs page can
 work offline. Those local assets use the same docs guard as the page and spec.
@@ -342,8 +350,8 @@ credentials loaded from configuration or secrets into the guard.
 
 | Guard | Result when denied |
 |-------|--------------------|
-| `basicAuthGuard(user, password)` | 401 with an HTTP Basic challenge. |
-| `bearerTokenGuard(expected)` | 401 with a Bearer challenge for a missing or wrong shared token. |
+| `basicAuthGuard(user, password)` | 401 with an HTTP Basic challenge for missing, malformed or wrong credentials; user and password are compared in constant time. |
+| `bearerTokenGuard(expected)` | 401 with a Bearer challenge for a missing or wrong shared token, compared in constant time. |
 | `requireAppAuth(app, requiredRoles = [])` | 401 without an authenticated user, 403 if none of the required roles match. Auth must already be configured. |
 
 A custom guard receives a `gebweb.Request` and returns null to continue or a

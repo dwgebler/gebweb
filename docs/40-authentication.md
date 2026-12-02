@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.47.0 or later with Gebweb 1.11.1.
+Use Geblang 1.48.0 or later with Gebweb 1.12.0.
 
 Authentication has several steps: verify a credential, identify the account,
 check that it is still active, then enforce access rules. A JWT handles only
@@ -226,7 +226,8 @@ with `Cache-Control: no-store`. The app also sets `no-store` on other responses.
 `jwtIssue` adds `iat` and, for a positive TTL, `exp`. Supplied claims can override
 those generated values. Build the claims from trusted server data, rather than
 passing a client-supplied dictionary to the issuer. A zero or negative TTL omits
-the generated expiry; the example verifier rejects tokens without an expiry.
+the generated expiry, and `jwtVerify` rejects tokens without an expiry unless
+called with `{"requireExp": false}`.
 
 The client sends the token on subsequent requests:
 
@@ -344,7 +345,9 @@ purposes and must not be accepted interchangeably just because both are JWTs.
 
 For browser-rendered applications, server-side sessions are often simpler than
 JWTs. Set HttpOnly, Secure and appropriate SameSite cookie attributes, rotate
-session identifiers at login, invalidate server-side sessions at logout, and
+session identifiers at login with `session.regenerate` (Gebweb also rotates a
+plain save that changes the signed-in user), invalidate server-side
+sessions at logout with `store.clear`, and
 validate CSRF tokens on state-changing requests. See [CSRF](23-csrf.md) and
 [Building bookmarks](38-building-bookmarks.md).
 

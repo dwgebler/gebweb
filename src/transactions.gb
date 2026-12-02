@@ -1,0 +1,274 @@
+module gebweb.transactions;
+
+/**
+ * Request-scoped database transactions. A request on a `@Transactional`
+ * route (or every request with `useTransactions(app, conn, {"all": true})`)
+ * runs inside one transaction on the configured connection. It commits when
+ * the response status is below 400 and rolls back on an exception or a 4xx
+ * or 5xx response. Code joins the transaction through `Database`, which
+ * routes statements to the current transaction when one is open.
+ */
+
+import db;
+import async.sync as sync;
+import sys;
+
+/* Frames are keyed by goroutine id: one request runs on one goroutine. */
+export class TransactionContext {
+    sync.Mutex _lock;
+    dict<int, list<dict<string, any>>> _frames;
+
+    func TransactionContext() {
+        this._lock = sync.Mutex();
+        this._frames = {};
+    }
+
+    func current(): ?dict<string, any> {
+        int gid = sys.goroutineId();
+        this._lock.lock();
+        ?dict<string, any> found = null;
+        if (this._frames.contains(gid)) {
+            let stack = this._frames[gid];
+            found = stack[stack.length() - 1];
+        }
+        this._lock.unlock();
+        return found;
+    }
+
+    func push(db.Transaction tx, string kind): void {
+        int gid = sys.goroutineId();
+        this._lock.lock();
+        list<dict<string, any>> stack = this._frames.contains(gid) ? this._frames[gid] : [];
+        stack.push({"tx": tx, "kind": kind});
+        this._frames[gid] = stack;
+        this._lock.unlock();
+    }
+
+    func pop(): void {
+        int gid = sys.goroutineId();
+        this._lock.lock();
+        if (this._frames.contains(gid)) {
+            let stack = this._frames[gid];
+            stack.pop();
+            if (stack.isEmpty()) {
+                this._frames.delete(gid);
+            } else {
+                this._frames[gid] = stack;
+            }
+        }
+        this._lock.unlock();
+    }
+}
+
+/**
+ * The connection as request code should use it. Statements run on the
+ * current request (or test) transaction when one is open on this task, and
+ * on the pooled connection otherwise. Built without a context, it never
+ * joins a transaction.
+ */
+export class Database {
+    db.Connection _conn;
+    TransactionContext _context;
+
+    func Database(db.Connection conn, ?TransactionContext context = null) {
+        this._conn = conn;
+        this._context = context ?? TransactionContext();
+    }
+
+    func connection(): db.Connection {
+        return this._conn;
+    }
+
+    /** The transaction this task is running in, or null. */
+    func transaction(): ?db.Transaction {
+        let frame = this._context.current();
+        return frame == null ? null : frame["tx"] as db.Transaction;
+    }
+
+    func inTransaction(): bool {
+        return this._context.current() != null;
+    }
+
+    func exec(string sql, any ... args): dict<string, any> {
+        let tx = this.transaction();
+        if (tx != null) {
+            return (tx as db.Transaction).exec(sql, ...args) as dict<string, any>;
+        }
+        return this._conn.exec(sql, ...args) as dict<string, any>;
+    }
+
+    func query(string sql, any ... args): db.Rows {
+        let tx = this.transaction();
+        if (tx != null) {
+            return (tx as db.Transaction).query(sql, ...args);
+        }
+        return this._conn.query(sql, ...args);
+    }
+
+    func queryOne(string sql, any ... args): ?dict<string, any> {
+        let tx = this.transaction();
+        if (tx != null) {
+            return (tx as db.Transaction).query(sql, ...args).first();
+        }
+        return this._conn.queryOne(sql, ...args);
+    }
+}
+
+export class TransactionConfig {
+    db.Connection conn;
+    bool all;
+    list<string> methods;
+    ?int timeoutMs;
+    string isolation;
+    TransactionContext context;
+    Database database;
+
+    func TransactionConfig(db.Connection conn, dict<string, any> opts) {
+        for (key in opts.keys()) {
+            if (!["all", "methods", "timeoutMs", "isolation"].contains(key)) {
+                throw ValueError("gebweb.useTransactions: unknown option '" + (key as string) + "' (allowed: all, methods, timeoutMs, isolation)");
+            }
+        }
+        let all = opts["all"] ?? false;
+        if (!(all instanceof bool)) {
+            throw ValueError("gebweb.useTransactions: 'all' must be a boolean");
+        }
+        this.all = all as bool;
+        this.methods = [];
+        for (m in (opts["methods"] ?? []) as list<any>) {
+            this.methods.push((m as string).upper());
+        }
+        let timeout = opts["timeoutMs"] ?? null;
+        if (timeout != null && (!(timeout instanceof int) || (timeout as int) <= 0)) {
+            throw ValueError("gebweb.useTransactions: 'timeoutMs' must be a positive integer");
+        }
+        this.timeoutMs = timeout as ?int;
+        this.isolation = (opts["isolation"] ?? "") as string;
+        this.conn = conn;
+        this.context = TransactionContext();
+        this.database = Database(conn, this.context);
+    }
+
+    func begin(): db.Transaction {
+        if (this.isolation.isEmpty()) {
+            return this.timeoutMs == null ? this.conn.begin() : this.conn.begin(this.timeoutMs);
+        }
+        return this.conn.begin(this.timeoutMs, {"isolation": this.isolation});
+    }
+
+    /** True when `all` mode covers a request with this method. */
+    func coversRequest(dict<string, any> request): bool {
+        if (!this.all) {
+            return false;
+        }
+        return this.methods.isEmpty() || this.methods.contains(((request["method"] ?? "GET") as string).upper());
+    }
+}
+
+func responseStatus(dict<string, any> response): int {
+    let status = response["status"] ?? 200;
+    return status instanceof int ? status as int : 200;
+}
+
+/**
+ * Runs `run()` (which returns a response dict) in the request transaction.
+ * Inside an open request transaction it joins it; inside a test transaction
+ * it uses a savepoint so the request still commits or rolls back on its own.
+ */
+export func runInTransaction(TransactionConfig cfg, callable run): dict<string, any> {
+    let frame = cfg.context.current();
+    if (frame != null && frame["kind"] == "request") {
+        return run() as dict<string, any>;
+    }
+    if (frame != null) {
+        return runInSavepoint(cfg, frame["tx"] as db.Transaction, run);
+    }
+    let tx = cfg.begin();
+    cfg.context.push(tx, "request");
+    dict<string, any> response = {};
+    try {
+        response = run() as dict<string, any>;
+    } catch (Error e) {
+        cfg.context.pop();
+        tx.rollback();
+        throw e;
+    }
+    cfg.context.pop();
+    if (responseStatus(response) < 400) {
+        tx.commit();
+    } else {
+        tx.rollback();
+    }
+    return response;
+}
+
+func runInSavepoint(TransactionConfig cfg, db.Transaction tx, callable run): dict<string, any> {
+    tx.exec("SAVEPOINT gebweb_request");
+    cfg.context.push(tx, "request");
+    dict<string, any> response = {};
+    try {
+        response = run() as dict<string, any>;
+    } catch (Error e) {
+        cfg.context.pop();
+        tx.exec("ROLLBACK TO SAVEPOINT gebweb_request");
+        tx.exec("RELEASE SAVEPOINT gebweb_request");
+        throw e;
+    }
+    cfg.context.pop();
+    if (responseStatus(response) >= 400) {
+        tx.exec("ROLLBACK TO SAVEPOINT gebweb_request");
+    }
+    tx.exec("RELEASE SAVEPOINT gebweb_request");
+    return response;
+}
+
+/** Runs `work()` in one transaction that commits unless it throws; inside an open transaction it joins it. */
+export func runWork(TransactionConfig cfg, callable work): void {
+    if (cfg.context.current() != null) {
+        work();
+        return;
+    }
+    let tx = cfg.begin();
+    cfg.context.push(tx, "request");
+    try {
+        work();
+    } catch (Error e) {
+        cfg.context.pop();
+        tx.rollback();
+        throw e;
+    }
+    cfg.context.pop();
+    tx.commit();
+}
+
+/** Wraps a route adapter so each request runs in the request transaction. */
+export func wrapRouteTransaction(callable adapter, callable lookup, string routeName): callable {
+    return func(dict<string, any> request): dict<string, any> {
+        let cfg = lookup();
+        if (cfg == null) {
+            throw RuntimeError("@Transactional on " + routeName + " needs gebweb.useTransactions(app, conn)");
+        }
+        return runInTransaction(
+            cfg as TransactionConfig,
+            func(): dict<string, any> { return adapter(request) as dict<string, any>; }
+        );
+    };
+}
+
+/** Opens a test transaction on this task that requests join and `rollbackTest` discards. */
+export func beginTest(TransactionConfig cfg): void {
+    let frame = cfg.context.current();
+    if (frame != null) {
+        throw RuntimeError("a test transaction is already open on this task; call rollback() on the previous TestClient first");
+    }
+    cfg.context.push(cfg.begin(), "test");
+}
+
+export func rollbackTest(TransactionConfig cfg): void {
+    let frame = cfg.context.current();
+    if (frame == null || frame["kind"] != "test") {
+        return;
+    }
+    cfg.context.pop();
+    (frame["tx"] as db.Transaction).rollback();
+}

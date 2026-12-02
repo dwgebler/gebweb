@@ -41,6 +41,7 @@ module gebweb;
 
 import db;
 import io;
+import json;
 import gebweb.app as appmod;
 import gebweb.authz as authzmod;
 import gebweb.authentication as authentication;
@@ -53,6 +54,7 @@ import gebweb.discovery as discoverymod;
 import gebweb.errors as errorsmod;
 import gebweb.events as eventsmod;
 import gebweb.flash as flashmod;
+import gebweb.forms as formsmod;
 import gebweb.i18n as i18nmod;
 import gebweb.tenancy as tenancymod;
 import gebweb.health as healthmod;
@@ -83,6 +85,11 @@ import reflect;
 import llm as llmmod;
 import sys;
 import gebweb.request as requestmod;
+import gebweb.transactions as txmod;
+import gebweb.entities as entitiesmod;
+import gebweb.factories as factoriesmod;
+import gebweb.seeders as seedersmod;
+import web.session as sessmod;
 import gebweb.uploads as uploadsmod;
 import http;
 from gebweb.request import Request;
@@ -139,8 +146,8 @@ export type Controller = controllermod.Controller;
 
 export type Hub = broadcastmod.Hub;
 
-export func newHub(): broadcastmod.Hub {
-    return broadcastmod.newHub();
+export func newHub(dict<string, any> opts = {}): broadcastmod.Hub {
+    return broadcastmod.newHub(opts);
 }
 
 /** Builds a Gebweb app from optional controller entries. With an empty list,
@@ -272,14 +279,19 @@ func logDiscoverySummary(appmod.GebwebApp app, discoverymod.DiscoveryReport repo
     for (k in report.taggedByTag.keys()) {
         tagged = tagged + (report.taggedByTag[k as string] as list<string>).length();
     }
-    appmod.logAt(app, "info", "discovery wired: controllers ${report.controllers.length()}, "
-        + "services ${report.services.length()}, policies ${report.policies.length()}, "
-        + "tagged ${tagged}", {
-        "controllers": report.controllers.length(),
-        "services": report.services.length(),
-        "policies": report.policies.length(),
-        "tagged": tagged,
-    });
+    appmod.logAt(
+        app,
+        "info",
+        "discovery wired: controllers ${report.controllers.length()}, "
+            + "services ${report.services.length()}, policies ${report.policies.length()}, "
+            + "tagged ${tagged}",
+        {
+            "controllers": report.controllers.length(),
+            "services": report.services.length(),
+            "policies": report.policies.length(),
+            "tagged": tagged,
+        }
+    );
 }
 
 /** Register a primitive config value in the app's parameter store. */
@@ -319,7 +331,7 @@ export func setInfo(appmod.GebwebApp app, dict<string, any> info): appmod.Gebweb
  * SIGTERM. `opts` supplies the defaults the flags override.
  */
 export func cli(appmod.GebwebApp app, dict<string, any> opts = {}): void {
-    if (printRoutesInstead(app, opts)) {
+    if (cliCommandInstead(app, opts)) {
         return;
     }
     /* CLI exits must happen before discovered services are constructed. */
@@ -335,15 +347,31 @@ export func cli(appmod.GebwebApp app, dict<string, any> opts = {}): void {
  * deployable entrypoint.
  */
 export func serve(appmod.GebwebApp app, string address, ?dict<string, any> opts = null): void {
-    if (printRoutesInstead(app, opts)) {
+    if (cliCommandInstead(app, opts)) {
         return;
     }
     logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
     appmod.serve(app, address, opts);
 }
 
-/* `gebweb routes` sets GEBWEB_PRINT_ROUTES; intercepting here means the app needs no cooperation. */
-func printRoutesInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
+/* CLI commands set these variables; intercepting here means the app needs no cooperation. */
+func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
+    let schemaOut = sys.getenv("GEBWEB_ENTITY_SCHEMA");
+    if (schemaOut != null && !(schemaOut as string).isEmpty()) {
+        io.writeText(schemaOut as string, json.stringify(entitySchema()));
+        return true;
+    }
+    let seedOut = sys.getenv("GEBWEB_SEED");
+    if (seedOut != null && !(seedOut as string).isEmpty()) {
+        ensureDiscovered(app, discoveryCachePath(opts));
+        let ran = seedersmod.runSeeders(
+            app,
+            null,
+            (sys.getenv("GEBWEB_SEED_CLASS") ?? "") as string
+        );
+        io.writeText(seedOut as string, json.stringify(ran));
+        return true;
+    }
     let printRoutes = sys.getenv("GEBWEB_PRINT_ROUTES");
     if (printRoutes == null || (printRoutes as string) != "1") {
         return false;
@@ -916,15 +944,143 @@ export func failing(string message): healthmod.ProbeResult {
 }
 
 /**
- * Register a session store. Required for flash messages and
- * form-state rehydration. Any value with `load(request)` and
- * `save(response, data, opts)` methods works (the stdlib provides
- * FileSessionStore / RedisSessionStore / DatabaseSessionStore).
- * `useSessionAuth` calls this internally so registering twice
- * isn't required.
+ * Register a session store, required for flash messages and form-state
+ * rehydration. The store implements `web.session.SessionStore` (the stdlib
+ * file, Redis, database, memory and cookie stores do); a legacy store with
+ * only `load(request)` and `save(response, data, opts)` is still accepted,
+ * and anything else is rejected. With no store, the `session:`
+ * configuration section chooses one. `opts.cookie` overrides the session
+ * cookie attributes (`httpOnly`, `sameSite`, `secure`, `domain`, `path`,
+ * `maxAge`). `opts.identityKeys` names the session keys that identify the
+ * signed-in user (default `user`, `id`, `userId`, `user_id`, `sub`); a
+ * response that changes them while keeping the session id gets a new id.
  */
-export func useSession(appmod.GebwebApp app, any store): appmod.GebwebApp {
-    return appmod.useSession(app, store);
+export func useSession(appmod.GebwebApp app, ?any store = null, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useSession(app, store, opts);
+}
+
+/** Build a session store from a `{driver, ...}` dictionary; `@id` strings name DI services. */
+export func sessionStoreFromConfig(appmod.GebwebApp app, dict<string, any> config): sessmod.SessionStore {
+    return appmod.sessionStoreFromConfig(app, config);
+}
+
+export type Database = txmod.Database;
+
+/**
+ * Run requests in database transactions on `conn`: `@Transactional`
+ * routes, or every request with `{"all": true}` (optionally limited to
+ * `methods`). Commits below status 400; rolls back on 4xx, 5xx or an
+ * exception. Inject `gebweb.Database` to run statements in the request's
+ * transaction.
+ */
+export func useTransactions(appmod.GebwebApp app, ?db.Connection conn = null, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useTransactions(app, conn, opts);
+}
+
+/** The transaction-aware connection registered by useTransactions. */
+export func database(appmod.GebwebApp app): txmod.Database {
+    return appmod.database(app);
+}
+
+/** The request (or test) transaction open on this task, or null. */
+export func currentTransaction(appmod.GebwebApp app): ?db.Transaction {
+    return appmod.currentTransaction(app);
+}
+
+/** A repository over one `@Entity` class; see the Entities and repositories chapter. */
+export type SqlRepository = entitiesmod.SqlRepository;
+
+export type EntityInfo = entitiesmod.EntityInfo;
+
+export type EntityField = entitiesmod.EntityField;
+
+/** The table, id and column metadata of an `@Entity` class. */
+export func entityInfo(any entityClass): entitiesmod.EntityInfo {
+    return entitiesmod.entityInfo(entityClass);
+}
+
+/** Registers `SqlRepository<Entity>` so constructors can ask for it. */
+export func useRepository(appmod.GebwebApp app, any entityClass): appmod.GebwebApp {
+    return appmod.useRepository(app, entityClass);
+}
+
+/** The app's `SqlRepository<Entity>`, registering it on first use. */
+export func repositoryFor(appmod.GebwebApp app, any entityClass): entitiesmod.SqlRepository {
+    return appmod.repositoryFor(app, entityClass);
+}
+
+/** Every loaded `@Entity` class, ordered by table. */
+export func entityClasses(): list<any> {
+    return entitiesmod.entityClasses();
+}
+
+/** Table and column metadata of entity classes (every loaded one by default), as `gebweb migrate diff` reads it. */
+export func entitySchema(?list<any> classes = null): list<dict<string, any>> {
+    return entitiesmod.entitySchema(classes ?? entitiesmod.entityClasses());
+}
+
+/** Builds and persists `@Entity` instances; see the Factories and seeders chapter. */
+export type Factory = factoriesmod.Factory;
+
+export type FactoryBuilder = factoriesmod.FactoryBuilder;
+
+export type FactoryContext = factoriesmod.FactoryContext;
+
+/** A factory that persists through the app's `SqlRepository<Entity>`. */
+export func factory(appmod.GebwebApp app, any entityClass, ?callable definition = null): factoriesmod.Factory {
+    return factoriesmod.Factory(appmod.repositoryFor(app, entityClass), entityClass, definition);
+}
+
+/** Base class for seeders: implement `run(database)`, optionally `order()`. */
+export type Seeder = seedersmod.Seeder;
+
+/**
+ * Runs seeders on the app's database in one transaction: `classes`, or every
+ * loaded `Seeder` subclass, narrowed to the class named `only`. Returns the
+ * names in the order they ran.
+ */
+export func seed(appmod.GebwebApp app, ?list<any> classes = null, string only = ""): list<string> {
+    return seedersmod.runSeeders(app, classes, only);
+}
+
+/**
+ * Configure signed URLs: `keys` (one string or a list; the first signs,
+ * all verify) and `publicBaseUrl` for absolute links (defaults to the OIDC
+ * one). Without keys, a key derived from the CSRF secret is used.
+ */
+export func useSignedUrls(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useSignedUrls(app, opts);
+}
+
+/**
+ * An expiring signed link to `routeOrPath` (a `/path/{id}` template or a
+ * `Controller.method` GET route). `params` fill path segments, the rest
+ * become query parameters. Absolute when publicBaseUrl is set unless
+ * `opts.absolute` is false.
+ */
+export func signedUrl(appmod.GebwebApp app, string routeOrPath, dict<string, any> params = {}, int ttlSeconds = 3600, dict<string, any> opts = {}): string {
+    return appmod.signedUrl(app, routeOrPath, params, ttlSeconds, opts);
+}
+
+/** "valid", "missing", "invalid" or "expired" for the request's signed URL. */
+export func verifySignedUrl(appmod.GebwebApp app, any request): string {
+    return appmod.verifySignedUrl(app, request);
+}
+
+/** Before-middleware that answers 403 unless the request carries a valid signature. */
+export func requireValidSignature(appmod.GebwebApp app): callable {
+    return appmod.requireValidSignature(app);
+}
+
+/**
+ * Cookie options for a session cookie written in a handler: HttpOnly,
+ * SameSite=Lax, Secure over HTTPS, then the app's `useSession` overrides.
+ *
+ *     return store.save(response, data, gebweb.sessionCookieOptions(app, request), request);
+ */
+export func sessionCookieOptions(appmod.GebwebApp app, any request): dict<string, any> {
+    dict<string, any> raw = request instanceof requestmod.Request ? (request as requestmod.Request).toDict() : request as dict<string, any>;
+    return formsmod.sessionCookieOptions(raw, app.sessionCookieOptions);
 }
 
 /**
@@ -989,7 +1145,11 @@ export func flash(appmod.GebwebApp app, dict<string, any> request, dict<string, 
     if (store == null) {
         throw errors.new("RuntimeError", "gebweb.flash: no session store; call gebweb.useSession first");
     }
-    return flashmod.flash(store, response, request, category, message, options);
+    dict<string, any> merged = app.sessionCookieOptions.copy();
+    for (name, value in options) {
+        merged[name] = value;
+    }
+    return flashmod.flash(store, response, request, category, message, merged);
 }
 
 /**
@@ -1110,13 +1270,35 @@ export func registerJobHandlers(appmod.GebwebApp app, list<any> instances): appm
     return app;
 }
 
-/** Enqueue a job by name. Returns the new job id. */
+/**
+ * Enqueue a job by name and return its id. Inside a request transaction on
+ * the queue's connection the job is written in that transaction, so it is
+ * only queued if the request commits.
+ */
 export func enqueue(appmod.GebwebApp app, string name, dict<string, any> payload, dict<string, any> opts = {}): string {
     let cfg = appmod.jobs(app);
     if (cfg == null) {
         throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app, conn) first");
     }
-    return jobsmod.enqueue(cfg as jobsmod.JobConfig, name, payload, opts);
+    return jobsmod.enqueue(
+        cfg as jobsmod.JobConfig,
+        name,
+        payload,
+        opts,
+        appmod.currentTransaction(app)
+    );
+}
+
+/** Enqueue a job inside `tx`, which must be open on the job queue's connection. */
+export func enqueueIn(appmod.GebwebApp app, db.Transaction tx, string name, dict<string, any> payload, dict<string, any> opts = {}): string {
+    let cfg = appmod.jobs(app);
+    if (cfg == null) {
+        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app, conn) first");
+    }
+    if (!(tx._connection is (cfg as jobsmod.JobConfig).conn)) {
+        throw ValueError("gebweb.enqueueIn: the transaction must belong to the job queue's connection");
+    }
+    return jobsmod.enqueue(cfg as jobsmod.JobConfig, name, payload, opts, tx);
 }
 
 /**
@@ -1681,7 +1863,9 @@ export func waf(dict<string, any> opts): callable {
 /**
  * Issue a JWT with an explicit algorithm option (HS256 by default). The claims dict carries
  * any JSON-serializable values; an `iat` claim is added
- * automatically, and `exp` is added when `ttlSeconds > 0`.
+ * automatically, and `exp` is added when `ttlSeconds > 0`; a token issued
+ * with `ttlSeconds` 0 has no `exp`, so jwtVerify rejects it unless the
+ * caller passes `{"requireExp": false}`.
  *
  *   let token = gebweb.jwtIssue("secret", {"sub": "user-42"}, 3600);
  */
@@ -1692,7 +1876,8 @@ export func jwtIssue(any key, dict<string, any> claims, int ttlSeconds, dict<str
 /**
  * Verify a JWT with optional algorithm and claim restrictions. Returns the claims dict on success or
  * null when the signature mismatched, the token is malformed,
- * or the `exp` claim is in the past.
+ * the `exp` claim is in the past, or `exp` is missing (unless
+ * `opts.requireExp` is false).
  */
 export func jwtVerify(any key, string token, dict<string, any> opts = {}): ?dict<string, any> {
     return jwtmod.verify(key, token, opts);
@@ -1743,11 +1928,13 @@ export func useAuthenticator(appmod.GebwebApp app, any userClass, callable authe
  *       });
  *
  * Login and logout are still the user's responsibility - call
- * `store.save(response, data, options)` and
- * `store.clear(response, request)` from the respective handlers.
+ * `session.regenerate(store, response, data, gebweb.sessionCookieOptions(app, request), request)`
+ * and `store.clear(response, request)` from the respective handlers. A plain
+ * `store.save` that changes the identity keys is rotated to a new id by the
+ * framework. `opts` is passed to `useSession`.
  */
-export func useSessionAuth(appmod.GebwebApp app, any store, any userClass, callable fromSession): appmod.GebwebApp {
-    return appmod.useSessionAuth(app, store, userClass, fromSession);
+export func useSessionAuth(appmod.GebwebApp app, any store, any userClass, callable fromSession, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useSessionAuth(app, store, userClass, fromSession, opts);
 }
 
 /**

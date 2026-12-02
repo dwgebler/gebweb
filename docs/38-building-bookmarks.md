@@ -7,7 +7,7 @@ and exposes the same data through a JSON API. You will wire typed controllers
 to one repository, validate input, carry CSRF tokens and session cookies, and
 produce a standalone binary with its templates embedded.
 
-This chapter targets Geblang 1.47.0 or later and Gebweb 1.11.1. Install both
+This chapter targets Geblang 1.48.0 or later and Gebweb 1.12.0. Install both
 command-line tools as described in [Getting started](01-getting-started.md#install-gebweb).
 The completed project lives under `examples/bookmarks` in the framework checkout
 and in the manual's [example source browser](examples/bookmarks/index.html).
@@ -363,8 +363,9 @@ The entry point checks CLI arguments before opening resources, loads `.env`
 when present, requires the three configuration values, and hands the completed
 app to `gebweb.cli`. Its named shutdown hook closes the connection after
 in-flight requests drain.
-Values loaded by `dotenv.loadAndApply` overwrite matching process environment
-values. Keep that precedence in mind when using a local `.env`.
+`dotenv.loadAndApply` never overwrites a variable the process already has, so
+an exported value wins over the same key in `.env`. Keep that precedence in
+mind when using a local `.env`, and load a more specific file before it.
 
 The CLI supplies the standard server flags, environment settings and graceful
 shutdown behavior. The app defaults to loopback port 8080.

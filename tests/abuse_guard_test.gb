@@ -1,11 +1,15 @@
 /**
  * @title abuseGuard middleware
- * @summary `gebweb.abuseGuard` auto-bans a client (by key) the moment it probes
- * a credential-scanner or exploit path, then short-circuits its further requests
- * with 403 before routing. Allow-listed and empty keys are never banned.
+ * @summary `gebweb.abuseGuard` auto-bans a client (by key) once it probes
+ * credential-scanner or exploit paths `threshold` times (default 3) within the
+ * window, then short-circuits its further requests with 403 before routing.
+ * Allow-listed and empty keys are never banned; cross-site and subresource
+ * fetches (Sec-Fetch-Site / Sec-Fetch-Dest) never count.
  */
 import test;
+import time;
 import gebweb;
+import gebweb.middleware as mw;
 
 class GuardEchoController {
     @Get("/short")
@@ -29,7 +33,7 @@ class AbuseGuardTest extends test.Test {
 
     @test
     func bansOnCredentialProbe(): void {
-        let client = gebweb.TestClient(this.guardedApp({}));
+        let client = gebweb.TestClient(this.guardedApp({"threshold": 1}));
         let probe = client.request("GET", "/root/.aws/credentials", null, {"X-Client-Id": "evil"});
         this.assertEquals(403, probe.status);
         this.assertEquals("application/problem+json", probe.headers["Content-Type"]);
@@ -72,5 +76,59 @@ class AbuseGuardTest extends test.Test {
         client.request("GET", "/phpmyadmin", null, {"X-Client-Id": "slow"});
         let blocked = client.request("GET", "/short", null, {"X-Client-Id": "slow"});
         this.assertEquals(403, blocked.status);
+    }
+
+    @test
+    func defaultThresholdIsThreeProbes(): void {
+        let client = gebweb.TestClient(this.guardedApp({}));
+        this.assertEquals(404, client.request("GET", "/.env", null, {"X-Client-Id": "c"}).status);
+        this.assertEquals(404, client.request("GET", "/wp-admin", null, {"X-Client-Id": "c"}).status);
+        this.assertEquals(200, client.request("GET", "/short", null, {"X-Client-Id": "c"}).status);
+        this.assertEquals(403, client.request("GET", "/.git/config", null, {"X-Client-Id": "c"}).status);
+        this.assertEquals(403, client.request("GET", "/short", null, {"X-Client-Id": "c"}).status);
+    }
+
+    @test
+    func crossSiteAndSubresourceFetchesDoNotCount(): void {
+        let client = gebweb.TestClient(this.guardedApp({"threshold": 1}));
+        this.assertEquals(404, client.request("GET", "/.env", null, {"X-Client-Id": "v", "Sec-Fetch-Site": "cross-site"}).status);
+        for (dest in ["image", "script", "style", "font", "audio", "video", "track", "embed"]) {
+            this.assertEquals(404, client.request("GET", "/wp-login", null, {"X-Client-Id": "v", "Sec-Fetch-Dest": dest, "Sec-Fetch-Site": "same-origin"}).status);
+        }
+        this.assertEquals(200, client.request("GET", "/short", null, {"X-Client-Id": "v"}).status);
+        this.assertEquals(403, client.request("GET", "/.env", null, {"X-Client-Id": "v", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "document"}).status);
+        this.assertEquals(403, client.request("GET", "/short", null, {"X-Client-Id": "v", "Sec-Fetch-Site": "cross-site"}).status);
+    }
+
+    @test
+    func probesOutsideTheWindowStopCounting(): void {
+        let now = [5000];
+        let app = gebweb.app([GuardEchoController()]);
+        gebweb.before(app, mw.abuseGuardWithClock({"threshold": 2, "windowSeconds": 1, "keyFn": byClientId}, func(): int { return now[0]; }));
+        let client = gebweb.TestClient(app);
+        client.request("GET", "/.env", null, {"X-Client-Id": "w"});
+        now[0] = now[0] + 1100;
+        client.request("GET", "/.env", null, {"X-Client-Id": "w"});
+        this.assertEquals(200, client.request("GET", "/short", null, {"X-Client-Id": "w"}).status);
+        client.request("GET", "/.env", null, {"X-Client-Id": "w"});
+        this.assertEquals(403, client.request("GET", "/short", null, {"X-Client-Id": "w"}).status);
+    }
+
+    @test
+    func defaultClockWindowExpiresAfterRealSleep(): void {
+        let client = gebweb.TestClient(this.guardedApp({"threshold": 2, "windowSeconds": 1}));
+        client.request("GET", "/.env", null, {"X-Client-Id": "s"});
+        /* sleep is measured on the monotonic clock, so the 1s window has always elapsed. */
+        time.sleep(1100);
+        client.request("GET", "/.env", null, {"X-Client-Id": "s"});
+        this.assertEquals(200, client.request("GET", "/short", null, {"X-Client-Id": "s"}).status);
+        client.request("GET", "/.env", null, {"X-Client-Id": "s"});
+        this.assertEquals(403, client.request("GET", "/short", null, {"X-Client-Id": "s"}).status);
+    }
+
+    @test
+    func invalidOptionsAreRejected(): void {
+        this.assertThrows(func(): void { gebweb.abuseGuard({"threshold": 0}); });
+        this.assertThrows(func(): void { gebweb.abuseGuard({"windowSeconds": 0}); });
     }
 }

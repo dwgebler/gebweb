@@ -1,0 +1,147 @@
+# Signed URLs
+
+<!-- doctest:strict -->
+
+A signed URL is a link that carries its own proof: the app signed the path,
+the query parameters and an expiry time, and changing any of them breaks the
+signature. Use signed URLs for links you send to someone who is not signed in,
+or that should stop working after a while: email verification, password
+reset, unsubscribe links and temporary downloads.
+
+## A complete example
+
+Put this application in `src/downloads_app.gb`. `@ValidSignature` guards the
+download route, and the `share` route hands out a link valid for ten minutes:
+
+<!-- doctest:file downloads_app.gb -->
+```gb
+import gebweb;
+
+@Controller("/reports")
+class ReportController extends gebweb.Controller {
+    gebweb.GebwebApp app;
+
+    func ReportController(gebweb.GebwebApp app) {
+        this.app = app;
+    }
+
+    @Get("/{id}/share")
+    func share(string id): dict<string, string> {
+        return {"url": gebweb.signedUrl(this.app, "/reports/{id}/download", {"id": id}, 600)};
+    }
+
+    @Get("/{id}/download")
+    @ValidSignature
+    func download(string id): gebweb.Response {
+        return this.text("report " + id);
+    }
+}
+
+export func build(string signingKey): gebweb.GebwebApp {
+    let app = gebweb.app([], {"docs": false});
+    gebweb.useSignedUrls(app, {"keys": [signingKey]});
+    gebweb.addControllers(app, [ReportController]);
+    return app;
+}
+```
+
+The signed link opens the report. The bare path, and the link with its id
+changed, get 403:
+
+<!-- doctest:run -->
+```gb
+import downloads_app;
+import gebweb;
+import io;
+
+let client = gebweb.TestClient(downloads_app.build("example-signing-key-0123456789abcdef"));
+string url = client.get("/reports/7/share").json()["url"] as string;
+io.println(url.startsWith("/reports/7/download?expires="));
+io.println(client.get(url).text());
+io.println(client.get("/reports/7/download").status);
+io.println(client.get(url.replace("/7/", "/8/")).status);
+```
+
+```text
+true
+report 7
+403
+403
+```
+
+## Building links
+
+`gebweb.signedUrl(app, routeOrPath, params = {}, ttlSeconds = 3600, opts = {})`
+returns the link as a string.
+
+- `routeOrPath` is a path such as `"/reports/{id}/download"`, or a GET route
+  named as `"ReportController.download"`, whose path template is used.
+- `params` fill the `{name}` segments of the path. A path value must be a
+  non-empty string or number without `/`. The remaining entries become query
+  parameters; a list value repeats the parameter.
+- `ttlSeconds` must be positive. The link stays valid for at least that many
+  seconds and expires less than one second after that (`expires` is a whole
+  Unix second, rounded up).
+- The link is absolute when a `publicBaseUrl` is configured, and a path
+  otherwise. `{"absolute": false}` asks for a path anyway, and
+  `{"absolute": true}` without a `publicBaseUrl` raises an error.
+
+`expires` and `signature` are added to the query and cannot be used as
+parameter names.
+
+## Configuration
+
+`gebweb.useSignedUrls(app, opts)` sets the keys and the base URL:
+
+| Option | Effect |
+|--------|--------|
+| `keys` | One key or a list of keys, each at least 32 characters. The first key signs; every key is accepted when verifying. |
+| `publicBaseUrl` | The scheme and host for absolute links, such as `https://app.example.com`. Defaults to the `publicBaseUrl` given to `useOidc`. |
+
+Without `keys`, and on an app that never called `useSignedUrls`, Gebweb derives
+a signing key from the [CSRF](23-csrf.md) secret, so an app with `useCsrf` can
+sign links with no further setup. The derived key differs from the CSRF secret
+itself. Configure `keys` explicitly when the CSRF secret might change
+independently of outstanding links. With neither keys nor CSRF configured,
+`signedUrl` raises an error.
+
+Keep keys with your other secrets, for example as a `%secret(...)%` parameter
+(see [services.yaml](29-services-yaml.md)).
+
+### Rotating keys
+
+1. Add the new key at the front: `{"keys": [newKey, oldKey]}`. New links are
+   signed with `newKey`; links signed with `oldKey` keep working.
+2. Once the longest-lived link signed with the old key has expired, remove
+   `oldKey`.
+
+Removing a key immediately invalidates every link it signed.
+
+## Verifying requests
+
+`@ValidSignature` on a method, or on a controller for all its routes, answers
+403 with a problem details body unless the request carries a valid, unexpired
+signature. The check runs before the handler and before CSRF handling. Other
+ways to check a request:
+
+| Function | Use |
+|----------|-----|
+| `gebweb.verifySignedUrl(app, request)` | Returns `"valid"`, `"missing"`, `"invalid"` or `"expired"`, for handlers that respond differently, such as offering to resend an expired verification email. |
+| `gebweb.requireValidSignature(app)` | A `before` middleware that answers 403 for any request without a valid signature. Register it with `gebweb.before` when every route of the app is a signed link. |
+
+A request is rejected when the signature is missing or repeated, when the
+path, a query parameter or `expires` was changed, added or removed, when the
+signature was made with a key that is not configured, or when the expiry has
+passed. Signatures are compared in constant time.
+
+## What is signed
+
+The signature is a hex HMAC-SHA256 over the decoded path, the query
+parameters sorted by name and value (including `expires`, excluding
+`signature`), and a fixed version label. The host is not signed, so a link
+built as a path and the same link made absolute verify alike, and so do links
+served under more than one host name.
+
+A signed link grants access to anyone holding it until it expires. Keep the
+lifetime short, send links only over HTTPS, and make one-time actions, such as
+a password reset, also record that the link was used.

@@ -1,14 +1,21 @@
 module gebweb.broadcast;
 
+import async;
+import async.channel as ch;
 import async.sync as sync;
 
 /**
  * Goroutine-safe broadcast hub for WebSocket fan-out. A mutex guards the
  * subscriber set so concurrent connection handlers can join, leave, and
- * broadcast at once; sends happen outside the lock (on a snapshot) so a
- * slow connection cannot block membership changes. The engine serialises
- * writes to a single connection via a per-handle mutex, so a publisher in
- * one connection's handler can safely call sendText() on another.
+ * broadcast at once.
+ *
+ * Each subscriber gets a bounded send queue (64 messages; set with newHub)
+ * drained by its own writer task, so `broadcast` only queues and a slow
+ * connection never stalls the sender or other subscribers. A subscriber
+ * whose queue is full is dropped: it leaves the hub, its queued messages
+ * are discarded and its connection's `close()` is called, which ends that
+ * connection's read loop. `queueSize: 0` sends directly on the caller's
+ * task instead, one subscriber at a time.
  *
  *     class ChatController {
  *         broadcast.Hub hub;
@@ -33,92 +40,80 @@ import async.sync as sync;
 export class Subscription {
     int id;
     any conn;
+    ?ch.Channel<string> queue;
+    any writer;
+    bool detached;
+    bool dropped;
+
     func Subscription(int id, any conn) {
         this.id = id;
         this.conn = conn;
+        this.queue = null;
+        this.writer = null;
+        this.detached = false;
+        this.dropped = false;
     }
 }
 
 export class Hub {
     int nextId;
+    int queueSize;
     list<Subscription> subscribers;
     sync.Mutex _lock;
 
     func Hub() {
         this.nextId = 0;
+        this.queueSize = 64;
         this.subscribers = [];
         this._lock = sync.Mutex();
     }
 
     func join(any conn): Subscription {
+        Subscription sub = Subscription(0, conn);
         this._lock.lock();
         try {
             this.nextId = this.nextId + 1;
-            let sub = Subscription(this.nextId, conn);
-            this.subscribers = this.subscribers.push(sub);
-            return sub;
+            sub.id = this.nextId;
+            if (this.queueSize > 0) {
+                sub.queue = ch.Channel<string>(this.queueSize);
+            }
+            this.subscribers = this.subscribers.copy().push(sub);
         } finally {
             this._lock.unlock();
         }
+        if (sub.queue != null) {
+            let hub = this;
+            sub.writer = async.run(func(): void {
+                hub._drain(sub);
+            });
+        }
+        return sub;
     }
 
+    /**
+     * Remove `sub`. Messages already queued for it are still delivered;
+     * leave waits for its writer to finish them. Safe to call twice.
+     */
     func leave(Subscription sub): void {
-        this._lock.lock();
-        try {
-            list<Subscription> kept = [];
-            for (s in this.subscribers) {
-                if ((s as Subscription).id != sub.id) {
-                    kept = kept.push(s);
-                }
-            }
-            this.subscribers = kept;
-        } finally {
-            this._lock.unlock();
+        this._detach(sub, false);
+        if (sub.writer != null) {
+            async.await(sub.writer);
         }
     }
 
     /**
-     * Send `msg` to every current subscriber. Returns the number of
-     * connections that received the message. Sends that fail silently
-     * drop the subscriber. Membership is snapshotted under the lock and
-     * sends run unlocked, so a slow send never blocks join/leave.
+     * Queue `msg` for every current subscriber. Returns the number of
+     * subscribers it was queued for (sent to, with `queueSize: 0`).
+     * Subscribers whose queue is full are dropped; failed sends drop the
+     * subscriber too.
      */
     func broadcast(string msg): int {
-        list<Subscription> snapshot = this._snapshot();
-        list<int> dead = [];
-        int sent = 0;
-        for (s in snapshot) {
-            let sub = s as Subscription;
-            try {
-                sub.conn.sendText(msg);
-                sent = sent + 1;
-            } catch (Error e) {
-                dead = dead.push(sub.id);
-            }
-        }
-        this._prune(dead);
-        return sent;
+        return this._fanOut(msg, -1);
     }
 
     /** Same as broadcast() but excludes the supplied subscription. */
     func broadcastExcept(string msg, Subscription except): int {
-        list<Subscription> snapshot = this._snapshot();
-        list<int> dead = [];
-        int sent = 0;
-        for (s in snapshot) {
-            let sub = s as Subscription;
-            if (sub.id == except.id) {
-                continue;
-            }
-            try {
-                sub.conn.sendText(msg);
-                sent = sent + 1;
-            } catch (Error e) {
-                dead = dead.push(sub.id);
-            }
-        }
-        this._prune(dead);
-        return sent;
+        return this._fanOut(msg, except.id);
     }
 
     /** Current number of active subscribers. */
@@ -131,47 +126,112 @@ export class Hub {
         }
     }
 
-    /* Stable snapshot of the subscriber list under the lock. List values
-     * are immutable once assigned, so the returned reference is safe to
-     * iterate while other handlers replace this.subscribers. */
-    func _snapshot(): list<Subscription> {
+    /** Remove every subscriber and wait for their queued messages to be delivered. */
+    func close(): void {
+        for (s in this._snapshot()) {
+            this.leave(s as Subscription);
+        }
+    }
+
+    func _fanOut(string msg, int exceptId): int {
+        int sent = 0;
+        for (s in this._snapshot()) {
+            let sub = s as Subscription;
+            if (sub.id == exceptId) {
+                continue;
+            }
+            if (sub.queue == null) {
+                try {
+                    sub.conn.sendText(msg);
+                    sent = sent + 1;
+                } catch (Error e) {
+                    this._detach(sub, false);
+                }
+                continue;
+            }
+            bool queued = false;
+            try {
+                queued = (sub.queue as ch.Channel<string>).trySend(msg);
+            } catch (Error e) {
+                /* Detached concurrently; its queue is closed. */
+                continue;
+            }
+            if (queued) {
+                sent = sent + 1;
+            } else {
+                this._drop(sub);
+            }
+        }
+        return sent;
+    }
+
+    func _drain(Subscription sub): void {
+        for (msg in sub.queue as ch.Channel<string>) {
+            if (sub.dropped) {
+                return;
+            }
+            try {
+                sub.conn.sendText(msg as string);
+            } catch (Error e) {
+                this._detach(sub, true);
+                return;
+            }
+        }
+    }
+
+    func _drop(Subscription sub): void {
+        if (!this._detach(sub, true)) {
+            return;
+        }
+        try {
+            sub.conn.close();
+        } catch (Error e) {
+            /* A subscriber without close(), or one already closed. */
+        }
+    }
+
+    /* Returns true for the call that actually removed the subscriber. */
+    func _detach(Subscription sub, bool dropped): bool {
         this._lock.lock();
         try {
-            return this.subscribers;
+            if (sub.detached) {
+                return false;
+            }
+            sub.detached = true;
+            sub.dropped = dropped;
+            list<Subscription> kept = [];
+            for (s in this.subscribers) {
+                if ((s as Subscription).id != sub.id) {
+                    kept.push(s);
+                }
+            }
+            this.subscribers = kept;
+            if (sub.queue != null) {
+                (sub.queue as ch.Channel<string>).close();
+            }
+            return true;
         } finally {
             this._lock.unlock();
         }
     }
 
-    /* Drop the given subscriber ids under the lock, preserving joins that
-     * happened concurrently with the broadcast. */
-    func _prune(list<int> deadIds): void {
-        if (deadIds.length() == 0) {
-            return;
-        }
+    /* Copied under the lock so iteration never races a concurrent join. */
+    func _snapshot(): list<Subscription> {
         this._lock.lock();
         try {
-            list<Subscription> kept = [];
-            for (s in this.subscribers) {
-                let sub = s as Subscription;
-                bool isDead = false;
-                for (d in deadIds) {
-                    if (sub.id == d) {
-                        isDead = true;
-                    }
-                }
-                if (!isDead) {
-                    kept = kept.push(sub);
-                }
-            }
-            this.subscribers = kept;
+            return this.subscribers.copy();
         } finally {
             this._lock.unlock();
         }
     }
 }
 
-/** Convenience constructor for use inside `gebweb.register(...)`. */
-export func newHub(): Hub {
-    return Hub();
+/** Build a hub with options (`queueSize`, default 64; 0 sends directly), e.g. inside a `gebweb.register(...)` factory. */
+export func newHub(dict<string, any> opts = {}): Hub {
+    let hub = Hub();
+    hub.queueSize = (opts["queueSize"] ?? 64) as int;
+    if (hub.queueSize < 0) {
+        throw ValueError("Hub queueSize must not be negative");
+    }
+    return hub;
 }

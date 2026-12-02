@@ -1,0 +1,75 @@
+module factories_donor;
+import gebweb;
+
+@Entity("teams")
+export class Team {
+    @Id
+    ?int id = null;
+
+    string name = "";
+}
+
+@Entity("players")
+export class Player {
+    @Id
+    ?int id = null;
+
+    int teamId = 0;
+
+    string name = "";
+
+    string role = "member";
+
+    int rating = 0;
+}
+
+export class TeamFactory extends gebweb.Factory<Team> {
+    func TeamFactory(any database) {
+        parent(database, Team);
+        this.defineState("blue", {"name": "Blue"});
+    }
+
+    func definition(gebweb.FactoryContext f): dict<string, any> {
+        return {"name": "Team ${f.n}"};
+    }
+}
+
+export class TeamSeeder extends gebweb.Seeder {
+    func order(): int {
+        return 1;
+    }
+
+    func run(gebweb.Database database): void {
+        TeamFactory(database).createMany(2);
+    }
+}
+
+export class PlayerSeeder extends gebweb.Seeder {
+    gebweb.SqlRepository<Team> teams;
+
+    func PlayerSeeder(gebweb.SqlRepository<Team> teams) {
+        this.teams = teams;
+    }
+
+    func order(): int {
+        return 2;
+    }
+
+    func run(gebweb.Database database): void {
+        let players = gebweb.Factory<Player>(
+            database,
+            Player,
+            func(gebweb.FactoryContext f): dict<string, any> { return {"name": "Player ${f.n}"}; }
+        );
+        for (team in this.teams.findAll()) {
+            players.createMany(2, {"teamId": team.id});
+        }
+    }
+}
+
+export func schema(gebweb.Database database): void {
+    database.exec("create table teams (id integer primary key autoincrement, name text not null)");
+    database.exec(
+        "create table players (id integer primary key autoincrement, team_id integer not null, name text not null, role text not null, rating integer not null)"
+    );
+}

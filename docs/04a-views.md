@@ -128,7 +128,13 @@ Includes and blocks see the variables in scope where they appear.
 Every printed value is HTML-escaped, so stored text can never become markup.
 When a value is HTML you produced and trust, print it with the `raw` (or
 `safe`) filter. The `json` filter writes a value as JSON for a script, with
-`<`, `>`, `&` and `'` escaped so the data cannot end the `<script>` element:
+`<`, `>`, `&`, `'`, U+2028, U+2029 and the double quotes inside strings
+written as `\u` escapes, so the data cannot end the `<script>` element. Its
+output is not escaped again. JSON still needs its structural quotes, so in an
+HTML attribute write `data-config="{{ config | json | e }}"`: `e` (`escape`)
+turns every quote into `&#34;`, which the browser decodes back to the JSON
+text. A bare `{{ value | json }}` inside an attribute lets a string value add
+attributes of its own. For example:
 
 <!-- doctest:file templates/comment.html -->
 ```html
@@ -163,7 +169,7 @@ Markdown that was sanitised on the way in, never for text a user typed.
 
 | Filter | Arguments | Result |
 |--------|-----------|--------|
-| `escape`, `e` | | HTML-escaped text (the default for printed values) |
+| `escape`, `e` | | HTML-escaped text, not escaped again (the default for printed values) |
 | `raw`, `safe` | | the value, marked as trusted HTML |
 | `upper`, `lower` | | upper- or lower-case text |
 | `capitalize` | | first letter upper case, the rest lower |

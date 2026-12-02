@@ -15,7 +15,11 @@ validation, field filtering, paging and OpenAPI documentation for it.
 
 The entity declares its fields, which of them clients may read and write, and
 its validation rules. The repository implements `Repository<Product>`, plus
-the optional `count` and `findBy`:
+the optional `count` and `findBy`, and maps rows with `mapTo` (the
+`price_cents` column fills `priceCents`). For an entity stored in one table,
+`gebweb.SqlRepository` provides all of these methods; see
+[Entities and repositories](06d-entities.md#with-apiresource). This chapter
+writes the repository by hand to show the contract:
 
 <!-- doctest:file product.gb -->
 ```gb
@@ -42,14 +46,6 @@ export class Product {
     }
 }
 
-func toProduct(dict<string, any> row): Product {
-    let p = Product();
-    p.id = row["id"] as int;
-    p.name = row["name"] as string;
-    p.priceCents = row["price_cents"] as int;
-    return p;
-}
-
 let sortColumns = {"name": "name", "price": "price_cents", "": "id"};
 
 export class ProductRepository implements repository.Repository<Product> {
@@ -63,8 +59,7 @@ export class ProductRepository implements repository.Repository<Product> {
         if (!id.isInt()) {
             return null;
         }
-        let row = this.conn.queryOne("SELECT * FROM products WHERE id = ?", id.toInt());
-        return row == null ? null : toProduct(row);
+        return this.conn.queryOne(Product, "SELECT * FROM products WHERE id = ?", id.toInt());
     }
 
     func list(repository.Page page): list<Product> {
@@ -75,7 +70,7 @@ export class ProductRepository implements repository.Repository<Product> {
             .limit(page.size)
             .offset(page.offset)
             .select([]);
-        return this.conn.query(stmt["text"] as string, stmt["params"]).all().map(toProduct);
+        return this.conn.query(stmt["text"] as string, stmt["params"]).mapTo(Product);
     }
 
     func findBy(dict<string, string> criteria): list<Product> {
@@ -84,7 +79,7 @@ export class ProductRepository implements repository.Repository<Product> {
             q = q.where(query.like("name", "%" + criteria["name"] + "%"));
         }
         let stmt = q.select([]);
-        return this.conn.query(stmt["text"] as string, stmt["params"]).all().map(toProduct);
+        return this.conn.query(stmt["text"] as string, stmt["params"]).mapTo(Product);
     }
 
     func count(): int {
@@ -268,14 +263,13 @@ class ProductRepository {
 
     func listCursor(repository.Cursor cursor): repository.CursorPage<Product> {
         int after = cursor.after == "" ? 0 : repository.decodeCursor(cursor.after).toInt();
-        let rows = this.conn.query("SELECT id, name FROM products WHERE id > ? ORDER BY id LIMIT ?", after, cursor.size + 1).all();
-        list<Product> items = [];
-        for (row in rows.slice(0, rows.length() < cursor.size ? rows.length() : cursor.size)) {
-            let p = Product();
-            p.id = row["id"] as int;
-            p.name = row["name"] as string;
-            items.push(p);
-        }
+        list<Product> rows = this.conn.query("SELECT id, name FROM products WHERE id > ? ORDER BY id LIMIT ?", after, cursor.size + 1).mapTo(
+            Product
+        );
+        list<Product> items = rows.slice(
+            0,
+            rows.length() < cursor.size ? rows.length() : cursor.size
+        );
         ?string next = rows.length() > cursor.size ? repository.encodeCursor(items[items.length() - 1].id as string) : null;
         return repository.CursorPage<Product>(items, next);
     }
@@ -404,6 +398,8 @@ request.
   `static func repositoryClass(): any`.
 - `gebweb.repository.Repository<T>`: `find`, `list`, `save`, `delete`;
   optional `count`, `findBy`, `listCursor`.
+- `gebweb.SqlRepository<T>`: all of them for an `@Entity`; see
+  [Entities and repositories](06d-entities.md).
 - `gebweb.repository.Page`, `Cursor`, `CursorPage<T>(items, nextCursor)`,
   `encodeCursor(text)`, `decodeCursor(cursor)`, `MAX_PAGE_SIZE` (100).
 - `gebweb.query`: `Query(table)`, condition and order builders above.

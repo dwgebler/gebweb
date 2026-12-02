@@ -119,8 +119,11 @@ export func header(dict<string, string> cookies): string {
 }
 ```
 
-Load the form to obtain its CSRF cookie, submit invalid data, then follow the
-redirect with the updated cookies:
+Submitted values are kept only for a visitor who already has a session (with
+data in it), such as a signed-in user, so an anonymous request cannot make the
+server store an arbitrary body. The test stands in for a sign-in by saving a
+session in the same store directory, then loads the form to obtain its CSRF
+cookie, submits invalid data and follows the redirect with the updated cookies:
 
 <!-- doctest:run -->
 ```gb
@@ -129,10 +132,17 @@ import encoding;
 import form_cookies;
 import gebweb;
 import io;
+import web.session as session;
 
-let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-form-")));
+string directory = io.tempDir("contact-form-");
+let client = gebweb.TestClient(contact_app.build(directory));
 dict<string, string> cookies = {};
-form_cookies.apply(cookies, client.get("/contact").headers);
+let signedIn = session.fileSessionStore(directory, 3600).save({}, {"user": "mara"}, {});
+form_cookies.apply(cookies, signedIn["headers"] as dict<string, any>);
+form_cookies.apply(
+    cookies,
+    client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)}).headers
+);
 let failed = client.request(
     "POST",
     "/contact",
@@ -172,6 +182,43 @@ The redirect saved input and errors together, and the request-aware view read
 and consumed them. A browser's own input validation can improve feedback, but
 the server still validates requests from clients that bypass it.
 
+A visitor without a session still gets the redirect and the error messages,
+but not the typed values:
+
+<!-- doctest:run -->
+```gb
+import contact_app;
+import encoding;
+import form_cookies;
+import gebweb;
+import io;
+
+let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-anonymous-")));
+dict<string, string> cookies = {};
+form_cookies.apply(cookies, client.get("/contact").headers);
+let failed = client.request(
+    "POST",
+    "/contact",
+    "name=Mara+Smith&email=invalid-email&_csrf=" + encoding.urlEncode(cookies["geb_csrf"]),
+    {
+        "Accept": "text/html",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Cookie": form_cookies.header(cookies),
+    }
+);
+form_cookies.apply(cookies, failed.headers);
+let page = client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)});
+io.println(failed.status);
+io.println(page.text().contains('value="Mara Smith"'));
+io.println(page.text().contains("must be a valid email"));
+```
+
+```text
+303
+false
+true
+```
+
 ## Validation and response selection
 
 Automatic rehydration handles `UnprocessableEntityError`, including failed body
@@ -181,7 +228,8 @@ turn every failed request into a redirect.
 
 | Request / configuration | Validation response |
 |-------------------------|---------------------|
-| HTML preferred, session configured | 303 with input/error state saved in session. |
+| HTML preferred, session configured, visitor has a session | 303 with input and errors saved in session. |
+| HTML preferred, session configured, no session yet | 303 with only the errors saved; a session is started for them. |
 | HTML preferred, no session configured | Normal 422 Problem Details. |
 | JSON preferred, no Accept header or no HTML media type | Normal 422 Problem Details; no automatic form-state save. |
 
@@ -198,11 +246,13 @@ full HTTP negotiation algorithm. Set the intended type explicitly:
 | `application/json, text/html` | JSON first. |
 | Missing or `*/*` | JSON 422. |
 
-The redirect uses `Referer` when present, otherwise the submitted request path,
-with `/` as a final fallback. It uses that value directly; it does not validate
-the destination's origin. Use an explicit application-chosen target in custom
-flows that require stricter redirect control. The fallback path needs a GET
-route that can render the form.
+The redirect goes to the path and query of `Referer` when it is a local path or
+has the request's own scheme, host and port (behind a proxy, the forwarded
+values from a trusted proxy). Any other `Referer`, including `//host` and
+`/\host` forms, is ignored, as is a missing one; the redirect then goes to the
+submitted request path, with `/` as a final fallback. `Location` is therefore
+always a local path. The fallback path needs a GET route that can render the
+form.
 
 ## JSON callers
 
@@ -256,10 +306,12 @@ fields, JSON objects and multipart text fields. Preserved input is the submitted
 representation, not a copy of the successfully converted DTO: for example,
 `"12"` from a text field can remain a string in `old`.
 
-Automatic preservation copies the extracted fields without a password/secret
-redaction list. Design sensitive forms with an appropriate filtering store or
-custom validation response flow, and render only the fields intended for
-redisplay. Do not log or retain whole input snapshots unnecessarily.
+Preservation, automatic or through `forms.preserveInput`, never stores a field
+whose name contains `password`, `passwd`, `secret`, `token`, `csrf`, `cvv` or
+`cvc`, or is `pin` / ends in `_pin`. It drops any field over 1 KiB and stops
+adding fields once the copy reaches 8 KiB of JSON, so a large or hostile body
+does not become a large session record. `forms.oldInputFields(fields)` applies
+the same rules. Render only the fields intended for redisplay.
 
 Request-aware `this.view(request, ...)`, `gebweb.htmlView` or the request form
 of `gebweb.view` runs the injectors. The session response middleware then clears
@@ -331,8 +383,8 @@ CSRF field. DTO text fields bind and validate beside the upload map. On an HTML
 validation failure, their text values and errors survive the redirect, while
 file parts are excluded from old-input state.
 
-This exercises the same endpoint's DTO with a multipart body, including a file
-that should never be stored in its form-state snapshot:
+This exercises the same endpoint's DTO with a multipart body for a signed-in
+visitor, including a file that should never be stored in its form-state snapshot:
 
 <!-- doctest:run -->
 ```gb
@@ -341,10 +393,17 @@ import contact_app;
 import form_cookies;
 import gebweb;
 import io;
+import web.session as session;
 
-let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-multipart-")));
+string directory = io.tempDir("contact-multipart-");
+let client = gebweb.TestClient(contact_app.build(directory));
 dict<string, string> cookies = {};
-form_cookies.apply(cookies, client.get("/contact").headers);
+let signedIn = session.fileSessionStore(directory, 3600).save({}, {"user": "upload"}, {});
+form_cookies.apply(cookies, signedIn["headers"] as dict<string, any>);
+form_cookies.apply(
+    cookies,
+    client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)}).headers
+);
 let redirect = client.multipart(
     "/contact",
     {
@@ -380,11 +439,19 @@ rich objects, use `request.toDict()` and `response.toDict()` at this boundary.
 
 | Helper | Contract |
 |--------|----------|
-| `forms.preserveInput(store, response, request)` | Save extracted fields as old input; return the updated response. |
-| `forms.withErrors(store, response, request, fieldErrors)` | Save a `dict<string, list<string>>` error map; return the updated response. |
+| `forms.preserveInput(store, response, request, options?)` | Save the filtered extracted fields as old input; return the updated response. |
+| `forms.withErrors(store, response, request, fieldErrors, options?)` | Save a `dict<string, list<string>>` error map; return the updated response. |
 | `forms.currentOldInput(store, request)` | Read saved input without consuming it. |
 | `forms.currentErrors(store, request)` | Read saved field errors without consuming them. |
-| `forms.consume(store, response, request)` | Remove both maps while preserving other outgoing session data. |
+| `forms.consume(store, response, request, options?)` | Remove both maps while preserving other outgoing session data. |
+| `forms.oldInputFields(fields)` | The fields that preservation would keep. |
+| `forms.sessionCookieOptions(request, overrides?)` | HttpOnly, SameSite=Lax and, over HTTPS, Secure, then `overrides`. |
+
+`options` are session cookie overrides. Each helper writes the session cookie
+with `forms.sessionCookieOptions(request, options)` and passes the request to
+the store, so the store overwrites the request's session record and keeps its
+id; parallel requests with the same cookie keep the session. Only sign-in and
+sign-out change the id (see [Flash messages](24-flash.md)).
 
 There is no form options dictionary or wizard state machine. The configured
 session store supplies persistence, expiry and cookie behavior. Set up sessions

@@ -1,0 +1,66 @@
+/**
+ * @title WebSocket and stream routes with after-middleware
+ * @summary useSession (and any after-middleware) leaves upgrade and stream
+ * responses intact: a served @WebSocket route still completes its
+ * handshake, and a stream marker survives the response middleware.
+ */
+import test;
+import io;
+import http;
+import gebweb;
+import web.session as session;
+import web.websocket as websocket;
+
+class SocketController {
+    @Get("/ws")
+    @WebSocket
+    func ws(websocket.Connection conn): void {
+        conn.sendText("hello " + conn.readText());
+        conn.close();
+    }
+
+    @Get("/stream")
+    func streamed(): dict<string, any> {
+        return gebweb.stream(func(int handle): void {});
+    }
+}
+
+class WebSocketSessionTest extends test.Test {
+    func sessionApp(): gebweb.GebwebApp {
+        let app = gebweb.app([SocketController()], {"docs": false});
+        gebweb.useSession(app, session.fileSessionStore(io.tempDir("gebweb-ws-session-*"), 60));
+        gebweb.after(app, func(gebweb.Request request, gebweb.Response response): gebweb.Response {
+            return response.withHeader("X-After", "yes");
+        });
+        return app;
+    }
+
+    @test
+    func servedWebSocketHandshakeSurvivesUseSession(): void {
+        let handle = gebweb.listen(this.sessionApp(), "127.0.0.1:19217");
+        try {
+            let conn = websocket.connect("ws://127.0.0.1:19217/ws");
+            conn.sendText("ada");
+            this.assertEquals("hello ada", conn.readText());
+        } finally {
+            http.shutdown(handle, 1);
+        }
+    }
+
+    @test
+    func streamMarkerSurvivesAfterMiddleware(): void {
+        let out = (gebweb.dispatcher(this.sessionApp()))({
+            "method": "GET", "path": "/stream", "query": "", "headers": {}, "body": "",
+        }) as dict<string, any>;
+        this.assertTrue(out.contains("stream"));
+        this.assertEquals("yes", (out["headers"] as dict<string, any>)["X-After"]);
+    }
+
+    @test
+    func upgradeMarkerSurvivesAfterMiddleware(): void {
+        let out = (gebweb.dispatcher(this.sessionApp()))({
+            "method": "GET", "path": "/ws", "query": "", "headers": {}, "body": "",
+        }) as dict<string, any>;
+        this.assertTrue(out.contains("websocket"));
+    }
+}

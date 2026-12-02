@@ -1,49 +1,56 @@
 /**
  * CSRF protection for state-changing requests, default-on when
- * `gebweb.useCsrf(app, opts?)` is called. Wraps the stdlib
- * `web.auth.withCsrf` / `verifyCsrf` primitives. Routes that need
- * to skip declare `@CsrfExempt`.
+ * `gebweb.useCsrf(app, opts?)` is called. Routes that need to skip
+ * declare `@CsrfExempt`.
+ *
+ * A token is a JWT signed with the configured secret carrying a random
+ * nonce, a hash of the session id it was issued for and an expiry. The
+ * cookie copy must verify, be unexpired and match the current session;
+ * the submitted copy must verify, be unexpired and carry the same nonce.
  */
 import secrets;
 import crypt;
-import web.auth as wauth;
+import time;
 import web.http as whttp;
 
 /**
  * Per-app CSRF configuration. Set via gebweb.useCsrf(app, opts).
- * Holds the signing secret and cookie metadata used by the per-
- * route wrapper at request time.
+ * `sessionCookie` returns the session cookie name whose id tokens are
+ * bound to ("" when the app has no session store).
  */
 export class CsrfConfig {
     string secret;
     string cookieName;
     dict<string, any> cookieOptions;
+    int ttlSeconds;
+    callable sessionCookie;
 
-    func CsrfConfig(string secret, string cookieName = "geb_csrf", dict<string, any> cookieOptions = {}) {
+    func CsrfConfig(string secret, string cookieName = "geb_csrf", dict<string, any> cookieOptions = {}, int ttlSeconds = 7200) {
         this.secret = secret;
         this.cookieName = cookieName;
         this.cookieOptions = cookieOptions;
+        this.ttlSeconds = ttlSeconds;
+        this.sessionCookie = func(): string { return ""; };
     }
 }
 
 export func newConfig(string secret, dict<string, any> opts = {}): CsrfConfig {
     string cookieName = opts.contains("cookieName") ? (opts["cookieName"] as string) : "geb_csrf";
     dict<string, any> cookieOptions = opts.contains("cookieOptions") ? (opts["cookieOptions"] as dict<string, any>) : {};
-    return CsrfConfig(secret, cookieName, cookieOptions);
+    int ttl = opts.contains("ttlSeconds") ? (opts["ttlSeconds"] as int) : 7200;
+    if (ttl <= 0) {
+        throw ValueError("gebweb.useCsrf: ttlSeconds must be positive");
+    }
+    return CsrfConfig(secret, cookieName, cookieOptions, ttl);
 }
 
 /**
- * Wrap a route adapter with CSRF token handling. The wrapper:
- *   - On every request, ensures a token cookie exists (mints one
- *     if absent) and threads the current token into request as
- *     `_csrfToken` for view helpers.
- *   - On unsafe methods (POST/PUT/PATCH/DELETE), validates the
- *     submitted token (X-CSRF-Token header or `_csrf` form field)
- *     against the cookie value. Mismatch returns 403.
- *   - Calls the inner adapter on success and forwards its response.
- *
- * Routes carrying `@CsrfExempt` are not wrapped (the per-route
- * binding skips this call entirely).
+ * Wrap a route adapter with CSRF token handling. The wrapper threads
+ * a token valid for the current session into the request as
+ * `_csrfToken` (minting one when the cookie is missing, expired,
+ * badly signed or bound to another session), rejects unsafe methods
+ * whose submitted token does not match with 403, and writes a freshly
+ * minted cookie on the response.
  *
  * `lookup()` returns the active CsrfConfig or null. When CSRF is
  * not enabled on the app, the wrapper is a transparent passthrough.
@@ -55,19 +62,18 @@ export func wrapRouteCsrf(callable adapter, callable lookup): callable {
             return adapter(request) as dict<string, any>;
         }
         let config = cfg as CsrfConfig;
-        /* Pull existing token from cookie; mint a fresh one when absent. */
-        bool fresh = false;
-        string token = whttp.requestObject(request).cookie(config.cookieName);
-        if (token.isEmpty()) {
-            token = crypt.jwtSign({"csrf": secrets.randomHex(32)}, config.secret);
-            fresh = true;
+        string sid = requestSessionId(config, request);
+        string token = whttp.requestObject(request).cookie(cookieNameFor(config, request));
+        let claims = tokenClaims(config, token);
+        bool valid = claims != null && boundTo(claims as dict<string, any>, sid);
+        if (!valid) {
+            token = mint(config, secrets.randomHex(32), sid);
         }
         request["_csrfToken"] = token;
 
-        /* Validate on unsafe methods. */
         string method = request.contains("method") ? (request["method"] as string).upper() : "GET";
         if (isUnsafeMethod(method)) {
-            if (!wauth.verifyCsrf(request, config.secret, config.cookieName)) {
+            if (!valid || !submittedMatches(config, request, claims as dict<string, any>)) {
                 return {
                     "status": 403,
                     "body": "CSRF token invalid",
@@ -77,36 +83,181 @@ export func wrapRouteCsrf(callable adapter, callable lookup): callable {
         }
 
         let response = adapter(request) as dict<string, any>;
-
-        /* Write fresh cookie on response. */
-        if (fresh) {
-            response = writeCsrfCookie(response, token, config);
+        if (!valid) {
+            response = writeCsrfCookie(response, token, config, request);
         }
         return response;
     };
 }
 
-func writeCsrfCookie(dict<string, any> response, string token, CsrfConfig config): dict<string, any> {
+/**
+ * Re-bind the CSRF cookie when the response replaced the session
+ * cookie. The nonce carries over, so tokens already rendered into pages
+ * keep working, unless `rotate` is set (sign-in, sign-out), which
+ * issues a new nonce. Returns the response unchanged when there is no
+ * valid token to carry or no session change.
+ */
+export func rebindAfterSessionChange(CsrfConfig config, dict<string, any> request, dict<string, any> response, bool rotate): dict<string, any> {
+    string sessionName = (config.sessionCookie)() as string;
+    if (sessionName.isEmpty()) {
+        return response;
+    }
+    ?string newSid = lastCookieValue(response, sessionName);
+    if (newSid == null) {
+        return response;
+    }
+    string name = cookieNameFor(config, request);
+    ?string current = lastCookieValue(response, name);
+    string token = current ?? whttp.requestObject(request).cookie(name);
+    let claims = tokenClaims(config, token);
+    if (claims == null || !boundTo(claims as dict<string, any>, requestSessionId(config, request))) {
+        return response;
+    }
+    string nonce = rotate || (newSid as string).isEmpty() ? secrets.randomHex(32) : (claims as dict<string, any>)["csrf"] as string;
+    return writeCsrfCookie(dropCookie(response, name), mint(config, nonce, newSid as string), config, request);
+}
+
+/** The cookie value the response sets last for `name`, or null; "" when it deletes the cookie. */
+export func lastCookieValue(dict<string, any> response, string name): ?string {
+    ?string found = null;
+    for (entry in setCookieList(response)) {
+        let parts = entry.split(";");
+        let pair = parts[0].trim();
+        if (!pair.startsWith(name + "=")) {
+            continue;
+        }
+        found = pair.substring(name.length() + 1);
+        for (attr in parts.slice(1)) {
+            if (attr.trim().lower() == "max-age=0") {
+                found = "";
+            }
+        }
+    }
+    return found;
+}
+
+/* __Host- requires Secure, Path=/ and no Domain, so it is only used for HTTPS host-only cookies. */
+export func cookieNameFor(CsrfConfig config, dict<string, any> request): string {
+    if (isHttps(request) && !config.cookieOptions.contains("Domain")) {
+        return "__Host-" + config.cookieName;
+    }
+    return config.cookieName;
+}
+
+func requestSessionId(CsrfConfig config, dict<string, any> request): string {
+    string name = (config.sessionCookie)() as string;
+    return name.isEmpty() ? "" : whttp.requestObject(request).cookie(name);
+}
+
+func sessionHash(string sid): string {
+    return sid.isEmpty() ? "" : crypt.sha256(sid);
+}
+
+func mint(CsrfConfig config, string nonce, string sid): string {
+    return crypt.jwtSign({
+        "csrf": nonce,
+        "sid": sessionHash(sid),
+        "exp": time.now() // 1000 + config.ttlSeconds,
+    }, config.secret);
+}
+
+func tokenClaims(CsrfConfig config, string token): ?dict<string, any> {
+    if (token.isEmpty()) {
+        return null;
+    }
+    let verified = crypt.jwtVerify(token, config.secret);
+    if (verified == null || !(verified instanceof dict)) {
+        return null;
+    }
+    let claims = verified as dict<string, any>;
+    if (!(claims["csrf"] instanceof string) || !(claims["sid"] instanceof string) || !(claims["exp"] instanceof int)) {
+        return null;
+    }
+    if ((claims["exp"] as int) <= time.now() // 1000) {
+        return null;
+    }
+    return claims;
+}
+
+func boundTo(dict<string, any> claims, string sid): bool {
+    return secrets.constantTimeEqual(claims["sid"] as string, sessionHash(sid));
+}
+
+func submittedMatches(CsrfConfig config, dict<string, any> request, dict<string, any> cookieClaims): bool {
+    let req = whttp.requestObject(request);
+    string submitted = req.header("X-CSRF-Token");
+    if (submitted.isEmpty()) {
+        submitted = req.formValue("_csrf");
+    }
+    let claims = tokenClaims(config, submitted);
+    if (claims == null) {
+        return false;
+    }
+    return secrets.constantTimeEqual((claims as dict<string, any>)["csrf"] as string, cookieClaims["csrf"] as string);
+}
+
+func isHttps(dict<string, any> request): bool {
+    return ((request["scheme"] ?? "http") as string).lower() == "https";
+}
+
+func setCookieList(dict<string, any> response): list<string> {
+    list<string> out = [];
+    let headers = (response["headers"] ?? {}) as dict<string, any>;
+    for (name, value in headers) {
+        if (name.lower() != "set-cookie") {
+            continue;
+        }
+        for (v in value instanceof list ? value as list<any> : [value]) {
+            out.push(v as string);
+        }
+    }
+    return out;
+}
+
+func dropCookie(dict<string, any> response, string name): dict<string, any> {
+    if (!response.contains("headers")) {
+        return response;
+    }
+    let headers = response["headers"] as dict<string, any>;
+    for (key in headers.keys()) {
+        if ((key as string).lower() != "set-cookie") {
+            continue;
+        }
+        let value = headers[key as string];
+        list<any> kept = [];
+        for (v in value instanceof list ? value as list<any> : [value]) {
+            if (!(v as string).trim().startsWith(name + "=")) {
+                kept.push(v);
+            }
+        }
+        headers[key as string] = kept;
+    }
+    response["headers"] = headers;
+    return response;
+}
+
+func writeCsrfCookie(dict<string, any> response, string token, CsrfConfig config, dict<string, any> request): dict<string, any> {
     if (!response.contains("headers")) {
         response["headers"] = {};
     }
     let headers = response["headers"] as dict<string, any>;
     list<string> setCookies = [];
-    if (headers.contains("Set-Cookie")) {
-        let existing = headers["Set-Cookie"];
-        if (existing instanceof list) {
-            setCookies = (existing as list<any>).map(func(any v): string { return v as string; });
-        } else {
-            setCookies = setCookies.push(existing as string);
+    for (key in headers.keys()) {
+        if ((key as string).lower() == "set-cookie") {
+            let existing = headers[key as string];
+            for (v in existing instanceof list ? existing as list<any> : [existing]) {
+                setCookies.push(v as string);
+            }
+            headers.delete(key as string);
         }
     }
-    setCookies = setCookies.push(buildCookieHeader(config.cookieName, token, config.cookieOptions));
+    setCookies.push(buildCookieHeader(cookieNameFor(config, request), token, config.cookieOptions, isHttps(request)));
     headers["Set-Cookie"] = setCookies;
     response["headers"] = headers;
     return response;
 }
 
-func buildCookieHeader(string name, string value, dict<string, any> opts): string {
+func buildCookieHeader(string name, string value, dict<string, any> opts, bool https): string {
     string out = name + "=" + value + "; Path=/";
     if (opts.contains("MaxAge")) {
         out = out + "; Max-Age=" + (opts["MaxAge"] as int).toString();
@@ -114,15 +265,13 @@ func buildCookieHeader(string name, string value, dict<string, any> opts): strin
     if (opts.contains("Domain")) {
         out = out + "; Domain=" + (opts["Domain"] as string);
     }
-    bool sameSite = opts.contains("SameSite");
-    string sameSiteVal = sameSite ? (opts["SameSite"] as string) : "Lax";
+    string sameSiteVal = opts.contains("SameSite") ? (opts["SameSite"] as string) : "Lax";
     out = out + "; SameSite=" + sameSiteVal;
     bool httpOnly = !opts.contains("HttpOnly") || (opts["HttpOnly"] as bool);
     if (httpOnly) {
         out = out + "; HttpOnly";
     }
-    bool secure = opts.contains("Secure") && (opts["Secure"] as bool);
-    if (secure) {
+    if (https || (opts.contains("Secure") && (opts["Secure"] as bool))) {
         out = out + "; Secure";
     }
     return out;

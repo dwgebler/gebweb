@@ -11,7 +11,10 @@ It runs in two phases around routing and the handler:
   a response to answer the request right there.
 - **Response phase** (`gebweb.use`, alias `gebweb.after`): runs after the
   handler, in reverse registration order. Each function receives the request
-  and the response and returns the response to send.
+  and the response and returns the response to send. For a WebSocket upgrade
+  or a `gebweb.stream` response, headers it adds are kept along with the
+  upgrade or stream, as long as it returns the same status; returning a
+  different status replaces the upgrade or stream with that response.
 
 ## Writing middleware
 
@@ -290,10 +293,13 @@ direct client cannot spoof it with `X-Forwarded-For`; IPv6 clients share a
 bucket per /64 network, since one host usually controls a whole /64.
 `gebweb.middleware.rateLimitClientKey(ip)` returns that default key for a
 custom `keyFn` to build on. Idle buckets are swept, so memory stays bounded.
+Refills are timed on the process's monotonic clock, so a system clock
+adjustment cannot refill or starve a bucket early.
 
 Each process keeps its own buckets. With several instances, use
 `gebweb.redisRateLimit`, which keeps the buckets in Redis so the limit applies
-across the fleet, at the cost of a Redis round trip per request:
+across the fleet, at the cost of a Redis round trip per request. Refills are
+timed by the Redis server's clock, so the instances' own clocks need not agree:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -316,7 +322,8 @@ gebweb.before(
 ### Abuse guard
 
 Credential scanners and exploit bots request paths no real client asks for.
-`gebweb.abuseGuard` bans a client after such a probe, before routing:
+`gebweb.abuseGuard` bans a client after repeated probes, before routing. This
+example bans on the first probe:
 
 <!-- doctest:run -->
 ```gb
@@ -332,7 +339,7 @@ class HomeController {
 }
 
 let app = gebweb.app();
-gebweb.before(app, gebweb.abuseGuard({"banSeconds": 3600}));
+gebweb.before(app, gebweb.abuseGuard({"threshold": 1, "banSeconds": 3600}));
 let client = gebweb.TestClient(app);
 io.println(client.get("/").status);
 io.println(client.get("/.env").status);
@@ -352,9 +359,20 @@ refused too. The built-in list covers credential files (`/.aws/credentials`,
 `.git-credentials`, `.netrc`), VCS directories (`/.git/`), `/.env`, admin
 panels such as `/wp-admin` and `/phpmyadmin`, path traversal and similar.
 
+By default a client is banned after 3 probes within 10 minutes. A request the
+browser marks as cross-site (`Sec-Fetch-Site: cross-site`) or as a subresource
+load (`Sec-Fetch-Dest` of `image`, `script`, `style`, `font`, `audio`,
+`video`, `track` or `embed`) never counts, so a third-party page that embeds a
+probe URL, such as `<img src="https://your.app/.env">`, cannot get its
+visitors banned. Such requests from an already banned client are still
+refused. Probe windows and bans are timed on the process's monotonic clock, so
+a system clock adjustment (NTP, VM time sync) cannot shorten or extend them;
+the same holds for the WAF `ban` option.
+
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `threshold` | `1` | Probes before a ban. |
+| `threshold` | `3` | Probes within the window that trigger a ban. |
+| `windowSeconds` | `600` | Probes older than this stop counting. |
 | `banSeconds` | `3600` | Ban length. |
 | `badPaths` | `[]` | More probe paths to treat the same way. |
 | `allowIps` | `[]` | Addresses never banned. |
@@ -451,7 +469,10 @@ bodies are scanned as sent.
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `rules` | all four | Rule sets to apply. |
+| `rules` | every set and check | Signature sets and custom checks to apply, by name. |
+| `ruleSets` | `{}` | Custom signature sets: name to a list of regex patterns. |
+| `customChecks` | `{}` | Custom checks: name to `func(any request): any`. |
+| `protocol` | all on | Settings for the protocol checks (null bytes, encoded traversal, bad encoding, method-override headers, header count and size). |
 | `mode` | `"block"` | `"block"` answers 403; `"log"` only reports matches, for trialling rules. |
 | `allowIps` | `[]` | Addresses or CIDRs that skip the WAF entirely. |
 | `denyIps` | `[]` | Addresses or CIDRs always blocked. |
@@ -468,8 +489,10 @@ bodies are scanned as sent.
 | `logger` | Print to stdout | Callback receiving the formatted match line. |
 
 Checks run in this order, and the first match decides: `allowIps`, `denyIps`,
-`allowedMethods`, `blockedHeaders`, `maxBodyBytes`, `blockUserAgents`, then the
-signatures. A malformed address entry is logged once and never matches.
+`allowedMethods`, `blockedHeaders`, the protocol checks, `maxBodyBytes`,
+`blockUserAgents`, the signatures, then the custom checks. A malformed address
+entry is logged once and never matches. The WAF chapter lists every check and
+pattern.
 
 Signature rules can match legitimate text, such as a code snippet in a support
 form. Trial new rules with `mode: "log"`, then exempt the affected inputs:
@@ -497,7 +520,8 @@ gebweb.before(
 | `rules` | Limit the exclusion to these rule sets. |
 
 An entry with `paths` alone exempts whole requests on those paths. Exclusions
-affect only the signatures; IP lists, bans and the other checks still apply.
+affect only the signatures and any custom checks named in `rules`; IP lists,
+bans and the other checks still apply.
 A malformed entry raises `ValueError` when `gebweb.waf` is called. The WAF and
 the abuse guard are independent: register both to catch both probe paths and
 payloads.

@@ -1,0 +1,33 @@
+/**
+ * @title SwaggerUI CDN assets carry Subresource Integrity
+ * @summary The source-served /docs page loads the pinned swagger-ui-dist files
+ * from the CDN with sha384 integrity hashes and crossorigin; the embedded
+ * (built binary) page points at local assets without them.
+ */
+import test;
+import gebweb;
+import gebweb.swaggerui as swaggerui;
+
+class SwaggerUiIntegrityTest extends test.Test {
+    @test
+    func cdnTagsCarryIntegrityHashes(): void {
+        string page = swaggerui.htmlPage("/openapi.json", "API", false);
+        this.assertContains(page, "swagger-ui-dist@5.17.14/swagger-ui.css\" integrity=\"sha384-wxLW6kwyHktdDGr6Pv1zgm/VGJh99lfUbzSn6HNHBENZlCN7W602k9VkGdxuFvPn\" crossorigin=\"anonymous\">");
+        this.assertContains(page, "swagger-ui-dist@5.17.14/swagger-ui-bundle.js\" integrity=\"sha384-wmyclcVGX/WhUkdkATwhaK1X1JtiNrr2EoYJ+diV3vj4v6OC5yCeSu+yW13SYJep\" crossorigin=\"anonymous\"></script>");
+    }
+
+    @test
+    func embeddedAssetsHaveNoIntegrityAttribute(): void {
+        string page = swaggerui.htmlPage("/openapi.json", "API", true);
+        this.assertContains(page, "href=\"/docs/swagger-ui.css\">");
+        this.assertContains(page, "src=\"/docs/swagger-ui-bundle.js\"></script>");
+        this.assertFalse(page.contains("integrity"));
+    }
+
+    @test
+    func mountedDocsPageUsesTheCdnTags(): void {
+        let page = gebweb.TestClient(gebweb.app([], {"docs": true})).get("/docs");
+        page.assertStatus(200);
+        this.assertContains(page.text(), "integrity=\"sha384-");
+    }
+}

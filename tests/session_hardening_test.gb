@@ -1,0 +1,291 @@
+/**
+ * @title Session hardening
+ * @summary Framework session cookies are HttpOnly + SameSite=Lax (Secure
+ * over HTTPS, overridable through useSession); framework saves keep the
+ * session id, while sign-in and sign-out rotate it and delete the previous
+ * record; form rehydration keeps old input only for an
+ * existing session, drops password-like and oversized fields, and only
+ * redirects to a same-origin Referer, as does Controller.back.
+ */
+import test;
+import io;
+import json;
+import gebweb;
+import gebweb.forms as formsmod;
+import web.session as wsess;
+
+any hardenedApp;
+any hardenedStore;
+
+class AccountDto {
+    @Assert.email
+    string email;
+
+    string password;
+    string note;
+
+    func AccountDto(string email, string password, string note) {
+        this.email = email;
+        this.password = password;
+        this.note = note;
+    }
+}
+
+class AccountController extends gebweb.Controller {
+    @Post("/account")
+    @CsrfExempt
+    func submit(AccountDto body): string {
+        return "ok";
+    }
+
+    @Get("/back")
+    func goBack(gebweb.Request request): gebweb.Response {
+        return this.back(request, "/home");
+    }
+
+    @Post("/note")
+    @CsrfExempt
+    func note(gebweb.Request request): dict<string, any> {
+        return gebweb.flash(hardenedApp, request.toDict(), {"status": 303, "headers": {"Location": "/"}, "body": ""}, "ok", "saved");
+    }
+
+    @Post("/login")
+    @CsrfExempt
+    func login(gebweb.Request request): dict<string, any> {
+        let store = hardenedStore;
+        let response = {"status": 303, "headers": {"Location": "/"}, "body": ""};
+        return wsess.regenerate(store, response, {"user": "ada"}, gebweb.sessionCookieOptions(hardenedApp, request), request.toDict());
+    }
+
+    @Post("/logout")
+    @CsrfExempt
+    func logout(gebweb.Request request): dict<string, any> {
+        let store = hardenedStore;
+        let response = store.clear({"status": 303, "headers": {"Location": "/"}, "body": ""}, request.toDict()) as dict<string, any>;
+        return gebweb.flash(hardenedApp, request.toDict(), response, "ok", "signed out");
+    }
+}
+
+class LegacyStore {
+    any inner;
+    int saves = 0;
+
+    func LegacyStore(any inner) {
+        this.inner = inner;
+    }
+
+    func load(dict<string, any> request): dict<string, any> {
+        return this.inner.load(request) as dict<string, any>;
+    }
+
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options): dict<string, any> {
+        this.saves = this.saves + 1;
+        return this.inner.save(response, data, options) as dict<string, any>;
+    }
+}
+
+func setCookies(dict<string, any> response): list<string> {
+    let raw = (response["headers"] ?? {})["Set-Cookie"];
+    if (raw == null) {
+        return [];
+    }
+    return (raw instanceof list ? raw as list<any> : [raw]).map(func(any v): string { return v as string; });
+}
+
+func sidPair(list<string> cookies): string {
+    string found = "";
+    for (c in cookies) {
+        if (c.startsWith("geb_sid=")) {
+            found = c.split(";")[0];
+        }
+    }
+    return found;
+}
+
+func sendForm(string path, string body, dict<string, any> headers, string scheme = "http"): dict<string, any> {
+    headers["Content-Type"] = "application/x-www-form-urlencoded";
+    headers["Accept"] = "text/html";
+    return (gebweb.dispatcher(hardenedApp))({
+        "method": "POST",
+        "path": path,
+        "query": "",
+        "scheme": scheme,
+        "host": "app.test",
+        "headers": headers,
+        "body": body,
+    }) as dict<string, any>;
+}
+
+class SessionHardeningTest extends test.Test {
+    string tmpdir;
+    any store;
+
+    func setUp(): void {
+        this.tmpdir = io.tempDir("gebweb-session-hardening-*");
+        this.store = wsess.fileSessionStore(this.tmpdir, 3600);
+        this.build({});
+    }
+
+    func build(dict<string, any> opts): void {
+        let app = gebweb.app([AccountController()], {"docs": false});
+        gebweb.useSession(app, this.store, opts);
+        hardenedApp = app;
+        hardenedStore = this.store;
+    }
+
+    func tearDown(): void {
+        for (name in io.listDir(this.tmpdir)) {
+            io.remove(this.tmpdir + "/" + (name as string));
+        }
+        io.remove(this.tmpdir);
+    }
+
+    func existingSession(): string {
+        let saved = this.store.save({}, {"visited": true}, {}) as dict<string, any>;
+        return sidPair(setCookies(saved));
+    }
+
+    func sessionCount(): int {
+        return io.listDir(this.tmpdir).length();
+    }
+
+    @test
+    func anonymousFailureStoresErrorsButNoOldInput(): void {
+        let body = "email=nope&password=p&note=" + "x".repeat(200000);
+        let response = sendForm("/account", body, {});
+        this.assertEquals(303, response["status"]);
+        let data = this.store.load({"headers": {"Cookie": sidPair(setCookies(response))}}) as dict<string, any>;
+        this.assertFalse(data.contains("_oldInput"));
+        this.assertTrue((data["_errors"] as dict<string, any>).contains("email"));
+        this.assertTrue(io.readText(this.tmpdir + "/" + (io.listDir(this.tmpdir)[0] as string)).length() < 1024);
+    }
+
+    @test
+    func existingSessionKeepsCappedOldInputWithoutSecrets(): void {
+        string cookie = this.existingSession();
+        let response = sendForm("/account", "email=nope&password=hunter2&api_token=t&note=hello&big=" + "y".repeat(5000), {"Cookie": cookie});
+        let next = {"headers": {"Cookie": sidPair(setCookies(response))}};
+        let old = formsmod.currentOldInput(this.store, next);
+        this.assertEquals("nope", old["email"]);
+        this.assertEquals("hello", old["note"]);
+        this.assertFalse(old.contains("password"));
+        this.assertFalse(old.contains("api_token"));
+        this.assertFalse(old.contains("big"));
+        this.assertEquals(cookie, sidPair(setCookies(response)));
+        let current = this.store.load({"headers": {"Cookie": cookie}}) as dict<string, any>;
+        this.assertTrue(current["visited"] as bool);
+        this.assertTrue(current.contains("_oldInput"));
+        this.assertEquals(1, this.sessionCount());
+    }
+
+    @test
+    func oldInputIsCappedInTotal(): void {
+        dict<string, any> fields = {};
+        for (i in 0..<40) {
+            fields["f" + (i as string)] = "z".repeat(900);
+        }
+        let kept = formsmod.oldInputFields(fields);
+        this.assertTrue(kept.length() > 0);
+        this.assertTrue(kept.length() < 10);
+        this.assertTrue(json.stringify(kept).length() <= 8192);
+    }
+
+    @test
+    func frameworkSessionCookiesAreHttpOnlyAndLax(): void {
+        let response = sendForm("/note", "", {"Cookie": this.existingSession()});
+        let cookie = setCookies(response)[0];
+        this.assertContains(cookie, "; HttpOnly");
+        this.assertContains(cookie, "; SameSite=Lax");
+        this.assertFalse(cookie.contains("Secure"));
+    }
+
+    @test
+    func httpsRequestsGetSecureSessionCookies(): void {
+        let response = sendForm("/note", "", {}, "https");
+        this.assertContains(setCookies(response)[0], "; Secure");
+        let failed = sendForm("/account", "email=nope&password=p&note=n", {}, "https");
+        this.assertContains(setCookies(failed)[0], "; Secure");
+    }
+
+    @test
+    func useSessionCookieOptionsOverrideTheDefaults(): void {
+        this.build({"cookie": {"sameSite": "Strict", "domain": "app.test"}});
+        let cookie = setCookies(sendForm("/note", "", {}))[0];
+        this.assertContains(cookie, "; SameSite=Strict");
+        this.assertContains(cookie, "; Domain=app.test");
+        this.assertContains(cookie, "; HttpOnly");
+    }
+
+    @test
+    func flashKeepsTheSessionIdForParallelRequests(): void {
+        string cookie = this.existingSession();
+        let first = sendForm("/note", "", {"Cookie": cookie});
+        this.assertEquals(cookie, sidPair(setCookies(first)));
+        let parallel = sendForm("/note", "", {"Cookie": cookie});
+        this.assertEquals(cookie, sidPair(setCookies(parallel)));
+        let data = this.store.load({"headers": {"Cookie": cookie}}) as dict<string, any>;
+        this.assertTrue(data["visited"] as bool);
+        this.assertEquals(2, (data["flashes"] as list<any>).length());
+        this.assertEquals(1, this.sessionCount());
+    }
+
+    @test
+    func loginRotatesTheIdAndDeletesThePreLoginRecord(): void {
+        string anon = this.existingSession();
+        let response = sendForm("/login", "", {"Cookie": anon});
+        string userCookie = sidPair(setCookies(response));
+        this.assertNotEquals(anon, userCookie);
+        this.assertEquals({}, this.store.load({"headers": {"Cookie": anon}}));
+        this.assertEquals("ada", this.store.load({"headers": {"Cookie": userCookie}})["user"]);
+        this.assertEquals(1, this.sessionCount());
+    }
+
+    @test
+    func logoutDeletesTheRecordAndAFollowingFlashGetsANewId(): void {
+        string userCookie = sidPair(setCookies(sendForm("/login", "", {})));
+        let response = sendForm("/logout", "", {"Cookie": userCookie});
+        string after = sidPair(setCookies(response));
+        this.assertNotEquals(userCookie, after);
+        this.assertEquals({}, this.store.load({"headers": {"Cookie": userCookie}}));
+        let data = this.store.load({"headers": {"Cookie": after}}) as dict<string, any>;
+        this.assertFalse(data.contains("user"));
+        this.assertEquals(1, (data["flashes"] as list<any>).length());
+        this.assertEquals(1, this.sessionCount());
+    }
+
+    @test
+    func threeArgumentCustomStoresStillWork(): void {
+        let legacy = LegacyStore(this.store);
+        let app = gebweb.app([AccountController()], {"docs": false});
+        gebweb.useSession(app, legacy);
+        hardenedApp = app;
+        let response = sendForm("/note", "", {});
+        this.assertEquals(1, legacy.saves);
+        this.assertContains(setCookies(response)[0], "; HttpOnly");
+    }
+
+    @test
+    func rehydrationIgnoresCrossOriginReferer(): void {
+        for (referer in ["https://evil.test/phish", "//evil.test/x", "/\\evil.test", "http://app.test.evil.test/", "https://app.test/x"]) {
+            let response = sendForm("/account", "email=nope&password=p&note=n", {"Referer": referer});
+            this.assertEquals("/account", (response["headers"] as dict<string, any>)["Location"]);
+        }
+        let same = sendForm("/account", "email=nope&password=p&note=n", {"Referer": "http://app.test/signup?step=2#top"});
+        this.assertEquals("/signup?step=2", (same["headers"] as dict<string, any>)["Location"]);
+        let local = sendForm("/account", "email=nope&password=p&note=n", {"Referer": "/signup"});
+        this.assertEquals("/signup", (local["headers"] as dict<string, any>)["Location"]);
+    }
+
+    @test
+    func backOnlyFollowsSameOriginReferer(): void {
+        let client = gebweb.TestClient(hardenedApp);
+        this.assertEquals("/home", client.request("GET", "/back", null, {"Referer": "https://evil.test/"}).headers["Location"]);
+        this.assertEquals("/home", client.request("GET", "/back", null, {"Referer": "//evil.test/"}).headers["Location"]);
+        this.assertEquals("/list", client.request("GET", "/back", null, {"Referer": "/list"}).headers["Location"]);
+        let dispatched = (gebweb.dispatcher(hardenedApp))({
+            "method": "GET", "path": "/back", "query": "", "scheme": "https", "host": "app.test:8443",
+            "headers": {"Referer": "https://app.test:8443/items?page=3"}, "body": "",
+        }) as dict<string, any>;
+        this.assertEquals("/items?page=3", (dispatched["headers"] as dict<string, any>)["Location"]);
+    }
+}

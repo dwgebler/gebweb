@@ -1,5 +1,224 @@
 # Gebweb changelog
 
+## 1.12.0
+
+Requires Geblang 1.48.0 or later.
+
+### Added
+
+- New WAF option `ruleSets` adds named custom signature sets (regex lists).
+  They are scanned in the same single pass as the built-in sets, over the same
+  targets with the same decoding, are selected by `rules`, are scoped by
+  `exclusions` and are reported under their own name. A name collision or an
+  invalid pattern raises `ValueError` at construction.
+- New WAF option `customChecks` adds named check callables that run after the
+  signatures and report hits under their own name. A check that throws or
+  returns an unsupported value fails closed: it is logged and treated as a
+  match with target `checkError`, which does not count toward a ban. A check
+  can be exempted per path by naming it in a paths-only `exclusions` entry.
+- WAF `rules` can now list custom sets and checks; when `rules` is omitted,
+  every built-in and declared custom set and check is active. An unknown name
+  in `rules` now raises `ValueError` instead of being silently ignored.
+- New `useOidc` option `publicBaseUrl` builds the provider `redirect_uri` from
+  a fixed origin instead of the request Host. A successful OIDC sign-in now
+  uses the session cookie defaults and rotates the CSRF nonce.
+- For your own login handlers, the docs now recommend
+  `session.regenerate(store, response, data, gebweb.sessionCookieOptions(app,
+  request), request)`, and `store.clear(response, request)` for logout. A
+  plain `store.save` keeps the existing id.
+- Request-scoped transactions: `gebweb.useTransactions(app, conn, opts)` and
+  `@Transactional` on a controller method or class (also `@ApiResource`
+  classes) run each request in one database transaction, committing below
+  status 400 and rolling back on a 4xx or 5xx response or an exception;
+  `{"all": true}` (optionally with `methods`) covers every routed request
+  including middleware.
+- `gebweb.Database` (injectable, or `gebweb.database(app)`) runs statements in
+  the current request transaction, and `gebweb.currentTransaction(app)`
+  returns it; class and method decorators share one transaction.
+- `gebweb.enqueue` (and so queued mail and outbound webhooks) writes the job
+  in the request transaction when the job queue uses the same connection, so a
+  rolled-back request leaves no job; `gebweb.enqueueIn(app, tx, name, payload,
+  opts)` enqueues in an explicit transaction.
+- `TestClient(app, {"transaction": true})` runs a test's requests in one
+  transaction, each request in a savepoint, and `client.rollback()` discards
+  everything the test wrote.
+- Signed URLs: `gebweb.signedUrl(app, routeOrPath, params, ttlSeconds, opts)`
+  builds expiring HMAC-SHA256 links over the path, sorted query and expiry;
+  `@ValidSignature`, `gebweb.verifySignedUrl` and
+  `gebweb.requireValidSignature` reject missing, tampered, expired or
+  unknown-key links with 403. A link stays valid for at least `ttlSeconds`.
+- `gebweb.useSignedUrls(app, {keys, publicBaseUrl})` configures signing keys
+  (the first signs, all verify, for rotation) and absolute links; without keys
+  a key derived from the CSRF secret is used, and the OIDC `publicBaseUrl` is
+  reused by default.
+- `gebweb.useSession(app)` with no store builds one from the `session:`
+  section of `services.yaml` (`driver: file|memory|redis|database|cookie` plus
+  driver options and `cookie` attributes); `gebweb.sessionStoreFromConfig(app,
+  config)` builds a store from a dictionary, resolving `@service-id`
+  connections and clients.
+- New manual chapters: Request transactions (06c), Session stores (24a) and
+  Signed URLs (27b).
+- Entities: `@Entity("table")`, `@Id`, `@Column("name", insertable:,
+  updatable:)` and `@Transient` describe a table-backed class;
+  `gebweb.entityInfo(Entity)` returns its metadata.
+- `gebweb.SqlRepository<T>`: `find`, `findAll`, `findBy`/`findOneBy` (dict
+  criteria or query builder), `count`, `exists`, `save` (insert or update,
+  fills generated ids), `insert`, `update`, `delete`, `deleteBy`, offset
+  `list(Page)` and keyset `listByCursor(Cursor)`, plus `query`/`queryOne` to
+  map custom SQL. Rows are read with the `db` row mapper.
+- Relations load explicitly with `loadMany(parents, field, Child, foreignKey)`
+  and `loadOne(items, field, Related, foreignKey)`, one query per relation
+  instead of one per row.
+- SqlRepository statements run through `gebweb.Database`, so they join
+  `@Transactional` requests and `TestClient` test transactions. SQLite,
+  PostgreSQL (RETURNING) and MySQL (backtick quoting, last insert id) are
+  supported.
+- `gebweb.useRepository(app, Entity)` and `gebweb.repositoryFor(app, Entity)`;
+  constructors can ask for `gebweb.SqlRepository<Entity>`.
+- `@ApiResource` classes can return `gebweb.SqlRepository` from
+  `repositoryClass()` and get generated CRUD, sorting, filtering and paging
+  with no repository class. Unknown sort or filter fields are a 400.
+- `gebweb generate repository Name` now writes `src/name_repository.gb`
+  (snake_case) with an `@Entity` class and a `SqlRepository` subclass.
+- New manual chapter: Entities and repositories (06d). The getting-started,
+  repositories and agent-guide examples now map rows with `mapTo`.
+- `gebweb migrate diff`: compares `@Entity` classes with the live SQLite,
+  PostgreSQL or MySQL schema and writes a new migration with `CREATE TABLE`
+  and `ADD COLUMN` statements. Drops, type changes and nullability changes are
+  written commented out for review. It never applies the migration, and prints
+  `no changes` when the schema already matches.
+- `@Column(length:, precision:, scale:, sqlType:)` to choose the column type
+  that `migrate diff` generates.
+- `gebweb.Factory<T>` for building and persisting entities, with definitions,
+  named states, sequences, per-call overrides, related factories that fill
+  foreign keys, and a seeded random generator per factory.
+  `gebweb.factory(app, Entity)` builds a factory on the app's repository.
+- `gebweb.Seeder`, `gebweb.seed(app, classes, only)` and the `gebweb db seed
+  [--class Name]` command. Seeders run in `order()` and then class name,
+  inside one transaction that is rolled back if any seeder fails.
+- Factories and seeders join `TestClient(app, {"transaction": true})` test
+  transactions, so `client.rollback()` discards their rows.
+- `gebweb.entityClasses()` and `gebweb.entitySchema()`.
+
+### Changed
+
+- The WAF now runs protocol checks by default, each reported under its own
+  rule name: `nullByte` (NUL or `%00` in the path, query or a header value),
+  `pathTraversal` (double-encoded or backslash `..` segments in the path,
+  which was not inspected before), `invalidEncoding` (malformed percent
+  escapes or invalid UTF-8 in the path or query), `methodOverride`
+  (`X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override` present),
+  `headerCount` (more than 100 headers) and `headerSize` (a header value over
+  16384 bytes). They run after the deny-IP, method and blocked-header checks
+  and before the body-size check and signatures. Requests that used to pass
+  can now get 403; tune or disable each check with the new `protocol` option,
+  e.g. `{"protocol": {"methodOverride": false, "headerSize": 32768}}`.
+- The WAF chapter now documents every check: the full order, each request
+  constraint, each protocol check and its default, and every built-in
+  signature pattern, written exactly.
+- when validation fails for an HTML form, submitted values are kept for
+  redisplay only if the visitor already has a session. An anonymous submission
+  still gets the redirect and error messages but not its typed values. Stored
+  old input never includes password-like fields (password, passwd, secret,
+  token, csrf, cvv, cvc, pin), drops fields over 1 KiB and is capped at 8 KiB.
+  New `forms.oldInputFields`.
+- framework-issued session cookies are HttpOnly and SameSite=Lax, and Secure
+  when the request is HTTPS (honouring `trustedProxies`). Override them with
+  `gebweb.useSession(app, store, {"cookie": {...}})`; `useSessionAuth` takes
+  the same options. New `gebweb.sessionCookieOptions(app, request)` gives
+  login handlers the same attributes.
+- CSRF tokens are bound to the session (a hash of the session id), expire
+  after `ttlSeconds` (default 7200) and get a new nonce on sign-in and
+  sign-out. Tokens already rendered into a page stay valid when only the
+  session id rotates. Over HTTPS the cookie is named `__Host-geb_csrf` and is
+  Secure; plain HTTP uses `geb_csrf`. Tokens issued by earlier versions are
+  refused; loading any page issues a new one.
+- `abuseGuard` bans after 3 probes within a new `windowSeconds` window
+  (default 600) instead of after one probe. Requests marked cross-site
+  (`Sec-Fetch-Site: cross-site`) or as subresource loads (`Sec-Fetch-Dest`
+  image, script, style, font, audio, video, track or embed) never count.
+- `/openapi.json` and `/docs` mount only when `GEBWEB_ENV` is `dev` or `test`,
+  `GEBWEB_DOCS` is on, or the app passes `{"docs": true}`. An unset
+  `GEBWEB_ENV` no longer exposes them. The SwaggerUI CDN tags now carry
+  Subresource Integrity hashes.
+- `gebweb.jwtVerify` and `gebweb.jwt.verify` reject tokens without `exp`
+  unless called with `{"requireExp": false}`. A token issued with a TTL of 0
+  has no `exp`.
+- The `json` view filter writes double quotes inside strings as `"`. Inside an
+  HTML attribute, use `{{ value | json | e }}`. The `e`/`escape` filter no
+  longer escapes its output twice.
+- The broadcast `Hub` gives each subscriber a bounded send queue (64 messages;
+  `gebweb.newHub({"queueSize": n})`, where 0 sends directly). A subscriber
+  that falls behind is dropped and its connection closed. `broadcast` now only
+  queues; `leave` and the new `hub.close()` wait for delivery. The subscriber
+  list snapshot is a copy.
+- Static assets never index or serve dotfiles or dot-directories (`.env`,
+  `.git/`, nested `.hidden`, or a symlink to one) in any mode.
+- Request bodies now have 15 seconds by default to arrive (inherited from the
+  engine's lower `readBodyTimeoutMs` default); raise `readBodyTimeoutMs` in
+  `opts.server` for large uploads over slow links.
+- Flash messages and form state no longer change the session id. The store
+  overwrites the session in place, so a second tab or a slow background
+  request with the same cookie keeps its session, and CSRF tokens rendered
+  into pages stay valid.
+- OIDC sign-in now saves the session under a new id and deletes the pre-login
+  session record. CSRF tokens are re-bound to the new id with a fresh nonce.
+- `gebweb dev` runs the app with `GEBWEB_ENV=dev` unless `GEBWEB_ENV` is
+  already set, so `/openapi.json`, `/docs`, development error pages and the
+  request log work locally. Apps not started through `gebweb dev` still
+  default to production. The start line shows the environment in use.
+- `gebweb.useSession` now validates its store: a `web.session.SessionStore`,
+  or a legacy store with `load` and `save`, is accepted and anything else is
+  rejected with an error naming what is missing.
+- Security: Gebweb now rotates the session id automatically when a response
+  saves the session under the request's id but the signed-in identity changed
+  (sign-in, sign-out by removing the user, or switching user). It moves the
+  data to a new id, deletes the old record, keeps the cookie attributes the
+  handler set and rotates the CSRF nonce, as `session.regenerate` does.
+  Existing login handlers that call a plain `store.save(...)` are protected
+  without changes. Saves that do not change identity (cart, flash messages,
+  form state) keep the id, so parallel requests are not affected.
+- Identity keys default to `user`, `id`, `userId`, `user_id` and `sub`. Set
+  your own with `gebweb.useSession(app, store, {"identityKeys": [...]})`, the
+  same option on `useSessionAuth`, or `identityKeys` in the `session:`
+  configuration section; `[]` turns the check off.
+- Custom session stores need `regenerate`, or `clear` plus a `save` that
+  issues a new id, to be rotated automatically; a store with only
+  `load`/`save` keeps its id and Gebweb logs a warning.
+- `gebweb.Database(conn)` no longer needs a transaction context; one built
+  this way joins no transaction.
+
+- `TestResponse.assertStatus` throws `AssertionError` instead of
+  `RuntimeError`, matching the test assertions, so a `catch (RuntimeError e)`
+  around it no longer hides a failing status check.
+
+### Fixed
+
+- Docs: the configuration, best-practices, bookmarks tutorial and agent guide
+  pages say that `dotenv.loadAndApply` keeps environment variables that are
+  already set, so load the most specific `.env` file first.
+- The form-rehydration redirect and `Controller.back` follow `Referer` only
+  when it is a local path or has the request's own origin; anything else falls
+  back to a local path. Open redirects are closed.
+- Registering `useSession` (or any after-middleware) no longer breaks
+  `@WebSocket` routes or `gebweb.stream` responses; their headers are kept
+  with the upgrade or stream.
+- `basicAuthGuard` and `bearerTokenGuard` compare credentials in constant
+  time, and malformed Basic credentials get a 401 instead of a 500.
+- The `gebweb.uploads` module documentation now saves uploads under a
+  server-generated name instead of the client-supplied filename.
+- Route and other metadata decorators such as `@Post` no longer fail on the VM
+  when the app defines a module-level function with the same name in lowercase
+  (for example `post`).
+- `abuseGuard` windows and bans, the `waf` `ban` option, `rateLimit` and
+  `@RateLimit` refills, the in-memory idempotency store's TTL and the metrics
+  request durations are timed on the monotonic clock, so a system clock
+  adjustment (NTP, VM time sync) no longer lengthens or shortens a ban, a
+  probe window, a refill or a TTL.
+- `redisRateLimit` times refills with the Redis server's clock instead of each
+  instance's wall clock, so instances whose clocks disagree or step no longer
+  corrupt a shared bucket.
+
 ## 1.11.2
 
 Requires Geblang 1.47.0 or later.

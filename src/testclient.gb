@@ -32,6 +32,7 @@ import io;
 import web;
 import gebweb.app as appmod;
 import gebweb.request as reqmod;
+import gebweb.transactions as txmod;
 
 export class TestResponse {
     int status;
@@ -64,10 +65,10 @@ export class TestResponse {
         return json.stringify(this.body);
     }
 
-    /** Throws a RuntimeError when the status doesn't match. */
+    /** Throws an AssertionError when the status does not match. */
     func assertStatus(int want): void {
         if (this.status != want) {
-            throw RuntimeError("expected status "
+            throw AssertionError("expected status "
                 + (want as string)
                 + ", got "
                 + (this.status as string)
@@ -84,11 +85,31 @@ export class TestClient {
     callable dispatch;
 
     string clientIp;
+    bool transactional;
 
+    /**
+     * `opts.transaction: true` opens a transaction on the useTransactions
+     * connection that every request and `gebweb.database(app)` call joins;
+     * `rollback()` (in tearDown) discards everything the test wrote.
+     */
     func TestClient(appmod.GebwebApp app, dict<string, any> opts = {}) {
         this.app = app;
         this.dispatch = appmod.dispatcher(app);
         this.clientIp = opts.contains("clientIp") ? opts["clientIp"] as string : "127.0.0.1";
+        this.transactional = (opts["transaction"] ?? false) as bool;
+        if (this.transactional) {
+            if (app.transactionConfig == null) {
+                throw RuntimeError("TestClient transaction option needs gebweb.useTransactions(app, conn) first");
+            }
+            txmod.beginTest(app.transactionConfig as txmod.TransactionConfig);
+        }
+    }
+
+    /** Rolls back the test transaction opened by `opts.transaction`. */
+    func rollback(): void {
+        if (this.transactional && this.app.transactionConfig != null) {
+            txmod.rollbackTest(this.app.transactionConfig as txmod.TransactionConfig);
+        }
     }
 
     func get(string path): TestResponse {

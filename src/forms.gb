@@ -1,40 +1,81 @@
 /**
  * Form-state rehydration for HTML apps. When `@Assert.*` throws on
  * a POST and the caller prefers HTML, the framework stores the
- * submitted body + error map in session and redirects back to the
- * referring page. The next render reads them via the auto-injected
- * `old` and `errors` context keys, clears them, and shows them once.
+ * error map and a size-capped copy of the submitted fields in session
+ * and redirects back to the referring page. The next render reads
+ * them via the auto-injected `old` and `errors` context keys, clears
+ * them, and shows them once.
  *
  * For JSON callers (Accept: application/json), the existing 422
  * Problem-Details response is returned unchanged.
  */
 import gebweb.errors as gerrors;
 import gebweb.binding as binding;
+import gebweb.request as reqmod;
 import json;
+import reflect;
 import web.http as http;
+import web.session as wsess;
 
 const OLD_INPUT_KEY = "_oldInput";
 const ERRORS_KEY = "_errors";
+const MAX_OLD_INPUT_BYTES = 8192;
+const MAX_OLD_FIELD_BYTES = 1024;
+const MAX_OLD_FIELD_NAME = 128;
 
 /**
- * Persist the submitted body under `_oldInput` in the session.
- * Used by the rehydration hook and by handlers that want to keep
- * input around for manual re-render flows.
+ * Cookie options for framework-issued session cookies: HttpOnly,
+ * SameSite=Lax, and Secure when the (proxy-aware) request scheme is
+ * https. Keys in `overrides` win.
  */
-export func preserveInput(any sessionStore, dict<string, any> response, dict<string, any> request): dict<string, any> {
+export func sessionCookieOptions(dict<string, any> request, dict<string, any> overrides = {}): dict<string, any> {
+    dict<string, any> out = {"httpOnly": true, "sameSite": "Lax"};
+    if (((request["scheme"] ?? "http") as string).lower() == "https") {
+        out["secure"] = true;
+    }
+    for (name, value in overrides) {
+        out[name] = value;
+    }
+    return out;
+}
+
+/**
+ * Save session data, passing `request` so the store keeps the request's
+ * session id. A custom store whose `save` takes only
+ * `(response, data, options)` is still called.
+ */
+export func saveSession(any store, dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request): dict<string, any> {
+    if (reflect.parameters(reflect.method(store, "save")).length() >= 4) {
+        return store.save(response, data, options, request) as dict<string, any>;
+    }
+    return store.save(response, data, options) as dict<string, any>;
+}
+
+/** Save session data under a new session id, deleting the request's record; for identity changes. */
+export func regenerateSession(any store, dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request): dict<string, any> {
+    return wsess.regenerate(store, response, data, options, request);
+}
+
+/**
+ * Persist the submitted fields under `_oldInput` in the session.
+ * Password-like fields are never stored and the copy is size-capped
+ * (see `oldInputFields`). Used by handlers that want to keep input
+ * around for manual re-render flows.
+ */
+export func preserveInput(any sessionStore, dict<string, any> response, dict<string, any> request, dict<string, any> options = {}): dict<string, any> {
     let data = sessionDataForResponse(sessionStore, response, request);
-    data[OLD_INPUT_KEY] = extractFormFields(request);
-    return sessionStore.save(response, data, {});
+    data[OLD_INPUT_KEY] = oldInputFields(extractFormFields(request));
+    return saveSession(sessionStore, response, data, sessionCookieOptions(request, options), request);
 }
 
 /**
  * Persist a field -> [message] error map under `_errors` in the
  * session. The map is consumed on the next view render.
  */
-export func withErrors(any sessionStore, dict<string, any> response, dict<string, any> request, dict<string, list<string>> errors): dict<string, any> {
+export func withErrors(any sessionStore, dict<string, any> response, dict<string, any> request, dict<string, list<string>> errors, dict<string, any> options = {}): dict<string, any> {
     let data = sessionDataForResponse(sessionStore, response, request);
     data[ERRORS_KEY] = errors;
-    return sessionStore.save(response, data, {});
+    return saveSession(sessionStore, response, data, sessionCookieOptions(request, options), request);
 }
 
 /**
@@ -65,7 +106,7 @@ export func currentErrors(any sessionStore, dict<string, any> request): dict<str
  * response. Called from the after-middleware after the injector
  * has handed the values to the template.
  */
-export func consume(any sessionStore, dict<string, any> response, dict<string, any> request): dict<string, any> {
+export func consume(any sessionStore, dict<string, any> response, dict<string, any> request, dict<string, any> options = {}): dict<string, any> {
     let data = sessionDataForResponse(sessionStore, response, request);
     bool changed = false;
     if (data.contains(OLD_INPUT_KEY)) {
@@ -79,10 +120,10 @@ export func consume(any sessionStore, dict<string, any> response, dict<string, a
     if (!changed) {
         return response;
     }
-    return sessionStore.save(response, data, {});
+    return saveSession(sessionStore, response, data, sessionCookieOptions(request, options), request);
 }
 
-/* Earlier response helpers may have rotated the session cookie already. */
+/* An earlier helper may have started or regenerated the session in this response. */
 export func sessionDataForResponse(any sessionStore, dict<string, any> response, dict<string, any> request): dict<string, any> {
     let cookies = http.requestObject(request).cookies();
     for (name, value in http.headers(response)) {
@@ -112,15 +153,16 @@ export func sessionDataForResponse(any sessionStore, dict<string, any> response,
 /**
  * Build the formRehydration callable wired into the route adapter.
  * Inspects the request's Accept header on validation failure:
- * HTML clients get a 303 redirect with old-input + errors in
- * session; JSON clients return null so the adapter falls back to
- * the standard 422 Problem-Details response.
+ * HTML clients get a 303 redirect with errors (and, when the visitor
+ * already has a session, old input) in session; JSON clients return
+ * null so the adapter falls back to the standard 422 response.
  *
- * `sessionLookup` is a closure returning the live session store
- * (null when not configured). Lookup-style so apps can register the
- * session after route binding.
+ * `sessionLookup` returns the live session store (null when not
+ * configured) and `optionsLookup` the configured session cookie
+ * overrides. Lookup-style so apps can register the session after
+ * route binding.
  */
-export func formRehydration(callable sessionLookup): callable {
+export func formRehydration(callable sessionLookup, ?callable optionsLookup = null): callable {
     return func(dict<string, any> request, gerrors.UnprocessableEntityError err): ?dict<string, any> {
         if (!prefersHtml(request)) {
             return null;
@@ -136,12 +178,55 @@ export func formRehydration(callable sessionLookup): callable {
             "headers": {"Location": target, "Content-Type": "text/plain"},
             "body": "",
         };
-        /* Session saves rotate the cookie, so both maps must share one snapshot. */
         let data = store.load(request) as dict<string, any>;
-        data[OLD_INPUT_KEY] = extractFormFields(request);
+        /* Anonymous submissions must not mint a session record sized by the request body. */
+        if (!data.isEmpty()) {
+            data[OLD_INPUT_KEY] = oldInputFields(extractFormFields(request));
+        }
         data[ERRORS_KEY] = errorsMap;
-        return store.save(response, data, {});
+        dict<string, any> overrides = optionsLookup == null ? {} : (optionsLookup as callable)() as dict<string, any>;
+        return saveSession(store, response, data, sessionCookieOptions(request, overrides), request);
     };
+}
+
+/**
+ * The submitted fields as stored for rehydration: password-like fields
+ * (password, passwd, secret, token, csrf, cvv, cvc, pin) are dropped,
+ * fields over 1 KiB are dropped, and fields are kept in order until the
+ * copy reaches 8 KiB of JSON.
+ */
+export func oldInputFields(dict<string, any> fields): dict<string, any> {
+    dict<string, any> kept = {};
+    int total = 2;
+    for (name, value in fields) {
+        if (name.length() > MAX_OLD_FIELD_NAME || isSecretField(name)) {
+            continue;
+        }
+        if (!(value instanceof string) && !(value instanceof list) && !(value instanceof int)
+                && !(value instanceof bool) && !(value instanceof decimal) && !(value instanceof float)) {
+            continue;
+        }
+        int size = (json.stringify(name) as bytes).length() + (json.stringify(value) as bytes).length() + 2;
+        if (size > MAX_OLD_FIELD_BYTES + MAX_OLD_FIELD_NAME || total + size > MAX_OLD_INPUT_BYTES) {
+            continue;
+        }
+        if (value instanceof string && ((value as string) as bytes).length() > MAX_OLD_FIELD_BYTES) {
+            continue;
+        }
+        kept[name] = value;
+        total = total + size;
+    }
+    return kept;
+}
+
+func isSecretField(string name): bool {
+    let lower = name.lower();
+    for (marker in ["password", "passwd", "secret", "token", "csrf", "cvv", "cvc"]) {
+        if (lower.contains(marker)) {
+            return true;
+        }
+    }
+    return lower == "pin" || lower.endsWith("_pin");
 }
 
 func extractFormFields(dict<string, any> request): dict<string, any> {
@@ -216,8 +301,7 @@ func prefersHtml(dict<string, any> request): bool {
     if (accept.isEmpty()) {
         return false;
     }
-    /* Sloppy but adequate: HTML is preferred when text/html appears
-     * before application/json (or json isn't mentioned). */
+    /* HTML wins when text/html appears before application/json, or json is absent. */
     int htmlIdx = accept.indexOf("text/html");
     int jsonIdx = accept.indexOf("application/json");
     if (htmlIdx < 0) {
@@ -230,20 +314,12 @@ func prefersHtml(dict<string, any> request): bool {
 }
 
 func redirectTarget(dict<string, any> request): string {
-    if (request.contains("headers")) {
-        let h = request["headers"];
-        if (h instanceof dict) {
-            let hdrs = h as dict<string, any>;
-            if (hdrs.contains("Referer")) {
-                return hdrs["Referer"] as string;
-            }
-            if (hdrs.contains("referer")) {
-                return hdrs["referer"] as string;
-            }
+    string fallback = "/";
+    if (request.contains("path")) {
+        let path = request["path"] as string;
+        if (path.startsWith("/") && !path.startsWith("//") && !path.contains("\\")) {
+            fallback = path;
         }
     }
-    if (request.contains("path")) {
-        return request["path"] as string;
-    }
-    return "/";
+    return reqmod.sameOriginReferer(request, fallback);
 }

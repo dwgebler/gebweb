@@ -25,6 +25,7 @@ import io;
 import json;
 import sys;
 import crypt;
+import secrets as secretstd;
 import reflect;
 import strbuilder;
 import web.router as webrouter;
@@ -66,11 +67,17 @@ import gebweb.messaging as messagingmod;
 import gebweb.scheduler as schedmod;
 import gebweb.secretstore as secretsmod;
 import gebweb.security as securitymod;
+import gebweb.signedurl as signedmod;
+import gebweb.transactions as txmod;
+import gebweb.entities as entitiesmod;
+import web.session as sessmod;
 import gebweb.storage as storagemod;
 import gebweb.swaggerui as swaggerui;
 import gebweb.validation as validation;
 import llm as llmmod;
 import gebweb.views as viewsmod;
+
+const DEFAULT_SESSION_IDENTITY_KEYS = ["user", "id", "userId", "user_id", "sub"];
 
 class GebwebApp {
     /* `web.router.newRouter()` returns a {"app": ..., "prefix": ...}
@@ -109,10 +116,15 @@ class GebwebApp {
     ?webhooksmod.WebhookConfig webhookConfig;
     /* Asset pipeline config registered via gebweb.useStaticAssets. */
     ?assetsmod.AssetConfig assetConfig;
-    /* Session store registered via gebweb.useSession or useSessionAuth.
-     * Required by flash + form-state rehydration. Any duck-typed value
-     * with load(request) / save(response, data, opts) methods. */
+    /* A web.session.SessionStore, or a legacy store with load and save. */
     ?any sessionStore;
+    dict<string, any> sessionCookieOptions;
+    /* Session keys naming the signed-in identity; a change to them rotates the session id. */
+    list<string> sessionIdentityKeys;
+    /* The `session:` section of the loaded configuration, used when useSession gets no store. */
+    ?dict<string, any> sessionConfig;
+    ?txmod.TransactionConfig transactionConfig;
+    ?signedmod.SignedUrlConfig signedUrlConfig;
     /* Plugins registered via gebweb.plugin(app, ...). Order of
      * registration is preserved; findPlugin walks linearly. */
     list<pluginmod.PluginContract> plugins;
@@ -177,6 +189,11 @@ class GebwebApp {
         this.webhookConfig = null;
         this.assetConfig = null;
         this.sessionStore = null;
+        this.sessionCookieOptions = {};
+        this.sessionIdentityKeys = DEFAULT_SESSION_IDENTITY_KEYS.copy();
+        this.sessionConfig = null;
+        this.transactionConfig = null;
+        this.signedUrlConfig = null;
         this.docsGuard = null;
         this.plugins = [];
         this.viewEngine = null;
@@ -423,6 +440,14 @@ func makeSessionLookup(GebwebApp app): callable {
     return func(): ?any { return app.sessionStore; };
 }
 
+func makeTransactionLookup(GebwebApp app): callable {
+    return func(): ?txmod.TransactionConfig { return app.transactionConfig; };
+}
+
+func makeSignedUrlLookup(GebwebApp app): callable {
+    return func(): ?signedmod.SignedUrlConfig { return signedUrlConfigFor(app); };
+}
+
 /* Binds the app so the route adapter can enforce @Can without importing app. */
 func makeCanEnforcer(GebwebApp app): callable {
     return func(any user, string action, string typeName): void {
@@ -556,6 +581,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
             );
         }
         string redirectUri = buildSelfUrl(
+            cfg,
             request,
             cfg.callbackPathPrefix + "/" + provider.name + "/callback"
         );
@@ -591,7 +617,21 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
             "body": "",
         };
         if (store != null) {
-            response = store.save(response, user as dict<string, any>, {});
+            response = formsmod.regenerateSession(
+                store,
+                response,
+                user as dict<string, any>,
+                formsmod.sessionCookieOptions(request, app.sessionCookieOptions),
+                request
+            );
+            if (app.csrfConfig != null) {
+                response = csrfmod.rebindAfterSessionChange(
+                    app.csrfConfig as csrfmod.CsrfConfig,
+                    request,
+                    response,
+                    true
+                );
+            }
         }
         return response;
     };
@@ -637,7 +677,6 @@ func parseQuery(string raw): dict<string, any> {
     return out;
 }
 
-
 func readCookies(dict<string, any> headers): dict<string, any> {
     dict<string, any> out = {};
     string header = "";
@@ -661,7 +700,11 @@ func readCookies(dict<string, any> headers): dict<string, any> {
     return out;
 }
 
-func buildSelfUrl(any request, string path): string {
+/* Without publicBaseUrl the Host header decides, which is only trustworthy behind a trusted proxy. */
+func buildSelfUrl(oidcmod.OidcConfig cfg, any request, string path): string {
+    if (!cfg.publicBaseUrl.isEmpty()) {
+        return cfg.publicBaseUrl + path;
+    }
     let req = request instanceof reqmod.Request ? request as reqmod.Request : reqmod.Request(request as dict<string, any>);
     string host = req.host();
     if (host.isEmpty()) {
@@ -684,6 +727,7 @@ export func oidcLoginUrl(GebwebApp app, string providerName, any request): dict<
         let p = provider as oidcmod.OidcProvider;
         if (p.name == providerName) {
             string redirectUri = buildSelfUrl(
+                cfg,
                 request,
                 cfg.callbackPathPrefix + "/" + p.name + "/callback"
             );
@@ -753,7 +797,8 @@ export func dispatchWebhook(GebwebApp app, string event, dict<string, any> paylo
                 "secret": sub.secret,
                 "data": payload,
             },
-            {}
+            {},
+            currentTransaction(app)
         );
         count = count + 1;
     }
@@ -834,7 +879,11 @@ export func useCsrf(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
     if (!opts.contains("secret")) {
         throw errors.new("RuntimeError", "gebweb.useCsrf: opts.secret is required");
     }
-    app.csrfConfig = csrfmod.newConfig(opts["secret"] as string, opts);
+    let cfg = csrfmod.newConfig(opts["secret"] as string, opts);
+    cfg.sessionCookie = func(): string {
+        return app.sessionStore == null ? "" : authentication.sessionCookieName(app.sessionStore);
+    };
+    app.csrfConfig = cfg;
     registerViewContext(app, "csrf", func(reqmod.Request request): any {
         if (request.contains("_csrfToken")) {
             return request["_csrfToken"];
@@ -909,9 +958,19 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending):
                     makeAuthLookup(app),
                     makeCacheLookup(app),
                     makeIdempotencyLookup(app),
-                    formsmod.formRehydration(makeSessionLookup(app)),
+                    formsmod.formRehydration(
+                        makeSessionLookup(app),
+                        func(): dict<string, any> { return app.sessionCookieOptions; }
+                    ),
                     makeCanEnforcer(app)
                 );
+                if (deco.policySource(cls, handler, "Transactional") != null) {
+                    adapter = txmod.wrapRouteTransaction(
+                        adapter,
+                        makeTransactionLookup(app),
+                        className + "." + (name as string)
+                    );
+                }
                 /* Per-route policy decorators wrap the adapter. The
                  * order matters: rate-limit first (rejects early before
                  * any work), CORS last (so its headers attach to the
@@ -932,6 +991,13 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending):
                 if (!deco.hasDecorator(handler, "CsrfExempt") && !deco.hasDecorator(cls, "CsrfExempt")) {
                     adapter = csrfmod.wrapRouteCsrf(adapter, makeCsrfLookup(app));
                 }
+                if (deco.policySource(cls, handler, "ValidSignature") != null) {
+                    adapter = signedmod.wrapRouteSignature(
+                        adapter,
+                        makeSignedUrlLookup(app),
+                        className + "." + (name as string)
+                    );
+                }
                 let corsOpts = deco.corsOptionsFor(cls, handler);
                 if (corsOpts != null) {
                     adapter = mwmod.wrapRouteCors(adapter, corsOpts as dict<string, any>);
@@ -946,7 +1012,12 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending):
                 /* Outermost of all: metrics observe the final status of
                  * every wrap (rate-limit 429s, CSRF 403s, ...). */
                 adapter = metricsmod.wrapRouteMetrics(adapter, makeMetricsLookup(app), method, path);
-                pending.push({"method": method, "nativePath": nativePath, "adapter": adapter, "cors": corsOpts});
+                pending.push({
+                    "method": method,
+                    "nativePath": nativePath,
+                    "adapter": adapter,
+                    "cors": corsOpts,
+                });
 
                 dict<string, any> entry = {
                     "method": method,
@@ -990,7 +1061,12 @@ func mountSwaggerUiRoutes(GebwebApp app): void {
         return {
             "status": 200,
             "headers": {"Content-Type": "text/html; charset=utf-8"},
-            "body": swaggerui.htmlPage("/openapi.json", app.info["title"] as string, embedded, token),
+            "body": swaggerui.htmlPage(
+                "/openapi.json",
+                app.info["title"] as string,
+                embedded,
+                token
+            ),
         };
     };
     let withCsrf = csrfmod.wrapRouteCsrf(docsCallable, makeCsrfLookup(app));
@@ -1032,8 +1108,8 @@ func maybeProtect(GebwebApp app, callable handler): callable {
  *
  * Controllers are processed first so any explicit @Get/@Post on a
  * resource path takes precedence over the auto-generated route.
- * SwaggerUI mounts at /docs and the spec at /openapi.json unless docs
- * are disabled (see `docsEnabled`). Returns the app value to pass into
+ * SwaggerUI mounts at /docs and the spec at /openapi.json when `opts.docs`
+ * is true, GEBWEB_DOCS is on, or GEBWEB_ENV is dev or test. Returns the app value to pass into
  * `serve` or the TestClient.
  */
 export func app(list<any> controllers = [], ?dict<string, any> opts = null): GebwebApp {
@@ -1069,14 +1145,15 @@ func resolveDocsFlag(?dict<string, any> opts, string key): bool {
     return docsEnvDefault();
 }
 
-/* GEBWEB_DOCS=off/false/no/0 or an explicit production GEBWEB_ENV disable docs, else on. */
+/* GEBWEB_DOCS decides when set; otherwise docs are on only for an explicit dev or test GEBWEB_ENV. */
 func docsEnvDefault(): bool {
     let docs = sys.getenv("GEBWEB_DOCS");
     if (docs != null && !(docs as string).isEmpty()) {
         let v = (docs as string).lower();
         return !(v == "off" || v == "false" || v == "no" || v == "0");
     }
-    return !configmod.isExplicitProdEnv();
+    string env = configmod.currentEnv();
+    return env == "dev" || env == "test";
 }
 
 func specEnabled(?dict<string, any> opts): bool {
@@ -1112,6 +1189,12 @@ export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"
     }
     if (cfg.contains("bindings")) {
         applyBindingsSection(app, cfg["bindings"] as dict<string, any>);
+    }
+    if (cfg.contains("session")) {
+        if (!(cfg["session"] instanceof dict)) {
+            throw RuntimeError("gebweb config: the session section must be a mapping with a driver key");
+        }
+        app.sessionConfig = cfg["session"] as dict<string, any>;
     }
     /* Detection runs in discover() too; calling here covers apps
      * that wire only via YAML and never call discover. The check
@@ -1371,6 +1454,9 @@ func registerResourceRoutes(GebwebApp app, any resourceClass): void {
     /* Resolve the repo lazily so tests can `registerInstance`
      * AFTER `gebweb.app([Resource])` and still see their stub. */
     let repoLookup = func(): any { return di.resolveWith(app.container, info.repoClass, parameterResolverFor(app)); };
+    if (info.repoClass == entitiesmod.SqlRepository) {
+        repoLookup = func(): any { return repositoryFor(app, info.entityClass); };
+    }
     let routes = resource.buildRoutes(app, info, repoLookup, app.assertions, app.routeMetadata);
     for (r in routes) {
         let route = r as dict<string, any>;
@@ -1380,8 +1466,22 @@ func registerResourceRoutes(GebwebApp app, any resourceClass): void {
             makeAuthLookup(app),
             makeCanEnforcer(app)
         );
+        if (deco.hasDecorator(resourceClass, "Transactional")) {
+            adapter = txmod.wrapRouteTransaction(
+                adapter,
+                makeTransactionLookup(app),
+                reflect.className(resourceClass)
+            );
+        }
         if (!deco.hasDecorator(resourceClass, "CsrfExempt")) {
             adapter = csrfmod.wrapRouteCsrf(adapter, makeCsrfLookup(app));
+        }
+        if (deco.hasDecorator(resourceClass, "ValidSignature")) {
+            adapter = signedmod.wrapRouteSignature(
+                adapter,
+                makeSignedUrlLookup(app),
+                reflect.className(resourceClass)
+            );
         }
         webrouter.route(
             app.router,
@@ -1553,8 +1653,9 @@ export func usePermissions(GebwebApp app, callable extractor): GebwebApp {
  *       });
  *
  * Login/logout flow stays the user's responsibility - call
- * `store.save(response, data, options)` from the login handler and
- * `store.clear(response, request)` from the logout handler.
+ * `session.regenerate(store, response, data, options, request)` from the
+ * login handler and `store.clear(response, request)` from the logout handler.
+ * A plain save that changes the identity keys is rotated by the dispatcher.
  */
 /**
  * Register a response cache store on the app. `store` is any value
@@ -2004,14 +2105,20 @@ export func basicAuthGuard(string user, string password): callable {
         if (!header.startsWith("Basic ")) {
             return basicAuthChallenge(realm);
         }
-        let decoded = crypt.base64Decode(header.substring(6));
+        string decoded = "";
+        try {
+            decoded = crypt.base64Decode(header.substring(6).trim()) as string;
+        } catch (Error e) {
+            return basicAuthChallenge(realm);
+        }
         let colon = decoded.indexOf(":");
         if (colon < 0) {
             return basicAuthChallenge(realm);
         }
-        string suppliedUser = decoded.substring(0, colon);
-        string suppliedPass = decoded.substring(colon + 1);
-        if (suppliedUser == user && suppliedPass == password) {
+        /* Both comparisons always run so timing does not reveal which part was wrong. */
+        bool userOk = secretstd.constantTimeEqual(decoded.substring(0, colon), user);
+        bool passOk = secretstd.constantTimeEqual(decoded.substring(colon + 1), password);
+        if (userOk && passOk) {
             return null;
         }
         return basicAuthChallenge(realm);
@@ -2043,8 +2150,7 @@ export func bearerTokenGuard(string expected): callable {
         if (!header.startsWith("Bearer ")) {
             return bearerChallenge();
         }
-        let supplied = header.substring(7);
-        if (supplied == expected) {
+        if (secretstd.constantTimeEqual(header.substring(7), expected)) {
             return null;
         }
         return bearerChallenge();
@@ -2115,8 +2221,32 @@ export func requireAppAuth(GebwebApp app, list<string> requiredRoles = []): call
     };
 }
 
-export func useSession(GebwebApp app, any store): GebwebApp {
+export func useSession(GebwebApp app, ?any store = null, dict<string, any> opts = {}): GebwebApp {
+    dict<string, any> settings = opts;
+    if (store == null) {
+        if (app.sessionConfig == null) {
+            throw ValueError("gebweb.useSession: no store given and the configuration has no session section");
+        }
+        let configured = resolveParamValue(app, app.sessionConfig, [] as set<string>) as dict<string, any>;
+        store = sessionStoreFromConfig(app, configured);
+        for (key in ["cookie", "identityKeys"]) {
+            if (configured.contains(key) && !settings.contains(key)) {
+                settings = settings.copy();
+                settings[key] = configured[key];
+            }
+        }
+    }
+    validateSessionStore(store);
     app.sessionStore = store;
+    if (settings.contains("cookie")) {
+        if (!(settings["cookie"] instanceof dict)) {
+            throw ValueError("gebweb.useSession: cookie options must be a dictionary");
+        }
+        app.sessionCookieOptions = settings["cookie"] as dict<string, any>;
+    }
+    if (settings.contains("identityKeys")) {
+        app.sessionIdentityKeys = identityKeyList(settings["identityKeys"]);
+    }
     /* Session authentication and explicit setup share the same response middleware. */
     if (!app.opsStore.compareAndSet("sessionMiddlewareInstalled", null, true)) {
         return app;
@@ -2171,18 +2301,232 @@ export func useSession(GebwebApp app, any store): GebwebApp {
         dict<string, any> working = (response as http.Response).toDict();
         dict<string, any> reqDict = (request as reqmod.Request).toDict();
         if (request.contains("_consumeFlash")) {
-            working = flashmod.consume(s, working, reqDict, {});
+            working = flashmod.consume(s, working, reqDict, app.sessionCookieOptions);
         }
         if (request.contains("_consumeFormState")) {
-            working = formsmod.consume(s, working, reqDict);
+            working = formsmod.consume(s, working, reqDict, app.sessionCookieOptions);
         }
         return working;
     });
     return app;
 }
 
+func identityKeyList(any value): list<string> {
+    if (!(value instanceof list)) {
+        throw ValueError("gebweb.useSession: identityKeys must be a list of session key names");
+    }
+    list<string> keys = [];
+    for (key in value as list<any>) {
+        if (!(key instanceof string) || (key as string).isEmpty()) {
+            throw ValueError("gebweb.useSession: identityKeys must be a list of non-empty strings");
+        }
+        keys.push(key as string);
+    }
+    return keys;
+}
+
 export func session(GebwebApp app): ?any {
     return app.sessionStore;
+}
+
+/* Stores written before SessionStore existed only need load and save(response, data, options). */
+func validateSessionStore(any store): void {
+    if (store instanceof sessmod.SessionStore) {
+        return;
+    }
+    string kind = reflect.typeOf(store) as string;
+    if (store instanceof dict || store instanceof list || store instanceof string || store instanceof int || store instanceof bool || store instanceof callable) {
+        throw ValueError("gebweb.useSession: store must implement web.session.SessionStore, got " + kind);
+    }
+    let methods = reflect.methods(store);
+    for (required in ["load", "save"]) {
+        if (!methods.contains(required)) {
+            throw ValueError("gebweb.useSession: " + kind + " must implement web.session.SessionStore; it has no " + required + " method");
+        }
+    }
+    if (reflect.parameters(reflect.method(store, "load")).length() != 1 || reflect.parameters(reflect.method(store, "save")).length() < 3) {
+        throw ValueError("gebweb.useSession: " + kind + " must implement web.session.SessionStore; load takes (request) and save takes (response, data, options, request?)");
+    }
+}
+
+/**
+ * Build a session store from a `{driver, ...}` dictionary, as in the
+ * `session:` configuration section. `connection` and `client` may name a DI
+ * service as `@id`; the database driver otherwise uses the registered
+ * `db.Connection`. The `cookie` key holds cookie attributes for useSession.
+ */
+export func sessionStoreFromConfig(GebwebApp app, dict<string, any> config): sessmod.SessionStore {
+    dict<string, any> options = {};
+    for (key, value in config) {
+        if (key == "cookie" || key == "identityKeys") {
+            continue;
+        }
+        if ((key == "connection" || key == "client") && value instanceof string) {
+            string id = stripAtPrefix(value as string);
+            if (!di.hasService(app.container, id)) {
+                throw ValueError("gebweb session config: '" + key + "' references unknown service id '" + id + "'");
+            }
+            options[key] = di.resolveService(app.container, id, parameterResolverFor(app));
+            continue;
+        }
+        options[key] = value;
+    }
+    if (options["driver"] == "database" && !options.contains("connection")) {
+        let conn = registeredConnection(app);
+        if (conn == null) {
+            throw ValueError("gebweb session config: the database driver needs 'connection' or a registered db.Connection");
+        }
+        options["connection"] = conn;
+    }
+    return sessmod.storeFromConfig(options);
+}
+
+func registeredConnection(GebwebApp app): ?db.Connection {
+    if (app.container.cache.contains(db.Connection) || app.container.factories.contains(db.Connection)) {
+        return di.resolveWith(app.container, db.Connection, parameterResolverFor(app)) as db.Connection;
+    }
+    return null;
+}
+
+/**
+ * Run requests in database transactions on `conn` (or the registered
+ * `db.Connection` when null). `@Transactional` routes always do; with
+ * `{"all": true}` every routed request does, optionally only for `methods`.
+ * `timeoutMs` and `isolation` pass to `conn.begin`.
+ */
+export func useTransactions(GebwebApp app, ?db.Connection conn = null, dict<string, any> opts = {}): GebwebApp {
+    ?db.Connection target = conn ?? registeredConnection(app);
+    if (target == null) {
+        throw ValueError("gebweb.useTransactions: pass a db.Connection or register one with gebweb.registerInstance(app, db.Connection, conn)");
+    }
+    let cfg = txmod.TransactionConfig(target as db.Connection, opts);
+    app.transactionConfig = cfg;
+    di.registerInstance(app.container, txmod.Database, cfg.database);
+    return app;
+}
+
+export func database(GebwebApp app): txmod.Database {
+    if (app.transactionConfig == null) {
+        throw RuntimeError("gebweb.database: call gebweb.useTransactions(app, conn) first");
+    }
+    return (app.transactionConfig as txmod.TransactionConfig).database;
+}
+
+/**
+ * Registers `SqlRepository<Entity>` for constructor injection. It runs on
+ * the `gebweb.Database` of useTransactions, or else on the registered
+ * `db.Connection` without joining transactions.
+ */
+export func useRepository(GebwebApp app, any entityClass): GebwebApp {
+    entitiesmod.entityInfo(entityClass);
+    di.registerGeneric(app.container, repositoryTypeName(entityClass), func(): any {
+        return entitiesmod.SqlRepository(repositoryDatabase(app), entityClass);
+    });
+    return app;
+}
+
+/** The app's `SqlRepository<Entity>`, registering it on first use. */
+export func repositoryFor(GebwebApp app, any entityClass): entitiesmod.SqlRepository {
+    string typeName = repositoryTypeName(entityClass);
+    if (!di.hasGeneric(app.container, typeName)) {
+        useRepository(app, entityClass);
+    }
+    return di.resolveGeneric(app.container, typeName) as entitiesmod.SqlRepository;
+}
+
+func repositoryTypeName(any entityClass): string {
+    return "SqlRepository<" + (reflect.className(entityClass) as string) + ">";
+}
+
+export func repositoryDatabase(GebwebApp app): txmod.Database {
+    if (app.transactionConfig != null) {
+        return database(app);
+    }
+    let conn = registeredConnection(app);
+    if (conn == null) {
+        throw RuntimeError("gebweb: a SqlRepository needs gebweb.useTransactions(app, conn) or a db.Connection registered with gebweb.registerInstance");
+    }
+    return txmod.Database(conn as db.Connection);
+}
+
+export func currentTransaction(GebwebApp app): ?db.Transaction {
+    if (app.transactionConfig == null) {
+        return null;
+    }
+    return (app.transactionConfig as txmod.TransactionConfig).database.transaction();
+}
+
+export func useSignedUrls(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    ?string fallback = app.csrfConfig == null ? null : (app.csrfConfig as csrfmod.CsrfConfig).secret;
+    app.signedUrlConfig = signedmod.newConfig(opts, fallback, oidcBaseUrl(app));
+    return app;
+}
+
+func oidcBaseUrl(GebwebApp app): string {
+    return app.oidcConfig == null ? "" : (app.oidcConfig as oidcmod.OidcConfig).publicBaseUrl;
+}
+
+func signedUrlConfigFor(GebwebApp app): ?signedmod.SignedUrlConfig {
+    if (app.signedUrlConfig != null) {
+        return app.signedUrlConfig;
+    }
+    if (app.csrfConfig == null) {
+        return null;
+    }
+    return signedmod.newConfig({}, (app.csrfConfig as csrfmod.CsrfConfig).secret, oidcBaseUrl(app));
+}
+
+func requireSignedUrlConfig(GebwebApp app, string caller): signedmod.SignedUrlConfig {
+    let cfg = signedUrlConfigFor(app);
+    if (cfg == null) {
+        throw RuntimeError(caller + ": no signing key; call gebweb.useSignedUrls(app, {\"keys\": [...]})");
+    }
+    return cfg as signedmod.SignedUrlConfig;
+}
+
+/* "Controller.method" names a GET route registered on the app. */
+func routeTemplate(GebwebApp app, string routeOrPath): string {
+    if (routeOrPath.startsWith("/")) {
+        return routeOrPath;
+    }
+    int dot = routeOrPath.lastIndexOf(".");
+    if (dot <= 0) {
+        throw ValueError("gebweb.signedUrl: expected a path starting with '/' or a Controller.method route, got '" + routeOrPath + "'");
+    }
+    string controller = routeOrPath.substring(0, dot);
+    string handler = routeOrPath.substring(dot + 1);
+    for (entry in app.routeMetadata) {
+        string declared = (entry["controller"] ?? "") as string;
+        bool sameClass = declared == controller || declared.endsWith("." + controller);
+        if (sameClass && entry["handler"] == handler && entry["method"] == "GET") {
+            return entry["path"] as string;
+        }
+    }
+    throw ValueError("gebweb.signedUrl: no GET route " + routeOrPath);
+}
+
+export func signedUrl(GebwebApp app, string routeOrPath, dict<string, any> params = {}, int ttlSeconds = 3600, dict<string, any> opts = {}): string {
+    let cfg = requireSignedUrlConfig(app, "gebweb.signedUrl");
+    let absolute = opts["absolute"] ?? !cfg.publicBaseUrl.isEmpty();
+    return signedmod.sign(
+        cfg,
+        routeTemplate(app, routeOrPath),
+        params,
+        ttlSeconds,
+        absolute as bool
+    );
+}
+
+export func verifySignedUrl(GebwebApp app, any request): string {
+    dict<string, any> raw = request instanceof reqmod.Request ? (request as reqmod.Request).toDict() : request as dict<string, any>;
+    return signedmod.verify(requireSignedUrlConfig(app, "gebweb.verifySignedUrl"), raw);
+}
+
+export func requireValidSignature(GebwebApp app): callable {
+    return func(any request): any {
+        string result = verifySignedUrl(app, request);
+        return result == "valid" ? null : signedmod.forbiddenResponse(result);
+    };
 }
 
 /**
@@ -2272,8 +2616,8 @@ export func assets(GebwebApp app): ?assetsmod.AssetConfig {
     return app.assetConfig;
 }
 
-export func useSessionAuth(GebwebApp app, any store, any userClass, callable fromSession): GebwebApp {
-    useSession(app, store);
+export func useSessionAuth(GebwebApp app, any store, any userClass, callable fromSession, dict<string, any> opts = {}): GebwebApp {
+    useSession(app, store, opts);
     let authenticator = func(any request): ?any {
         let data = store.load((request as reqmod.Request).toDict()) as dict<string, any>;
         if (data.isEmpty()) {
@@ -2429,8 +2773,21 @@ func wrapAfterMiddleware(callable mw): callable {
             out["__serveFile"] = out["body"];
             out.delete("body");
         }
+        restoreUpgradeMarkers(response, out);
         return out;
     };
+}
+
+/* http.Response keeps only status, headers and body; upgrade and stream markers survive unless the status changes. */
+func restoreUpgradeMarkers(dict<string, any> original, dict<string, any> out): void {
+    if ((out["status"] ?? 200) != (original["status"] ?? 200)) {
+        return;
+    }
+    for (key, value in original) {
+        if (!out.contains(key as string) && !["status", "headers", "body", "__serveFile"].contains(key)) {
+            out[key as string] = value;
+        }
+    }
 }
 
 /**
@@ -2494,12 +2851,17 @@ export func dispatcher(GebwebApp app): callable {
         string method = (request["method"] ?? "") as string;
         string path = (request["path"] ?? "") as string;
         int status = (response["status"] ?? 200) as int;
-        logAt(app, "info", method + " " + path + " " + (status as string) + " (" + loggingmod.formatDuration(elapsed) + ")", {
-            "method": method,
-            "path": path,
-            "status": status,
-            "durationMs": elapsed,
-        });
+        logAt(
+            app,
+            "info",
+            method + " " + path + " " + (status as string) + " (" + loggingmod.formatDuration(elapsed) + ")",
+            {
+                "method": method,
+                "path": path,
+                "status": status,
+                "durationMs": elapsed,
+            }
+        );
         return response;
     };
 }
@@ -2515,10 +2877,21 @@ func dispatchInScope(GebwebApp app, dict<string, any> request): dict<string, any
             if (ticket != null && !((ticket as dict<string, any>)["admitted"] as bool)) {
                 return normalizeDispatchResponse((ticket as dict<string, any>)["response"]);
             }
-            if (app.eventConfig == null) {
-                return dispatchRequest(app, request);
-            }
-            return dispatchObservedRequest(app, request);
+            let snapshot = sessionSnapshot(app, request);
+            let response = app.eventConfig == null ? dispatchRequest(app, request) : dispatchObservedRequest(app, request);
+            let rotated = rotateOnIdentityChange(
+                app,
+                request,
+                response,
+                snapshot["identity"] as ?string
+            );
+            return finishCsrf(
+                app,
+                request,
+                rotated ?? response,
+                snapshot["csrf"] as ?string,
+                rotated != null
+            );
         } catch (weberrors.HttpException rejection) {
             return authmod.failureResponse(app.auth, request, rejection);
         } catch (Error error) {
@@ -2540,19 +2913,177 @@ func dispatchInScope(GebwebApp app, dict<string, any> request): dict<string, any
     });
 }
 
+/* The session as the request found it: CSRF identity for unsafe requests, signed-in identity when a session cookie is sent. */
+func sessionSnapshot(GebwebApp app, dict<string, any> request): dict<string, any> {
+    dict<string, any> out = {"csrf": null, "identity": null};
+    let store = app.sessionStore;
+    if (store == null) {
+        return out;
+    }
+    string method = ((request["method"] ?? "GET") as string).upper();
+    bool csrf = app.csrfConfig != null && method != "GET" && method != "HEAD" && method != "OPTIONS";
+    bool identity = !app.sessionIdentityKeys.isEmpty() && !requestCookie(request, authentication.sessionCookieName(store)).isEmpty();
+    if (!csrf && !identity) {
+        return out;
+    }
+    let data = store.load(request) as dict<string, any>;
+    if (csrf) {
+        out["csrf"] = csrfIdentity(data);
+    }
+    if (identity) {
+        out["identity"] = signedInIdentity(data, app.sessionIdentityKeys);
+    }
+    return out;
+}
+
+func requestCookie(dict<string, any> request, string name): string {
+    return (readCookies((request["headers"] ?? {}) as dict<string, any>)[name] ?? "") as string;
+}
+
+func signedInIdentity(dict<string, any> data, list<string> keys): string {
+    dict<string, any> kept = {};
+    for (key in keys) {
+        if (data.contains(key)) {
+            kept[key] = data[key];
+        }
+    }
+    return json.stringify(kept, {"sortKeys": true});
+}
+
+/* A save that kept the request's session id while the signed-in identity changed would allow session fixation. */
+func rotateOnIdentityChange(GebwebApp app, dict<string, any> request, dict<string, any> response, ?string before): ?dict<string, any> {
+    if (before == null) {
+        return null;
+    }
+    let store = app.sessionStore;
+    string name = authentication.sessionCookieName(store);
+    string oldSid = requestCookie(request, name);
+    if (csrfmod.lastCookieValue(response, name) != oldSid) {
+        return null;
+    }
+    let data = store.load({"headers": {"Cookie": name + "=" + oldSid}}) as dict<string, any>;
+    if (signedInIdentity(data, app.sessionIdentityKeys) == before) {
+        return null;
+    }
+    dict<string, any> fresh = formsmod.regenerateSession(
+        store,
+        {"status": 200, "headers": {}, "body": ""},
+        data,
+        formsmod.sessionCookieOptions(request, app.sessionCookieOptions),
+        request
+    );
+    ?string newSid = csrfmod.lastCookieValue(fresh, name);
+    if (newSid == oldSid) {
+        logAt(
+            app,
+            "warn",
+            "session identity changed but the session store cannot issue a new id; give it a regenerate or clear method",
+            {"cookie": name}
+        );
+        return null;
+    }
+    if (newSid != null && !(newSid as string).isEmpty()) {
+        return replaceSessionCookies(response, name, newSid as string, []);
+    }
+    return replaceSessionCookies(response, name, null, sessionCookieEntries(fresh, name));
+}
+
+func sessionCookieEntries(dict<string, any> response, string name): list<string> {
+    list<string> out = [];
+    for (key, value in (response["headers"] ?? {}) as dict<string, any>) {
+        if (key.lower() != "set-cookie") {
+            continue;
+        }
+        for (v in value instanceof list ? value as list<any> : [value]) {
+            if ((v as string).trim().startsWith(name + "=")) {
+                out.push(v as string);
+            }
+        }
+    }
+    return out;
+}
+
+/* With a new id the handler's cookie attributes are kept; otherwise the store's own cookies replace it. */
+func replaceSessionCookies(dict<string, any> response, string name, ?string sid, list<string> replacement): dict<string, any> {
+    let headers = response["headers"] as dict<string, any>;
+    for (key in headers.keys()) {
+        if ((key as string).lower() != "set-cookie") {
+            continue;
+        }
+        let value = headers[key as string];
+        list<any> kept = [];
+        for (v in value instanceof list ? value as list<any> : [value]) {
+            string cookie = (v as string).trim();
+            if (!cookie.startsWith(name + "=")) {
+                kept.push(v);
+            } else if (sid != null) {
+                int end = cookie.indexOf(";");
+                kept.push(name + "=" + (sid as string) + (end < 0 ? "" : cookie.substring(end)));
+            }
+        }
+        for (cookie in replacement) {
+            kept.push(cookie);
+        }
+        replacement = [];
+        headers[key as string] = kept;
+    }
+    response["headers"] = headers;
+    return response;
+}
+
+/* Session data minus one-shot flash and form state, as a stable string. */
+func csrfIdentity(dict<string, any> data): string {
+    list<string> names = [];
+    for (name in data.keys()) {
+        if (!["flashes", "_oldInput", "_errors"].contains(name)) {
+            names.push(name as string);
+        }
+    }
+    dict<string, any> kept = {};
+    for (name in names.sorted()) {
+        kept[name] = data[name];
+    }
+    return json.stringify(kept);
+}
+
+func finishCsrf(GebwebApp app, dict<string, any> request, dict<string, any> response, ?string identity, bool rotated): dict<string, any> {
+    if (app.csrfConfig == null || app.sessionStore == null) {
+        return response;
+    }
+    let cfg = app.csrfConfig as csrfmod.CsrfConfig;
+    string sessionName = authentication.sessionCookieName(app.sessionStore);
+    ?string newSid = csrfmod.lastCookieValue(response, sessionName);
+    if (newSid == null) {
+        return response;
+    }
+    bool rotate = rotated;
+    if (!rotate && identity != null && !(newSid as string).isEmpty()) {
+        let after = csrfIdentity(
+            app.sessionStore.load({"headers": {"Cookie": sessionName + "=" + (newSid as string)}}) as dict<string, any>
+        );
+        rotate = after != identity;
+    }
+    return csrfmod.rebindAfterSessionChange(cfg, request, response, rotate);
+}
+
 /* Exposes internals, so only the dev environment may call it. */
 func developmentErrorResponse(GebwebApp app, dict<string, any> request, Error error): dict<string, any> {
     string className = reflect.className(error);
     string trace = errors.hasStackTrace(error) ? errors.stackTrace(error).toString() : "";
     string method = (request["method"] ?? "") as string;
     string path = (request["path"] ?? "") as string;
-    logAt(app, "error", "unhandled " + className + " on " + method + " " + path + ": " + error.message, {
-        "method": method,
-        "path": path,
-        "class": className,
-        "error": error.message,
-        "trace": trace,
-    });
+    logAt(
+        app,
+        "error",
+        "unhandled " + className + " on " + method + " " + path + ": " + error.message,
+        {
+            "method": method,
+            "path": path,
+            "class": className,
+            "error": error.message,
+            "trace": trace,
+        }
+    );
     dict<string, any> body = {
         "type": "about:blank",
         "title": "Internal Server Error",
@@ -2596,14 +3127,7 @@ func dispatchObservedRequest(GebwebApp app, dict<string, any> request): dict<str
         out["__serveFile"] = out["body"];
         out.delete("body");
     }
-    /* http.Response keeps only status, headers and body; upgrade and stream markers survive unless the status changes. */
-    if (out["status"] == observed.status) {
-        for (key, value in original) {
-            if (!out.contains(key as string) && !["status", "headers", "body", "__serveFile"].contains(key)) {
-                out[key as string] = value;
-            }
-        }
-    }
+    restoreUpgradeMarkers(original, out);
     return out;
 }
 
@@ -2630,6 +3154,11 @@ func dispatchRequest(GebwebApp app, dict<string, any> request): dict<string, any
                 );
             }
         }
+    }
+    if (app.transactionConfig != null && (app.transactionConfig as txmod.TransactionConfig).coversRequest(request)) {
+        return txmod.runInTransaction(app.transactionConfig as txmod.TransactionConfig, func(): dict<string, any> {
+            return webrouter.handle(app.router, request) as dict<string, any>;
+        });
     }
     return webrouter.handle(app.router, request) as dict<string, any>;
 }
@@ -2771,7 +3300,12 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
     bool firstShutdown = app.opsStore.compareAndSet("stopping", null, true);
     if (firstShutdown) {
         string reason = (opts["reason"] ?? "") as string;
-        logAt(app, "info", (reason.isEmpty() ? "" : reason + ", ") + "shutting down (timeout " + loggingmod.formatDuration(timeoutMs) + ")", {"timeoutMs": timeoutMs});
+        logAt(
+            app,
+            "info",
+            (reason.isEmpty() ? "" : reason + ", ") + "shutting down (timeout " + loggingmod.formatDuration(timeoutMs) + ")",
+            {"timeoutMs": timeoutMs}
+        );
         notifyLifecycle(app, "app.stopping", {});
     }
     int problems = 0;
@@ -2787,7 +3321,12 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
                 problems += 1;
                 logAt(app, "warn", "in-flight requests did not finish within the timeout", {});
             } else {
-                logAt(app, "info", "stopped accepting connections; in-flight requests finished (" + loggingmod.formatDuration(time.monotonic() - phase) + ")", {"durationMs": time.monotonic() - phase});
+                logAt(
+                    app,
+                    "info",
+                    "stopped accepting connections; in-flight requests finished (" + loggingmod.formatDuration(time.monotonic() - phase) + ")",
+                    {"durationMs": time.monotonic() - phase}
+                );
             }
         }
     }
@@ -2803,7 +3342,12 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
                 problems += 1;
                 logAt(app, "warn", "job worker still running at the timeout", {});
             } else {
-                logAt(app, "info", "job worker stopped (" + loggingmod.formatDuration(time.monotonic() - phase) + ")", {"durationMs": time.monotonic() - phase});
+                logAt(
+                    app,
+                    "info",
+                    "job worker stopped (" + loggingmod.formatDuration(time.monotonic() - phase) + ")",
+                    {"durationMs": time.monotonic() - phase}
+                );
             }
         }
     }
@@ -2814,9 +3358,16 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
     notifyLifecycle(app, "app.stopped", {});
     int total = time.monotonic() - started;
     if (problems == 0) {
-        logAt(app, "info", "stopped cleanly in " + loggingmod.formatDuration(total), {"durationMs": total});
+        logAt(app, "info", "stopped cleanly in " + loggingmod.formatDuration(total), {
+            "durationMs": total,
+        });
     } else {
-        logAt(app, "warn", "stopped with " + (problems as string) + " problem(s) in " + loggingmod.formatDuration(total), {"durationMs": total, "problems": problems});
+        logAt(
+            app,
+            "warn",
+            "stopped with " + (problems as string) + " problem(s) in " + loggingmod.formatDuration(total),
+            {"durationMs": total, "problems": problems}
+        );
     }
     app.opsStore.set("shutdownClean", problems == 0);
     app.opsStore.set("shutdownComplete", true);
@@ -2832,7 +3383,9 @@ func runShutdownHooks(GebwebApp app, int deadline): int {
         int remaining = deadline - time.monotonic();
         if (remaining <= 0) {
             problems += 1;
-            logAt(app, "warn", "shutdown hook \"" + name + "\" skipped: no time left", {"hook": name});
+            logAt(app, "warn", "shutdown hook \"" + name + "\" skipped: no time left", {
+                "hook": name,
+            });
             continue;
         }
         int own = entry["timeoutMs"] as int;
@@ -2840,14 +3393,30 @@ func runShutdownHooks(GebwebApp app, int deadline): int {
         int phase = time.monotonic();
         callable hook = entry["hook"] as callable;
         try {
-            await async.timeout(async.run(func(): any { hook(); return null; }), budget);
-            logAt(app, "info", "shutdown hook \"" + name + "\" done (" + loggingmod.formatDuration(time.monotonic() - phase) + ")", {"hook": name, "durationMs": time.monotonic() - phase});
+            await async.timeout(async.run(func(): any {
+                hook();
+                return null;
+            }), budget);
+            logAt(
+                app,
+                "info",
+                "shutdown hook \"" + name + "\" done (" + loggingmod.formatDuration(time.monotonic() - phase) + ")",
+                {"hook": name, "durationMs": time.monotonic() - phase}
+            );
         } catch (TimeoutError timeout) {
             problems += 1;
-            logAt(app, "warn", "shutdown hook \"" + name + "\" timed out after " + loggingmod.formatDuration(budget), {"hook": name, "timeoutMs": budget});
+            logAt(
+                app,
+                "warn",
+                "shutdown hook \"" + name + "\" timed out after " + loggingmod.formatDuration(budget),
+                {"hook": name, "timeoutMs": budget}
+            );
         } catch (Error error) {
             problems += 1;
-            logAt(app, "error", "shutdown hook \"" + name + "\" failed: " + error.message, {"hook": name, "error": error.message});
+            logAt(app, "error", "shutdown hook \"" + name + "\" failed: " + error.message, {
+                "hook": name,
+                "error": error.message,
+            });
         }
     }
     return problems;
@@ -3021,6 +3590,9 @@ func notifyLifecycle(GebwebApp app, string name, dict<string, any> payload): voi
     try {
         emitLifecycle(app, name, payload);
     } catch (Error error) {
-        logAt(app, "error", name + " listener failed: " + error.message, {"event": name, "error": error.message});
+        logAt(app, "error", name + " listener failed: " + error.message, {
+            "event": name,
+            "error": error.message,
+        });
     }
 }

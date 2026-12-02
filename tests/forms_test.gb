@@ -67,6 +67,12 @@ class FormStateTest extends test.Test {
         this.client = gebweb.TestClient(app);
     }
 
+    /* Old input is only kept for visitors who already have a session. */
+    func existingSession(): string {
+        let saved = this.store.save({}, {"visited": true}, {}) as dict<string, any>;
+        return ((saved["headers"] as dict<string, any>)["Set-Cookie"] as string).split(";")[0];
+    }
+
     func tearDown(): void {
         if (this.tmpdir != null && this.tmpdir.length() > 0) {
             for (name in io.listDir(this.tmpdir)) {
@@ -114,6 +120,7 @@ class FormStateTest extends test.Test {
             "Accept": "text/html",
             "Content-Type": "application/json",
             "Referer": "/signup",
+            "Cookie": this.existingSession(),
         });
         let setCookie = r.headers["Set-Cookie"];
         string cookieHeader = setCookie instanceof list ? (setCookie as list<any>)[0] as string : setCookie as string;
@@ -145,6 +152,7 @@ class FormStateTest extends test.Test {
                 "Accept": "text/html",
                 "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
                 "Referer": "/signup",
+                "Cookie": this.existingSession(),
             }
         );
 
@@ -175,7 +183,7 @@ class FormStateTest extends test.Test {
                 "email": "invalid-email",
                 "avatar": {"filename": "avatar.bin", "content": "file contents"},
             },
-            {"Accept": "text/html", "Referer": "/signup"}
+            {"Accept": "text/html", "Referer": "/signup", "Cookie": this.existingSession()}
         );
         string raw = (response.headers["Set-Cookie"] instanceof list ? response.headers["Set-Cookie"][0] : response.headers["Set-Cookie"]) as string;
         string cookie = raw.split(";")[0];

@@ -1,0 +1,255 @@
+/**
+ * @title CSRF tokens bound to the session
+ * @summary Tokens carry a session-id hash and an expiry; a token from
+ * another session, an expired token or an old unbound token is refused.
+ * Ordinary session saves keep the session id, so the token stays valid;
+ * a sign-in or sign-out changes the id and rotates the nonce. HTTPS requests use
+ * a Secure __Host- cookie.
+ */
+import test;
+import io;
+import crypt;
+import gebweb;
+import web.session as wsess;
+
+any csrfApp;
+any csrfStore;
+
+class CsrfPages {
+    @Get("/form")
+    func form(gebweb.Request request): string {
+        return request.csrfToken() ?? "";
+    }
+
+    @Get("/dashboard")
+    func dashboard(dict<string, any> request): dict<string, any> {
+        return gebweb.htmlView(csrfApp, request, "flash.html", {});
+    }
+
+    @Post("/submit")
+    func submit(): string {
+        return "ok";
+    }
+
+    @Post("/login")
+    func login(gebweb.Request request): dict<string, any> {
+        let response = {"status": 303, "headers": {"Location": "/"}, "body": ""};
+        return csrfStore.regenerate(response, {"user": "ada"}, gebweb.sessionCookieOptions(csrfApp, request), request.toDict()) as dict<string, any>;
+    }
+
+    @Post("/logout")
+    func logout(gebweb.Request request): dict<string, any> {
+        return csrfStore.clear({"status": 303, "headers": {"Location": "/"}, "body": ""}, request.toDict()) as dict<string, any>;
+    }
+
+    @Post("/note")
+    func note(gebweb.Request request): dict<string, any> {
+        return gebweb.flash(csrfApp, request.toDict(), {"status": 303, "headers": {"Location": "/dashboard"}, "body": ""}, "success", "Saved");
+    }
+}
+
+func cookieValue(any headers, string name): string {
+    let raw = (headers as dict<string, any>)["Set-Cookie"];
+    if (raw == null) {
+        return "";
+    }
+    string found = "";
+    for (entry in raw instanceof list ? raw as list<any> : [raw]) {
+        let pair = (entry as string).split(";")[0];
+        if (pair.startsWith(name + "=")) {
+            found = pair.substring(name.length() + 1);
+        }
+    }
+    return found;
+}
+
+func cookieLine(any headers, string name): string {
+    let raw = (headers as dict<string, any>)["Set-Cookie"];
+    string found = "";
+    for (entry in raw instanceof list ? raw as list<any> : [raw]) {
+        if ((entry as string).startsWith(name + "=")) {
+            found = entry as string;
+        }
+    }
+    return found;
+}
+
+func nonceOf(string token): string {
+    return (crypt.jwtDecode(token)["payload"] as dict<string, any>)["csrf"] as string;
+}
+
+class CsrfBindingTest extends test.Test {
+    string tmpdir;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.tmpdir = io.tempDir("gebweb-csrf-binding-*");
+        csrfStore = wsess.fileSessionStore(this.tmpdir, 3600);
+        this.build({});
+    }
+
+    func build(dict<string, any> extra): void {
+        dict<string, any> opts = {"secret": "binding-secret-32bytes-AAAAAAAAAAA"};
+        for (k, v in extra) {
+            opts[k] = v;
+        }
+        let app = gebweb.app([CsrfPages()], {"docs": false});
+        gebweb.useViews(app, "tests/fixtures/views");
+        gebweb.useSession(app, csrfStore);
+        gebweb.useCsrf(app, opts);
+        csrfApp = app;
+        this.client = gebweb.TestClient(app);
+    }
+
+    func tearDown(): void {
+        for (name in io.listDir(this.tmpdir)) {
+            io.remove(this.tmpdir + "/" + (name as string));
+        }
+        io.remove(this.tmpdir);
+    }
+
+    func session(string user): string {
+        let saved = csrfStore.save({}, {"user": user}, {}) as dict<string, any>;
+        return "geb_sid=" + cookieValue(saved["headers"], "geb_sid");
+    }
+
+    func postWith(string path, string sessionCookie, string cookieToken, string submitted): int {
+        string cookie = "geb_csrf=" + cookieToken;
+        if (!sessionCookie.isEmpty()) {
+            cookie = cookie + "; " + sessionCookie;
+        }
+        return this.client.request("POST", path, "", {"Cookie": cookie, "X-CSRF-Token": submitted}).status;
+    }
+
+    @test
+    func tokenIsBoundToTheSessionItWasIssuedFor(): void {
+        string ada = this.session("ada");
+        string lin = this.session("lin");
+        let page = this.client.request("GET", "/form", null, {"Cookie": ada});
+        string token = cookieValue(page.headers, "geb_csrf");
+        this.assertContains(page.text(), token);
+        this.assertEquals(200, this.postWith("/submit", ada, token, token));
+        this.assertEquals(403, this.postWith("/submit", lin, token, token));
+        this.assertEquals(403, this.postWith("/submit", "", token, token));
+    }
+
+    @test
+    func getReissuesATokenBoundToAnotherSession(): void {
+        string ada = this.session("ada");
+        string lin = this.session("lin");
+        string adaToken = cookieValue(this.client.request("GET", "/form", null, {"Cookie": ada}).headers, "geb_csrf");
+        let page = this.client.request("GET", "/form", null, {"Cookie": lin + "; geb_csrf=" + adaToken});
+        string linToken = cookieValue(page.headers, "geb_csrf");
+        this.assertNotEquals("", linToken);
+        this.assertNotEquals(adaToken, linToken);
+        this.assertEquals(200, this.postWith("/submit", lin, linToken, linToken));
+    }
+
+    @test
+    func expiredAndUnboundTokensAreRefused(): void {
+        string secret = "binding-secret-32bytes-AAAAAAAAAAA";
+        string expired = crypt.jwtSign({"csrf": "n", "sid": "", "exp": 1000}, secret);
+        string unbound = crypt.jwtSign({"csrf": "n"}, secret);
+        this.assertEquals(403, this.postWith("/submit", "", expired, expired));
+        this.assertEquals(403, this.postWith("/submit", "", unbound, unbound));
+        let page = this.client.request("GET", "/form", null, {"Cookie": "geb_csrf=" + unbound});
+        this.assertNotEquals("", cookieValue(page.headers, "geb_csrf"));
+    }
+
+    @test
+    func tokensExpireAfterTheConfiguredTtl(): void {
+        this.build({"ttlSeconds": 60});
+        string short = cookieValue(this.client.get("/form").headers, "geb_csrf");
+        this.build({});
+        string standard = cookieValue(this.client.get("/form").headers, "geb_csrf");
+        int shortExp = (crypt.jwtDecode(short)["payload"] as dict<string, any>)["exp"] as int;
+        int standardExp = (crypt.jwtDecode(standard)["payload"] as dict<string, any>)["exp"] as int;
+        this.assertTrue(standardExp - shortExp >= 7138 && standardExp - shortExp <= 7142);
+        this.assertThrows(func(): void { this.build({"ttlSeconds": 0}); });
+    }
+
+    @test
+    func signInRotatesTheNonce(): void {
+        string token = cookieValue(this.client.get("/form").headers, "geb_csrf");
+        let login = this.client.request("POST", "/login", "", {"Cookie": "geb_csrf=" + token, "X-CSRF-Token": token});
+        this.assertEquals(303, login.status);
+        string sid = "geb_sid=" + cookieValue(login.headers, "geb_sid");
+        string rotated = cookieValue(login.headers, "geb_csrf");
+        this.assertNotEquals("", rotated);
+        this.assertNotEquals(nonceOf(token), nonceOf(rotated));
+        this.assertEquals(403, this.postWith("/submit", sid, rotated, token));
+        this.assertEquals(200, this.postWith("/submit", sid, rotated, rotated));
+    }
+
+    @test
+    func signInFromAnAnonymousSessionRebindsToTheNewId(): void {
+        let anonSaved = csrfStore.save({}, {"cart": 1}, {}) as dict<string, any>;
+        string anon = "geb_sid=" + cookieValue(anonSaved["headers"], "geb_sid");
+        string token = cookieValue(this.client.request("GET", "/form", null, {"Cookie": anon}).headers, "geb_csrf");
+        let login = this.client.request("POST", "/login", "", {"Cookie": anon + "; geb_csrf=" + token, "X-CSRF-Token": token});
+        string sid = "geb_sid=" + cookieValue(login.headers, "geb_sid");
+        string rotated = cookieValue(login.headers, "geb_csrf");
+        this.assertNotEquals(anon, sid);
+        this.assertEquals({}, csrfStore.load({"headers": {"Cookie": anon}}));
+        this.assertNotEquals(nonceOf(token), nonceOf(rotated));
+        this.assertEquals(403, this.postWith("/submit", sid, token, token));
+        this.assertEquals(200, this.postWith("/submit", sid, rotated, rotated));
+    }
+
+    @test
+    func signOutRotatesTheNonce(): void {
+        string ada = this.session("ada");
+        string token = cookieValue(this.client.request("GET", "/form", null, {"Cookie": ada}).headers, "geb_csrf");
+        let out = this.client.request("POST", "/logout", "", {"Cookie": ada + "; geb_csrf=" + token, "X-CSRF-Token": token});
+        string rotated = cookieValue(out.headers, "geb_csrf");
+        this.assertNotEquals("", rotated);
+        this.assertNotEquals(nonceOf(token), nonceOf(rotated));
+        this.assertEquals(403, this.postWith("/submit", "", rotated, token));
+        this.assertEquals(200, this.postWith("/submit", "", rotated, rotated));
+    }
+
+    @test
+    func flashSavesKeepTheIdAndRenderedTokensValid(): void {
+        string ada = this.session("ada");
+        string token = cookieValue(this.client.request("GET", "/form", null, {"Cookie": ada}).headers, "geb_csrf");
+        let noted = this.client.request("POST", "/note", "", {"Cookie": ada + "; geb_csrf=" + token, "X-CSRF-Token": token});
+        string sid = "geb_sid=" + cookieValue(noted.headers, "geb_sid");
+        this.assertEquals(ada, sid);
+        string rebound = cookieValue(noted.headers, "geb_csrf");
+        this.assertEquals(nonceOf(token), nonceOf(rebound));
+        let page = this.client.request("GET", "/dashboard", null, {"Cookie": sid + "; geb_csrf=" + rebound});
+        this.assertContains(page.text(), "Saved");
+        this.assertEquals(ada, "geb_sid=" + cookieValue(page.headers, "geb_sid"));
+        string afterRender = cookieValue(page.headers, "geb_csrf");
+        this.assertEquals(nonceOf(token), nonceOf(afterRender));
+        this.assertEquals(200, this.postWith("/submit", ada, afterRender, token));
+        this.assertEquals(200, this.postWith("/submit", ada, token, token));
+        this.assertEquals("ada", csrfStore.load({"headers": {"Cookie": ada}})["user"]);
+    }
+
+    @test
+    func httpsUsesASecureHostPrefixedCookie(): void {
+        let dispatch = gebweb.dispatcher(csrfApp);
+        let page = dispatch({"method": "GET", "path": "/form", "query": "", "scheme": "https", "host": "app.test", "headers": {}, "body": ""}) as dict<string, any>;
+        string line = cookieLine(page["headers"], "__Host-geb_csrf");
+        this.assertContains(line, "; Secure");
+        this.assertContains(line, "; Path=/");
+        this.assertFalse(line.contains("Domain"));
+        string token = cookieValue(page["headers"], "__Host-geb_csrf");
+        let ok = dispatch({"method": "POST", "path": "/submit", "query": "", "scheme": "https", "host": "app.test",
+            "headers": {"Cookie": "__Host-geb_csrf=" + token, "X-CSRF-Token": token}, "body": ""}) as dict<string, any>;
+        this.assertEquals(200, ok["status"]);
+        let plain = dispatch({"method": "POST", "path": "/submit", "query": "", "scheme": "https", "host": "app.test",
+            "headers": {"Cookie": "geb_csrf=" + token, "X-CSRF-Token": token}, "body": ""}) as dict<string, any>;
+        this.assertEquals(403, plain["status"]);
+    }
+
+    @test
+    func httpsWithADomainFallsBackToTheSecurePlainName(): void {
+        this.build({"cookieOptions": {"Domain": "app.test"}});
+        let page = (gebweb.dispatcher(csrfApp))({"method": "GET", "path": "/form", "query": "", "scheme": "https", "host": "app.test", "headers": {}, "body": ""}) as dict<string, any>;
+        string line = cookieLine(page["headers"], "geb_csrf");
+        this.assertContains(line, "; Domain=app.test");
+        this.assertContains(line, "; Secure");
+    }
+}

@@ -3,7 +3,7 @@
 <!-- doctest:strict -->
 
 This is a framework cheatsheet for editing Gebweb applications. Use Geblang
-1.47.0 or later with Gebweb 1.11.1. Consult the language manual for syntax and
+1.48.0 or later with Gebweb 1.12.0. Consult the language manual for syntax and
 runtime primitives, and the linked chapters for complete framework contracts.
 Ground APIs in the installed version rather than borrowing conventions from
 another language or framework.
@@ -49,16 +49,11 @@ class ContactRepository {
     }
 
     func all(): list<Contact> {
-        list<Contact> contacts = [];
-        for (row in this.conn.query("SELECT id, email FROM contacts ORDER BY id").all()) {
-            contacts.push(Contact(row["id"] as int, row["email"] as string));
-        }
-        return contacts;
+        return this.conn.query("SELECT id, email FROM contacts ORDER BY id").mapTo(Contact);
     }
 
     func find(int id): ?Contact {
-        let row = this.conn.queryOne("SELECT id, email FROM contacts WHERE id = ?", id);
-        return row == null ? null : Contact(row["id"] as int, row["email"] as string);
+        return this.conn.queryOne(Contact, "SELECT id, email FROM contacts WHERE id = ?", id);
     }
 
     func add(NewContact input): Contact {
@@ -210,8 +205,9 @@ See [DI](06a-dependency-injection.md), [pools](06b-database-connections.md) and
 
 `services.yaml` supports parameters, named services, interface bindings, tags
 and overlays. A whole `%parameter%` marker preserves its type; embedding a
-marker in text produces a string. `dotenv.loadAndApply` overwrites existing
-process values. See [configuration](29-services-yaml.md).
+marker in text produces a string. `dotenv.loadAndApply` never overwrites
+existing process values, so load the most specific file first. See
+[configuration](29-services-yaml.md).
 
 ## Auth
 
@@ -230,6 +226,13 @@ injection uses the registered type identity, including imported aliases.
 Session auth needs cookie policy and CSRF for browser writes; `useSessionAuth`
 also installs normal session/flash integration. See [auth APIs](08-auth.md),
 [the login application](40-authentication.md) and [OIDC](33-oidc.md).
+`useSession` takes a `web.session.SessionStore` (file, Redis, database, memory
+or encrypted cookie), or with no store reads the `session:` configuration
+section; see [session stores](24a-session-stores.md).
+
+Expiring links for emails and downloads come from `gebweb.signedUrl(app, path,
+params, ttlSeconds)` and are checked by `@ValidSignature`; see
+[signed URLs](27b-signed-urls.md).
 
 ## Middleware
 
@@ -277,6 +280,19 @@ invent method names. Optional methods such as count/filter/cursor support
 change observable pagination behavior. Tenant scoping and authorization belong
 at the repository/data boundary too. See [repositories](06-repositories.md),
 [groups](07-serialization-groups.md) and [tenancy](31-multi-tenancy.md).
+
+Map rows with `conn.query(...).mapTo(Class)` or `conn.queryOne(Class, ...)`
+rather than reading row dicts by hand. For a table-backed entity, mark the
+class `@Entity("table")` with an `@Id` field and use `gebweb.SqlRepository<T>`
+(subclass it for custom queries, or `gebweb.useRepository(app, Entity)` to
+inject it); load relations with `loadMany` / `loadOne` instead of a query per
+row. A resource whose `repositoryClass()` returns `gebweb.SqlRepository` needs
+no repository class. See [entities and repositories](06d-entities.md).
+
+For one transaction per request, call `useTransactions(app, conn)` before
+adding controllers, mark routes `@Transactional` and inject `gebweb.Database`
+into repositories instead of `db.Connection`; `gebweb.enqueue` joins the same
+transaction. See [request transactions](06c-transactions.md).
 
 ## Templates
 

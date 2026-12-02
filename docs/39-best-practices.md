@@ -633,9 +633,9 @@ After a failed form submission Gebweb stores the submitted values and errors
 in the session and redirects back, and the next render consumes them. Decide
 which fields may be stored that way; a form with a password or card number
 can return its own error response instead. Test the redirect and the render
-after it, so one-time state does not linger. Sessions can rotate their cookie,
-so carry the latest `Set-Cookie` values into the next request, in tests as in
-browsers. See [Forms](25-forms.md) and [Flash messages](24-flash.md).
+after it, so one-time state does not linger. The first save sets the session
+cookie and sign-in or sign-out replaces it, so carry the latest `Set-Cookie`
+values into the next request, in tests as in browsers. See [Forms](25-forms.md) and [Flash messages](24-flash.md).
 
 ## Cache a response only within its actual scope
 
@@ -719,9 +719,10 @@ if (!poolSize.isInt() || poolSize.toInt() < 1) {
 gebweb.cli(build(secret), {"name": "myapp"});
 ```
 
-`dotenv.loadAndApply` overwrites existing environment variables with the
-file's values, and `gebweb.cli` then applies flags over the environment over
-its `opts` defaults; decide which source wins before relying on it. Keep
+`dotenv.loadAndApply` never overwrites existing environment variables, so a
+value already set in the process wins over the file; load the most specific
+file first. `gebweb.cli` then applies flags over the environment over its
+`opts` defaults; decide which source wins before relying on it. Keep
 `.env` files, databases, session directories and other runtime data out of
 source control and out of public asset directories. Every instance that must
 read the same sessions needs a session store they share; separate local

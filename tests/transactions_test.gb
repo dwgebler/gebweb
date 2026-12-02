@@ -1,0 +1,365 @@
+/**
+ * @title Request-scoped transactions
+ * @summary `@Transactional` routes and `useTransactions(app, conn, {"all":
+ * true})` run each request in one transaction on the configured connection:
+ * commit below 400, roll back on 4xx, 5xx or an exception. `gebweb.Database`
+ * and `gebweb.enqueue` join it, nesting never opens a second transaction,
+ * and `TestClient(app, {"transaction": true})` discards a test's writes.
+ */
+import test;
+import db;
+import gebweb;
+import gebweb.jobs as jobsmod;
+import transactions_donor as donor;
+
+func names(db.Connection conn): list<any> {
+    list<any> out = [];
+    for (row in conn.query("select name from items order by name")) {
+        out.push(row["name"]);
+    }
+    return out;
+}
+
+func newConn(): db.Connection {
+    let conn = db.Connection("sqlite", ":memory:");
+    conn.exec("create table items (name text not null)");
+    return conn;
+}
+
+class ItemRepository {
+    gebweb.Database database;
+
+    func ItemRepository(gebweb.Database database) {
+        this.database = database;
+    }
+
+    func add(string name): void {
+        this.database.exec("insert into items (name) values (?)", name);
+    }
+
+    func count(): int {
+        return this.database.queryOne("select count(*) as n from items")["n"] as int;
+    }
+}
+
+class ShipJob {
+    @Job("ship")
+    func run(jobsmod.Job job): void {}
+}
+
+@Controller("/items")
+class ItemController extends gebweb.Controller {
+    ItemRepository items;
+    gebweb.GebwebApp owner;
+
+    func ItemController(ItemRepository items, gebweb.GebwebApp owner) {
+        this.owner = owner;
+        this.items = items;
+    }
+
+    @Post("/ok")
+    @Transactional
+    func ok(): gebweb.Response {
+        this.items.add("ok");
+        return this.json({"inTx": this.items.database.inTransaction()}, 201);
+    }
+
+    @Post("/rejected")
+    @Transactional
+    func rejected(): gebweb.Response {
+        this.items.add("rejected");
+        return this.json({"error": "nope"}, 422);
+    }
+
+    @Post("/thrown")
+    @Transactional
+    func thrown(): gebweb.Response {
+        this.items.add("thrown");
+        throw gebweb.conflict("duplicate");
+    }
+
+    @Post("/crash")
+    @Transactional
+    func crash(): gebweb.Response {
+        this.items.add("crash");
+        throw RuntimeError("boom");
+    }
+
+    @Post("/redirect")
+    @Transactional
+    func moved(): gebweb.Response {
+        this.items.add("redirect");
+        return this.redirect("/done", 303);
+    }
+
+    @Post("/plain")
+    func plain(): gebweb.Response {
+        this.items.add("plain");
+        return this.json({"inTx": this.items.database.inTransaction()}, 500);
+    }
+
+    @Post("/job")
+    @Transactional
+    func job(): gebweb.Response {
+        this.items.add("job");
+        gebweb.enqueue(this.owner, "ship", {"n": 1});
+        return this.json({"status": "queued"}, 400);
+    }
+
+    @Post("/job-ok")
+    @Transactional
+    func jobOk(): gebweb.Response {
+        gebweb.enqueue(this.owner, "ship", {"n": 2});
+        return this.json({"status": "queued"}, 202);
+    }
+}
+
+@Controller("/nested")
+@Transactional
+class NestedController extends gebweb.Controller {
+    ItemRepository items;
+    gebweb.GebwebApp owner;
+
+    func NestedController(ItemRepository items, gebweb.GebwebApp owner) {
+        this.owner = owner;
+        this.items = items;
+    }
+
+    @Post("/both")
+    @Transactional
+    func both(): gebweb.Response {
+        this.items.add("nested");
+        let tx = gebweb.currentTransaction(this.owner);
+        return this.json({"inTx": tx != null}, 200);
+    }
+
+    @Post("/fail")
+    func fail(): gebweb.Response {
+        this.items.add("nested-fail");
+        return this.json({}, 500);
+    }
+}
+
+@Controller("/open")
+class OpenController extends gebweb.Controller {
+    ItemRepository items;
+
+    func OpenController(ItemRepository items) {
+        this.items = items;
+    }
+
+    @Post("/write")
+    func write(): gebweb.Response {
+        this.items.add("open");
+        return this.json({"inTx": this.items.database.inTransaction()}, 200);
+    }
+
+    @Post("/reject")
+    func reject(): gebweb.Response {
+        this.items.add("open-reject");
+        return this.json({}, 403);
+    }
+
+    @Get("/read")
+    func read(): gebweb.Response {
+        return this.json({"inTx": this.items.database.inTransaction()}, 200);
+    }
+}
+
+@Controller("/audit")
+class FailingAudit extends donor.AuditBase {
+    func FailingAudit(gebweb.Database database) {
+        parent(database);
+    }
+
+    func failStatus(): int {
+        return 500;
+    }
+}
+
+@Controller("/bare")
+class BareController {
+    @Post("/")
+    @Transactional
+    func run(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func buildApp(db.Connection conn, dict<string, any> opts = {}): gebweb.GebwebApp {
+    let app = gebweb.app([], {"docs": false});
+    gebweb.useTransactions(app, conn, opts);
+    gebweb.addControllers(app, [ItemController, NestedController, OpenController]);
+    return app;
+}
+
+class TransactionsTest extends test.Test {
+    @test
+    func successCommitsAndTheRepositoryJoins(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(buildApp(conn));
+        let r = client.post("/items/ok", {});
+        r.assertStatus(201);
+        this.assertTrue(r.json()["inTx"] as bool);
+        r = client.post("/items/redirect", {});
+        r.assertStatus(303);
+        this.assertEquals(["ok", "redirect"], names(conn));
+    }
+
+    @test
+    func errorResponsesAndExceptionsRollBack(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(buildApp(conn));
+        client.post("/items/rejected", {}).assertStatus(422);
+        client.post("/items/thrown", {}).assertStatus(409);
+        this.assertThrows(func(): void { client.post("/items/crash", {}); });
+        this.assertEquals([], names(conn));
+        client.post("/items/ok", {}).assertStatus(201);
+        this.assertEquals(["ok"], names(conn));
+    }
+
+    @test
+    func undecoratedRoutesRunOutsideATransaction(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(buildApp(conn));
+        let r = client.post("/items/plain", {});
+        r.assertStatus(500);
+        this.assertFalse(r.json()["inTx"] as bool);
+        this.assertEquals(["plain"], names(conn));
+    }
+
+    @test
+    func classAndMethodDecoratorsShareOneTransaction(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(buildApp(conn));
+        let r = client.post("/nested/both", {});
+        r.assertStatus(200);
+        this.assertTrue(r.json()["inTx"] as bool);
+        client.post("/nested/fail", {}).assertStatus(500);
+        this.assertEquals(["nested"], names(conn));
+    }
+
+    @test
+    func allModeWrapsEveryMatchingRequest(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(buildApp(conn, {"all": true, "methods": ["post"]}));
+        let r = client.post("/open/write", {});
+        this.assertTrue(r.json()["inTx"] as bool);
+        client.post("/open/reject", {}).assertStatus(403);
+        this.assertFalse(client.get("/open/read").json()["inTx"] as bool);
+        client.post("/items/ok", {}).assertStatus(201);
+        this.assertEquals(["ok", "open"], names(conn));
+    }
+
+    @test
+    func enqueuedJobsJoinTheRequestTransaction(): void {
+        let conn = newConn();
+        let app = buildApp(conn);
+        gebweb.useJobs(app, conn, {});
+        gebweb.registerJobHandlers(app, [ShipJob()]);
+        let client = gebweb.TestClient(app);
+        client.post("/items/job", {}).assertStatus(400);
+        this.assertEquals(0, jobsmod.stats(app.jobConfig as jobsmod.JobConfig)["pending"]);
+        client.post("/items/job-ok", {}).assertStatus(202);
+        this.assertEquals(1, jobsmod.stats(app.jobConfig as jobsmod.JobConfig)["pending"]);
+        this.assertEquals([], names(conn));
+    }
+
+    @test
+    func databaseOutsideARequestUsesTheConnection(): void {
+        let conn = newConn();
+        let app = buildApp(conn);
+        let database = gebweb.database(app);
+        this.assertFalse(database.inTransaction());
+        this.assertTrue(gebweb.currentTransaction(app) == null);
+        database.exec("insert into items (name) values (?)", "direct");
+        this.assertEquals(1, database.queryOne("select count(*) as n from items")["n"]);
+        this.assertTrue(gebweb.resolve(app, gebweb.Database) is database);
+    }
+
+    @test
+    func transactionalWithoutUseTransactionsFailsClearly(): void {
+        let client = gebweb.TestClient(gebweb.app([BareController], {"docs": false}));
+        string message = "";
+        try {
+            client.post("/bare/", {});
+        } catch (Error e) {
+            message = e.message;
+        }
+        this.assertContains(message, "needs gebweb.useTransactions");
+    }
+
+    @test
+    func invalidOptionsAreRejected(): void {
+        let conn = newConn();
+        let app = gebweb.app([], {"docs": false});
+        this.assertThrows(func(): void { gebweb.useTransactions(app, conn, {"everything": true}); });
+        this.assertThrows(func(): void { gebweb.useTransactions(app, conn, {"timeoutMs": 0}); });
+        this.assertThrows(func(): void { gebweb.useTransactions(app); });
+    }
+
+    @test
+    func inheritedCrossModuleRoutesKeepTheirTransaction(): void {
+        let conn = newConn();
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useTransactions(app, conn);
+        gebweb.addControllers(app, [donor.DonorController, FailingAudit]);
+        let client = gebweb.TestClient(app);
+        client.post("/donor/record", {}).assertStatus(200);
+        client.post("/audit/record", {}).assertStatus(500);
+        this.assertEquals(["audit"], names(conn));
+    }
+
+    @test
+    func theRegisteredConnectionIsUsedByDefault(): void {
+        let conn = newConn();
+        let app = gebweb.app([], {"docs": false});
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.useTransactions(app);
+        gebweb.addControllers(app, [ItemController]);
+        gebweb.TestClient(app).post("/items/ok", {}).assertStatus(201);
+        this.assertEquals(["ok"], names(conn));
+    }
+}
+
+class TestTransactionRollbackTest extends test.Test {
+    db.Connection conn;
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.conn = newConn();
+        this.app = buildApp(this.conn);
+        this.client = gebweb.TestClient(this.app, {"transaction": true});
+    }
+
+    func tearDown(): void {
+        this.client.rollback();
+        this.assertEquals([], names(this.conn));
+    }
+
+    @test
+    func requestsAndTestCodeShareTheTestTransaction(): void {
+        this.client.post("/items/ok", {}).assertStatus(201);
+        this.client.post("/items/rejected", {}).assertStatus(422);
+        this.client.post("/open/write", {}).assertStatus(200);
+        let database = gebweb.database(this.app);
+        this.assertTrue(database.inTransaction());
+        list<any> seen = [];
+        for (row in database.query("select name from items order by name")) {
+            seen.push(row["name"]);
+        }
+        this.assertEquals(["ok", "open"], seen);
+    }
+
+    @test
+    func aSecondTestClientTransactionIsRefused(): void {
+        string message = "";
+        try {
+            gebweb.TestClient(this.app, {"transaction": true});
+        } catch (Error e) {
+            message = e.message;
+        }
+        this.assertContains(message, "already open");
+    }
+}

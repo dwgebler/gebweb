@@ -1,7 +1,9 @@
 /**
  * @title json view filter is script-safe
  * @summary The json filter escapes characters that could end a <script>
- * block or an attribute, and the output still parses back to the same data.
+ * block, including double quotes inside strings (as "), and the output
+ * still parses back to the same data. In an attribute, |json|e entity-escapes
+ * the structural quotes once.
  */
 import test;
 import gebweb;
@@ -16,6 +18,8 @@ class JsonFilterTest extends test.Test {
         this.dir = io.tempDir("gebweb-json-filter-*");
         io.writeText(this.dir + "/data.html", "<script>const data = {{ payload | json }};</script>");
         io.writeText(this.dir + "/chained.html", "{{ missing | default(fallback) | json }}");
+        io.writeText(this.dir + "/attr.html", "<div data-x=\"{{ payload | json | e }}\"></div>");
+        io.writeText(this.dir + "/escaped.html", "{{ payload | e }}");
         this.app = gebweb.app([]);
         gebweb.useViews(this.app, this.dir);
     }
@@ -52,6 +56,36 @@ class JsonFilterTest extends test.Test {
         this.assertFalse(this.embedded(html).contains("\u{2028}"));
         this.assertFalse(this.embedded(html).contains("\u{2029}"));
         this.assertTrue(this.embedded(html).contains("\\u2028"));
+    }
+
+    @test
+    func quotesInsideStringsBecomeUnicodeEscapes(): void {
+        let payload = {"q": "a\"b", "slash": "c\\", "both": "\\\"", "k\"ey": 1};
+
+        let html = gebweb.view(this.app, "data.html", {"payload": payload});
+        string body = this.embedded(html);
+
+        this.assertContains(body, "\"c\\\\\"");
+        this.assertContains(body, "\"\\\\\\u0022\"");
+        this.assertContains(body, "a\\u0022b");
+        this.assertEquals(payload, json.parse(body));
+    }
+
+    @test
+    func attributeUseEntityEscapesEveryQuoteOnce(): void {
+        let payload = {"a": "x\" onmouseover=\"alert(1)", "b": "y onclick=alert(2) z"};
+
+        let html = gebweb.view(this.app, "attr.html", {"payload": payload});
+        string value = html.substring("<div data-x=\"".length(), html.length() - "\"></div>".length());
+
+        this.assertFalse(value.contains("\""));
+        this.assertFalse(value.contains("&amp;"));
+        this.assertEquals(payload, json.parse(value.replace("&#34;", "\"")));
+    }
+
+    @test
+    func escapeFilterDoesNotEscapeTwice(): void {
+        this.assertEquals("&lt;b&gt;", gebweb.view(this.app, "escaped.html", {"payload": "<b>"}));
     }
 
     @test

@@ -1,0 +1,275 @@
+/**
+ * @title Signed URLs
+ * @summary `gebweb.signedUrl` signs the path, sorted query and expiry with
+ * HMAC-SHA256; `@ValidSignature`, `verifySignedUrl` and
+ * `requireValidSignature` reject missing, tampered, expired and foreign-key
+ * links with 403, accept every configured key and build absolute links from
+ * publicBaseUrl.
+ */
+import test;
+import db;
+import time;
+import gebweb;
+import transactions_donor as donor;
+
+let keyA = "signed-url-test-key-aaaaaaaaaaaaaaaaaaaaaaaa";
+let keyB = "signed-url-test-key-bbbbbbbbbbbbbbbbbbbbbbbb";
+
+@Controller("/files")
+class FileController extends gebweb.Controller {
+    @Get("/{id}/download")
+    @ValidSignature
+    func download(string id): gebweb.Response {
+        return this.text("file " + id);
+    }
+
+    @Get("/open")
+    func open(): gebweb.Response {
+        return this.text("open");
+    }
+}
+
+@Controller("/account")
+@ValidSignature
+class AccountController extends gebweb.Controller {
+    @Get("/verify")
+    func verify(): gebweb.Response {
+        return this.text("verified");
+    }
+}
+
+func signedApp(dict<string, any> opts): gebweb.GebwebApp {
+    let app = gebweb.app([FileController, AccountController], {"docs": false});
+    gebweb.useSignedUrls(app, opts);
+    return app;
+}
+
+func replaceParam(string url, string name, string value): string {
+    let q = url.indexOf("?");
+    list<string> parts = [];
+    for (pair in url.substring(q + 1).split("&")) {
+        parts.push(pair.startsWith(name + "=") ? name + "=" + value : pair);
+    }
+    return url.substring(0, q) + "?" + parts.join("&");
+}
+
+func paramValue(string url, string name): string {
+    for (pair in url.substring(url.indexOf("?") + 1).split("&")) {
+        if (pair.startsWith(name + "=")) {
+            return pair.substring(name.length() + 1);
+        }
+    }
+    return "";
+}
+
+class SignedUrlTest extends test.Test {
+    @test
+    func aSignedLinkOpensTheGuardedRoute(): void {
+        let app = signedApp({"keys": keyA});
+        string url = gebweb.signedUrl(
+            app,
+            "/files/{id}/download",
+            {"id": "report 1", "as": "pdf"},
+            600
+        );
+        this.assertTrue(url.startsWith("/files/report%201/download?as=pdf&expires="));
+        this.assertContains(url, "&signature=");
+        let client = gebweb.TestClient(app);
+        let r = client.get(url);
+        r.assertStatus(200);
+        this.assertEquals("file report 1", r.text());
+        this.assertEquals(
+            "valid",
+            gebweb.verifySignedUrl(app, {
+                "path": "/files/report 1/download",
+                "query": url.substring(url.indexOf("?") + 1),
+            })
+        );
+    }
+
+    @test
+    func everyTamperedComponentIsRejected(): void {
+        let app = signedApp({"keys": keyA});
+        let client = gebweb.TestClient(app);
+        string url = gebweb.signedUrl(
+            app,
+            "/files/{id}/download",
+            {"id": "7", "tag": ["a", "b"]},
+            600
+        );
+        client.get(url).assertStatus(200);
+        string sig = paramValue(url, "signature");
+        string flipped = (sig.substring(0, 1) == "a" ? "b" : "a") + sig.substring(1);
+        list<string> tampered = [
+            url.replace("/files/7/", "/files/8/"),
+            replaceParam(url, "tag", "c"),
+            url + "&extra=1",
+            url.replace("tag=a&", ""),
+            replaceParam(url, "expires", ((paramValue(url, "expires").toInt()) + 100) as string),
+            replaceParam(url, "signature", flipped),
+            url + "&signature=" + sig,
+            url + "&expires=" + paramValue(url, "expires"),
+            url.substring(0, url.indexOf("&signature=")),
+            replaceParam(url, "signature", ""),
+        ];
+        for (bad in tampered) {
+            let r = client.get(bad);
+            r.assertStatus(403);
+            this.assertContains(r.text(), "not valid");
+        }
+        this.assertEquals(
+            "missing",
+            gebweb.verifySignedUrl(app, {"path": "/files/7/download", "query": ""})
+        );
+        client.get("/files/open").assertStatus(200);
+    }
+
+    @test
+    func expiredLinksAreRejected(): void {
+        let app = signedApp({"keys": keyA});
+        string url = gebweb.signedUrl(app, "/account/verify", {"user": "42"}, 1);
+        let client = gebweb.TestClient(app);
+        client.get(url).assertStatus(200);
+        time.sleep(2100);
+        let r = client.get(url);
+        r.assertStatus(403);
+        this.assertContains(r.text(), "expired");
+    }
+
+    @test
+    func freshOneSecondLinksAreAlwaysAccepted(): void {
+        let app = signedApp({"keys": keyA});
+        let client = gebweb.TestClient(app);
+        for (int i = 0; i < 12; i++) {
+            string url = gebweb.signedUrl(app, "/account/verify", {"user": "42"}, 1);
+            client.get(url).assertStatus(200);
+            time.sleep(90);
+        }
+    }
+
+    @test
+    func keysRotateAndForeignKeysFail(): void {
+        let old = signedApp({"keys": keyA});
+        let rotated = signedApp({"keys": [keyB, keyA]});
+        let other = signedApp({"keys": keyB});
+        string legacy = gebweb.signedUrl(old, "/account/verify", {}, 600);
+        gebweb.TestClient(rotated).get(legacy).assertStatus(200);
+        gebweb.TestClient(other).get(legacy).assertStatus(403);
+        string fresh = gebweb.signedUrl(rotated, "/account/verify", {}, 600);
+        gebweb.TestClient(other).get(fresh).assertStatus(200);
+        gebweb.TestClient(old).get(fresh).assertStatus(403);
+    }
+
+    @test
+    func absoluteLinksUseThePublicBaseUrl(): void {
+        let app = signedApp({"keys": keyA, "publicBaseUrl": "https://app.example.test/"});
+        string url = gebweb.signedUrl(app, "/account/verify", {}, 60);
+        this.assertTrue(url.startsWith("https://app.example.test/account/verify?expires="));
+        string relative = gebweb.signedUrl(app, "/account/verify", {}, 60, {"absolute": false});
+        this.assertTrue(relative.startsWith("/account/verify?"));
+        gebweb.TestClient(app).get(url.substring("https://app.example.test".length())).assertStatus(
+            200
+        );
+        let bare = signedApp({"keys": keyA});
+        this.assertTrue(gebweb.signedUrl(bare, "/account/verify", {}, 60).startsWith("/"));
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(bare, "/account/verify", {}, 60, {"absolute": true});
+        });
+        this.assertThrows(func(): void {
+            signedApp({"keys": keyA, "publicBaseUrl": "app.example.test"});
+        });
+    }
+
+    @test
+    func theOidcPublicBaseUrlIsReused(): void {
+        let app = gebweb.app([AccountController], {"docs": false});
+        gebweb.useOidc(app, {
+            "providers": [gebweb.oidcGithub("client", "secret")],
+            "stateSecret": "state-secret",
+            "publicBaseUrl": "https://login.example.test",
+            "userResolver": func(dict<string, any> claims, gebweb.OidcProvider provider): dict<string, any> {
+                return {};
+            },
+        });
+        gebweb.useSignedUrls(app, {"keys": keyA});
+        this.assertTrue(
+            gebweb.signedUrl(app, "/account/verify", {}, 60).startsWith(
+                "https://login.example.test/account/verify?"
+            )
+        );
+    }
+
+    @test
+    func routesCanBeNamedByControllerMethod(): void {
+        let app = signedApp({"keys": keyA});
+        string url = gebweb.signedUrl(app, "FileController.download", {"id": "9"}, 60);
+        this.assertTrue(url.startsWith("/files/9/download?"));
+        gebweb.TestClient(app).get(url).assertStatus(200);
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "FileController.missing", {}, 60);
+        });
+    }
+
+    @test
+    func badArgumentsFailClearly(): void {
+        let app = signedApp({"keys": keyA});
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "/files/{id}/download", {}, 60);
+        });
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "/x", {"expires": "1"}, 60);
+        });
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "/x", {"signature": "1"}, 60);
+        });
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "/x", {}, 0);
+        });
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "/files/{id}/download", {"id": "a/b"}, 60);
+        });
+        this.assertThrows(func(): void {
+            signedApp({"keys": "short"});
+        });
+        this.assertThrows(func(): void {
+            signedApp({"keys": []});
+        });
+        this.assertThrows(func(): void {
+            signedApp({"key": keyA});
+        });
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(gebweb.app([], {"docs": false}), "/x", {}, 60);
+        });
+    }
+
+    @test
+    func theCsrfSecretSuppliesADerivedKey(): void {
+        let app = gebweb.app([FileController, AccountController], {"docs": false});
+        gebweb.useCsrf(app, {"secret": "csrf-secret-for-signed-url-tests"});
+        string url = gebweb.signedUrl(app, "/account/verify", {}, 60);
+        gebweb.TestClient(app).get(url).assertStatus(200);
+        this.assertNotEquals("csrf-secret-for-signed-url-tests", paramValue(url, "signature"));
+        let other = signedApp({"keys": "csrf-secret-for-signed-url-tests"});
+        gebweb.TestClient(other).get(url).assertStatus(403);
+    }
+
+    @test
+    func theMiddlewareFormGuardsAnyRoute(): void {
+        let app = signedApp({"keys": keyA});
+        gebweb.before(app, gebweb.requireValidSignature(app));
+        let client = gebweb.TestClient(app);
+        client.get("/files/open").assertStatus(403);
+        client.get(gebweb.signedUrl(app, "/files/open", {}, 60)).assertStatus(200);
+    }
+
+    @test
+    func inheritedCrossModuleGuardsApply(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useTransactions(app, db.Connection("sqlite", ":memory:"));
+        gebweb.useSignedUrls(app, {"keys": keyA});
+        gebweb.addControllers(app, [donor.DonorController]);
+        let client = gebweb.TestClient(app);
+        client.get("/donor/download").assertStatus(403);
+        client.get(gebweb.signedUrl(app, "/donor/download", {}, 60)).assertStatus(200);
+    }
+}

@@ -173,6 +173,7 @@ hub.leave(adaSub);
 hub.broadcast("ada left");
 
 io.println("${hub.size()} connected");
+hub.close();
 io.println("ada: ${ada.received}");
 io.println("lin: ${lin.received}");
 ```
@@ -237,85 +238,25 @@ tasks started with `async.run`, under these rules:
 - **Clean up in `finally`.** Close the channels you created and await the
   tasks you started, so none outlive the connection.
 
-One slow client can stall everyone: a send blocks once the client's network
-buffer is full, until the write timeout fails it, and `hub.broadcast` sends to
-subscribers one at a time. For busy fan-out, give each client a bounded
-outbox drained by its own writer task, and drop the client when it falls too
-far behind. The outbox has a `sendText` method, so it joins the hub in place
-of the connection:
+A send blocks once the client's network buffer is full, until the write timeout
+fails it. So that one slow client cannot stall everyone, the hub gives each
+subscriber a bounded send queue drained by its own writer task: `broadcast`
+only queues and returns the number of subscribers it queued for. A subscriber
+whose queue is full (64 messages by default) is dropped: it leaves the hub, its
+pending messages are discarded and the hub calls its `close()`, so the read loop
+of a dropped WebSocket raises and its `finally` runs. A subscriber whose send
+fails is dropped the same way. `leave` and `hub.close()` (which leaves every
+subscriber) wait for messages already queued to be delivered.
 
-<!-- doctest:fragment context=script -->
-```gb
-import async;
-import async.channel as ch;
-import web.websocket as ws;
-
-class ClientOutbox {
-    ws.Connection conn;
-    ch.Channel<string> queue;
-
-    func ClientOutbox(ws.Connection conn) {
-        this.conn = conn;
-        this.queue = ch.Channel<string>(64);
-    }
-
-    func sendText(string message): void {
-        if (!this.queue.trySend(message)) {
-            this.conn.close();
-            throw RuntimeError("client is not keeping up");
-        }
-    }
-
-    func drain(): void {
-        try {
-            for (message in this.queue) {
-                this.conn.sendText(message as string);
-            }
-        } catch (IOError e) {
-            /* The connection closed while sending. */
-        }
-    }
-}
-
-@Controller("/ws")
-class FeedController {
-    gebweb.Hub hub;
-
-    func FeedController(gebweb.Hub hub) {
-        this.hub = hub;
-    }
-
-    @Get("/feed")
-    @WebSocket
-    func feed(ws.Connection conn): void {
-        let outbox = ClientOutbox(conn);
-        let writer = async.run(func(): void {
-            outbox.drain();
-        });
-        let sub = this.hub.join(outbox);
-        try {
-            while (true) {
-                this.hub.broadcast(conn.readText());
-            }
-        } catch (IOError e) {
-            /* The client disconnected or was dropped. */
-        } finally {
-            this.hub.leave(sub);
-            outbox.queue.close();
-            async.await(writer);
-        }
-    }
-}
-```
-
-`broadcast` now only queues, so a slow client costs the sender nothing. A
-client 64 messages behind has its connection closed: its read loop raises,
-its `finally` leaves the hub and stops the writer.
+Set the queue length with `gebweb.newHub({"queueSize": n})`, registered as the
+shared service, for example in a `gebweb.register` factory. `queueSize: 0`
+sends directly on the broadcasting task, one subscriber at a time, with no
+queue.
 
 ## Testing
 
 `TestClient` runs `@Sse` routes, as above, but it cannot perform a WebSocket
-handshake or read a stream as it is written. Test hubs and outboxes directly
+handshake or read a stream as it is written. Test hubs directly
 with in-memory subscribers, as in the hub example, and test the wire
 behaviour against a real server started with `gebweb.listen`, using
 `websocket.connect(url)` or `http.fetchStream(url)` as the client.

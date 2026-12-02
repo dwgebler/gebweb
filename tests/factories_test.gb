@@ -1,0 +1,304 @@
+/**
+ * @title Factories and seeders
+ * @summary `Factory<T>` builds `@Entity` instances from definitions, states,
+ * sequences and overrides, persists them through `SqlRepository<T>`, fills
+ * foreign keys from related factories and joins test transactions. Seeders
+ * run in order through the DI container inside one transaction.
+ */
+import test;
+import db;
+import gebweb;
+import factories_donor as donor;
+
+enum Tier: string {
+    Bronze = "bronze",
+    Gold = "gold"
+}
+
+enum Rank: int {
+    Low = 1,
+    High = 2
+}
+
+enum Shade {
+    Light,
+    Dark
+}
+
+@Entity("cards")
+class Card {
+    @Id
+    ?int id = null;
+
+    @Column(length: 80)
+    string title = "";
+
+    @Column(precision: 10, scale: 2)
+    decimal price = 0;
+
+    @Column("notes_text", sqlType: "CLOB")
+    ?string notes = null;
+
+    Tier tier = Tier.Bronze;
+
+    Rank rank = Rank.Low;
+
+    Shade shade = Shade.Light;
+
+    @Transient
+    int views = 0;
+}
+
+class FailingSeeder extends gebweb.Seeder {
+    func order(): int {
+        return 5;
+    }
+
+    func run(gebweb.Database database): void {
+        database.exec("insert into teams (name) values ('Doomed')");
+        throw RuntimeError("seed failed");
+    }
+}
+
+class EarlySeeder extends gebweb.Seeder {
+    func order(): int {
+        return -1;
+    }
+
+    func run(gebweb.Database database): void {
+        database.exec("insert into teams (name) values ('Early')");
+    }
+}
+
+func newApp(): gebweb.GebwebApp {
+    let app = gebweb.app([], {"docs": false});
+    gebweb.useTransactions(app, db.Connection("sqlite", ":memory:"));
+    gebweb.useRepository(app, donor.Team);
+    donor.schema(gebweb.database(app));
+    return app;
+}
+
+func teamCount(gebweb.GebwebApp app): int {
+    return (gebweb.database(app).queryOne("select count(*) as n from teams") as dict<string, any>)["n"] as int;
+}
+
+@Controller("/teams")
+class TeamController extends gebweb.Controller {
+    gebweb.SqlRepository<donor.Team> teams;
+
+    func TeamController(gebweb.SqlRepository<donor.Team> teams) {
+        this.teams = teams;
+    }
+
+    @Get("")
+    func index(): list<string> {
+        list<string> out = [];
+        for (t in this.teams.findAll()) {
+            out.push(t.name);
+        }
+        return out;
+    }
+}
+
+class FactoriesTest extends test.Test {
+    @test
+    func makeAppliesDefinitionSequenceAndOverrides(): void {
+        let players = gebweb.Factory<donor.Player>(null, donor.Player, func(gebweb.FactoryContext f): dict<string, any> {
+            return {"name": "Player ${f.n}", "rating": f.n * 10};
+        });
+        players.sequence("role", ["captain", "member"]);
+        let a = players.make();
+        let b = players.make({"rating": 99});
+        let c = players.make();
+        this.assertEquals(["Player 1", "Player 2", "Player 3"], [a.name, b.name, c.name]);
+        this.assertEquals([10, 99, 30], [a.rating, b.rating, c.rating]);
+        this.assertEquals(["captain", "member", "captain"], [a.role, b.role, c.role]);
+        this.assertNull(a.id);
+        this.assertEquals(2, players.makeMany(2).length());
+        this.assertEquals("Player 6", players.raw()["name"]);
+    }
+
+    @test
+    func callableAttributesAndSequencesSeeTheContext(): void {
+        let players = gebweb.Factory<donor.Player>(null, donor.Player);
+        players.sequence("rating", func(gebweb.FactoryContext f): int { return f.n * 100; });
+        let p = players.make({
+            "name": func(gebweb.FactoryContext f): string { return "n${f.n}-r${f.attributes["rating"]}"; },
+        });
+        this.assertEquals(100, p.rating);
+        this.assertEquals("n1-r100", p.name);
+    }
+
+    @test
+    func statesApplyInOrderAndDoNotStick(): void {
+        let players = gebweb.Factory<donor.Player>(null, donor.Player);
+        players.defineState("captain", {"role": "captain", "rating": 50});
+        players.defineState(
+            "star",
+            func(gebweb.FactoryContext f): dict<string, any> { return {"rating": 1000 + f.n}; }
+        );
+        let p = players.state("captain", "star").make();
+        this.assertEquals("captain", p.role);
+        this.assertEquals(1001, p.rating);
+        let q = players.state("star").state("captain").make({"name": "Q"});
+        this.assertEquals(50, q.rating);
+        this.assertEquals("Q", q.name);
+        this.assertEquals("member", players.make().role);
+        this.assertThrows(func(): void {
+            players.state("missing").make();
+        }, "no state 'missing'");
+    }
+
+    @test
+    func createPersistsAndFillsIds(): void {
+        let app = newApp();
+        let teams = donor.TeamFactory(gebweb.database(app));
+        let first = teams.create();
+        let rest = teams.state("blue").createMany(2);
+        this.assertEquals(1, first.id);
+        this.assertEquals([2, 3], [rest[0].id, rest[1].id]);
+        this.assertEquals("Team 1", first.name);
+        this.assertEquals("Blue", rest[1].name);
+        let repo = gebweb.repositoryFor(app, donor.Team);
+        this.assertEquals(3, repo.count());
+        this.assertEquals("Blue", (repo.find(3) as donor.Team).name);
+    }
+
+    @test
+    func relatedFactoriesFillForeignKeys(): void {
+        let app = newApp();
+        let teams = donor.TeamFactory(gebweb.database(app));
+        let players = gebweb.factory(app, donor.Player, func(gebweb.FactoryContext f): dict<string, any> {
+            return {"name": "P${f.n}", "teamId": teams};
+        });
+        let p = players.create();
+        let q = players.create({"teamId": teams.state("blue")});
+        this.assertEquals([1, 2], [p.teamId, q.teamId]);
+        this.assertEquals(
+            "Blue",
+            (gebweb.repositoryFor(app, donor.Team).find(2) as donor.Team).name
+        );
+        let fixed = players.create({"teamId": 1});
+        this.assertEquals(1, fixed.teamId);
+        this.assertEquals(2, gebweb.repositoryFor(app, donor.Team).count());
+    }
+
+    @test
+    func seededRandomIsDeterministic(): void {
+        let define = func(gebweb.FactoryContext f): dict<string, any> {
+            return {"rating": f.intBetween(1, 1000), "role": f.pick(["a", "b", "c", "d"])};
+        };
+        let a = gebweb.Factory<donor.Player>(null, donor.Player, define).seed(42);
+        let b = gebweb.Factory<donor.Player>(null, donor.Player, define).seed(42);
+        list<string> first = [];
+        for (p in a.makeMany(5)) {
+            first.push("${p.rating}${p.role}");
+        }
+        list<string> second = [];
+        for (p in b.makeMany(5)) {
+            second.push("${p.rating}${p.role}");
+        }
+        this.assertEquals(first, second);
+        a.reset();
+        let again = a.make();
+        this.assertEquals(first[0], "${again.rating}${again.role}");
+    }
+
+    @test
+    func factoryWithoutDatabaseRefusesToCreate(): void {
+        let teams = donor.TeamFactory(null);
+        this.assertEquals("Team 1", teams.make().name);
+        this.assertThrows(func(): void {
+            teams.create();
+        }, "has no database");
+        this.assertThrows(func(): void {
+            teams.sequence("name", []);
+        }, "at least one value");
+        this.assertThrows(func(): void {
+            teams.make({"nope": 1});
+        });
+    }
+
+    @test
+    func factoriesJoinTheTestTransaction(): void {
+        let app = newApp();
+        gebweb.addControllers(app, [TeamController]);
+        let client = gebweb.TestClient(app, {"transaction": true});
+        let teams = gebweb.factory(
+            app,
+            donor.Team,
+            func(gebweb.FactoryContext f): dict<string, any> { return {"name": "T${f.n}"}; }
+        );
+        teams.createMany(2);
+        this.assertEquals("[\"T1\",\"T2\"]", client.get("/teams").text());
+        client.rollback();
+        this.assertEquals(0, teamCount(app));
+    }
+
+    @test
+    func seedersRunInOrderThroughTheContainer(): void {
+        let app = newApp();
+        let ran = gebweb.seed(app, [donor.PlayerSeeder, donor.TeamSeeder, EarlySeeder]);
+        this.assertEquals(["EarlySeeder", "TeamSeeder", "PlayerSeeder"], ran);
+        this.assertEquals(3, teamCount(app));
+        this.assertEquals(6, gebweb.repositoryFor(app, donor.Player).count());
+        this.assertEquals(["TeamSeeder"], gebweb.seed(app, null, "TeamSeeder"));
+        this.assertEquals(5, teamCount(app));
+    }
+
+    @test
+    func discoveredSeedersRollBackTogether(): void {
+        let app = newApp();
+        this.assertThrows(func(): void {
+            gebweb.seed(app);
+        }, "seed failed");
+        this.assertEquals(0, teamCount(app));
+        this.assertThrows(func(): void {
+            gebweb.seed(app, null, "Nobody");
+        }, "no seeder named 'Nobody'");
+        this.assertThrows(func(): void {
+            gebweb.seed(app, [donor.Team]);
+        }, "does not extend gebweb.Seeder");
+    }
+
+    @test
+    func seedersJoinTheTestTransaction(): void {
+        let app = newApp();
+        let client = gebweb.TestClient(app, {"transaction": true});
+        gebweb.seed(app, [donor.TeamSeeder]);
+        this.assertEquals(2, teamCount(app));
+        client.rollback();
+        this.assertEquals(0, teamCount(app));
+    }
+
+    @test
+    func entitySchemaDescribesColumns(): void {
+        let described = gebweb.entitySchema([Card]);
+        this.assertEquals(1, described.length());
+        this.assertEquals("cards", described[0]["table"]);
+        dict<string, dict<string, any>> cols = {};
+        list<string> order = [];
+        for (c in described[0]["columns"] as list<any>) {
+            let col = c as dict<string, any>;
+            cols[col["column"] as string] = col;
+            order.push(col["column"] as string);
+        }
+        this.assertEquals(["id", "notes_text", "price", "rank", "shade", "tier", "title"], order);
+        this.assertEquals(true, cols["id"]["id"]);
+        this.assertEquals("int", cols["id"]["type"]);
+        this.assertEquals(true, cols["id"]["nullable"]);
+        this.assertEquals(80, cols["title"]["length"]);
+        this.assertEquals([10, 2], [cols["price"]["precision"], cols["price"]["scale"]]);
+        this.assertEquals("CLOB", cols["notes_text"]["sqlType"]);
+        this.assertEquals(["string", "int", "name"], [
+            cols["tier"]["enum"],
+            cols["rank"]["enum"],
+            cols["shade"]["enum"],
+        ]);
+        let tables = [];
+        for (entry in gebweb.entitySchema()) {
+            tables.push(entry["table"]);
+        }
+        this.assertEquals(["cards", "players", "teams"], tables);
+    }
+}

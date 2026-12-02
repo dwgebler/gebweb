@@ -186,11 +186,19 @@ helper does not set that cookie itself. Register the exact callback URI with
 the identity provider: by default `/auth/<provider.name>/callback` at your
 public origin.
 
-Login and code exchange use the engine-resolved request scheme/host. For TLS
-termination, configure only your actual reverse proxies in `trustedProxies`;
-raw forwarding headers from other callers do not set the origin. This does not
-authorize arbitrary Host values: validate allowed hosts at your edge/app, as
-above. See [Deployment](37-deployment.md#options-and-precedence).
+Set `publicBaseUrl` (for example `"https://app.example.test"`) to build the
+`redirect_uri` from that origin on every login and code exchange. Without it,
+login and code exchange use the engine-resolved request scheme/host, which is
+the client's `Host` header unless the request came through a proxy listed in
+`trustedProxies`; only then do forwarding headers set the origin. The `Host`
+header is therefore trusted only behind a trusted proxy that sets it, or when
+you validate allowed hosts at your edge/app, as above. See
+[Deployment](37-deployment.md#options-and-precedence).
+
+A successful callback saves the session with the framework's session cookie
+defaults (HttpOnly, SameSite=Lax, Secure over HTTPS) under a new session id,
+deletes the pre-login session record and, when CSRF is enabled, issues a new
+CSRF nonce.
 
 `TestClient` defaults to an HTTP origin and does not enforce browser cookie
 rules; the program tests response construction. Use HTTPS and Secure cookies
@@ -205,6 +213,7 @@ actual public callback URI, session store and proxy setup.
 | `stateSecret` | Required | Server-owned HMAC secret for state cookies. Load a strong nonempty value from secrets configuration. |
 | `userResolver` | Required | `func(dict<string, any> claims, gebweb.OidcProvider provider): ?dict<string, any>`. |
 | `callbackPathPrefix` | `"/auth"` | Prefix for mounted GET callback routes. |
+| `publicBaseUrl` | `""` | Absolute `http(s)://host[:port]` origin used for `redirect_uri` instead of the request Host; a trailing `/` is ignored. |
 | `successRedirect` | `"/"` | Application-controlled post-login location. |
 | `failureRedirect` | `"/login"` | Application-controlled failure location; receives an `error` query parameter. |
 

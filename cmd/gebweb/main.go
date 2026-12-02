@@ -45,6 +45,8 @@ func main() {
 		os.Exit(runGenerate(args))
 	case "migrate":
 		os.Exit(runMigrate(args))
+	case "db":
+		os.Exit(runDB(args))
 	case "worker":
 		os.Exit(runWorker(args))
 	case "secrets":
@@ -101,6 +103,8 @@ func runHelp(w io.Writer, args []string) int {
 		printGenerateClientHelp(w)
 	case "migrate":
 		printMigrateHelp(w)
+	case "db":
+		printDBHelp(w)
 	case "worker":
 		printWorkerHelp(w)
 	case "secrets":
@@ -136,8 +140,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "                              handler).")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Operate against the database and secrets:")
-	fmt.Fprintln(w, "  migrate <up|down|status|create>")
-	fmt.Fprintln(w, "                              Apply / roll back / inspect SQL migrations.")
+	fmt.Fprintln(w, "  migrate <up|down|status|create|diff>")
+	fmt.Fprintln(w, "                              Apply / roll back / inspect SQL migrations,")
+	fmt.Fprintln(w, "                              or write one from @Entity changes.")
+	fmt.Fprintln(w, "  db seed                     Run the app's seeders.")
 	fmt.Fprintln(w, "  secrets <init|edit|set|get|list>")
 	fmt.Fprintln(w, "                              Manage the encrypted secrets vault that")
 	io.WriteString(w, "                              `%secret(...)%` markers in config/services.yaml\n")
@@ -202,6 +208,9 @@ func printDevHelp(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "The entry script binds whatever address it serves on; the")
 	fmt.Fprintln(w, "watcher itself does not impose a port. Press Ctrl+C to stop.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "The app runs with GEBWEB_ENV=dev (API docs, development error")
+	fmt.Fprintln(w, "pages, request log) unless GEBWEB_ENV is already set.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Options:")
 	fmt.Fprintln(w, "  --entry <path>    Entry file. Default: src/main.gb.")
@@ -286,9 +295,9 @@ func printGenerateHelp(w io.Writer) {
 	fmt.Fprintln(w, "      fields (`string name`, `int age`) you replace.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  repository <Name>")
-	fmt.Fprintln(w, "      Writes src/<name>_repository.gb: a class with findAll,")
-	fmt.Fprintln(w, "      findById, and save method stubs returning placeholder data.")
-	fmt.Fprintln(w, "      Pair with the matching DTO class.")
+	fmt.Fprintln(w, "      Writes src/<name>_repository.gb: an @Entity(\"<names>\") class")
+	fmt.Fprintln(w, "      and a <Name>Repository extending gebweb.SqlRepository, with")
+	fmt.Fprintln(w, "      the CREATE TABLE statement it expects in a comment.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  resource <Name>")
 	fmt.Fprintln(w, "      Writes the full bundle: controller + DTO + repository plus")
@@ -408,6 +417,17 @@ func printMigrateHelp(w io.Writer) {
 	fmt.Fprintln(w, "                            --steps, rolls back the last n migrations")
 	fmt.Fprintln(w, "                            (default 1).")
 	fmt.Fprintln(w, "  status                    List applied versions, then pending ones.")
+	fmt.Fprintln(w, "  diff [--name <name>] [--entry <file>] [--ignore-table <glob>]")
+	fmt.Fprintln(w, "                            Compare the app's @Entity classes with the")
+	fmt.Fprintln(w, "                            live schema and write a new migration that")
+	fmt.Fprintln(w, "                            creates missing tables and columns. Drops,")
+	fmt.Fprintln(w, "                            type and nullability changes are written")
+	fmt.Fprintln(w, "                            commented out for review. Never applies it;")
+	fmt.Fprintln(w, "                            prints \"no changes\" when the schema matches.")
+	fmt.Fprintln(w, "                            Entities are read by running the entry")
+	fmt.Fprintln(w, "                            (default src/main.gb) up to gebweb.cli or")
+	fmt.Fprintln(w, "                            gebweb.serve. Tables named gebweb_* and")
+	fmt.Fprintln(w, "                            geblang_* are never proposed for dropping.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Environment:")
 	fmt.Fprintln(w, "  DATABASE_URL    Required. Examples:")
@@ -422,6 +442,7 @@ func printMigrateHelp(w io.Writer) {
 	fmt.Fprintln(w, "  gebweb migrate up --target 20260101_120000")
 	fmt.Fprintln(w, "  gebweb migrate down")
 	fmt.Fprintln(w, "  gebweb migrate status")
+	fmt.Fprintln(w, "  gebweb migrate diff --name add_orders")
 }
 
 func printWorkerHelp(w io.Writer) {
@@ -543,7 +564,8 @@ func runDev(args []string) int {
 		fmt.Fprintf(os.Stderr, "gebweb dev: %v\n", err)
 		return 1
 	}
-	fmt.Printf("gebweb dev: starting %s (watching src/)\n", entry)
+	childEnv := devChildEnv(os.Environ())
+	fmt.Printf("gebweb dev: starting %s (watching src/, %s)\n", entry, envEntry(childEnv, "GEBWEB_ENV"))
 	restart := make(chan struct{}, 1)
 	go func() {
 		var debounce *time.Timer
@@ -575,6 +597,7 @@ func runDev(args []string) int {
 	}()
 	for {
 		cmd := exec.Command("geblang", entry)
+		cmd.Env = childEnv
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		cmd.Stdin = os.Stdin
@@ -607,6 +630,30 @@ func runDev(args []string) int {
 			fmt.Fprintln(os.Stderr, "gebweb dev: restarting")
 		}
 	}
+}
+
+// devChildEnv defaults GEBWEB_ENV to dev; a blank value counts as unset, as gebweb's config reads it.
+func devChildEnv(environ []string) []string {
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if name, value, ok := strings.Cut(kv, "="); ok && name == "GEBWEB_ENV" {
+			if strings.TrimSpace(value) != "" {
+				return environ
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "GEBWEB_ENV=dev")
+}
+
+func envEntry(environ []string, name string) string {
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, name+"=") {
+			return kv
+		}
+	}
+	return name + "="
 }
 
 // runBuild shells out to `geblang build` for the actual bundling.
@@ -875,7 +922,7 @@ func runGenerate(args []string) int {
 		path = filepath.Join("src", lcfirst(name)+"_dto.gb")
 		content = scaffoldDTO(name)
 	case "repository":
-		path = filepath.Join("src", lcfirst(name)+"_repository.gb")
+		path = filepath.Join("src", snakeCase(name)+"_repository.gb")
 		content = scaffoldRepository(name)
 	default:
 		fmt.Fprintf(os.Stderr, "gebweb generate: unknown kind %q (controller, dto, repository, resource)\n", kind)
@@ -924,36 +971,48 @@ func scaffoldDTO(name string) string {
 `, name, name)
 }
 
+// scaffoldRepository emits an @Entity class and its SqlRepository subclass.
 func scaffoldRepository(name string) string {
-	return fmt.Sprintf(`import gebweb;
+	tmpl := `module REPO_MODULE;
+import gebweb;
 
-class %sRepository {
-    dict<string, dict<string, any>> store;
+/* Table: CREATE TABLE REPO_TABLE (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL) */
+@Entity("REPO_TABLE")
+export class REPO_NAME {
+    @Id
+    ?int id = null;
 
-    func %sRepository() {
-        this.store = {};
+    string name = "";
+}
+
+export class REPO_NAMERepository extends gebweb.SqlRepository<REPO_NAME> {
+    func REPO_NAMERepository(gebweb.Database database) {
+        parent(database, REPO_NAME);
     }
 
-    func findAll(): list<any> {
-        list<any> out = [];
-        for (key in this.store.keys()) {
-            out = out.push(this.store[key]);
-        }
-        return out;
-    }
-
-    func findById(string id): ?dict<string, any> {
-        if (!this.store.contains(id)) {
-            return null;
-        }
-        return this.store[id];
-    }
-
-    func save(string id, dict<string, any> value): void {
-        this.store[id] = value;
+    func findByName(string name): ?REPO_NAME {
+        return this.findOneBy({"name": name});
     }
 }
-`, name, name)
+`
+	tmpl = strings.ReplaceAll(tmpl, "REPO_MODULE", snakeCase(name)+"_repository")
+	tmpl = strings.ReplaceAll(tmpl, "REPO_TABLE", snakeCase(name)+"s")
+	tmpl = strings.ReplaceAll(tmpl, "REPO_NAME", name)
+	return tmpl
+}
+
+// snakeCase lower-cases a PascalCase name with underscores between words.
+func snakeCase(name string) string {
+	var b strings.Builder
+	prev := rune(0)
+	for _, r := range name {
+		if r >= 'A' && r <= 'Z' && ((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')) {
+			b.WriteByte('_')
+		}
+		b.WriteRune(r)
+		prev = r
+	}
+	return strings.ToLower(b.String())
 }
 
 // runGenerateResource emits a controller + DTO + repository + test

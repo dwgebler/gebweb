@@ -1,0 +1,339 @@
+/**
+ * @title waf custom rule sets and checks
+ * @summary `ruleSets` adds named signature sets scanned like the built-ins
+ * (query, form, body, headers, decoding, exclusions); `customChecks` adds
+ * named callables run after the signatures. Both are active by default,
+ * selectable through `rules`, excludable by name, reported by name, and a
+ * failing check fails closed without counting toward a ban.
+ */
+import test;
+import store;
+import gebweb;
+
+class CustomEchoController {
+    @Get("/ok")
+    func ok(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Post("/ok")
+    func okPost(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/internal/status")
+    func status(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func tenantCheck(any request): any {
+    let tenant = request.header("X-Tenant");
+    if (tenant == null) {
+        return null;
+    }
+    if ((tenant as string) == "blocked") {
+        return "tenant suspended";
+    }
+    if ((tenant as string) == "shaped") {
+        return {"target": "header", "value": "X-Tenant=shaped"};
+    }
+    return null;
+}
+
+func explodingCheck(any request): any {
+    if (request.header("X-Explode") != null) {
+        throw RuntimeError("lookup failed");
+    }
+    return null;
+}
+
+class WafCustomRulesTest extends test.Test {
+    store.Store hits;
+    store.Store lines;
+
+    func setUp(): void {
+        this.hits = store.Store();
+        this.lines = store.Store();
+    }
+
+    func client(dict<string, any> opts): any {
+        let hits = this.hits;
+        let lines = this.lines;
+        opts["logger"] = func(string line): void {
+            lines.set("last", line);
+            if (line.contains(" failed: ")) {
+                lines.set("failure", line);
+            }
+        };
+        opts["onBlock"] = func(any request, dict<string, any> hit): void {
+            hits.set("rule", hit["rule"]);
+            hits.set("target", hit["target"]);
+            hits.set("value", hit["value"]);
+        };
+        let app = gebweb.app([CustomEchoController()]);
+        gebweb.before(app, gebweb.waf(opts));
+        return gebweb.TestClient(app);
+    }
+
+    func ruleFor(any c, string method, string path, any body, dict<string, any> headers): string {
+        this.hits.delete("rule");
+        let status = c.request(method, path, body, headers).status;
+        if (status != 403) {
+            return "status ${status}";
+        }
+        return (this.hits.get("rule") ?? "none") as string;
+    }
+
+    func secrets(): dict<string, any> {
+        return {"secrets": ["(?i)aws_secret_access_key", "(?i)-----BEGIN [A-Z ]*PRIVATE KEY"]};
+    }
+
+    func constructionError(dict<string, any> opts): string {
+        try {
+            gebweb.waf(opts);
+        } catch (ValueError e) {
+            return e.message;
+        }
+        return "built";
+    }
+
+    @test
+    func customSetScansEveryTarget(): void {
+        let c = this.client({"ruleSets": this.secrets()});
+        this.assertEquals(
+            "secrets",
+            this.ruleFor(c, "GET", "/ok?k=AWS_SECRET_ACCESS_KEY", null, {})
+        );
+        this.assertEquals("query", this.hits.get("target"));
+        this.assertEquals(
+            "secrets",
+            this.ruleFor(c, "GET", "/ok?k=%2561ws_secret_access_key", null, {})
+        );
+        this.assertEquals(
+            "secrets",
+            this.ruleFor(c, "POST", "/ok", "k=aws%5Fsecret%5Faccess%5Fkey", {
+                "Content-Type": "application/x-www-form-urlencoded",
+            })
+        );
+        this.assertEquals(
+            "secrets",
+            this.ruleFor(c, "POST", "/ok", {"key": "-----BEGIN RSA PRIVATE KEY"}, {})
+        );
+        this.assertEquals("body", this.hits.get("target"));
+        this.assertEquals(
+            "secrets",
+            this.ruleFor(c, "GET", "/ok", null, {"X-Note": "aws_secret_access_key"})
+        );
+        this.assertEquals("header", this.hits.get("target"));
+        this.assertEquals("sqli", this.ruleFor(c, "GET", "/ok?q=1+OR+1%3D1", null, {}));
+        this.assertEquals("status 200", this.ruleFor(c, "GET", "/ok?q=garden", null, {}));
+    }
+
+    @test
+    func rulesListSelectsCustomAndBuiltInByName(): void {
+        let onlySecrets = this.client({"ruleSets": this.secrets(), "rules": ["secrets"]});
+        this.assertEquals(
+            "status 200",
+            this.ruleFor(onlySecrets, "GET", "/ok?q=1+OR+1%3D1", null, {})
+        );
+        this.assertEquals(
+            "secrets",
+            this.ruleFor(onlySecrets, "GET", "/ok?k=aws_secret_access_key", null, {})
+        );
+        let builtInOnly = this.client({"ruleSets": this.secrets(), "rules": ["sqli"]});
+        this.assertEquals(
+            "status 200",
+            this.ruleFor(builtInOnly, "GET", "/ok?k=aws_secret_access_key", null, {})
+        );
+        this.assertEquals("sqli", this.ruleFor(builtInOnly, "GET", "/ok?q=1+OR+1%3D1", null, {}));
+    }
+
+    @test
+    func customSetHonoursExclusions(): void {
+        let c = this.client({
+            "ruleSets": this.secrets(),
+            "exclusions": [
+                {"paths": ["/ok"], "fields": ["pem"], "rules": ["secrets"]},
+                {"paths": ["/internal"], "rules": ["secrets"]},
+            ],
+        });
+        string form = "application/x-www-form-urlencoded";
+        this.assertEquals(
+            "status 200",
+            this.ruleFor(c, "POST", "/ok", "pem=-----BEGIN+RSA+PRIVATE+KEY", {"Content-Type": form})
+        );
+        this.assertEquals(
+            "secrets",
+            this.ruleFor(c, "POST", "/ok", "other=-----BEGIN+RSA+PRIVATE+KEY", {
+                "Content-Type": form,
+            })
+        );
+        this.assertEquals(
+            "sqli",
+            this.ruleFor(c, "POST", "/ok", "pem=1+OR+1%3D1", {"Content-Type": form})
+        );
+        this.assertEquals(
+            "status 200",
+            this.ruleFor(c, "GET", "/internal/status?k=aws_secret_access_key", null, {})
+        );
+        this.assertEquals(
+            "xss",
+            this.ruleFor(c, "GET", "/internal/status?k=%3Cscript%3E", null, {})
+        );
+    }
+
+    @test
+    func customCheckResults(): void {
+        let c = this.client({"customChecks": {"tenant": tenantCheck}});
+        this.assertEquals("status 200", this.ruleFor(c, "GET", "/ok", null, {}));
+        this.assertEquals("status 200", this.ruleFor(c, "GET", "/ok", null, {"X-Tenant": "acme"}));
+        this.assertEquals("tenant", this.ruleFor(c, "GET", "/ok", null, {"X-Tenant": "blocked"}));
+        this.assertEquals("custom", this.hits.get("target"));
+        this.assertEquals("tenant suspended", this.hits.get("value"));
+        this.assertTrue(
+            (this.lines.get("last") as string).startsWith("[waf] rule=tenant target=custom")
+        );
+        this.assertEquals("tenant", this.ruleFor(c, "GET", "/ok", null, {"X-Tenant": "shaped"}));
+        this.assertEquals("header", this.hits.get("target"));
+        this.assertEquals("X-Tenant=shaped", this.hits.get("value"));
+    }
+
+    @test
+    func customChecksRunAfterSignatures(): void {
+        let c = this.client({"customChecks": {"tenant": tenantCheck}});
+        this.assertEquals(
+            "sqli",
+            this.ruleFor(c, "GET", "/ok?q=1+OR+1%3D1", null, {"X-Tenant": "blocked"})
+        );
+        this.assertEquals(
+            "methodOverride",
+            this.ruleFor(c, "GET", "/ok", null, {"X-Tenant": "blocked", "X-HTTP-Method": "PUT"})
+        );
+        let noSignatures = this.client({
+            "customChecks": {"tenant": tenantCheck},
+            "rules": ["tenant"],
+        });
+        this.assertEquals(
+            "tenant",
+            this.ruleFor(noSignatures, "GET", "/ok?q=1+OR+1%3D1", null, {"X-Tenant": "blocked"})
+        );
+    }
+
+    @test
+    func rulesListSelectsChecks(): void {
+        let notListed = this.client({"customChecks": {"tenant": tenantCheck}, "rules": ["sqli"]});
+        this.assertEquals(
+            "status 200",
+            this.ruleFor(notListed, "GET", "/ok", null, {"X-Tenant": "blocked"})
+        );
+        let listed = this.client({
+            "customChecks": {"tenant": tenantCheck},
+            "rules": ["sqli", "tenant"],
+        });
+        this.assertEquals(
+            "tenant",
+            this.ruleFor(listed, "GET", "/ok", null, {"X-Tenant": "blocked"})
+        );
+        this.assertEquals("status 200", this.ruleFor(listed, "GET", "/ok?q=%3Cscript%3E", null, {}));
+    }
+
+    @test
+    func customCheckExcludedByPath(): void {
+        let c = this.client({
+            "customChecks": {"tenant": tenantCheck},
+            "exclusions": [{"paths": ["/internal"], "rules": ["tenant"]}],
+        });
+        this.assertEquals(
+            "status 200",
+            this.ruleFor(c, "GET", "/internal/status", null, {"X-Tenant": "blocked"})
+        );
+        this.assertEquals("sqli", this.ruleFor(c, "GET", "/internal/status?q=1+OR+1%3D1", null, {}));
+        this.assertEquals("tenant", this.ruleFor(c, "GET", "/ok", null, {"X-Tenant": "blocked"}));
+        let allSets = this.client({
+            "customChecks": {"tenant": tenantCheck},
+            "exclusions": [{"paths": ["/internal"]}],
+        });
+        this.assertEquals(
+            "status 200",
+            this.ruleFor(allSets, "GET", "/internal/status?q=1+OR+1%3D1", null, {})
+        );
+        this.assertEquals(
+            "tenant",
+            this.ruleFor(allSets, "GET", "/internal/status", null, {"X-Tenant": "blocked"})
+        );
+    }
+
+    @test
+    func throwingCheckFailsClosed(): void {
+        let c = this.client({
+            "customChecks": {"explode": explodingCheck},
+            "ban": {"threshold": 1, "banSeconds": 60},
+        });
+        this.assertEquals("explode", this.ruleFor(c, "GET", "/ok", null, {"X-Explode": "1"}));
+        this.assertEquals("checkError", this.hits.get("target"));
+        this.assertEquals("lookup failed", this.hits.get("value"));
+        this.assertTrue(
+            (this.lines.get("failure") as string).contains(
+                "[waf] check explode failed: RuntimeError: lookup failed"
+            )
+        );
+        this.assertEquals("status 200", this.ruleFor(c, "GET", "/ok", null, {}));
+    }
+
+    @test
+    func throwingCheckInLogModeIsLoggedAndPasses(): void {
+        let c = this.client({"customChecks": {"explode": explodingCheck}, "mode": "log"});
+        this.assertEquals(200, c.request("GET", "/ok", null, {"X-Explode": "1"}).status);
+        this.assertEquals("explode", this.hits.get("rule"));
+        this.assertTrue((this.lines.get("failure") as string).contains("check explode failed"));
+    }
+
+    @test
+    func unsupportedResultFailsClosed(): void {
+        let c = this.client({"customChecks": {"odd": func(any request): any { return 42; }}});
+        this.assertEquals("odd", this.ruleFor(c, "GET", "/ok", null, {}));
+        this.assertEquals("checkError", this.hits.get("target"));
+    }
+
+    @test
+    func invalidDefinitionsFailAtConstruction(): void {
+        this.assertTrue(this.constructionError({"ruleSets": {"sqli": ["x"]}}).contains("\"sqli\""));
+        this.assertTrue(
+            this.constructionError({"ruleSets": {"nullByte": ["x"]}}).contains("\"nullByte\"")
+        );
+        string bad = this.constructionError({"ruleSets": {"mine": ["ok", "(unclosed"]}});
+        this.assertTrue(bad.contains("\"mine\""));
+        this.assertTrue(bad.contains("(unclosed"));
+        this.assertNotEquals("built", this.constructionError({"ruleSets": {"mine": []}}));
+        this.assertNotEquals("built", this.constructionError({"ruleSets": {"mine": [1]}}));
+        this.assertNotEquals("built", this.constructionError({"ruleSets": ["x"]}));
+        this.assertTrue(
+            this.constructionError({"customChecks": {"xss": tenantCheck}}).contains("\"xss\"")
+        );
+        this.assertTrue(
+            this.constructionError({"customChecks": {"bodySize": tenantCheck}}).contains(
+                "\"bodySize\""
+            )
+        );
+        this.assertTrue(
+            this.constructionError({"ruleSets": {"mine": ["x"]}, "customChecks": {"mine": tenantCheck}}).contains(
+                "\"mine\""
+            )
+        );
+        this.assertNotEquals(
+            "built",
+            this.constructionError({"customChecks": {"c": "not callable"}})
+        );
+        this.assertTrue(
+            this.constructionError({"rules": ["sqli", "nosuch"]}).contains("\"nosuch\"")
+        );
+        this.assertNotEquals(
+            "built",
+            this.constructionError({
+                "customChecks": {"tenant": tenantCheck},
+                "exclusions": [{"fields": ["x"], "rules": ["tenant"]}],
+            })
+        );
+    }
+}

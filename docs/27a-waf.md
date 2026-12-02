@@ -2,9 +2,9 @@
 
 <!-- doctest:strict -->
 
-`gebweb.waf(opts)` creates before-middleware that checks request constraints
-and content signatures. A match normally returns 403 Problem Details before
-the controller runs. Use it alongside authentication, authorization,
+`gebweb.waf(opts)` creates before-middleware that checks request constraints,
+protocol anomalies, content signatures and any custom checks you add. A match
+normally returns 403 Problem Details before the controller runs. Use it alongside authentication, authorization,
 parameterized SQL, output escaping and [browser security headers](27-security.md).
 Signatures catch known patterns; they cannot establish that input is safe.
 
@@ -71,7 +71,10 @@ at setup, not inside a handler: scanners and ban state belong to that instance.
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `rules` | `["sqli", "xss", "rce", "traversal"]` | Active signature sets; an empty list disables signatures. Use these exact names. |
+| `rules` | Every built-in and custom set and check | Active signature sets and custom checks, by name. An empty list disables signatures and custom checks. Unknown names raise `ValueError`. |
+| `ruleSets` | `{}` | Custom signature sets: `dict<string, list<string>>` of name to regex patterns; see [Custom signature sets](#custom-signature-sets). |
+| `customChecks` | `{}` | Custom checks: `dict<string, callable>` of name to `func(any request): any`; see [Custom checks](#custom-checks). |
+| `protocol` | All on | Per-check settings for the protocol checks; see [Protocol checks](#protocol-checks). |
 | `mode` | `"block"` | `"log"` reports matches and lets the request continue; use `"block"` to enforce. |
 | `allowIps` | `[]` | IPv4/IPv6 addresses or CIDRs that bypass all WAF checks, including bans. |
 | `denyIps` | `[]` | Addresses or CIDRs that produce a match unless allowlisted. |
@@ -79,9 +82,9 @@ at setup, not inside a handler: scanners and ban state belong to that instance.
 | `blockedHeaders` | `[]` | Match header presence, case-insensitively. |
 | `blockUserAgents` | `[]` | Case-insensitive substrings of `User-Agent` to match. |
 | `maxBodyBytes` | `0` | Optional body byte limit; zero disables it. Exceeding it is a WAF match, normally 403. |
-| `exclusions` | `[]` | Scoped signature exemptions; see below. |
+| `exclusions` | `[]` | Scoped signature and custom-check exemptions; see below. |
 | `message` | `"forbidden"` | The 403 Problem Details `detail`. |
-| `logger` | Print to stdout | `func(string line): void` receiving a formatted match or malformed-IP message. |
+| `logger` | Print to stdout | `func(string line): void` receiving a formatted match, check-failure or malformed-IP message. |
 | `onBlock` | None | `func(any request, dict<string, any> hit): void`, called on a match in both modes. |
 | `ban` | None | `{"threshold": n, "banSeconds": s}`; both keys are required. |
 | `blocklist` | None | Optional shared `net.IpSet` to receive escalated bans. |
@@ -91,21 +94,140 @@ Allowlisting is a bypass, not a requirement that every client appear in the
 list. Invalid IP/CIDR entries are logged during construction and ignored.
 Provide valid, positive ban settings and use the documented option/rule names.
 
+Without `rules`, every built-in set, every set in `ruleSets` and every check in
+`customChecks` is active. With `rules`, only the listed names are active, built-in
+or custom, so declaring a custom set or check does not switch it on when an
+explicit list leaves it out. `rules` does not govern request constraints or
+protocol checks; configure those with their own options.
+
 ## What gets inspected
 
-Checks stop at the first match, in this order:
+Every check is listed below. Checks stop at the first match, in this order:
 
-1. An allowlisted identity bypasses the middleware.
-2. An existing local ban rejects immediately.
-3. Deny IP, allowed method, blocked header, body size, then user-agent checks.
-4. Signatures against query text, body text, then string-valued headers.
+1. An allowlisted identity (`allowIps`) bypasses the middleware.
+2. An identity with an active local ban is rejected with 403 immediately, before
+   any hook or log line.
+3. Request constraints: `denyIp`, `method`, `blockedHeader`.
+4. Protocol checks, cheapest first: `headerCount`, then path checks (`nullByte`,
+   `pathTraversal`, `invalidEncoding`), query checks (`nullByte`,
+   `invalidEncoding`), then one pass over the headers (`methodOverride`,
+   `headerSize`, `nullByte`).
+5. Request constraints: `bodySize`, then `userAgent`.
+6. Signatures (built-in and custom sets) against the query string, the body,
+   then string-valued headers.
+7. Custom checks, in the order they were declared.
 
-| Set | Example patterns |
-|-----|------------------|
-| `sqli` | `UNION SELECT`, `OR 1=1`, `DROP TABLE` |
-| `xss` | `<script`, `javascript:`, selected event-handler attributes |
-| `rce` | Shell command separators, command substitution, `/bin/sh` |
-| `traversal` | `../`, encoded dot pairs, `/etc/passwd`, `file://` |
+The `rule` in a hit, in `onBlock` and in the log line is the name in the
+first column of each table below.
+
+### Request constraints
+
+| Rule | Option | Matches when |
+|------|--------|--------------|
+| `denyIp` | `denyIps` | The identity from `keyFn` is in a listed address or CIDR. |
+| `method` | `allowedMethods` | The list is non-empty and the uppercased method is not in it. |
+| `blockedHeader` | `blockedHeaders` | Any listed header is present, whatever its value. |
+| `bodySize` | `maxBodyBytes` | The limit is positive and the body is larger, in bytes. A dict or list body counts its JSON serialization. |
+| `userAgent` | `blockUserAgents` | `User-Agent`, lowercased, contains any listed substring. |
+
+### Protocol checks
+
+These run by default. Each is reported under its own rule name and can be
+retuned or switched off through `protocol`, a dict keyed by rule name:
+
+| Rule | Default | Matches when |
+|------|---------|--------------|
+| `headerCount` | `100` | The request has more distinct header names than the limit. Repeated headers arrive joined into one value and count once. |
+| `nullByte` | `true` | The path, query string or a header value contains a NUL character or the text `%00`. |
+| `pathTraversal` | `true` | The path, after turning `\` into `/` and decoding up to three more layers, contains a `..` segment. |
+| `invalidEncoding` | `true` | The path is not valid UTF-8, or the query string has a malformed escape (`%zz`, a truncated `%4`, a lone `%`) or does not decode to valid UTF-8. |
+| `methodOverride` | `true` | An `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override` header is present. |
+| `headerSize` | `16384` | A header value is longer than the limit, in bytes. |
+
+`headerCount` and `headerSize` take a non-negative int limit, `true` for the
+default or `false` (or `0`) to disable. The other entries take a bool. Unknown
+names and other value types raise `ValueError`:
+
+<!-- doctest:fragment context=app -->
+```gb
+gebweb.before(
+    app,
+    gebweb.waf({"protocol": {"methodOverride": false, "headerSize": 32768}})
+);
+```
+
+The defaults are chosen not to break ordinary applications. Browsers send far
+fewer than 100 headers. A browser caps each cookie at about 4 KiB, so a 16 KiB
+`headerSize` leaves room for a `Cookie` header carrying several large cookies;
+it is twice the 8 KiB per-line default of common reverse proxies, so a request
+that passed such a proxy also passes here. The server's own limit on the whole
+header block is 1 MiB.
+
+Gebweb does not honour method-override headers, so an application never needs
+them; a client sending one is usually probing for a proxy or framework that
+does. Turn `methodOverride` off only if something in front of the application
+relies on them.
+
+The HTTP server already decodes and canonicalizes the path before the WAF sees
+it: a single-encoded `%2e%2e` or `..%2f` has been resolved, and a malformed
+path escape is rejected with 400. `pathTraversal` therefore catches what
+survives that step: double-encoded forms such as `%252e%252e` or `..%252f`, and
+backslash forms such as `..%5c`. Requests built directly, as `TestClient`
+does, are decoded but not canonicalized, so a plain `..` segment matches too.
+`invalidEncoding` rejects legacy non-UTF-8 query encodings such as a Latin-1
+`%E9`; switch it off if old clients still send them.
+
+There is no framing check. The server rejects a request with differing
+`Content-Length` values (400) or an unsupported `Transfer-Encoding` (501), and
+for a chunked request it removes `Content-Length` and consumes
+`Transfer-Encoding` before the application runs, so the WAF never sees
+conflicting framing headers.
+
+### Signatures
+
+Every pattern is an RE2 regular expression; `(?i)` makes it case-insensitive.
+All active sets, built-in and custom, are compiled once into a single scanner,
+so each value is scanned in one pass.
+
+`sqli` (SQL injection):
+
+- `(?i)\bunion\b\s+\bselect\b` - `UNION` followed by `SELECT`.
+- `(?i)\bor\b\s+1\s*=\s*1` - the `OR 1=1` tautology.
+- `(?i)';\s*--` - a quote and semicolon followed by a SQL comment.
+- `(?i)\bsleep\s*\(` - a `sleep(` call, used for time-based probing.
+- `(?i)\bxp_cmdshell\b` - the SQL Server command-shell procedure.
+- `(?i)\bdrop\b\s+\btable\b` - `DROP TABLE`.
+- `(?i);\s*(drop|union|select|insert|update|delete)\b` - a stacked statement
+  after a semicolon.
+
+`xss` (script injection):
+
+- `(?i)<script\b` - a `<script` tag.
+- `(?i)javascript:` - a `javascript:` URL.
+- `(?i)\bon(error|load|click|mouseover|focus)\s*=` - the `onerror`, `onload`,
+  `onclick`, `onmouseover` and `onfocus` event-handler attributes.
+- `(?i)<iframe\b` - an `<iframe` tag.
+- `(?i)<svg[^>]*\bon\w+\s*=` - an `<svg` tag with any `on...` attribute.
+- `(?i)document\.cookie` - a read of `document.cookie`.
+
+`rce` (shell and command execution):
+
+- `(?i);\s*(cat|ls|wget|curl|bash|sh|nc|ncat|chmod)\b` - a semicolon followed
+  by a common shell command.
+- `\$\([^)]*\)` - `$(...)` command substitution.
+- `(?i)\|\s*(sh|bash)\b` - a pipe into `sh` or `bash`.
+- `(?i)/bin/(sh|bash)\b` - a path to `/bin/sh` or `/bin/bash`.
+- `(?i)\b(system|exec|passthru|popen)\s*\(` - a `system(`, `exec(`,
+  `passthru(` or `popen(` call.
+
+`traversal` (path traversal in content):
+
+- `\.\./` - `../`.
+- `\.\.\\` - `..\`.
+- `(?i)%2e%2e` - an encoded dot pair.
+- `(?i)/etc/passwd` - the Unix password file.
+- `(?i)/proc/self` - the Linux process self-inspection tree.
+- `(?i)file://` - a `file://` URL.
 
 The query string and URL-encoded form body are checked raw and after up to
 three URL-decoding steps. Other text bodies and header values are scanned
@@ -113,13 +235,126 @@ without that URL decoding. With field exclusions, JSON is parsed and walked;
 without them its text representation is scanned. Raw `bytes` bodies count
 toward the size limit but are not content-signature scanned. This is not a
 multipart/file-upload parser, HTML sanitizer, SQL parser or recursive decoder
-for every possible encoding. The request path itself is not signature-scanned;
-use the [abuse guard](09-middleware.md#abuse-guard) for known probe paths.
+for every possible encoding. Signatures do not scan the path; the
+`pathTraversal` protocol check covers encoded traversal there, and the
+[abuse guard](09-middleware.md#abuse-guard) covers known probe paths.
 
 Use application/server body caps to protect resource consumption. WAF checking
 happens after a request is available. For dictionary/list bodies, its size
 check uses the JSON serialization supplied to the scanner, not an original
 wire representation with whitespace preserved.
+
+## Custom signature sets
+
+`ruleSets` adds named sets of regex patterns for content your application
+should never receive. They are compiled into the same scanner as the built-in
+sets, so they inspect the same targets (query, body, headers) with the same
+decoding, are selected by `rules`, are scoped by `exclusions` and are reported
+under their own name:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import waf_app;
+
+let app = waf_app.build({
+    "ruleSets": {"secrets": ["(?i)aws_secret_access_key", "(?i)-----BEGIN [A-Z ]*PRIVATE KEY"]},
+    "onBlock": func(any request, dict<string, any> hit): void {
+        io.println("${hit["rule"]} in ${hit["target"]}");
+    },
+    "logger": func(string line): void {},
+});
+let client = gebweb.TestClient(app);
+io.println(client.get("/search?q=aws_secret_access_key%3Dabc").status);
+io.println(client.get("/search?q=1+OR+1%3D1").status);
+io.println(client.get("/search?q=garden+chairs").status);
+```
+
+```text
+secrets in query
+403
+sqli in query
+403
+200
+```
+
+Each name must differ from the built-in set names and every check name, and
+each value must be a non-empty list of patterns. A name that collides, a
+pattern that does not compile (the message names the set and the pattern) or
+a value of the wrong shape raises `ValueError` during construction.
+
+## Custom checks
+
+`customChecks` adds named callables for decisions a pattern cannot express,
+such as a suspended tenant or a header combination. Each receives the request
+and returns `null` to pass, a string (the hit's `value`) or a dict with
+optional `target` and `value` keys to report a match under the check's name.
+Checks run after the built-in checks and signatures, in declaration order, and
+only when no earlier check matched:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import waf_app;
+
+let suspended = ["globex"];
+let app = waf_app.build({
+    "customChecks": {
+        "suspendedTenant": func(any request): any {
+            let tenant = request.header("X-Tenant");
+            if (tenant != null && suspended.contains(tenant as string)) {
+                return {"target": "header", "value": tenant};
+            }
+            return null;
+        },
+        "quota": func(any request): any {
+            if (request.header("X-Plan") == "metered") {
+                throw RuntimeError("quota service unavailable");
+            }
+            return null;
+        },
+    },
+    "onBlock": func(any request, dict<string, any> hit): void {
+        io.println("${hit["rule"]} ${hit["target"]}");
+    },
+    "logger": func(string line): void {
+        if (line.contains(" failed: ")) {
+            io.println(line);
+        }
+    },
+});
+let client = gebweb.TestClient(app);
+io.println(client.request("GET", "/search?q=chairs", null, {"X-Tenant": "acme"}).status);
+io.println(client.request("GET", "/search?q=chairs", null, {"X-Tenant": "globex"}).status);
+io.println(client.request("GET", "/search?q=chairs", null, {"X-Plan": "metered"}).status);
+```
+
+```text
+200
+suspendedTenant header
+403
+[waf] check quota failed: RuntimeError: quota service unavailable
+quota checkError
+403
+```
+
+A string result is reported with target `custom`, as is a dict without a
+`target`. Values are truncated to 200 characters.
+
+Checks fail closed. A check that throws, or returns anything other than
+`null`, a string or a dict, is a match with target `checkError`: the logger
+receives `[waf] check NAME failed: ...` with the error class and message, then
+the usual match line, and in block mode the request gets 403. A broken check
+therefore cannot silently open the WAF. A `checkError` match does not count
+toward a ban, so a failing dependency does not ban every client. In log mode
+the request continues, as for any other match.
+
+Names follow the same rules as custom sets: they must not collide with a
+built-in or custom set name or a built-in check name, and each value must be
+callable, or construction raises `ValueError`. Checks run synchronously on
+every request that reaches them, so keep them cheap and bounded.
 
 ## Trial rules and collect diagnostics
 
@@ -209,13 +444,18 @@ io.println(client.request("POST", "/support", {"message": "1 OR 1=1"}, {}).statu
 | `paths` | Path prefixes on slash boundaries: `/support` covers itself and `/support/...`, not `/supporting`. Omitted applies everywhere. |
 | `fields` | Exact query/form/JSON field names. JSON keys match at any depth and exempt the value subtree. Field names themselves remain scanned. |
 | `headers` | Case-insensitive header names whose values are exempt. |
-| `rules` | Named sets to omit; omitted or empty means all active sets. |
+| `rules` | Signature sets (built-in or custom) and custom checks to omit; omitted or empty means all active sets. |
 
 Every value is a list of strings. An entry needs paths, fields or headers.
 Unknown exclusion keys, unknown excluded rule names and invalid entry shapes
 raise `ValueError` during construction. Multiple matching entries combine
 their exemptions. A paths-only entry exempts all signatures on those paths;
-it does not exempt IP rules, bans or other request constraints.
+it does not exempt IP rules, bans, request constraints, protocol checks or
+custom checks. A custom check is exempted only when its name is listed in a
+paths-only entry's `rules`, since a check sees the whole request rather than a
+field; naming a check in an entry with `fields` or `headers` raises
+`ValueError`. Protocol checks are switched off through `protocol`, not
+`exclusions`.
 
 Field exemptions apply to query/form pairs and parsed JSON, not arbitrary raw
 text or multipart file contents. Exempting a field does not make it safe to

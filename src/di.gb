@@ -93,6 +93,8 @@ export class Container {
      * lazily resolving the chosen service. Populated from YAML
      * bindings: entries. */
     dict<string, string> interfaceBindings;
+    /* Factories for parameterised types such as `SqlRepository<User>`, keyed by genericKey. */
+    dict<string, callable> genericFactories;
 
     func Container() {
         this.factories = {};
@@ -109,6 +111,7 @@ export class Container {
         this.serviceShared = {};
         this.aliases = {};
         this.interfaceBindings = {};
+        this.genericFactories = {};
     }
 }
 
@@ -348,6 +351,63 @@ export func registerInstance(Container c, any classRef, any instance): Container
     c.cache[classRef] = instance;
     c._lock.unlock();
     return c;
+}
+
+/**
+ * The lookup key of a parameterised type, with module qualifiers
+ * dropped: `gebweb.SqlRepository<models.User>` -> `SqlRepository<User>`.
+ */
+export func genericKey(string typeName): string {
+    string out = "";
+    string word = "";
+    for (let i = 0; i < typeName.length(); i = i + 1) {
+        string ch = typeName.substring(i, i + 1);
+        if (ch == "<" || ch == ">" || ch == "," || ch == " " || ch == "?") {
+            out = out + bareName(word) + (ch == " " ? "" : ch);
+            word = "";
+        } else {
+            word = word + ch;
+        }
+    }
+    return out + bareName(word);
+}
+
+func bareName(string name): string {
+    let dot = name.lastIndexOf(".");
+    return dot < 0 ? name : name.substring(dot + 1, name.length());
+}
+
+/**
+ * Register a factory for a parameterised type such as
+ * `SqlRepository<User>`. A constructor parameter declared with that
+ * type gets the factory's value, created once and then shared.
+ */
+export func registerGeneric(Container c, string typeName, callable factory): Container {
+    c._lock.lock();
+    c.genericFactories[genericKey(typeName)] = factory;
+    c._lock.unlock();
+    return c;
+}
+
+/** True when `typeName` has a registerGeneric binding. */
+export func hasGeneric(Container c, string typeName): bool {
+    c._lock.lock();
+    bool found = c.genericFactories.contains(genericKey(typeName));
+    c._lock.unlock();
+    return found;
+}
+
+/** The shared value for a registerGeneric binding, or null when none is registered. */
+export func resolveGeneric(Container c, string typeName): any {
+    string key = genericKey(typeName);
+    c._lock.lock();
+    any cached = c.cache.contains(key) ? c.cache[key] : null;
+    ?callable factory = c.genericFactories.contains(key) ? c.genericFactories[key] : null;
+    c._lock.unlock();
+    if (cached != null || factory == null) {
+        return cached;
+    }
+    return diCachePut(c, key, (factory as callable)());
 }
 
 /**
@@ -626,6 +686,12 @@ export func resolveDependency(Container c, dict<string, any> param, callable par
     }
     if (c.interfaceBindings.contains(bareType)) {
         return resolveService(c, c.interfaceBindings[bareType] as string, parameterResolver);
+    }
+    if (ptype.contains("<")) {
+        let generic = resolveGeneric(c, ptype);
+        if (generic != null) {
+            return generic;
+        }
     }
     let autoId = singleImplFor(c, bareType);
     if (autoId != null) {

@@ -22,7 +22,7 @@ Every example in it runs as shown.
 ## Install Gebweb
 
 Install the [Geblang toolchain](https://github.com/dwgebler/geblang), version
-1.47.0 or later, first.
+1.48.0 or later, first.
 Gebweb has two parts: the framework package that your program imports and an
 optional CLI for creating, developing, and building projects.
 
@@ -32,7 +32,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.11.2
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.12.0
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -53,7 +53,7 @@ In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.11.2
+geblang install github.com/dwgebler/gebweb@v1.12.0
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is
@@ -119,10 +119,6 @@ module note_repository;
 import db;
 import note;
 
-func toNote(dict<string, any> row): note.Note {
-    return note.Note(row["id"] as int, row["text"] as string);
-}
-
 export class NoteRepository {
     db.Connection conn;
 
@@ -131,12 +127,11 @@ export class NoteRepository {
     }
 
     func all(): list<note.Note> {
-        return this.conn.query("SELECT id, text FROM notes ORDER BY id").all().map(toNote);
+        return this.conn.query("SELECT id, text FROM notes ORDER BY id").mapTo(note.Note);
     }
 
     func find(int id): ?note.Note {
-        let row = this.conn.queryOne("SELECT id, text FROM notes WHERE id = ?", id);
-        return row == null ? null : toNote(row);
+        return this.conn.queryOne(note.Note, "SELECT id, text FROM notes WHERE id = ?", id);
     }
 
     func add(note.NewNote input): note.Note {
@@ -146,9 +141,13 @@ export class NoteRepository {
 }
 ```
 
-Values always go through `?` placeholders, never into the SQL string. Requests
-run in parallel and share the repository, so it must not keep per-request
-state in its fields; see [Concurrency and shared state](35-concurrency.md).
+`mapTo` and `queryOne(Class, ...)` build `Note` values from the rows, calling
+the constructor with the matching columns. Values always go through `?`
+placeholders, never into the SQL string. Requests run in parallel and share
+the repository, so it must not keep per-request state in its fields; see
+[Concurrency and shared state](35-concurrency.md).
+[Entities and repositories](06d-entities.md) covers `SqlRepository`, which
+writes the common queries for you.
 
 ### A controller
 
@@ -208,8 +207,9 @@ export class NotesController extends gebweb.Controller {
   status and the `Location` header.
 - `this.notFound(...)` throws an HTTP exception that becomes a 404 response.
 
-Every route also appears in the generated OpenAPI document at
-`/openapi.json` and in SwaggerUI at `/docs`, with `@Summary` as its title.
+With `GEBWEB_ENV=dev`, every route also appears in the generated OpenAPI
+document at `/openapi.json` and in SwaggerUI at `/docs`, with `@Summary` as
+its title.
 
 ### Wiring the app
 
@@ -400,10 +400,14 @@ instances, and `@ApiResource` classes ([Repositories](06-repositories.md)).
 `gebweb.app([])` behaves like `gebweb.app()`.
 
 `gebweb.setInfo(app, info)` sets the OpenAPI `info` object, as `build` does
-above. The `/openapi.json` and `/docs` routes are mounted by default; turn
-them off with `gebweb.app([], {"docs": false})`, keep the spec but drop
-SwaggerUI with `{"swaggerUi": false}`, or set `GEBWEB_DOCS=off`. They are off
-by default when `GEBWEB_ENV` is `prod` or `production`.
+above. The `/openapi.json` and `/docs` routes are mounted when `GEBWEB_ENV`
+is `dev` or `test`. `gebweb dev` sets `GEBWEB_ENV=dev` unless you set it
+yourself; when you run the entry file another way, set `GEBWEB_ENV=dev` for
+local development. An unset `GEBWEB_ENV` counts as production and mounts
+neither; pass
+`gebweb.app([], {"docs": true})` or set `GEBWEB_DOCS=on` to mount them there.
+`{"docs": false}` or `GEBWEB_DOCS=off` turns them off everywhere, and
+`{"swaggerUi": false}` keeps the spec but drops SwaggerUI.
 `gebweb.useDocsAuth(app, guard)` keeps them mounted behind a check. See
 [OpenAPI and SwaggerUI](13-openapi.md).
 

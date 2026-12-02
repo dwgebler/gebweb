@@ -17,6 +17,7 @@ Each section is optional:
 | `parameters` | Flat string keys mapped to values, including lists and dictionaries. |
 | `services` | Service IDs mapped to class/configuration entries or aliases. |
 | `bindings` | Interface names mapped to registered service IDs. |
+| `session` | The session store `gebweb.useSession(app)` builds; see [Session stores](24a-session-stores.md#choosing-the-store-in-configuration). |
 
 Unknown top-level sections are ignored. Check spelling: they do not produce a
 configuration validation error.
@@ -121,8 +122,11 @@ if (io.exists(".env")) {
 }
 ```
 
-`loadAndApply` overwrites existing environment variables. Keep this a local
-convenience; do not ship `.env` in a release or commit credentials. Follow the
+`loadAndApply` never overwrites existing environment variables: a value
+already set in the process wins over the file. To layer files, load the most
+specific one first (for example `.env.local`, then `.env`); each later file only
+fills in what is still missing. Keep this a local convenience; do not ship
+`.env` in a release or commit credentials. Follow the
 [standard entry point](01-getting-started.md), including `cli.checkArgs` before
 building the app so `--dev` takes effect before configuration is loaded.
 

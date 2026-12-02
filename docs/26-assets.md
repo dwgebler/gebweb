@@ -161,7 +161,13 @@ on the underlying stdlib router does not apply to assets. See
 Both indexing and delivery resolve symlinks and require the target to remain
 inside the configured public root. Paths that escape the configured root return
 404, including a previously indexed symlink retargeted outside the root.
-Delivery uses the checked canonical path. Keep the directory tree owned by a
+Delivery uses the checked canonical path.
+
+Dotfiles and dot-directories are never assets, in any mode (dev,
+`fingerprint: false` or fingerprinted): a path with a segment starting with
+`.`, such as `.env`, `.git/config` or `css/.cache/a.css`, is not indexed and
+returns 404, as does a symlink whose target is one. Serve `/.well-known/`
+files from a route instead. Keep the directory tree owned by a
 trusted deployment account: path checks are not filesystem isolation against
 an attacker replacing files or directories while files are being opened.
 

@@ -1,9 +1,10 @@
 /**
- * @title Disabling the OpenAPI spec and SwaggerUI docs routes
- * @summary /openapi.json (spec) and /docs (SwaggerUI) mount by default but can
- * be turned off independently for production via gebweb.app opts ({"openapi":
- * false} / {"swaggerUi": false} / {"docs": false}) or GEBWEB_DOCS / GEBWEB_ENV;
- * explicit opts win, and the UI is forced off when the spec is off.
+ * @title Mounting the OpenAPI spec and SwaggerUI docs routes
+ * @summary /openapi.json (spec) and /docs (SwaggerUI) mount only when
+ * GEBWEB_ENV is explicitly dev or test, GEBWEB_DOCS is on, or gebweb.app opts
+ * ask for them ({"docs": true} / {"openapi": ...} / {"swaggerUi": ...}); an
+ * unset GEBWEB_ENV (production) mounts neither. Explicit opts win, and the UI
+ * is forced off when the spec is off.
  */
 import test;
 import gebweb;
@@ -15,70 +16,75 @@ class PingController {
     func ping(): dict<string, any> { return {"ok": true}; }
 }
 
+func statuses(gebweb.GebwebApp app): list<int> {
+    let client = gebweb.TestClient(app);
+    return [client.get("/openapi.json").status, client.get("/docs").status];
+}
+
+func appUnder(string name, string value): gebweb.GebwebApp {
+    sys.setenv(name, value);
+    let app = gebweb.app();
+    sys.setenv(name, "");
+    return app;
+}
+
 class DocsDisableTest extends test.Test {
     @test
-    func bothMountByDefault(): void {
+    func unsetEnvironmentMountsNeither(): void {
+        this.assertEquals([404, 404], statuses(gebweb.app()));
         let client = gebweb.TestClient(gebweb.app());
-        client.get("/openapi.json").assertStatus(200);
-        client.get("/docs").assertStatus(200);
-    }
-
-    @test
-    func docsShorthandDisablesBoth(): void {
-        let client = gebweb.TestClient(gebweb.app([], {"docs": false}));
-        client.get("/openapi.json").assertStatus(404);
-        client.get("/docs").assertStatus(404);
         client.get("/ping").assertStatus(200);
     }
 
     @test
+    func devAndTestEnvironmentsMountBoth(): void {
+        for (env in ["dev", "development", "Development", "test", "TEST"]) {
+            this.assertEquals([200, 200], statuses(appUnder("GEBWEB_ENV", env)));
+        }
+    }
+
+    @test
+    func otherEnvironmentsMountNeither(): void {
+        for (env in ["prod", "Prod", "PRODUCTION", "staging", " "]) {
+            this.assertEquals([404, 404], statuses(appUnder("GEBWEB_ENV", env)));
+        }
+    }
+
+    @test
+    func docsOptionMountsBothInProduction(): void {
+        this.assertEquals([200, 200], statuses(gebweb.app([], {"docs": true})));
+        sys.setenv("GEBWEB_ENV", "production");
+        let app = gebweb.app([], {"docs": true});
+        sys.setenv("GEBWEB_ENV", "");
+        this.assertEquals([200, 200], statuses(app));
+    }
+
+    @test
+    func docsShorthandDisablesBoth(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = gebweb.app([], {"docs": false});
+        sys.setenv("GEBWEB_ENV", "");
+        this.assertEquals([404, 404], statuses(app));
+        gebweb.TestClient(app).get("/ping").assertStatus(200);
+    }
+
+    @test
     func swaggerUiOffKeepsSpec(): void {
-        let client = gebweb.TestClient(gebweb.app([], {"swaggerUi": false}));
-        client.get("/openapi.json").assertStatus(200);
-        client.get("/docs").assertStatus(404);
+        this.assertEquals([200, 404], statuses(gebweb.app([], {"docs": true, "swaggerUi": false})));
+        this.assertEquals([200, 404], statuses(gebweb.app([], {"openapi": true})));
     }
 
     @test
     func specOffForcesUiOff(): void {
-        let client = gebweb.TestClient(gebweb.app([], {"openapi": false, "swaggerUi": true}));
-        client.get("/openapi.json").assertStatus(404);
-        client.get("/docs").assertStatus(404);
+        this.assertEquals([404, 404], statuses(gebweb.app([], {"openapi": false, "swaggerUi": true})));
     }
 
     @test
-    func gebwebDocsEnvDisablesBoth(): void {
-        sys.setenv("GEBWEB_DOCS", "off");
-        let app = gebweb.app();
-        sys.setenv("GEBWEB_DOCS", "");
-        let client = gebweb.TestClient(app);
-        client.get("/openapi.json").assertStatus(404);
-        client.get("/docs").assertStatus(404);
-    }
-
-    @test
-    func productionEnvDisablesBoth(): void {
-        sys.setenv("GEBWEB_ENV", "production");
-        let app = gebweb.app();
+    func gebwebDocsEnvDecidesWhenSet(): void {
+        this.assertEquals([200, 200], statuses(appUnder("GEBWEB_DOCS", "on")));
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = appUnder("GEBWEB_DOCS", "off");
         sys.setenv("GEBWEB_ENV", "");
-        gebweb.TestClient(app).get("/docs").assertStatus(404);
-    }
-
-    @test
-    func everyProductionSpellingDisablesDocsButUnsetKeepsThem(): void {
-        for (env in ["prod", "Prod", "PRODUCTION"]) {
-            sys.setenv("GEBWEB_ENV", env);
-            let app = gebweb.app();
-            sys.setenv("GEBWEB_ENV", "");
-            gebweb.TestClient(app).get("/openapi.json").assertStatus(404);
-        }
-        gebweb.TestClient(gebweb.app()).get("/openapi.json").assertStatus(200);
-    }
-
-    @test
-    func optsOverrideProductionEnv(): void {
-        sys.setenv("GEBWEB_ENV", "production");
-        let app = gebweb.app([], {"docs": true});
-        sys.setenv("GEBWEB_ENV", "");
-        gebweb.TestClient(app).get("/openapi.json").assertStatus(200);
+        this.assertEquals([404, 404], statuses(app));
     }
 }

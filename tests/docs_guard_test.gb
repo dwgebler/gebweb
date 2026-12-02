@@ -1,7 +1,7 @@
 /**
  * @title Guarding the API docs
  * @summary gebweb.useDocsAuth protects /docs and /openapi.json even though it
- * is called after gebweb.app() mounts them: basic, bearer, app-auth and custom
+ * is called after gebweb.app([], {"docs": true}) mounts them: basic, bearer, app-auth and custom
  * guards deny without credentials and admit with them.
  */
 import encoding;
@@ -33,7 +33,7 @@ func statuses(gebweb.GebwebApp app, dict<string, any> headers): list<int> {
 class DocsGuardTest extends test.Test {
     @test
     func basicAuthGuardProtectsBothRoutes(): void {
-        let app = gebweb.app();
+        let app = gebweb.app([], {"docs": true});
         gebweb.useDocsAuth(app, gebweb.basicAuthGuard("admin", "s3cret"));
         string good = "Basic " + encoding.base64Encode("admin:s3cret");
         string bad = "Basic " + encoding.base64Encode("admin:wrong");
@@ -45,7 +45,7 @@ class DocsGuardTest extends test.Test {
 
     @test
     func bearerTokenGuardProtectsBothRoutes(): void {
-        let app = gebweb.app();
+        let app = gebweb.app([], {"docs": true});
         gebweb.useDocsAuth(app, gebweb.bearerTokenGuard("docs-token"));
 
         this.assertEquals([401, 401], statuses(app, {}));
@@ -54,7 +54,7 @@ class DocsGuardTest extends test.Test {
 
     @test
     func appAuthGuardChecksUserAndRoles(): void {
-        let app = gebweb.app();
+        let app = gebweb.app([], {"docs": true});
         gebweb.useAuth(app, Account, [gebweb.apiKeyAuthenticator(accountForKey)]);
         gebweb.useDocsAuth(app, gebweb.requireAppAuth(app, ["admin"]));
 
@@ -65,7 +65,7 @@ class DocsGuardTest extends test.Test {
 
     @test
     func customGuardRunsPerRequest(): void {
-        let app = gebweb.app();
+        let app = gebweb.app([], {"docs": true});
         gebweb.useDocsAuth(app, func(any request): ?dict<string, any> {
             return {"status": 404, "body": "hidden"};
         });
@@ -75,6 +75,27 @@ class DocsGuardTest extends test.Test {
 
     @test
     func docsArePublicWithoutAGuard(): void {
-        this.assertEquals([200, 200], statuses(gebweb.app(), {}));
+        this.assertEquals([200, 200], statuses(gebweb.app([], {"docs": true}), {}));
+    }
+
+    @test
+    func malformedBasicCredentialsGetAChallengeNotAnError(): void {
+        let app = gebweb.app([], {"docs": true});
+        gebweb.useDocsAuth(app, gebweb.basicAuthGuard("admin", "s3cret"));
+        for (header in ["Basic !!!not-base64!!!", "Basic ", "Basic " + encoding.base64Encode("no-colon"), "Basic " + encoding.base64Encode("admin:s3cre"), "Basic " + encoding.base64Encode("admi:s3cret"), "Bearer x"]) {
+            this.assertEquals([401, 401], statuses(app, {"Authorization": header}));
+        }
+        let client = gebweb.TestClient(app);
+        let challenge = client.request("GET", "/docs", null, {"Authorization": "Basic %%%"});
+        this.assertEquals("Basic realm=\"Gebweb docs\"", challenge.headers["WWW-Authenticate"]);
+    }
+
+    @test
+    func bearerGuardRejectsNearMisses(): void {
+        let app = gebweb.app([], {"docs": true});
+        gebweb.useDocsAuth(app, gebweb.bearerTokenGuard("docs-token"));
+        for (header in ["Bearer docs-toke", "Bearer docs-token2", "Bearer ", "bearer docs-token", "Basic docs-token"]) {
+            this.assertEquals([401, 401], statuses(app, {"Authorization": header}));
+        }
     }
 }

@@ -1,0 +1,249 @@
+module gebweb.signedurl;
+
+/**
+ * Expiring signed links. The signature is a hex HMAC-SHA256 over the decoded
+ * path, the sorted query parameters and the `expires` timestamp. The first
+ * key signs; every key verifies, so keys can rotate.
+ */
+
+import crypt;
+import time;
+import encoding;
+import secrets;
+import gebweb.errors as errors;
+import gebweb.request as reqmod;
+
+export class SignedUrlConfig {
+    list<string> keys;
+    string publicBaseUrl;
+
+    func SignedUrlConfig(list<string> keys, string publicBaseUrl) {
+        if (keys.isEmpty()) {
+            throw ValueError("gebweb.useSignedUrls: at least one key is required");
+        }
+        for (key in keys) {
+            if (key.length() < 32) {
+                throw ValueError("gebweb.useSignedUrls: each key must be at least 32 characters");
+            }
+        }
+        this.keys = keys;
+        this.publicBaseUrl = normalizeBaseUrl(publicBaseUrl);
+    }
+}
+
+export func normalizeBaseUrl(string raw): string {
+    string base = raw.trim();
+    while (base.endsWith("/")) {
+        base = base.substring(0, base.length() - 1);
+    }
+    if (!base.isEmpty() && !base.startsWith("https://") && !base.startsWith("http://")) {
+        throw ValueError("gebweb.useSignedUrls: publicBaseUrl must be an absolute http(s) URL");
+    }
+    return base;
+}
+
+export func newConfig(dict<string, any> opts, ?string fallbackSecret, string fallbackBaseUrl): SignedUrlConfig {
+    for (key in opts.keys()) {
+        if (!["keys", "publicBaseUrl"].contains(key)) {
+            throw ValueError("gebweb.useSignedUrls: unknown option '" + (key as string) + "' (allowed: keys, publicBaseUrl)");
+        }
+    }
+    list<string> keys = [];
+    let given = opts["keys"] ?? null;
+    if (given instanceof string) {
+        keys.push(given as string);
+    } else if (given instanceof list) {
+        for (k in given as list<any>) {
+            if (!(k instanceof string)) {
+                throw ValueError("gebweb.useSignedUrls: keys must be strings");
+            }
+            keys.push(k as string);
+        }
+    } else if (given != null) {
+        throw ValueError("gebweb.useSignedUrls: keys must be a string or a list of strings");
+    } else if (fallbackSecret != null) {
+        keys.push(derivedKey(fallbackSecret as string));
+    }
+    return SignedUrlConfig(keys, (opts["publicBaseUrl"] ?? fallbackBaseUrl) as string);
+}
+
+/* A separate key per purpose, so a signed URL can never double as a CSRF token. */
+export func derivedKey(string secret): string {
+    return crypt.hmacSha256(secret, "gebweb.signed-url.v1");
+}
+
+func pathEncode(string path): string {
+    list<string> parts = [];
+    for (segment in path.split("/")) {
+        parts.push(encoding.urlEncode(segment as string).replace("+", "%20"));
+    }
+    return parts.join("/");
+}
+
+func queryEncode(string text): string {
+    return encoding.urlEncode(text);
+}
+
+func valueText(any value): string {
+    if (value instanceof string) {
+        return value as string;
+    }
+    if (value instanceof bool) {
+        return (value as bool) ? "true" : "false";
+    }
+    if (value instanceof int || value instanceof decimal || value instanceof float) {
+        return value as string;
+    }
+    throw ValueError("gebweb.signedUrl: parameter values must be strings, numbers, booleans or lists of them");
+}
+
+func canonical(string path, list<list<string>> pairs): string {
+    let sorted = pairs.sorted(func(list<string> a, list<string> b): bool {
+        return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]);
+    });
+    list<string> encoded = [];
+    for (pair in sorted) {
+        encoded.push(queryEncode(pair[0]) + "=" + queryEncode(pair[1]));
+    }
+    return "GEBWEB-SIGNED-URL-V1\n" + path + "\n" + encoded.join("&");
+}
+
+/** Fills `{name}` segments from `params`; the rest become query parameters. */
+export func sign(SignedUrlConfig cfg, string template, dict<string, any> params, int ttlSeconds, bool absolute): string {
+    if (ttlSeconds <= 0) {
+        throw ValueError("gebweb.signedUrl: ttlSeconds must be positive");
+    }
+    if (!template.startsWith("/")) {
+        throw ValueError("gebweb.signedUrl: path must start with '/'");
+    }
+    dict<string, any> rest = params.copy();
+    string path = "";
+    int i = 0;
+    while (i < template.length()) {
+        string ch = template.substring(i, i + 1);
+        if (ch != "{") {
+            path += ch;
+            i += 1;
+            continue;
+        }
+        int close = template.substring(i).indexOf("}");
+        if (close < 0) {
+            throw ValueError("gebweb.signedUrl: unclosed '{' in " + template);
+        }
+        close += i;
+        string name = template.substring(i + 1, close);
+        if (!rest.contains(name)) {
+            throw ValueError("gebweb.signedUrl: missing path parameter '" + name + "'");
+        }
+        string text = valueText(rest[name]);
+        if (text.isEmpty() || text.contains("/")) {
+            throw ValueError("gebweb.signedUrl: path parameter '" + name + "' must be a non-empty segment");
+        }
+        path += text;
+        rest.delete(name);
+        i = close + 1;
+    }
+    list<list<string>> pairs = [];
+    for (name, value in rest) {
+        if (name == "expires" || name == "signature") {
+            throw ValueError("gebweb.signedUrl: '" + name + "' is reserved for the signature");
+        }
+        let values = value instanceof list ? value as list<any> : [value];
+        for (v in values) {
+            pairs.push([name, valueText(v)]);
+        }
+    }
+    # Rounded up so a link is valid for at least ttlSeconds, never cut short by second truncation.
+    int expiresAt = (time.unixMilli() + ttlSeconds * 1000 + 999) // 1000;
+    pairs.push(["expires", expiresAt as string]);
+    string signature = crypt.hmacSha256(cfg.keys[0], canonical(path, pairs));
+    list<string> query = [];
+    for (pair in pairs) {
+        query.push(queryEncode(pair[0]) + "=" + queryEncode(pair[1]));
+    }
+    query.push("signature=" + signature);
+    string relative = pathEncode(path) + "?" + query.join("&");
+    if (!absolute) {
+        return relative;
+    }
+    if (cfg.publicBaseUrl.isEmpty()) {
+        throw ValueError("gebweb.signedUrl: an absolute URL needs publicBaseUrl in gebweb.useSignedUrls");
+    }
+    return cfg.publicBaseUrl + relative;
+}
+
+/** Returns "valid", "missing", "invalid" or "expired" for the request's path and query. */
+export func verify(SignedUrlConfig cfg, dict<string, any> request): string {
+    let req = reqmod.Request(request);
+    string path = (request["path"] ?? "") as string;
+    int mark = path.indexOf("?");
+    if (mark >= 0) {
+        path = path.substring(0, mark);
+    }
+    list<list<string>> pairs = [];
+    list<string> signatures = [];
+    ?string expires = null;
+    for (raw in req.rawQuery().split("&")) {
+        let p = raw as string;
+        if (p.isEmpty()) {
+            continue;
+        }
+        int eq = p.indexOf("=");
+        string key = reqmod.urlDecode(eq < 0 ? p : p.substring(0, eq));
+        string value = eq < 0 ? "" : reqmod.urlDecode(p.substring(eq + 1));
+        if (key == "signature") {
+            signatures.push(value);
+            continue;
+        }
+        if (key == "expires") {
+            if (expires != null) {
+                return "invalid";
+            }
+            expires = value;
+        }
+        pairs.push([key, value]);
+    }
+    if (signatures.isEmpty()) {
+        return "missing";
+    }
+    if (signatures.length() > 1 || expires == null) {
+        return "invalid";
+    }
+    string message = canonical(path, pairs);
+    bool matched = false;
+    for (key in cfg.keys) {
+        if (secrets.constantTimeEqual(crypt.hmacSha256(key, message), signatures[0])) {
+            matched = true;
+        }
+    }
+    if (!matched) {
+        return "invalid";
+    }
+    int at = 0;
+    try {
+        at = (expires as string).toInt();
+    } catch (ValueError e) {
+        return "invalid";
+    }
+    return time.unixMilli() < at * 1000 ? "valid" : "expired";
+}
+
+export func forbiddenResponse(string reason): dict<string, any> {
+    string detail = reason == "expired" ? "This link has expired." : "This link is not valid.";
+    return errors.problemResponse(errors.ForbiddenError(detail));
+}
+
+/** Wraps a route adapter so requests without a valid, unexpired signature get a 403. */
+export func wrapRouteSignature(callable adapter, callable lookup, string routeName): callable {
+    return func(dict<string, any> request): dict<string, any> {
+        let cfg = lookup();
+        if (cfg == null) {
+            throw RuntimeError("@ValidSignature on " + routeName + " needs gebweb.useSignedUrls(app, opts)");
+        }
+        string result = verify(cfg as SignedUrlConfig, request);
+        if (result != "valid") {
+            return forbiddenResponse(result);
+        }
+        return adapter(request) as dict<string, any>;
+    };
+}

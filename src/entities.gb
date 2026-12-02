@@ -1,0 +1,841 @@
+module gebweb.entities;
+
+/**
+ * Entities and `SqlRepository<T>`. An entity is a class marked
+ * `@Entity("table")` with one `@Id` field. Rows are read with the `db`
+ * row mapper (`mapTo`, `@Column`, snake_case matching), so reads and the
+ * column names used for writes follow the same rules. Statements run
+ * through `gebweb.Database` and join the current request or test
+ * transaction.
+ */
+
+import db;
+import json;
+import reflect;
+import gebweb.decorators as deco;
+import gebweb.errors as errors;
+import gebweb.query as querymod;
+import gebweb.repository as repository;
+import gebweb.transactions as txmod;
+import gebweb.types as types;
+
+/** Largest number of keys one relation query binds; longer lists run in chunks. */
+export const RELATION_CHUNK_SIZE = 500;
+
+let scalarTypes = ["int", "float", "decimal", "bool", "string", "bytes", "any", ""];
+
+/** One persisted field of an entity. */
+export class EntityField {
+    string name;
+    string column;
+    string fieldType;
+    bool nullable;
+    bool insertable;
+    bool updatable;
+    string kind;
+    ?string sqlType = null;
+    ?int length = null;
+    ?int precision = null;
+    ?int scale = null;
+
+    func EntityField(string name, string column, string fieldType, bool nullable, bool insertable, bool updatable, string kind) {
+        this.name = name;
+        this.column = column;
+        this.fieldType = fieldType;
+        this.nullable = nullable;
+        this.insertable = insertable;
+        this.updatable = updatable;
+        this.kind = kind;
+    }
+}
+
+/** Table and column metadata read from an entity class's decorators. */
+export class EntityInfo {
+    any entityClass;
+    string className;
+    string table;
+    EntityField id;
+    list<EntityField> fields;
+    dict<string, EntityField> byName;
+
+    func EntityInfo(any entityClass, string className, string table, EntityField id, list<EntityField> fields) {
+        this.entityClass = entityClass;
+        this.className = className;
+        this.table = table;
+        this.id = id;
+        this.fields = fields;
+        this.byName = {};
+        for (f in fields) {
+            this.byName[f.name] = f;
+        }
+    }
+
+    func field(string name): EntityField {
+        if (!this.byName.contains(name)) {
+            throw errors.BadRequestError("${this.className} has no persisted field '${name}'");
+        }
+        return this.byName[name];
+    }
+}
+
+/** The mapper's default column name for a field: `createdAt` -> `created_at`, `userID` -> `user_id`. */
+export func snakeCase(string name): string {
+    string out = "";
+    for (let i = 0; i < name.length(); i = i + 1) {
+        string ch = name.substring(i, i + 1);
+        if (isUpperChar(ch)) {
+            if (i > 0) {
+                string prev = name.substring(i - 1, i);
+                bool nextLower = i + 1 < name.length() && isLowerChar(name.substring(i + 1, i + 2));
+                if (isLowerChar(prev) || isDigitChar(prev) || (isUpperChar(prev) && nextLower)) {
+                    out = out + "_";
+                }
+            }
+            out = out + ch.lower();
+        } else {
+            out = out + ch;
+        }
+    }
+    return out;
+}
+
+func isUpperChar(string ch): bool {
+    return ch != ch.lower() && ch == ch.upper();
+}
+
+func isLowerChar(string ch): bool {
+    return ch != ch.upper() && ch == ch.lower();
+}
+
+func isDigitChar(string ch): bool {
+    return ch >= "0" && ch <= "9";
+}
+
+func fieldDecorator(dict<string, any> field, string name): ?dict<string, any> {
+    for (decValue in (field["decorators"] ?? []) as list<any>) {
+        let dec = decValue as dict<string, any>;
+        string decName = dec["name"] as string;
+        /* The row mapper only reads a bare `@Column`, so writes must too. */
+        if (decName == name || (name != "Column" && deco.bareDecoratorName(decName) == name)) {
+            return dec;
+        }
+    }
+    return null;
+}
+
+func namedFlag(dict<string, any> dec, string name): bool {
+    let named = (dec["namedArgs"] ?? {}) as dict<string, any>;
+    let v = named[name] ?? true;
+    if (!(v instanceof bool)) {
+        throw ValueError("@Column ${name}: expects a bool");
+    }
+    return v as bool;
+}
+
+func namedInt(dict<string, any> dec, string name, int minimum): ?int {
+    let named = (dec["namedArgs"] ?? {}) as dict<string, any>;
+    if (!named.contains(name)) {
+        return null;
+    }
+    let v = named[name];
+    if (!(v instanceof int) || (v as int) < minimum) {
+        throw ValueError("@Column ${name}: expects an int of at least ${minimum}");
+    }
+    return v as int;
+}
+
+func columnName(dict<string, any> dec, string fieldName): string {
+    let args = (dec["args"] ?? []) as list<any>;
+    if (args.length() > 0 && args[0] instanceof string) {
+        return args[0] as string;
+    }
+    let named = (dec["namedArgs"] ?? {}) as dict<string, any>;
+    if (named.contains("name") && named["name"] instanceof string) {
+        return named["name"] as string;
+    }
+    return snakeCase(fieldName);
+}
+
+func fieldKind(dict<string, any> field): string {
+    string base = types.baseTypeName(field["type"] as string);
+    if (scalarTypes.contains(base) || base == "datetime.Instant" || base == "Instant") {
+        return "scalar";
+    }
+    if (base.startsWith("list<") || base.startsWith("dict<") || base.endsWith("[]") || field["class"] != null) {
+        return "json";
+    }
+    return "enum";
+}
+
+/** Reads `@Entity`, `@Id`, `@Column` and `@Transient` from a class. */
+export func entityInfo(any entityClass): EntityInfo {
+    let className = reflect.className(entityClass) as string;
+    ?dict<string, any> entityDec = null;
+    for (dec in deco.decoratorsOf(entityClass)) {
+        if (dec["name"] == "Entity") {
+            entityDec = dec;
+        }
+    }
+    if (entityDec == null) {
+        throw ValueError("${className} is not an entity: add @Entity(\"table\")");
+    }
+    let entityArgs = (entityDec as dict<string, any>)["args"] as list<any>;
+    string table = entityArgs.length() > 0 && entityArgs[0] instanceof string ? entityArgs[0] as string : snakeCase(className);
+    ?EntityField idField = null;
+    list<EntityField> fields = [];
+    for (entry in reflect.fields(entityClass, inherited: true)) {
+        let field = entry as dict<string, any>;
+        if (fieldDecorator(field, "Transient") != null) {
+            continue;
+        }
+        string name = field["name"] as string;
+        let columnDec = fieldDecorator(field, "Column");
+        string column = snakeCase(name);
+        bool insertable = true;
+        bool updatable = true;
+        if (columnDec != null) {
+            column = columnName(columnDec as dict<string, any>, name);
+            insertable = namedFlag(columnDec as dict<string, any>, "insertable");
+            updatable = namedFlag(columnDec as dict<string, any>, "updatable");
+        }
+        let ef = EntityField(
+            name,
+            column,
+            field["type"] as string,
+            field["nullable"] == true,
+            insertable,
+            updatable,
+            fieldKind(field)
+        );
+        if (columnDec != null) {
+            let cd = columnDec as dict<string, any>;
+            let named = (cd["namedArgs"] ?? {}) as dict<string, any>;
+            if (named.contains("sqlType")) {
+                if (!(named["sqlType"] instanceof string) || (named["sqlType"] as string).trim().isEmpty()) {
+                    throw ValueError("@Column sqlType: expects a non-empty string");
+                }
+                ef.sqlType = named["sqlType"] as string;
+            }
+            ef.length = namedInt(cd, "length", 1);
+            ef.precision = namedInt(cd, "precision", 1);
+            ef.scale = namedInt(cd, "scale", 0);
+        }
+        if (fieldDecorator(field, "Id") != null) {
+            if (idField != null) {
+                throw ValueError("entity ${className} has more than one @Id field; composite keys are not supported");
+            }
+            idField = ef;
+        }
+        fields.push(ef);
+    }
+    if (idField == null) {
+        throw ValueError("entity ${className} has no @Id field");
+    }
+    return EntityInfo(entityClass, className, table, idField as EntityField, fields);
+}
+
+/** Identifier quoting and statement adaptation for one driver. */
+export class Dialect {
+    string driver;
+
+    func Dialect(string driver) {
+        this.driver = driver;
+    }
+
+    func quote(string ident): string {
+        if (this.driver == "mysql") {
+            return "`" + ident.replace("`", "``") + "`";
+        }
+        return "\"" + ident.replace("\"", "\"\"") + "\"";
+    }
+
+    /** Rewrites the query builder's double-quoted identifiers for MySQL. */
+    func adapt(string sql): string {
+        if (this.driver != "mysql") {
+            return sql;
+        }
+        string out = "";
+        bool inString = false;
+        bool inIdent = false;
+        int i = 0;
+        while (i < sql.length()) {
+            string ch = sql.substring(i, i + 1);
+            if (inString) {
+                out = out + ch;
+                inString = ch != "'";
+            } else if (inIdent) {
+                if (ch == "\"" && i + 1 < sql.length() && sql.substring(i + 1, i + 2) == "\"") {
+                    out = out + "\"";
+                    i = i + 1;
+                } else if (ch == "\"") {
+                    out = out + "`";
+                    inIdent = false;
+                } else {
+                    out = out + (ch == "`" ? "``" : ch);
+                }
+            } else if (ch == "'") {
+                out = out + ch;
+                inString = true;
+            } else if (ch == "\"") {
+                out = out + "`";
+                inIdent = true;
+            } else {
+                out = out + ch;
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+}
+
+/** Accepts a `gebweb.Database` or a plain `db.Connection` (which then joins no transaction). */
+export func toDatabase(any database): txmod.Database {
+    if (database instanceof txmod.Database) {
+        return database as txmod.Database;
+    }
+    if (database instanceof db.Connection) {
+        return txmod.Database(database as db.Connection);
+    }
+    throw ValueError("SqlRepository needs a gebweb.Database or a db.Connection, got ${typeof(database)}");
+}
+
+func isUnsetId(any value): bool {
+    if (value == null) {
+        return true;
+    }
+    if (value instanceof int) {
+        return (value as int) == 0;
+    }
+    if (value instanceof string) {
+        return (value as string).isEmpty();
+    }
+    return false;
+}
+
+func isEntityValue(any value): bool {
+    if (value == null) {
+        return false;
+    }
+    string t = reflect.className(value) as string;
+    return !["int", "float", "decimal", "bool", "string", "bytes", "list", "dict", "set"].contains(t);
+}
+
+/** Converts a field value to what the driver binds: JSON text for nested data, the backing value or name for an enum. */
+func columnValue(EntityField field, any value): any {
+    if (value == null) {
+        return null;
+    }
+    if (field.kind == "json") {
+        return json.stringify(value);
+    }
+    if (field.kind == "enum") {
+        try {
+            return value.value;
+        } catch (Error e) {
+            string text = "${value}";
+            return text.substring(text.lastIndexOf(".") + 1, text.length());
+        }
+    }
+    if (value instanceof list || value instanceof dict) {
+        return json.stringify(value);
+    }
+    return value;
+}
+
+/** Converts a text value, such as a path id or a filter, to the field's scalar type; null when it does not parse. */
+func parseText(EntityField field, string raw): any {
+    string base = types.baseTypeName(field.fieldType);
+    if (base == "int") {
+        return raw.isInt() ? raw.toInt() : null;
+    }
+    if (base == "bool") {
+        return types.boolWord(raw);
+    }
+    if (base == "float") {
+        return raw.isNumeric() ? raw.toFloat() : null;
+    }
+    if (base == "decimal") {
+        return raw.isNumeric() ? raw as decimal : null;
+    }
+    return raw;
+}
+
+func cursorScalar(EntityField field): bool {
+    return ["int", "float", "decimal", "string"].contains(types.baseTypeName(field.fieldType));
+}
+
+/**
+ * A repository for one `@Entity` class over SQL. Construct it with the
+ * database and the entity class, or subclass it to add queries:
+ *
+ *     class UserRepository extends gebweb.SqlRepository<User> {
+ *         func UserRepository(gebweb.Database database) {
+ *             parent(database, User);
+ *         }
+ *     }
+ */
+export class SqlRepository<T> {
+    txmod.Database database;
+    EntityInfo info;
+    Dialect dialect;
+
+    func SqlRepository(any database, any entityClass) {
+        this.database = toDatabase(database);
+        this.info = entityInfo(entityClass);
+        this.dialect = Dialect(this.database.connection().driver());
+    }
+
+    func entityClass(): any {
+        return this.info.entityClass;
+    }
+
+    func table(): string {
+        return this.info.table;
+    }
+
+    /** A query builder over this entity's table, for `findAll`, `count` and `findBy`. */
+    func builder(): querymod.Query {
+        return querymod.Query(this.info.table);
+    }
+
+    /** Runs custom SQL and maps every row onto the entity. */
+    func query(string sql, any ... args): list<T> {
+        return this.database.query(sql, ...args).mapTo(this.info.entityClass);
+    }
+
+    /** Runs custom SQL and maps the first row, or returns null. */
+    func queryOne(string sql, any ... args): ?T {
+        return this.database.query(sql, ...args).as(this.info.entityClass).first();
+    }
+
+    func find(any id): ?T {
+        let key = this.idValue(id);
+        if (key == null) {
+            return null;
+        }
+        return this.queryOne(
+            this.selectSql() + " WHERE " + this.dialect.quote(this.info.id.column) + " = ?",
+            key
+        );
+    }
+
+    /** Every row, ordered by id; with a query, the rows it selects. */
+    func findAll(?querymod.Query q = null): list<T> {
+        if (q == null) {
+            return this.query(
+                this.selectSql() + " ORDER BY " + this.dialect.quote(this.info.id.column)
+            );
+        }
+        return this.runSelect(q as querymod.Query);
+    }
+
+    /** Rows matching a criteria dict (field name to value) or a `Where`, ordered by id. */
+    func findBy(any criteria): list<T> {
+        return this.runSelect(
+            this.criteriaQuery(criteria).orderBy(querymod.asc(this.info.id.column))
+        );
+    }
+
+    func findOneBy(any criteria): ?T {
+        let rows = this.runSelect(
+            this.criteriaQuery(criteria).orderBy(querymod.asc(this.info.id.column)).limit(1)
+        );
+        return rows.isEmpty() ? null : rows[0];
+    }
+
+    /** One offset page, sorted by `page.sort` (a field name) then id. */
+    func list(repository.Page page): list<T> {
+        let q = this.builder();
+        if (!page.sort.isEmpty()) {
+            let sortField = this.info.field(page.sort);
+            q.orderBy(
+                page.direction == "desc" ? querymod.desc(sortField.column) : querymod.asc(sortField.column)
+            );
+        }
+        q.orderBy(querymod.asc(this.info.id.column));
+        return this.runSelect(q.limit(page.size).offset(page.offset));
+    }
+
+    /** Keyset paging by `cursor.sort` (a field name, `-field` for descending; the id by default). */
+    func listByCursor(repository.Cursor cursor): repository.CursorPage<T> {
+        bool descending = cursor.sort.startsWith("-");
+        string sortName = descending ? cursor.sort.substring(1, cursor.sort.length()) : cursor.sort;
+        let idField = this.info.id;
+        let sortField = sortName.isEmpty() ? idField : this.info.field(sortName);
+        if (!cursorScalar(sortField) || !cursorScalar(idField)) {
+            throw errors.BadRequestError("cannot page ${this.info.className} by '${sortField.name}': cursor fields must be int, float, decimal or string");
+        }
+        bool byId = sortField.name == idField.name;
+        let q = this.builder();
+        if (!cursor.after.isEmpty()) {
+            let key = this.decodeKey(cursor.after, byId ? 1 : 2);
+            string op = descending ? "<" : ">";
+            if (byId) {
+                q.where(
+                    querymod.raw(this.dialect.quote(idField.column) + " " + op + " ?", [key[0]])
+                );
+            } else {
+                string s = this.dialect.quote(sortField.column);
+                string i = this.dialect.quote(idField.column);
+                q.where(
+                    querymod.raw("(" + s + " " + op + " ? OR (" + s + " = ? AND " + i + " > ?))", [
+                        key[0],
+                        key[0],
+                        key[1],
+                    ])
+                );
+            }
+        }
+        q.orderBy(descending ? querymod.desc(sortField.column) : querymod.asc(sortField.column));
+        if (!byId) {
+            q.orderBy(querymod.asc(idField.column));
+        }
+        let rows = this.runSelect(q.limit(cursor.size + 1));
+        if (rows.length() <= cursor.size) {
+            return repository.CursorPage<T>(rows, null);
+        }
+        list<T> items = rows.slice(0, cursor.size);
+        let last = items[items.length() - 1];
+        list<any> key = [reflect.getField(last, sortField.name)];
+        if (!byId) {
+            key.push(reflect.getField(last, idField.name));
+        }
+        return repository.CursorPage<T>(items, repository.encodeCursor(json.stringify(key)));
+    }
+
+    func count(any criteria = null): int {
+        let q = criteria == null ? this.builder() : this.criteriaQuery(criteria);
+        let stmt = q.count();
+        let row = this.database.query(this.dialect.adapt(stmt["text"] as string), ...(stmt["params"] as list<any>)).first();
+        return ((row ?? {"count": 0}) as dict<string, any>)["count"] as int;
+    }
+
+    /** True when a row exists for an id, or for a criteria dict or `Where`. */
+    func exists(any criteriaOrId): bool {
+        if (criteriaOrId instanceof dict || criteriaOrId instanceof querymod.Where) {
+            return this.count(criteriaOrId) > 0;
+        }
+        let key = this.idValue(criteriaOrId);
+        if (key == null) {
+            return false;
+        }
+        let sql = "SELECT 1 AS found FROM " + this.dialect.quote(this.info.table) + " WHERE " + this.dialect.quote(this.info.id.column) + " = ?";
+        return this.database.query(sql, key).first() != null;
+    }
+
+    /** Inserts when the id is unset (null, 0 or "") or has no row, and updates otherwise. */
+    func save(T entity): T {
+        let id = reflect.getField(entity, this.info.id.name);
+        if (isUnsetId(id) || !this.exists(id)) {
+            return this.insert(entity);
+        }
+        return this.update(entity);
+    }
+
+    /** Inserts the entity; an unset id is left to the database and the generated id is set on the entity. */
+    func insert(T entity): T {
+        let idField = this.info.id;
+        bool generated = isUnsetId(reflect.getField(entity, idField.name));
+        list<string> columns = [];
+        list<string> marks = [];
+        list<any> params = [];
+        for (f in this.info.fields) {
+            if (!f.insertable || (generated && f.name == idField.name)) {
+                continue;
+            }
+            columns.push(this.dialect.quote(f.column));
+            marks.push("?");
+            params.push(columnValue(f, reflect.getField(entity, f.name)));
+        }
+        string sql = "INSERT INTO " + this.dialect.quote(this.info.table);
+        if (columns.isEmpty()) {
+            sql = sql + (this.dialect.driver == "mysql" ? " () VALUES ()" : " DEFAULT VALUES");
+        } else {
+            sql = sql + " (" + columns.join(", ") + ") VALUES (" + marks.join(", ") + ")";
+        }
+        if (!generated) {
+            this.database.exec(sql, ...params);
+            return entity;
+        }
+        any newId = null;
+        if (this.dialect.driver == "postgres") {
+            let row = this.database.query(sql + " RETURNING " + this.dialect.quote(idField.column) + " AS id", ...params).first();
+            newId = (row as dict<string, any>)["id"];
+        } else {
+            newId = this.database.exec(sql, ...params)["lastInsertId"];
+        }
+        reflect.setField(
+            entity,
+            idField.name,
+            types.baseTypeName(idField.fieldType) == "string" ? "${newId}" : newId
+        );
+        return entity;
+    }
+
+    /** Updates every updatable column of the entity's row. */
+    func update(T entity): T {
+        list<string> sets = [];
+        list<any> params = [];
+        for (f in this.info.fields) {
+            if (!f.updatable || f.name == this.info.id.name) {
+                continue;
+            }
+            sets.push(this.dialect.quote(f.column) + " = ?");
+            params.push(columnValue(f, reflect.getField(entity, f.name)));
+        }
+        if (sets.isEmpty()) {
+            return entity;
+        }
+        params.push(reflect.getField(entity, this.info.id.name));
+        this.database.exec(
+            "UPDATE " + this.dialect.quote(this.info.table) + " SET " + sets.join(", ") + " WHERE " + this.dialect.quote(this.info.id.column) + " = ?",
+            ...params
+        );
+        return entity;
+    }
+
+    /** Deletes by entity or id; true when a row was removed. */
+    func delete(any entityOrId): bool {
+        any id = isEntityValue(entityOrId) ? reflect.getField(entityOrId, this.info.id.name) : entityOrId;
+        let key = this.idValue(id);
+        if (key == null) {
+            return false;
+        }
+        let result = this.database.exec(
+            "DELETE FROM " + this.dialect.quote(this.info.table) + " WHERE " + this.dialect.quote(this.info.id.column) + " = ?",
+            key
+        );
+        return (result["rowsAffected"] as int) > 0;
+    }
+
+    /** Deletes the rows matching a criteria dict or `Where`; returns how many. */
+    func deleteBy(any criteria): int {
+        let stmt = this.criteriaQuery(criteria).delete();
+        let result = this.database.exec(
+            this.dialect.adapt(stmt["text"] as string),
+            ...(stmt["params"] as list<any>)
+        );
+        return result["rowsAffected"] as int;
+    }
+
+    /**
+     * Loads each parent's children (rows of `childClass` whose `foreignKey`
+     * field holds the parent's id) in one query and sets them on `field`.
+     */
+    func loadMany(list<T> parents, string field, any childClass, string foreignKey): list<T> {
+        let child = entityInfo(childClass);
+        let fk = child.field(foreignKey);
+        dict<string, list<any>> groups = {};
+        list<any> keys = [];
+        for (p in parents) {
+            let id = reflect.getField(p, this.info.id.name);
+            if (id != null && !groups.contains("${id}")) {
+                groups["${id}"] = [];
+                keys.push(id);
+            }
+        }
+        for (c in this.loadByKeys(child, fk, keys)) {
+            let owner = "${reflect.getField(c, fk.name)}";
+            if (groups.contains(owner)) {
+                groups[owner].push(c);
+            }
+        }
+        for (p in parents) {
+            let id = reflect.getField(p, this.info.id.name);
+            reflect.setField(p, field, id == null ? [] : groups["${id}"]);
+        }
+        return parents;
+    }
+
+    /**
+     * Loads the entity each item refers to (`foreignKey` is the item's field
+     * holding a `relatedClass` id) in one query and sets it on `field`, or null.
+     */
+    func loadOne(list<T> items, string field, any relatedClass, string foreignKey): list<T> {
+        let related = entityInfo(relatedClass);
+        let fk = this.info.field(foreignKey);
+        dict<string, bool> seen = {};
+        list<any> keys = [];
+        for (item in items) {
+            let key = reflect.getField(item, fk.name);
+            if (key != null && !seen.contains("${key}")) {
+                seen["${key}"] = true;
+                keys.push(key);
+            }
+        }
+        dict<string, any> byId = {};
+        for (r in this.loadByKeys(related, related.id, keys)) {
+            byId["${reflect.getField(r, related.id.name)}"] = r;
+        }
+        for (item in items) {
+            let key = reflect.getField(item, fk.name);
+            reflect.setField(item, field, key == null ? null : byId["${key}"] ?? null);
+        }
+        return items;
+    }
+
+    func loadByKeys(EntityInfo target, EntityField keyField, list<any> keys): list<any> {
+        list<any> out = [];
+        int start = 0;
+        while (start < keys.length()) {
+            int end = start + RELATION_CHUNK_SIZE < keys.length() ? start + RELATION_CHUNK_SIZE : keys.length();
+            let stmt = querymod.Query(target.table)
+                .where(querymod.in_(keyField.column, keys.slice(start, end)))
+                .orderBy(querymod.asc(target.id.column))
+                .select(columnNames(target));
+            for (row in this.database.query(this.dialect.adapt(stmt["text"] as string), ...(stmt["params"] as list<any>)).mapTo(target.entityClass)) {
+                out.push(row);
+            }
+            start = end;
+        }
+        return out;
+    }
+
+    func selectSql(): string {
+        list<string> cols = [];
+        for (f in this.info.fields) {
+            cols.push(this.dialect.quote(f.column));
+        }
+        return "SELECT " + cols.join(", ") + " FROM " + this.dialect.quote(this.info.table);
+    }
+
+    func runSelect(querymod.Query q): list<T> {
+        let stmt = q.select(columnNames(this.info));
+        return this.query(
+            this.dialect.adapt(stmt["text"] as string),
+            ...(stmt["params"] as list<any>)
+        );
+    }
+
+    func criteriaQuery(any criteria): querymod.Query {
+        let q = this.builder();
+        if (criteria instanceof querymod.Where) {
+            return q.where(criteria as querymod.Where);
+        }
+        if (!(criteria instanceof dict)) {
+            throw ValueError("criteria must be a dict of field values or a gebweb.query Where");
+        }
+        let c = criteria as dict<string, any>;
+        for (name in c.keys()) {
+            let f = this.info.field(name as string);
+            let value = c[name];
+            if (value == null) {
+                q.where(querymod.isNull(f.column));
+            } else if (value instanceof list) {
+                list<any> values = [];
+                for (v in value as list<any>) {
+                    values.push(this.criteriaValue(f, v));
+                }
+                q.where(querymod.in_(f.column, values));
+            } else {
+                q.where(querymod.eq(f.column, this.criteriaValue(f, value)));
+            }
+        }
+        return q;
+    }
+
+    func criteriaValue(EntityField f, any value): any {
+        if (value instanceof string && f.kind == "scalar" && types.baseTypeName(f.fieldType) != "string") {
+            let parsed = parseText(f, value as string);
+            if (parsed == null) {
+                throw errors.BadRequestError("invalid value '${value}' for ${this.info.className}.${f.name}");
+            }
+            return parsed;
+        }
+        return columnValue(f, value);
+    }
+
+    /** The id in its field type; a path id arrives as text. Null when it cannot be an id. */
+    func idValue(any id): any {
+        if (id instanceof string) {
+            return parseText(this.info.id, id as string);
+        }
+        return id;
+    }
+
+    func decodeKey(string cursor, int size): list<any> {
+        try {
+            let parsed = json.parse(repository.decodeCursor(cursor));
+            if (parsed instanceof list && (parsed as list<any>).length() == size) {
+                return parsed as list<any>;
+            }
+        } catch (Error e) {}
+        throw errors.BadRequestError("invalid cursor");
+    }
+}
+
+func columnNames(EntityInfo info): list<string> {
+    list<string> out = [];
+    for (f in info.fields) {
+        out.push(f.column);
+    }
+    return out;
+}
+
+/** Every loaded class marked `@Entity`, ordered by table name. */
+export func entityClasses(): list<any> {
+    list<any> found = [];
+    for (cls in reflect.classes()) {
+        for (dec in deco.decoratorsOf(cls)) {
+            if (dec["name"] == "Entity") {
+                found.push(cls);
+                break;
+            }
+        }
+    }
+    return found.sortBy(func(any cls): string { return entityInfo(cls).table; });
+}
+
+/* A backed enum's storage type shows only on a value, so a default instance is probed. */
+func enumBackings(EntityInfo info): dict<string, string> {
+    dict<string, string> out = {};
+    any sample = null;
+    try {
+        let cls = info.entityClass;
+        sample = cls();
+    } catch (Error e) {
+        return out;
+    }
+    for (f in info.fields) {
+        if (f.kind != "enum") {
+            continue;
+        }
+        let value = reflect.getField(sample, f.name);
+        if (value == null) {
+            continue;
+        }
+        try {
+            out[f.name] = value.value instanceof int ? "int" : "string";
+        } catch (Error e) {
+            out[f.name] = "name";
+        }
+    }
+    return out;
+}
+
+/** The column metadata of entity classes as plain dicts, for schema tooling. */
+export func entitySchema(list<any> classes): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    for (cls in classes) {
+        let info = entityInfo(cls);
+        let backings = enumBackings(info);
+        list<dict<string, any>> columns = [];
+        for (f in info.fields) {
+            columns.push({
+                "field": f.name,
+                "column": f.column,
+                "type": types.baseTypeName(f.fieldType),
+                "nullable": f.nullable,
+                "kind": f.kind,
+                "id": f.name == info.id.name,
+                "enum": backings[f.name] ?? "",
+                "sqlType": f.sqlType,
+                "length": f.length,
+                "precision": f.precision,
+                "scale": f.scale,
+            });
+        }
+        out.push({"class": info.className, "table": info.table, "columns": columns});
+    }
+    return out;
+}

@@ -1,0 +1,73 @@
+/**
+ * @title Static assets never expose dotfiles
+ * @summary Dotfiles and dot-directories under the asset root (.env, .git/,
+ * nested .hidden, a symlink to a dotfile) are not fingerprinted and are 404
+ * in dev, unfingerprinted and fingerprinted modes; ordinary files still serve.
+ */
+import test;
+import io;
+import path;
+import gebweb.assets as assets;
+
+class AssetDotfileTest extends test.Test {
+    string root;
+
+    func setUp(): void {
+        this.root = io.tempDir("gebweb-asset-dotfiles-*");
+        io.mkdir(path.join(this.root, ".git"), 493);
+        io.mkdir(path.join(this.root, "css"), 493);
+        io.mkdir(path.join(this.root, "css/.cache"), 493);
+        io.writeText(path.join(this.root, "app.css"), "body{}");
+        io.writeText(path.join(this.root, ".env"), "SECRET=1");
+        io.writeText(path.join(this.root, ".git/config"), "[core]");
+        io.writeText(path.join(this.root, "css/.hidden.css"), "x{}");
+        io.writeText(path.join(this.root, "css/.cache/a.css"), "y{}");
+        io.symlink(path.join(this.root, ".env"), path.join(this.root, "linked.css"));
+    }
+
+    func tearDown(): void {
+        for (p in ["linked.css", "css/.cache/a.css", "css/.hidden.css", ".git/config", ".env", "app.css"]) {
+            io.remove(path.join(this.root, p));
+        }
+        for (d in ["css/.cache", "css", ".git"]) {
+            io.remove(path.join(this.root, d));
+        }
+        io.remove(this.root);
+    }
+
+    func status(any cfg, string requestPath): int {
+        return assets.serveAsset(cfg as assets.AssetConfig, {"method": "GET", "path": requestPath})["status"] as int;
+    }
+
+    func assertHidden(any cfg): void {
+        for (p in ["/assets/.env", "/assets/.git/config", "/assets/css/.hidden.css", "/assets/css/.cache/a.css", "/assets/linked.css", "/assets/./.env"]) {
+            this.assertEquals(404, this.status(cfg, p));
+        }
+    }
+
+    @test
+    func devModeHidesDotfiles(): void {
+        let cfg = assets.newConfig(this.root, {"dev": true});
+        this.assertEquals(200, this.status(cfg, "/assets/app.css"));
+        this.assertHidden(cfg);
+    }
+
+    @test
+    func unfingerprintedModeHidesDotfiles(): void {
+        let cfg = assets.newConfig(this.root, {"fingerprint": false});
+        this.assertEquals(200, this.status(cfg, "/assets/app.css"));
+        this.assertHidden(cfg);
+    }
+
+    @test
+    func fingerprintedModeNeverIndexesDotfiles(): void {
+        let cfg = assets.newConfig(this.root, {});
+        this.assertTrue(cfg.manifest.contains("app.css"));
+        for (name in cfg.manifest.keys()) {
+            this.assertFalse((name as string).startsWith(".") || (name as string).contains("/."));
+        }
+        this.assertEquals(200, this.status(cfg, assets.assetUrl(cfg, "app.css")));
+        this.assertEquals("/assets/.env", assets.assetUrl(cfg, ".env"));
+        this.assertHidden(cfg);
+    }
+}

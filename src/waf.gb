@@ -7,6 +7,7 @@ module gebweb.waf;
  * block/log modes, and optional ban escalation. Sibling to abuseGuard.
  */
 
+import bytes;
 import http;
 import io;
 import json;
@@ -197,6 +198,305 @@ func wafRuleSets(): dict<string, list<string>> {
     };
 }
 
+func wafCheckNames(): list<string> {
+    return [
+        "denyIp",
+        "method",
+        "blockedHeader",
+        "bodySize",
+        "userAgent",
+        "headerCount",
+        "nullByte",
+        "pathTraversal",
+        "invalidEncoding",
+        "methodOverride",
+        "headerSize",
+    ];
+}
+
+/** Settings for the protocol checks, resolved once from the `protocol` option. */
+class WafProtocol {
+    bool nullByte;
+    bool invalidEncoding;
+    bool pathTraversal;
+    bool methodOverride;
+    int headerCount;
+    int headerSize;
+    re.Pattern badPercent;
+    re.Pattern unusual;
+
+    func WafProtocol(dict<string, any> opts) {
+        this.nullByte = true;
+        this.invalidEncoding = true;
+        this.pathTraversal = true;
+        this.methodOverride = true;
+        this.headerCount = 100;
+        this.headerSize = 16384;
+        this.badPercent = re.compile("%([^0-9A-Fa-f]|[0-9A-Fa-f][^0-9A-Fa-f]|[0-9A-Fa-f]?$)");
+        this.unusual = re.compile("[^\\x21-\\x7e]|%|\\.\\.|\\\\");
+        for (k in opts.keys()) {
+            string key = k as string;
+            let v = opts[key];
+            if (["nullByte", "invalidEncoding", "pathTraversal", "methodOverride"].contains(key)) {
+                if (!(v instanceof bool)) {
+                    throw ValueError("waf: protocol ${key} must be a bool");
+                }
+                if (key == "nullByte") {
+                    this.nullByte = v as bool;
+                } else if (key == "invalidEncoding") {
+                    this.invalidEncoding = v as bool;
+                } else if (key == "pathTraversal") {
+                    this.pathTraversal = v as bool;
+                } else {
+                    this.methodOverride = v as bool;
+                }
+            } else if (key == "headerCount" || key == "headerSize") {
+                int limit = protocolLimit(
+                    key,
+                    v,
+                    key == "headerCount" ? this.headerCount : this.headerSize
+                );
+                if (key == "headerCount") {
+                    this.headerCount = limit;
+                } else {
+                    this.headerSize = limit;
+                }
+            } else {
+                throw ValueError("waf: unknown protocol check \"${key}\"");
+            }
+        }
+    }
+}
+
+func protocolLimit(string key, any v, int fallback): int {
+    if (v instanceof bool) {
+        return (v as bool) ? fallback : 0;
+    }
+    if (!(v instanceof int) || (v as int) < 0) {
+        throw ValueError("waf: protocol ${key} must be a bool or a non-negative int");
+    }
+    return v as int;
+}
+
+func hasNullByte(string s): bool {
+    return s.contains("\u{0}") || s.contains("%00");
+}
+
+func isUtf8(string s): bool {
+    return bytes.fromString(s).isUtf8();
+}
+
+/* The server decodes and cleans the path once, so a remaining dot segment, backslash or escape means the client encoded it again. */
+func pathTraverses(string path): bool {
+    string current = path;
+    for (let int layer = 0; layer < 4; layer++) {
+        string slashed = current.contains("\\") ? current.replace("\\", "/") : current;
+        if (slashed.contains("..") && ("/" + slashed + "/").contains("/../")) {
+            return true;
+        }
+        if (!current.contains("%")) {
+            return false;
+        }
+        string decoded = decodeLayer(current);
+        if (decoded == current) {
+            return false;
+        }
+        current = decoded;
+    }
+    return false;
+}
+
+func protocolCheck(string path, string q, dict<string, any> headers, WafProtocol p): ?dict<string, any> {
+    if (p.headerCount > 0 && headers.length() > p.headerCount) {
+        return {"rule": "headerCount", "target": "header", "value": "${headers.length()}"};
+    }
+    /* Printable ASCII without %, backslash or a dot pair cannot fail the path and query checks. */
+    if (p.unusual.test(path)) {
+        let hit = pathCheck(path, p);
+        if (hit != null) {
+            return hit;
+        }
+    }
+    if (!q.isEmpty() && p.unusual.test(q)) {
+        let hit = queryCheck(q, p);
+        if (hit != null) {
+            return hit;
+        }
+    }
+    if (!p.methodOverride && p.headerSize == 0 && !p.nullByte) {
+        return null;
+    }
+    for (k in headers.keys()) {
+        string name = k as string;
+        if (p.methodOverride && name.length() >= 13 && name.length() <= 22 && isOverrideHeader(name.lower())) {
+            return {"rule": "methodOverride", "target": "header", "value": name};
+        }
+        let v = headers[name];
+        if (v instanceof string) {
+            let hit = headerValueCheck(name, v as string, p);
+            if (hit != null) {
+                return hit;
+            }
+        } else if (v instanceof list) {
+            for (item in v as list<any>) {
+                if (item instanceof string) {
+                    let hit = headerValueCheck(name, item as string, p);
+                    if (hit != null) {
+                        return hit;
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+func pathCheck(string path, WafProtocol p): ?dict<string, any> {
+    if (p.nullByte && hasNullByte(path)) {
+        return {"rule": "nullByte", "target": "path", "value": snippet(path)};
+    }
+    if (p.pathTraversal && pathTraverses(path)) {
+        return {"rule": "pathTraversal", "target": "path", "value": snippet(path)};
+    }
+    if (p.invalidEncoding && !isUtf8(path)) {
+        return {"rule": "invalidEncoding", "target": "path", "value": snippet(path)};
+    }
+    return null;
+}
+
+func queryCheck(string q, WafProtocol p): ?dict<string, any> {
+    if (p.nullByte && hasNullByte(q)) {
+        return {"rule": "nullByte", "target": "query", "value": snippet(q)};
+    }
+    if (p.invalidEncoding) {
+        bool escaped = q.contains("%");
+        if ((escaped && p.badPercent.test(q)) || !isUtf8(escaped ? url.decode(q) : q)) {
+            return {"rule": "invalidEncoding", "target": "query", "value": snippet(q)};
+        }
+    }
+    return null;
+}
+
+func isOverrideHeader(string lower): bool {
+    return lower == "x-http-method-override" || lower == "x-http-method" || lower == "x-method-override";
+}
+
+func headerValueCheck(string name, string value, WafProtocol p): ?dict<string, any> {
+    /* Bytes are at most four per character, so most values skip the byte conversion. */
+    if (p.headerSize > 0 && value.length() * 4 > p.headerSize && (value as bytes).length() > p.headerSize) {
+        return {"rule": "headerSize", "target": "header", "value": name};
+    }
+    if (p.nullByte && (value.contains("%00") || value.contains("\u{0}"))) {
+        return {"rule": "nullByte", "target": "header", "value": name};
+    }
+    return null;
+}
+
+func snippet(string value): string {
+    return value.length() > 200 ? value.substring(0, 200) : value;
+}
+
+func compileRuleSets(any raw, list<string> reserved): dict<string, list<string>> {
+    if (!(raw instanceof dict)) {
+        throw ValueError("waf: ruleSets must be a dict of name to pattern list");
+    }
+    dict<string, list<string>> out = {};
+    let d = raw as dict<string, any>;
+    for (k in d.keys()) {
+        string name = k as string;
+        if (reserved.contains(name)) {
+            throw ValueError("waf: ruleSets name \"${name}\" is already a built-in rule");
+        }
+        let v = d[name];
+        if (!(v instanceof list) || (v as list<any>).isEmpty()) {
+            throw ValueError("waf: ruleSets \"${name}\" must be a non-empty list of patterns");
+        }
+        list<string> patterns = [];
+        for (item in v as list<any>) {
+            if (!(item instanceof string)) {
+                throw ValueError("waf: ruleSets \"${name}\" must be a non-empty list of patterns");
+            }
+            string pattern = item as string;
+            try {
+                re.compile(pattern);
+            } catch (Error e) {
+                throw ValueError("waf: ruleSets \"${name}\" pattern \"${pattern}\" is invalid: ${e.message}");
+            }
+            patterns.push(pattern);
+        }
+        out[name] = patterns;
+    }
+    return out;
+}
+
+func compileCustomChecks(any raw, list<string> reserved): dict<string, callable> {
+    if (!(raw instanceof dict)) {
+        throw ValueError("waf: customChecks must be a dict of name to callable");
+    }
+    dict<string, callable> out = {};
+    let d = raw as dict<string, any>;
+    for (k in d.keys()) {
+        string name = k as string;
+        if (reserved.contains(name)) {
+            throw ValueError("waf: customChecks name \"${name}\" is already a rule name");
+        }
+        if (!(d[name] instanceof callable)) {
+            throw ValueError("waf: customChecks \"${name}\" must be a callable");
+        }
+        out[name] = d[name] as callable;
+    }
+    return out;
+}
+
+/* A failing or malformed check is a match (fail closed) so a broken check cannot silently open the WAF. */
+func runCustomChecks(any request, list<string> names, dict<string, callable> checks, list<string> skip, any logger): ?dict<string, any> {
+    for (n in names) {
+        string name = n as string;
+        if (skip.contains(name)) {
+            continue;
+        }
+        any result = null;
+        try {
+            result = (checks[name])(request);
+        } catch (Error e) {
+            wafEmit(logger, "[waf] check ${name} failed: ${e.class}: ${e.message}");
+            return {"rule": name, "target": "checkError", "value": snippet(e.message)};
+        }
+        if (result == null) {
+            continue;
+        }
+        if (result instanceof string) {
+            return {"rule": name, "target": "custom", "value": snippet(result as string)};
+        }
+        if (result instanceof dict) {
+            let r = result as dict<string, any>;
+            let target = r.get("target");
+            let value = r.get("value");
+            bool ownTarget = target instanceof string && (target as string) != "checkError";
+            return {
+                "rule": name,
+                "target": ownTarget ? target as string : "custom",
+                "value": snippet(value == null ? "" : "${value}"),
+            };
+        }
+        wafEmit(logger, "[waf] check ${name} failed: unsupported result type ${typeof(result)}");
+        return {
+            "rule": name,
+            "target": "checkError",
+            "value": "unsupported result type ${typeof(result)}",
+        };
+    }
+    return null;
+}
+
+func wafEmit(any logger, string line): void {
+    if (logger != null) {
+        (logger as callable)(line);
+    } else {
+        io.println(line);
+    }
+}
+
 func wafForbidden(string message): http.Response {
     return http.jsonResponse({
         "type": "about:blank",
@@ -249,11 +549,53 @@ func scanValue(string value, string target, dict<string, any> scanner): ?dict<st
     if (hit < 0) {
         return null;
     }
-    string snippet = value.length() > 200 ? value.substring(0, 200) : value;
-    return {"rule": (scanner["ruleNames"] as list<string>)[hit], "target": target, "value": snippet};
+    return {
+        "rule": (scanner["ruleNames"] as list<string>)[hit],
+        "target": target,
+        "value": snippet(value),
+    };
 }
 
-func wafEvaluate(any request, string ip, net.IpSet denyIps, list<string> blockUa, list<string> allowedMethods, list<string> blockedHeaders, int maxBody, WafScanners scanners, list<WafExclusion> exclusions): ?dict<string, any> {
+/** The immutable per-instance configuration consulted on every request. */
+class WafPolicy {
+    net.IpSet denyIps;
+    list<string> blockUa;
+    list<string> allowedMethods;
+    list<string> blockedHeaders;
+    int maxBody;
+    WafProtocol protocol;
+    WafScanners scanners;
+    list<WafExclusion> exclusions;
+    list<string> checkNames;
+    dict<string, callable> checks;
+    any logger;
+
+    func WafPolicy(net.IpSet denyIps, list<string> blockUa, list<string> allowedMethods, list<string> blockedHeaders, int maxBody, WafProtocol protocol, WafScanners scanners, list<WafExclusion> exclusions, list<string> checkNames, dict<string, callable> checks, any logger) {
+        this.denyIps = denyIps;
+        this.blockUa = blockUa;
+        this.allowedMethods = allowedMethods;
+        this.blockedHeaders = blockedHeaders;
+        this.maxBody = maxBody;
+        this.protocol = protocol;
+        this.scanners = scanners;
+        this.exclusions = exclusions;
+        this.checkNames = checkNames;
+        this.checks = checks;
+        this.logger = logger;
+    }
+}
+
+func requestHeaders(any request): dict<string, any> {
+    let raw = request.toDict()["headers"] ?? {};
+    return raw instanceof dict ? raw as dict<string, any> : {};
+}
+
+func wafEvaluate(any request, string ip, WafPolicy policy): ?dict<string, any> {
+    net.IpSet denyIps = policy.denyIps;
+    list<string> blockUa = policy.blockUa;
+    list<string> allowedMethods = policy.allowedMethods;
+    list<string> blockedHeaders = policy.blockedHeaders;
+    int maxBody = policy.maxBody;
     /* deny IP */
     if (!ip.isEmpty() && denyIps.contains(ip)) {
         return {"rule": "denyIp", "target": "ip", "value": ip};
@@ -279,6 +621,13 @@ func wafEvaluate(any request, string ip, net.IpSet denyIps, list<string> blockUa
             return {"rule": "blockedHeader", "target": "header", "value": bh as string};
         }
     }
+    let headers = requestHeaders(request);
+    string path = request.path();
+    string q = request.rawQuery();
+    let protocolHit = protocolCheck(path, q, headers, policy.protocol);
+    if (protocolHit != null) {
+        return protocolHit;
+    }
     /* body text computed once for size check and signature scan */
     string body = bodyText(request);
     /* body size */
@@ -299,12 +648,17 @@ func wafEvaluate(any request, string ip, net.IpSet denyIps, list<string> blockUa
             }
         }
     }
-    return scanContent(request, body, scanners, exclusions);
+    let view = policy.exclusions.isEmpty() ? null : exclusionView(policy.exclusions, path);
+    let signatureHit = scanContent(request, q, body, headers, policy.scanners, view);
+    if (signatureHit != null || policy.checkNames.isEmpty()) {
+        return signatureHit;
+    }
+    list<string> skip = view == null ? [] : (view as ExclusionView).checks;
+    return runCustomChecks(request, policy.checkNames, policy.checks, skip, policy.logger);
 }
 
 /* Content signatures: query first, then body, then headers. Exclusions that apply to this path switch scanning to per-field. */
-func scanContent(any request, string body, WafScanners scanners, list<WafExclusion> exclusions): ?dict<string, any> {
-    let view = exclusions.isEmpty() ? null : exclusionView(exclusions, request.path());
+func scanContent(any request, string q, string body, dict<string, any> h, WafScanners scanners, ?ExclusionView view): ?dict<string, any> {
     list<string> whole = view == null ? [] : (view as ExclusionView).whole;
     let base = view == null ? scanners.full : scanners.without(whole);
     if (base == null) {
@@ -312,7 +666,6 @@ func scanContent(any request, string body, WafScanners scanners, list<WafExclusi
     }
     dict<string, list<string>> fields = view == null ? {} : (view as ExclusionView).fields;
     dict<string, list<string>> headerRules = view == null ? {} : (view as ExclusionView).headers;
-    string q = request.rawQuery();
     if (!q.isEmpty()) {
         let hit = fields.isEmpty() ? scanDecoded(q, "query", base as dict<string, any>) : scanPairs(q, "query", whole, fields, scanners);
         if (hit != null) {
@@ -333,23 +686,19 @@ func scanContent(any request, string body, WafScanners scanners, list<WafExclusi
             return hit;
         }
     }
-    let raw = request.toDict()["headers"] ?? {};
-    if (raw instanceof dict) {
-        let h = raw as dict<string, any>;
-        for (k in h.keys()) {
-            let v = h[k as string];
-            if (!(v instanceof string)) {
-                continue;
-            }
-            string name = (k as string).lower();
-            let sc = headerRules.contains(name) ? scanners.without(unionRules(whole, headerRules[name])) : base;
-            if (sc == null) {
-                continue;
-            }
-            let hit = scanValue(v as string, "header", sc as dict<string, any>);
-            if (hit != null) {
-                return hit;
-            }
+    for (k in h.keys()) {
+        let v = h[k as string];
+        if (!(v instanceof string)) {
+            continue;
+        }
+        string name = (k as string).lower();
+        let sc = headerRules.contains(name) ? scanners.without(unionRules(whole, headerRules[name])) : base;
+        if (sc == null) {
+            continue;
+        }
+        let hit = scanValue(v as string, "header", sc as dict<string, any>);
+        if (hit != null) {
+            return hit;
         }
     }
     return null;
@@ -441,11 +790,7 @@ func wafLog(any logger, any request, string ip, dict<string, any> hit): void {
         + request.method()
         + " path="
         + request.path();
-    if (logger != null) {
-        (logger as callable)(line);
-    } else {
-        io.println(line);
-    }
+    wafEmit(logger, line);
 }
 
 func sweepExpiredBans(store.Store banState, int now): void {
@@ -457,11 +802,10 @@ func sweepExpiredBans(store.Store banState, int now): void {
     }
 }
 
-/** Records an offence and returns the ban expiry (Unix ms), or 0 when the client is not banned. */
-func wafRecordBan(store.Store banState, store.Store sweepCounter, string ip, dict<string, any> ban): int {
+/** Records an offence at monotonic ms `now` and returns the ban expiry on that clock, or 0 when the client is not banned. */
+func wafRecordBan(store.Store banState, store.Store sweepCounter, string ip, dict<string, any> ban, int now): int {
     int threshold = ban["threshold"] as int;
     int banSeconds = ban["banSeconds"] as int;
-    int now = time.now();
     int sweepEvery = 1024;
     if (sweepCounter.incr("n") % sweepEvery == 0) {
         sweepExpiredBans(banState, now);
@@ -551,18 +895,20 @@ func validateIpList(list<string> entries, string listName, any logger): void {
     }
 }
 
-/** One `exclusions` entry: which paths it covers, and which fields, headers and rule sets it exempts. */
+/** One `exclusions` entry: which paths it covers, and which fields, headers, rule sets and custom checks it exempts. */
 class WafExclusion {
     list<string> paths;
     list<string> fields;
     list<string> headers;
     list<string> rules;
+    list<string> checks;
 
-    func WafExclusion(list<string> paths, list<string> fields, list<string> headers, list<string> rules) {
+    func WafExclusion(list<string> paths, list<string> fields, list<string> headers, list<string> rules, list<string> checks) {
         this.paths = paths;
         this.fields = fields;
         this.headers = headers;
         this.rules = rules;
+        this.checks = checks;
     }
 
     func covers(string path): bool {
@@ -584,11 +930,13 @@ class ExclusionView {
     list<string> whole;
     dict<string, list<string>> fields;
     dict<string, list<string>> headers;
+    list<string> checks;
 
     func ExclusionView() {
         this.whole = [];
         this.fields = {};
         this.headers = {};
+        this.checks = [];
     }
 }
 
@@ -679,7 +1027,7 @@ func exclusionStrings(dict<string, any> entry, string key): list<string> {
     return out;
 }
 
-func compileExclusions(list<any> raw, dict<string, list<string>> sets, list<string> active): list<WafExclusion> {
+func compileExclusions(list<any> raw, dict<string, list<string>> sets, list<string> active, list<string> checkNames): list<WafExclusion> {
     list<WafExclusion> out = [];
     for (item in raw) {
         if (!(item instanceof dict)) {
@@ -706,18 +1054,26 @@ func compileExclusions(list<any> raw, dict<string, list<string>> sets, list<stri
         list<string> headers = exclusionStrings(entry, "headers").map(
             func(string h): string { return h.lower(); }
         );
-        list<string> rules = exclusionStrings(entry, "rules");
-        for (r in rules) {
-            if (!sets.contains(r as string)) {
-                throw ValueError("waf: unknown exclusions rule set \"${r}\"");
+        list<string> rules = [];
+        list<string> checks = [];
+        for (r in exclusionStrings(entry, "rules")) {
+            string name = r as string;
+            if (checkNames.contains(name)) {
+                if (!fields.isEmpty() || !headers.isEmpty()) {
+                    throw ValueError("waf: custom check \"${name}\" can only be excluded by path");
+                }
+                checks = unionRules(checks, [name]);
+            } else if (sets.contains(name)) {
+                rules = unionRules(rules, [name]);
+            } else {
+                throw ValueError("waf: unknown exclusions rule set \"${name}\"");
             }
         }
         if (paths.isEmpty() && fields.isEmpty() && headers.isEmpty()) {
             throw ValueError("waf: an exclusions entry needs paths, fields or headers");
         }
-        out.push(
-            WafExclusion(paths, fields, headers, rules.isEmpty() ? active : unionRules([], rules))
-        );
+        bool allSets = rules.isEmpty() && checks.isEmpty();
+        out.push(WafExclusion(paths, fields, headers, allSets ? active : rules, checks));
     }
     return out;
 }
@@ -737,6 +1093,7 @@ func exclusionView(list<WafExclusion> exclusions, string path): ?ExclusionView {
         let v = view as ExclusionView;
         if (e.fields.isEmpty() && e.headers.isEmpty()) {
             v.whole = unionRules(v.whole, e.rules);
+            v.checks = unionRules(v.checks, e.checks);
         }
         for (f in e.fields) {
             v.fields[f as string] = unionRules(
@@ -755,12 +1112,46 @@ func exclusionView(list<WafExclusion> exclusions, string path): ?ExclusionView {
 }
 
 export func waf(dict<string, any> opts): callable {
+    return wafWithClock(opts, func(): int { return time.monotonic(); });
+}
+
+/** waf with an injectable millisecond clock for ban expiry, for deterministic tests. */
+export func wafWithClock(dict<string, any> opts, callable clock): callable {
     any logger = opts.contains("logger") ? opts["logger"] : null;
 
     let sets = wafRuleSets();
-    list<string> active = opts.contains("rules") ? (opts["rules"] as list<any>).map(func(any r): string { return r as string; }) : ["sqli", "xss", "rce", "traversal"];
-    list<WafExclusion> exclusions = opts.contains("exclusions") ? compileExclusions(opts["exclusions"] as list<any>, sets, active) : [];
+    list<string> reserved = sets.keys().map(func(any k): string { return k as string; });
+    for (name in wafCheckNames()) {
+        reserved.push(name as string);
+    }
+    dict<string, list<string>> customSets = opts.contains("ruleSets") ? compileRuleSets(opts["ruleSets"], reserved) : {};
+    for (name in customSets.keys()) {
+        sets[name as string] = customSets[name as string];
+        reserved.push(name as string);
+    }
+    dict<string, callable> checks = opts.contains("customChecks") ? compileCustomChecks(opts["customChecks"], reserved) : {};
+    list<string> declaredChecks = checks.keys().map(func(any k): string { return k as string; });
+    list<string> checkNames = declaredChecks;
+    list<string> active = [];
+    if (opts.contains("rules")) {
+        list<string> listed = (opts["rules"] as list<any>).map(
+            func(any r): string { return r as string; }
+        );
+        for (r in listed) {
+            if (!sets.contains(r as string) && !checks.contains(r as string)) {
+                throw ValueError("waf: unknown rule \"${r}\"");
+            }
+        }
+        active = listed.filter(func(string r): bool { return sets.contains(r); });
+        checkNames = checkNames.filter(func(string c): bool { return listed.contains(c); });
+    } else {
+        active = sets.keys().map(func(any k): string { return k as string; });
+    }
+    list<WafExclusion> exclusions = opts.contains("exclusions") ? compileExclusions(opts["exclusions"] as list<any>, sets, active, declaredChecks) : [];
     let scanners = WafScanners(sets, active, exclusions);
+    let protocol = WafProtocol(
+        opts.contains("protocol") ? opts["protocol"] as dict<string, any> : {}
+    );
     list<string> allowIps = opts.contains("allowIps") ? (opts["allowIps"] as list<any>).map(func(any v): string { return v as string; }) : [];
     list<string> denyIps = opts.contains("denyIps") ? (opts["denyIps"] as list<any>).map(func(any v): string { return v as string; }) : [];
     list<string> blockUa = opts.contains("blockUserAgents") ? (opts["blockUserAgents"] as list<any>).map(func(any v): string { return (v as string).lower(); }) : [];
@@ -784,6 +1175,19 @@ export func waf(dict<string, any> opts): callable {
     let denySet = ipSetFrom(denyIps);
     ?net.IpSet blocklist = opts.contains("blocklist") ? (opts["blocklist"] as net.IpSet) : null;
 
+    let policy = WafPolicy(
+        denySet,
+        blockUa,
+        allowedMethods,
+        blockedHeaders,
+        maxBody,
+        protocol,
+        scanners,
+        exclusions,
+        checkNames,
+        checks,
+        logger
+    );
     let banState = store.Store();
     let sweepCounter = store.Store();
 
@@ -798,24 +1202,14 @@ export func waf(dict<string, any> opts): callable {
 
         /* ban check */
         if (banOpt != null && !banKey.isEmpty()) {
-            int now = time.now();
+            int now = clock() as int;
             let cur = banState.get(banKey);
             if (cur != null && ((cur as dict<string, any>)["banUntil"] as int) > now) {
                 return wafForbidden(message);
             }
         }
 
-        let hit = wafEvaluate(
-            request,
-            ip,
-            denySet,
-            blockUa,
-            allowedMethods,
-            blockedHeaders,
-            maxBody,
-            scanners,
-            exclusions
-        );
+        let hit = wafEvaluate(request, ip, policy);
         if (hit == null) {
             return null;
         }
@@ -830,12 +1224,14 @@ export func waf(dict<string, any> opts): callable {
             return null;
         }
 
-        if (banOpt != null && !banKey.isEmpty()) {
+        /* A broken custom check must not ban every client it fails on. */
+        if (banOpt != null && !banKey.isEmpty() && ruleHit["target"] != "checkError") {
             int bannedUntil = wafRecordBan(
                 banState,
                 sweepCounter,
                 banKey,
-                banOpt as dict<string, any>
+                banOpt as dict<string, any>,
+                clock() as int
             );
             if (bannedUntil > 0) {
                 blockClient(blocklist, banKey, (banOpt as dict<string, any>)["banSeconds"] as int);

@@ -83,7 +83,10 @@ func buildManifest(AssetConfig cfg): void {
         if (!full.startsWith(prefix)) {
             continue;
         }
-        fingerprintOne(cfg, full.substring(prefix.length()));
+        string logical = full.substring(prefix.length());
+        if (!hasDotSegment(logical)) {
+            fingerprintOne(cfg, logical);
+        }
     }
 }
 
@@ -123,7 +126,7 @@ export func serveAsset(AssetConfig cfg, dict<string, any> request): dict<string,
     string contentType = guessMimeType(sourceFile);
     string packedCandidate = sourceFile + ".gz";
     sourceFile = containedPath(cfg, sourceFile);
-    if (sourceFile.isEmpty() || !(io.stat(sourceFile)["isFile"] as bool)) {
+    if (sourceFile.isEmpty() || hasDotSegment(sourceFile.substring(cfg.realRoot.length())) || !(io.stat(sourceFile)["isFile"] as bool)) {
         return notFound();
     }
     let policy = cfg.cacheControl;
@@ -135,7 +138,8 @@ export func serveAsset(AssetConfig cfg, dict<string, any> request): dict<string,
     if (cfg.precompressed) {
         headers["Vary"] = "Accept-Encoding";
         let packed = containedPath(cfg, packedCandidate);
-        if (!packed.isEmpty() && (io.stat(packed)["isFile"] as bool) && freshSidecar(sourceFile, packed)
+        if (!packed.isEmpty() && !hasDotSegment(packed.substring(cfg.realRoot.length()))
+                && (io.stat(packed)["isFile"] as bool) && freshSidecar(sourceFile, packed)
                 && acceptsGzip(request)) {
             headers["Content-Encoding"] = "gzip";
             return http.serveFile(packed, {"headers": headers});
@@ -207,7 +211,20 @@ func fingerprintOne(AssetConfig cfg, string logical): string {
     return fingerprinted;
 }
 
+/* Dotfiles and dot-directories (.env, .git/) are never assets, in any mode. */
+func hasDotSegment(string relative): bool {
+    for (segment in relative.replace("\\", "/").split("/")) {
+        if (segment.startsWith(".")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 func resolveSourceFile(AssetConfig cfg, string requestedPath): string {
+    if (hasDotSegment(requestedPath)) {
+        return "";
+    }
     if (cfg.reverseMap.contains(requestedPath)) {
         return cfg.reverseMap[requestedPath];
     }

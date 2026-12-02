@@ -145,12 +145,18 @@ Notebook
 
 ## Token flow and validation
 
-1. A wrapped route reads the configured cookie. When it is empty, the wrapper
-   creates a JWT signed with `secret`, containing a random `csrf` value.
-2. The token is available to that request as the view-context value `csrf`.
-   A successful wrapped response sets a fresh cookie when one was needed.
-3. For POST/PUT/PATCH/DELETE, validation requires an existing cookie whose JWT
-   signature verifies and a matching submitted token. Comparison is constant-time.
+1. A token is a JWT signed with `secret`. It carries a random nonce (`csrf`),
+   a SHA-256 hash of the session id it was issued for (`sid`, empty when the
+   visitor has no session or the app has no `useSession` store) and an expiry
+   (`exp`, `ttlSeconds` after issue, two hours by default).
+2. A wrapped route reads the cookie. When it is missing, badly signed, expired
+   or bound to a different session id, the wrapper mints a new token for the
+   current session. The token is available to that request as the
+   view-context value `csrf`, and a successful wrapped response sets the new
+   cookie.
+3. For POST/PUT/PATCH/DELETE, validation requires that existing cookie to be
+   valid for the current session, and a submitted token that verifies, has not
+   expired and carries the same nonce. Comparisons are constant-time.
 4. A non-empty `X-CSRF-Token` header takes precedence. Otherwise validation
    reads `_csrf` from an URL-encoded or multipart form. A `_csrf` key in a JSON
    body is not a form token.
@@ -160,12 +166,34 @@ before the route handler runs. The early rejection does not issue the freshly
 minted cookie, so start by loading a successful protected GET page rather than
 expecting an initial failed POST to establish the token.
 
-A nonempty cookie is reused on subsequent requests, not rotated on every GET.
-The token is not bound to an authentication session or user, and the issued JWT
-has no automatic expiry claim. Cookie `MaxAge` controls browser retention, not
-a server-side token expiry. Rotating the secret invalidates existing signatures;
-nonempty stale cookies are not automatically replaced by a safe request, so
-account for clearing them during such a change.
+A valid cookie is reused on subsequent requests, not rotated on every GET.
+Ordinary session saves (flash messages, form state) keep the session id, so
+the token stays bound to it and a token already rendered into a page, in this
+tab or another, stays valid. When a response sets the session cookie, the
+framework re-issues the CSRF cookie for that id with the same nonce, which also
+keeps rendered tokens working with a custom store that issues new ids. Sign-in
+and sign-out change the session id (see [Flash messages](24-flash.md)); they
+get a new nonce bound to the new id, and tokens rendered before them stop
+working:
+
+- sign-out is a response that deletes the session cookie;
+- sign-in is a POST/PUT/PATCH/DELETE whose new session holds different data
+  from the old one, ignoring flash messages and form state, a successful
+  `useOidc` callback, or any request whose save Gebweb rotated because the
+  signed-in identity changed (see
+  [Session stores](24a-session-stores.md#rotation-when-the-signed-in-user-changes)).
+
+Tokens issued before this binding existed carry no session hash or expiry and
+are refused; a safe request replaces such a cookie, so users only need to load
+a page again. Rotating the secret invalidates existing tokens the same way.
+
+Over HTTPS (the request scheme the engine resolved, which honours
+`trustedProxies`), the cookie is named `__Host-` plus `cookieName` and always
+has `Secure`, `Path=/` and no `Domain`; browsers then refuse to let a sibling
+subdomain or a plain-HTTP response set it. On plain HTTP, such as local
+development, the plain `cookieName` is used. A `Domain` cookie option is
+incompatible with the prefix, so with one set, HTTPS uses the plain name with
+`Secure`.
 
 The wrapper applies to controller/resource routes, not every arbitrary route
 registered directly on a native router. `useCsrf` can be configured before or
@@ -342,19 +370,21 @@ seed a CSRF cookie for another protected form.
 | Option | Default | Effect |
 |--------|---------|--------|
 | `secret` | Required | JWT signing secret, shared by app instances validating the same cookies. |
-| `cookieName` | `"geb_csrf"` | Cookie used for issuance and validation; the form/header names stay unchanged. |
+| `cookieName` | `"geb_csrf"` | Cookie used for issuance and validation (with the `__Host-` prefix over HTTPS); the form/header names stay unchanged. |
 | `cookieOptions` | `{}` | Cookie attributes listed below, with exact case-sensitive keys. |
+| `ttlSeconds` | `7200` | Token lifetime in seconds; must be positive. |
 
 | Cookie option | Default | Effect |
 |---------------|---------|--------|
 | `SameSite` | `"Lax"` | Attribute written to the cookie, such as `Lax`, `Strict` or `None`. |
-| `Secure` | `false` | Restrict browser transmission to HTTPS when enabled. |
+| `Secure` | `true` over HTTPS, else `false` | Set it to `true` to send `Secure` on plain HTTP too (behind a proxy the app does not trust). |
 | `HttpOnly` | `true` | Keep the cookie inaccessible through JavaScript. |
 | `MaxAge` | Omitted | Retention in seconds; omitted produces a session cookie. |
 | `Domain` | Omitted | Cookie domain; omitted leaves a host-only cookie. |
 
 The cookie path is always `/`; `Path` is not a configurable attribute here.
-For an HTTPS application, load the secret and explicitly enable `Secure`:
+In production, load the secret from configuration. This example also forces
+`Secure` for a deployment whose TLS ends at a proxy the app does not trust:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -366,6 +396,7 @@ gebweb.useCsrf(app, {
     "secret": secret as string,
     "cookieName": "app_csrf",
     "cookieOptions": {"SameSite": "Lax", "Secure": true, "HttpOnly": true},
+    "ttlSeconds": 3600,
 });
 ```
 

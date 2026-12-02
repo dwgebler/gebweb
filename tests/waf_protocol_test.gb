@@ -1,0 +1,268 @@
+/**
+ * @title waf protocol checks
+ * @summary The default-on protocol checks (headerCount, nullByte,
+ * pathTraversal, invalidEncoding, methodOverride, headerSize): each blocks
+ * under its own rule name, allows ordinary requests, runs before the
+ * signatures, honours log mode and can be disabled or retuned through the
+ * `protocol` option. The served case is tagged "integration".
+ */
+import test;
+import http;
+import store;
+import url;
+import gebweb;
+import gebweb.request as greq;
+
+class ProtocolEchoController {
+    @Get("/ok")
+    func ok(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/files/{name}")
+    func file(@PathParam("name") string name): dict<string, any> {
+        return {"name": name};
+    }
+}
+
+class WafProtocolTest extends test.Test {
+    store.Store hits;
+
+    func setUp(): void {
+        this.hits = store.Store();
+    }
+
+    func client(dict<string, any> opts): any {
+        let hits = this.hits;
+        opts["logger"] = func(string line): void {};
+        opts["onBlock"] = func(any request, dict<string, any> hit): void {
+            hits.set("rule", hit["rule"]);
+            hits.set("target", hit["target"]);
+        };
+        let app = gebweb.app([ProtocolEchoController()]);
+        gebweb.before(app, gebweb.waf(opts));
+        return gebweb.TestClient(app);
+    }
+
+    func blockedBy(any c, string path, dict<string, any> headers): string {
+        this.hits.delete("rule");
+        let status = c.request("GET", path, null, headers).status;
+        if (status != 403) {
+            return "status ${status}";
+        }
+        return (this.hits.get("rule") ?? "none") as string;
+    }
+
+    func lastTarget(): string {
+        return (this.hits.get("target") ?? "") as string;
+    }
+
+    @test
+    func ordinaryRequestsPass(): void {
+        let c = this.client({});
+        this.assertEquals(200, c.get("/ok?q=caf%C3%A9+cr%C3%A8me&page=2").status);
+        this.assertEquals(200, c.get("/files/report..final.pdf").status);
+        this.assertEquals(200, c.get("/ok?pct=100%25").status);
+        string cookie = "session=" + "a".repeat(12000);
+        this.assertEquals(200, c.request("GET", "/ok", null, {"Cookie": cookie}).status);
+    }
+
+    @test
+    func nullBytes(): void {
+        let c = this.client({});
+        this.assertEquals("nullByte", this.blockedBy(c, "/ok?name=a%00b", {}));
+        this.assertEquals("query", this.lastTarget());
+        this.assertEquals("nullByte", this.blockedBy(c, "/files/a%00.txt", {}));
+        this.assertEquals("path", this.lastTarget());
+        this.assertEquals("nullByte", this.blockedBy(c, "/files/a%2500.txt", {}));
+        this.assertEquals("nullByte", this.blockedBy(c, "/ok", {"X-Name": "a%00b"}));
+        this.assertEquals("header", this.lastTarget());
+        this.assertEquals("nullByte", this.blockedBy(c, "/ok", {"X-Name": "a\u{0}b"}));
+    }
+
+    @test
+    func encodedTraversalInPath(): void {
+        let c = this.client({});
+        this.assertEquals("pathTraversal", this.blockedBy(c, "/files/%252e%252e/etc", {}));
+        this.assertEquals("path", this.lastTarget());
+        this.assertEquals("pathTraversal", this.blockedBy(c, "/files/..%5cwindows", {}));
+        this.assertEquals("pathTraversal", this.blockedBy(c, "/files/..%252fsecret", {}));
+        this.assertEquals("pathTraversal", this.blockedBy(c, "/files/%2e%2e", {}));
+        this.assertEquals("pathTraversal", this.blockedBy(c, "/files/%25252e%25252e/x", {}));
+    }
+
+    @test
+    func invalidEncoding(): void {
+        let c = this.client({});
+        this.assertEquals("invalidEncoding", this.blockedBy(c, "/ok?q=%zz", {}));
+        this.assertEquals("query", this.lastTarget());
+        this.assertEquals("invalidEncoding", this.blockedBy(c, "/ok?q=%4", {}));
+        this.assertEquals("invalidEncoding", this.blockedBy(c, "/ok?q=%ff", {}));
+    }
+
+    @test
+    func invalidUtf8Path(): void {
+        let hits = this.hits;
+        let check = gebweb.waf({
+            "logger": func(string line): void {},
+            "onBlock": func(any request, dict<string, any> hit): void {
+                hits.set("rule", hit["rule"]);
+            },
+        });
+        let bad = greq.Request({
+            "method": "GET",
+            "path": url.decode("/files/a%ffb"),
+            "query": "",
+            "headers": {},
+            "body": "",
+        });
+        this.assertNotNull(check(bad));
+        this.assertEquals("invalidEncoding", this.hits.get("rule"));
+        let good = greq.Request({
+            "method": "GET",
+            "path": "/files/caf\u{E9}",
+            "query": "",
+            "headers": {},
+            "body": "",
+        });
+        this.assertNull(check(good));
+    }
+
+    @test
+    func headerLimits(): void {
+        let c = this.client({});
+        dict<string, any> many = {};
+        for (i in zrange(0, 101)) {
+            many["X-H${i}"] = "v";
+        }
+        this.assertEquals("headerCount", this.blockedBy(c, "/ok", many));
+        this.assertEquals("headerSize", this.blockedBy(c, "/ok", {"X-Big": "b".repeat(16385)}));
+        this.assertEquals("header", this.lastTarget());
+        this.assertEquals("headerSize", this.blockedBy(c, "/ok", {"X-Wide": "\u{E9}".repeat(8193)}));
+        let tuned = this.client({"protocol": {"headerCount": 200, "headerSize": 32768}});
+        this.assertEquals(200, tuned.request("GET", "/ok", null, many).status);
+        this.assertEquals(
+            200,
+            tuned.request("GET", "/ok", null, {"X-Big": "b".repeat(20000)}).status
+        );
+        let tight = this.client({"protocol": {"headerCount": 2}});
+        this.assertEquals(
+            "headerCount",
+            this.blockedBy(tight, "/ok", {"A": "1", "B": "2", "C": "3"})
+        );
+    }
+
+    @test
+    func methodOverrideHeaders(): void {
+        let c = this.client({});
+        for (name in ["X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override", "x-http-method-override"]) {
+            this.assertEquals(
+                "methodOverride",
+                this.blockedBy(c, "/ok", {name as string: "DELETE"})
+            );
+        }
+    }
+
+    @test
+    func eachCheckCanBeDisabled(): void {
+        let off = this.client({
+            "protocol": {
+                "nullByte": false,
+                "invalidEncoding": false,
+                "pathTraversal": false,
+                "methodOverride": false,
+                "headerCount": false,
+                "headerSize": 0,
+            },
+        });
+        this.assertEquals(200, off.get("/ok?name=a%00b").status);
+        this.assertEquals(200, off.get("/ok?q=%zz").status);
+        this.assertEquals(200, off.get("/ok?q=%ff").status);
+        this.assertEquals(404, off.get("/files/..%5cwindows/x").status);
+        this.assertEquals(
+            200,
+            off.request("GET", "/ok", null, {"X-HTTP-Method-Override": "DELETE"}).status
+        );
+        this.assertEquals(200, off.request("GET", "/ok", null, {"X-Big": "b".repeat(20000)}).status);
+        dict<string, any> many = {};
+        for (i in zrange(0, 150)) {
+            many["X-H${i}"] = "v";
+        }
+        this.assertEquals(200, off.request("GET", "/ok", null, many).status);
+        let onlyNull = this.client({"protocol": {"nullByte": false}});
+        this.assertEquals("invalidEncoding", this.blockedBy(onlyNull, "/ok?q=%zz", {}));
+    }
+
+    @test
+    func runBeforeSignatures(): void {
+        let c = this.client({});
+        this.assertEquals("nullByte", this.blockedBy(c, "/ok?q=%00%27+OR+1%3D1", {}));
+        let noProtocol = this.client({"protocol": {"nullByte": false}});
+        this.assertEquals("sqli", this.blockedBy(noProtocol, "/ok?q=%00%27+OR+1%3D1", {}));
+    }
+
+    @test
+    func logModeReportsAndContinues(): void {
+        let c = this.client({"mode": "log"});
+        this.assertEquals(
+            200,
+            c.request("GET", "/ok", null, {"X-HTTP-Method-Override": "DELETE"}).status
+        );
+        this.assertEquals("methodOverride", this.hits.get("rule"));
+    }
+
+    @test
+    func signatureRulesListDoesNotDisableProtocolChecks(): void {
+        let c = this.client({"rules": []});
+        this.assertEquals("nullByte", this.blockedBy(c, "/ok?name=a%00b", {}));
+    }
+
+    @test
+    func malformedProtocolOptionsFail(): void {
+        list<any> bad = [
+            {"nullBytes": true},
+            {"nullByte": "yes"},
+            {"headerCount": -1},
+            {"headerSize": "8k"},
+            {"framing": true},
+        ];
+        for (p in bad) {
+            string outcome = "built";
+            try {
+                gebweb.waf({"protocol": p});
+            } catch (ValueError e) {
+                outcome = "ValueError";
+            }
+            this.assertEquals("ValueError", outcome);
+        }
+    }
+
+    @tag("integration")
+    @test
+    func servedRequests(): void {
+        let app = gebweb.app([ProtocolEchoController()]);
+        gebweb.before(app, gebweb.waf({"logger": func(string line): void {}}));
+        let server = gebweb.listen(app, "127.0.0.1:0", {});
+        let base = "http://${http.serverAddr(server)}";
+        let get = func(string path, dict<string, any> headers): int {
+            return http.requestWithOptions({"url": base + path, "method": "GET", "headers": headers, "timeoutMs": 2000})["status"] as int;
+        };
+        int ok = get("/files/report.pdf", {});
+        int doubleEncoded = get("/files/%252e%252e/etc", {});
+        int backslash = get("/files/..%5cwindows", {});
+        int nullQuery = get("/ok?name=a%00b", {});
+        int badEscape = get("/ok?q=%zz", {});
+        int badUtf8 = get("/ok?q=%ff", {});
+        int overridden = get("/ok", {"X-HTTP-Method-Override": "DELETE"});
+        int cookie = get("/ok", {"Cookie": "session=" + "a".repeat(12000)});
+        http.close(server);
+        this.assertEquals(200, ok);
+        this.assertEquals(403, doubleEncoded);
+        this.assertEquals(403, backslash);
+        this.assertEquals(403, nullQuery);
+        this.assertEquals(403, badEscape);
+        this.assertEquals(403, badUtf8);
+        this.assertEquals(403, overridden);
+        this.assertEquals(200, cookie);
+    }
+}

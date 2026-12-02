@@ -191,6 +191,11 @@ gebweb.enqueue(app, "report", {"reportId": "r-1"}, {
 });
 ```
 
+Inside a [request transaction](06c-transactions.md) on the queue's connection,
+`enqueue` writes the job in that transaction: a request that rolls back leaves
+no job behind. `gebweb.enqueueIn(app, tx, name, payload, opts = {})` enqueues
+in an explicit `db.Transaction` on the queue's connection.
+
 Register the `report` handler before starting its worker. A missing handler
 causes a claimed job to fail; enqueueing alone does not validate its existence.
 

@@ -1,0 +1,275 @@
+module gebweb.factories;
+
+/**
+ * Model factories: build `@Entity` instances from default attributes,
+ * named states, sequences and per-call overrides, and persist them through
+ * `SqlRepository<T>`. Each factory numbers the instances it builds from 1
+ * and owns a seeded random generator, so its output is deterministic.
+ */
+
+import random;
+import reflect;
+import gebweb.entities as entitiesmod;
+
+/** What a definition, a state or an attribute callable receives. */
+export class FactoryContext {
+    int n;
+    any rng;
+    dict<string, any> attributes;
+
+    func FactoryContext(int n, any rng, dict<string, any> attributes) {
+        this.n = n;
+        this.rng = rng;
+        this.attributes = attributes;
+    }
+
+    /** A uniform int in `[min, max]`, from the factory's seeded generator. */
+    func intBetween(int min, int max): int {
+        return random.intRange(this.rng, min, max + 1);
+    }
+
+    /** A random element of a non-empty list, from the factory's seeded generator. */
+    func pick(list<any> values): any {
+        return random.choice(this.rng, values);
+    }
+
+    /** The `values` entry for this instance, cycling through the list. */
+    func cycle(list<any> values): any {
+        return values[(this.n - 1) % values.length()];
+    }
+}
+
+class FactoryCounter {
+    int next = 1;
+}
+
+/**
+ * A factory for one entity class. Give the default attributes as a callable
+ * `func(FactoryContext f): dict<string, any>`, or subclass and override
+ * `definition`.
+ */
+export class Factory<T> {
+    entitiesmod.EntityInfo info;
+    any repository;
+    ?callable definer;
+    dict<string, any> states;
+    dict<string, any> sequences;
+    FactoryCounter counter;
+    int seedValue;
+    any rng;
+    list<string> fieldNames;
+
+    func Factory(any target, any entityClass, ?callable definition = null) {
+        this.info = entitiesmod.entityInfo(entityClass);
+        this.repository = null;
+        if (target instanceof entitiesmod.SqlRepository) {
+            this.repository = target;
+        } else if (target != null) {
+            this.repository = entitiesmod.SqlRepository(target, entityClass);
+        }
+        this.definer = definition;
+        this.states = {};
+        this.sequences = {};
+        this.counter = FactoryCounter();
+        this.seedValue = 1;
+        this.rng = random.Generator(1);
+        this.fieldNames = [];
+        for (entry in reflect.fields(entityClass, inherited: true)) {
+            this.fieldNames.push((entry as dict<string, any>)["name"] as string);
+        }
+    }
+
+    /** The default attributes of instance `f.n`. */
+    func definition(FactoryContext f): dict<string, any> {
+        if (this.definer == null) {
+            return {};
+        }
+        let define = this.definer as callable;
+        return define(f) as dict<string, any>;
+    }
+
+    /** Names a set of overrides: a dict, or a callable taking the context and returning one. */
+    func defineState(string name, any overrides): Factory<T> {
+        if (!(overrides instanceof dict) && !(overrides instanceof callable)) {
+            throw ValueError("factory state '${name}' must be a dict or a callable");
+        }
+        this.states[name] = overrides;
+        return this;
+    }
+
+    /** Gives `field` the list entry for each instance in turn, or the callable's result. */
+    func sequence(string field, any values): Factory<T> {
+        if (values instanceof list) {
+            if ((values as list<any>).isEmpty()) {
+                throw ValueError("factory sequence '${field}' needs at least one value");
+            }
+        } else if (!(values instanceof callable)) {
+            throw ValueError("factory sequence '${field}' must be a list or a callable");
+        }
+        this.sequences[field] = values;
+        return this;
+    }
+
+    /** Restarts the instance numbering and the random generator. */
+    func reset(): Factory<T> {
+        this.counter.next = 1;
+        this.rng = random.Generator(this.seedValue);
+        return this;
+    }
+
+    /** Reseeds the random generator that `FactoryContext.pick` and `intBetween` use. */
+    func seed(int value): Factory<T> {
+        this.seedValue = value;
+        this.rng = random.Generator(value);
+        return this;
+    }
+
+    /** A builder that applies the named states, in order, before the call's overrides. */
+    func state(string ... names): FactoryBuilder<T> {
+        return FactoryBuilder<T>(this, []).state(...names);
+    }
+
+    func make(dict<string, any> overrides = {}): T {
+        return this.build([], overrides);
+    }
+
+    func makeMany(int count, dict<string, any> overrides = {}): list<T> {
+        return this.buildMany([], count, overrides, false);
+    }
+
+    func create(dict<string, any> overrides = {}): T {
+        return this.persist(this.build([], overrides));
+    }
+
+    func createMany(int count, dict<string, any> overrides = {}): list<T> {
+        return this.buildMany([], count, overrides, true);
+    }
+
+    /** The attributes the next instance would get, without building it. */
+    func raw(dict<string, any> overrides = {}): dict<string, any> {
+        return this.attributes([], overrides);
+    }
+
+    func buildMany(list<string> applied, int count, dict<string, any> overrides, bool persisted): list<T> {
+        if (count < 0) {
+            throw ValueError("factory count must not be negative");
+        }
+        list<T> out = [];
+        for (let i = 0; i < count; i = i + 1) {
+            let entity = this.build(applied, overrides);
+            out.push(persisted ? this.persist(entity) : entity);
+        }
+        return out;
+    }
+
+    func build(list<string> applied, dict<string, any> overrides): T {
+        let values = this.attributes(applied, overrides);
+        let cls = this.info.entityClass;
+        let entity = cls();
+        for (name in values.keys()) {
+            if (!this.fieldNames.contains(name as string)) {
+                throw ValueError("${this.info.className} has no field '${name}'");
+            }
+            reflect.setField(entity, name as string, values[name]);
+        }
+        return entity;
+    }
+
+    func attributes(list<string> applied, dict<string, any> overrides): dict<string, any> {
+        int n = this.counter.next;
+        this.counter.next = n + 1;
+        dict<string, any> values = {};
+        let f = FactoryContext(n, this.rng, values);
+        merge(values, this.definition(f));
+        for (field in this.sequences.keys()) {
+            let seq = this.sequences[field];
+            values[field] = seq instanceof list ? f.cycle(seq as list<any>) : seq;
+        }
+        for (name in applied) {
+            if (!this.states.contains(name)) {
+                throw ValueError("${this.info.className} factory has no state '${name}'");
+            }
+            let st = this.states[name];
+            if (st instanceof callable) {
+                let fn = st as callable;
+                merge(values, fn(f) as dict<string, any>);
+            } else {
+                merge(values, st as dict<string, any>);
+            }
+        }
+        merge(values, overrides);
+        for (key in values.keys()) {
+            values[key] = this.resolve(values[key], f);
+        }
+        return values;
+    }
+
+    /* A related factory becomes the id of a row it creates, which is how foreign keys are filled. */
+    func resolve(any value, FactoryContext f): any {
+        if (value instanceof Factory) {
+            let related = value as Factory;
+            return reflect.getField(related.create(), related.info.id.name);
+        }
+        if (value instanceof FactoryBuilder) {
+            let builder = value as FactoryBuilder;
+            return reflect.getField(builder.create(), builder.factory.info.id.name);
+        }
+        if (value instanceof callable) {
+            let fn = value as callable;
+            return fn(f);
+        }
+        return value;
+    }
+
+    func persist(T entity): T {
+        if (this.repository == null) {
+            throw RuntimeError("${this.info.className} factory has no database; build it with one to create rows");
+        }
+        return (this.repository as entitiesmod.SqlRepository).insert(entity);
+    }
+}
+
+/** A factory with states applied; `Factory.state` returns one. */
+export class FactoryBuilder<T> {
+    Factory<T> factory;
+    list<string> applied;
+
+    func FactoryBuilder(Factory<T> factory, list<string> applied) {
+        this.factory = factory;
+        this.applied = applied;
+    }
+
+    func state(string ... names): FactoryBuilder<T> {
+        list<string> next = this.applied.copy();
+        for (name in names) {
+            next.push(name);
+        }
+        return FactoryBuilder<T>(this.factory, next);
+    }
+
+    func make(dict<string, any> overrides = {}): T {
+        return this.factory.build(this.applied, overrides);
+    }
+
+    func makeMany(int count, dict<string, any> overrides = {}): list<T> {
+        return this.factory.buildMany(this.applied, count, overrides, false);
+    }
+
+    func create(dict<string, any> overrides = {}): T {
+        return this.factory.persist(this.factory.build(this.applied, overrides));
+    }
+
+    func createMany(int count, dict<string, any> overrides = {}): list<T> {
+        return this.factory.buildMany(this.applied, count, overrides, true);
+    }
+
+    func raw(dict<string, any> overrides = {}): dict<string, any> {
+        return this.factory.attributes(this.applied, overrides);
+    }
+}
+
+func merge(dict<string, any> into, dict<string, any> from): void {
+    for (key in from.keys()) {
+        into[key as string] = from[key];
+    }
+}

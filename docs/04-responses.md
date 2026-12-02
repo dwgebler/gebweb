@@ -98,7 +98,7 @@ Controllers that extend `gebweb.Controller` have helpers that return a
 | `this.text(body, status = 200)` | `text/plain` |
 | `this.html(body, status = 200, headers = null)` | `text/html; charset=utf-8` |
 | `this.redirect(location, status = 302)` | a redirect; use 303 after a form post |
-| `this.back(request, fallback = "/")` | 303 to the `Referer`, or `fallback` |
+| `this.back(request, fallback = "/")` | 303 to the path of a same-origin `Referer` (scheme, host and port match the request), else `fallback` |
 | `this.problem(status, title, detail, extras = null)` | a Problem Details response, without throwing |
 | `this.view(request, name, ctx, status = 200)` | a rendered template ([Views](04a-views.md)) |
 | `this.partial(request, name, ctx)` | a rendered fragment with `Vary: HX-Request` |
