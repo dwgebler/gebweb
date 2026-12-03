@@ -1,8 +1,18 @@
 module gebweb.broadcast;
 
 import async;
+import async.atomic as atomic;
 import async.channel as ch;
 import async.sync as sync;
+import bytes;
+import json;
+import messaging;
+import redis;
+import messaging.contract as contract;
+import secrets;
+import time;
+import gebweb.logging as loggingmod;
+import gebweb.redisbackend as redisbk;
 
 /**
  * Goroutine-safe broadcast hub for WebSocket fan-out. A mutex guards the
@@ -16,6 +26,9 @@ import async.sync as sync;
  * are discarded and its connection's `close()` is called, which ends that
  * connection's read loop. `queueSize: 0` sends directly on the caller's
  * task instead, one subscriber at a time.
+ *
+ * With a `backplane` (see newHub), broadcasts also reach the hubs of other
+ * instances on the same channel.
  *
  *     class ChatController {
  *         broadcast.Hub hub;
@@ -60,12 +73,33 @@ export class Hub {
     int queueSize;
     list<Subscription> subscribers;
     sync.Mutex _lock;
+    ?Backplane backplane;
+    string channel;
+    string instanceId;
+    callable logSink;
+    int _remoteId;
 
     func Hub() {
         this.nextId = 0;
         this.queueSize = 64;
         this.subscribers = [];
         this._lock = sync.Mutex();
+        this.backplane = null;
+        this.channel = DEFAULT_CHANNEL;
+        this.instanceId = secrets.randomHex(8);
+        this.logSink = loggingmod.stderrSink();
+        this._remoteId = -1;
+    }
+
+    /** A hub on `channel` sharing this hub's backplane, instance id and queue size. */
+    func withChannel(string channel): Hub {
+        return newHub({
+            "queueSize": this.queueSize,
+            "backplane": this.backplane,
+            "channel": channel,
+            "instanceId": this.instanceId,
+            "logSink": this.logSink,
+        });
     }
 
     func join(any conn): Subscription {
@@ -108,12 +142,16 @@ export class Hub {
      * subscriber too.
      */
     func broadcast(string msg): int {
-        return this._fanOut(msg, -1);
+        int sent = this._fanOut(msg, -1);
+        this._publish(msg);
+        return sent;
     }
 
-    /** Same as broadcast() but excludes the supplied subscription. */
+    /** Same as broadcast() but excludes the supplied subscription. Other instances deliver to all of theirs. */
     func broadcastExcept(string msg, Subscription except): int {
-        return this._fanOut(msg, except.id);
+        int sent = this._fanOut(msg, except.id);
+        this._publish(msg);
+        return sent;
     }
 
     /** Current number of active subscribers. */
@@ -126,11 +164,65 @@ export class Hub {
         }
     }
 
-    /** Remove every subscriber and wait for their queued messages to be delivered. */
+    /** Remove every subscriber, wait for their queued messages to be delivered and stop receiving from the backplane. */
     func close(): void {
+        this._detachBackplane();
         for (s in this._snapshot()) {
             this.leave(s as Subscription);
         }
+    }
+
+    func _attachBackplane(): void {
+        if (this.backplane == null) {
+            return;
+        }
+        let hub = this;
+        this._remoteId = (this.backplane as Backplane).subscribe(this.channel, func(string payload): void {
+            hub._receive(payload);
+        });
+    }
+
+    func _detachBackplane(): void {
+        int id = -1;
+        this._lock.lock();
+        try {
+            id = this._remoteId;
+            this._remoteId = -1;
+        } finally {
+            this._lock.unlock();
+        }
+        if (id >= 0 && this.backplane != null) {
+            (this.backplane as Backplane).unsubscribe(id);
+        }
+    }
+
+    func _publish(string msg): void {
+        if (this.backplane == null) {
+            return;
+        }
+        try {
+            (this.backplane as Backplane).publish(this.channel, json.stringify({"origin": this.instanceId, "data": msg}));
+        } catch (Error e) {
+            (this.logSink)("warn", "gebweb broadcast: publishing to the backplane failed: " + e.message, {"channel": this.channel});
+        }
+    }
+
+    func _receive(string payload): void {
+        any envelope = null;
+        try {
+            envelope = json.parse(payload);
+        } catch (Error e) {
+            return;
+        }
+        if (!(envelope instanceof dict)) {
+            return;
+        }
+        let env = envelope as dict<string, any>;
+        let data = env["data"] ?? null;
+        if (env["origin"] == this.instanceId || !(data instanceof string)) {
+            return;
+        }
+        this._fanOut(data as string, -1);
     }
 
     func _fanOut(string msg, int exceptId): int {
@@ -226,12 +318,556 @@ export class Hub {
     }
 }
 
-/** Build a hub with options (`queueSize`, default 64; 0 sends directly), e.g. inside a `gebweb.register(...)` factory. */
+/**
+ * Build a hub. Options: `queueSize` (default 64; 0 sends directly),
+ * `backplane` (a Backplane; null keeps the hub local), `channel` (default
+ * "gebweb.broadcast"), `instanceId` (default random; a hub ignores backplane
+ * messages carrying its own id) and `logSink`.
+ */
 export func newHub(dict<string, any> opts = {}): Hub {
     let hub = Hub();
     hub.queueSize = (opts["queueSize"] ?? 64) as int;
     if (hub.queueSize < 0) {
         throw ValueError("Hub queueSize must not be negative");
     }
+    let backplane = opts["backplane"] ?? null;
+    if (backplane != null && !(backplane instanceof Backplane)) {
+        throw ValueError("Hub backplane must implement gebweb.Backplane");
+    }
+    hub.backplane = backplane as ?Backplane;
+    hub.channel = (opts["channel"] ?? DEFAULT_CHANNEL) as string;
+    if (hub.channel.isEmpty()) {
+        throw ValueError("Hub channel must not be empty");
+    }
+    let instanceId = opts["instanceId"] ?? null;
+    if (instanceId != null) {
+        if (!(instanceId instanceof string) || (instanceId as string).isEmpty()) {
+            throw ValueError("Hub instanceId must be a non-empty string");
+        }
+        hub.instanceId = instanceId as string;
+    }
+    if (opts.contains("logSink")) {
+        hub.logSink = opts["logSink"] as callable;
+    }
+    hub._attachBackplane();
     return hub;
+}
+
+let DEFAULT_CHANNEL = "gebweb.broadcast";
+
+/**
+ * Carries hub messages between instances. `publish` sends a payload on a
+ * channel; every subscriber of that channel, on every instance including the
+ * publisher's, receives it. `subscribe` returns an id for `unsubscribe`.
+ */
+export interface Backplane {
+    func publish(string channel, string payload): void;
+    func subscribe(string channel, callable handler): int;
+    func unsubscribe(int id): void;
+    func close(): void;
+}
+
+/* Channel handler registry shared by the backplane implementations. */
+class ChannelHandlers {
+    sync.Mutex _lock;
+    int nextId;
+    dict<int, dict<string, any>> entries;
+
+    func ChannelHandlers() {
+        this._lock = sync.Mutex();
+        this.nextId = 0;
+        this.entries = {};
+    }
+
+    func add(string channel, callable handler): int {
+        this._lock.lock();
+        try {
+            this.nextId = this.nextId + 1;
+            this.entries[this.nextId] = {"channel": channel, "handler": handler};
+            return this.nextId;
+        } finally {
+            this._lock.unlock();
+        }
+    }
+
+    func remove(int id): void {
+        this._lock.lock();
+        try {
+            if (this.entries.contains(id)) {
+                this.entries.remove(id);
+            }
+        } finally {
+            this._lock.unlock();
+        }
+    }
+
+    func clear(): void {
+        this._lock.lock();
+        try {
+            this.entries = {};
+        } finally {
+            this._lock.unlock();
+        }
+    }
+
+    func forChannel(string channel): list<callable> {
+        list<callable> out = [];
+        this._lock.lock();
+        try {
+            for (id, entry in this.entries) {
+                if (entry["channel"] == channel) {
+                    out.push(entry["handler"] as callable);
+                }
+            }
+        } finally {
+            this._lock.unlock();
+        }
+        return out;
+    }
+
+    func deliver(string channel, string payload, callable logSink): void {
+        for (handler in this.forChannel(channel)) {
+            try {
+                handler(payload);
+            } catch (Error e) {
+                logSink("warn", "gebweb broadcast: a backplane handler failed: " + e.message, {"channel": channel});
+            }
+        }
+    }
+}
+
+/** Delivers synchronously to hubs in this process; for tests and several hubs sharing a channel. */
+export class MemoryBackplane implements Backplane {
+    ChannelHandlers handlers;
+    callable logSink;
+
+    func MemoryBackplane() {
+        this.handlers = ChannelHandlers();
+        this.logSink = loggingmod.stderrSink();
+    }
+
+    func publish(string channel, string payload): void {
+        this.handlers.deliver(channel, payload, this.logSink);
+    }
+
+    func subscribe(string channel, callable handler): int {
+        return this.handlers.add(channel, handler);
+    }
+
+    func unsubscribe(int id): void {
+        this.handlers.remove(id);
+    }
+
+    func close(): void {
+        this.handlers.clear();
+    }
+}
+
+export func memoryBackplane(): MemoryBackplane {
+    return MemoryBackplane();
+}
+
+/**
+ * Publishes through one `messaging` topic shared by every channel. The topic
+ * is subscribed on a background task when the first hub subscribes. Built
+ * from topic options, the subscriber reconnects after a failure.
+ */
+export class MessagingBackplane implements Backplane {
+    any publisher;
+    any subscriber;
+    ?dict<string, any> topicOptions;
+    ChannelHandlers handlers;
+    sync.Mutex _publishLock;
+    sync.Mutex _stateLock;
+    atomic.AtomicInt closed;
+    any task;
+    int restartDelayMs;
+    callable logSink;
+
+    func MessagingBackplane(any publisher, any subscriber, ?dict<string, any> topicOptions, dict<string, any> opts) {
+        this.publisher = publisher;
+        this.subscriber = subscriber;
+        this.topicOptions = topicOptions;
+        this.handlers = ChannelHandlers();
+        this._publishLock = sync.Mutex();
+        this._stateLock = sync.Mutex();
+        this.closed = atomic.AtomicInt();
+        this.task = null;
+        this.restartDelayMs = (opts["restartDelayMs"] ?? 1000) as int;
+        if (this.restartDelayMs < 1) {
+            throw ValueError("messagingBackplane restartDelayMs must be positive");
+        }
+        this.logSink = (opts["logSink"] ?? loggingmod.stderrSink()) as callable;
+    }
+
+    func publish(string channel, string payload): void {
+        if (this.closed.load() == 1) {
+            throw RuntimeError("gebweb broadcast: the messaging backplane is closed");
+        }
+        string message = json.stringify({"channel": channel, "payload": payload});
+        this._publishLock.lock();
+        try {
+            this.publisher.publish(message);
+        } finally {
+            this._publishLock.unlock();
+        }
+    }
+
+    func subscribe(string channel, callable handler): int {
+        int id = this.handlers.add(channel, handler);
+        this._stateLock.lock();
+        try {
+            if (this.task == null && this.closed.load() == 0) {
+                let backplane = this;
+                this.task = async.run(func(): void {
+                    backplane._run();
+                });
+            }
+        } finally {
+            this._stateLock.unlock();
+        }
+        return id;
+    }
+
+    func unsubscribe(int id): void {
+        this.handlers.remove(id);
+    }
+
+    /** Stop the subscriber task and close the topic handles. */
+    func close(): void {
+        if (!this.closed.compareAndSwap(0, 1)) {
+            return;
+        }
+        this.handlers.clear();
+        this._closeQuietly(this._currentSubscriber());
+        if (this.publisher != this.subscriber) {
+            this._closeQuietly(this.publisher);
+        }
+        any running = null;
+        this._stateLock.lock();
+        try {
+            running = this.task;
+        } finally {
+            this._stateLock.unlock();
+        }
+        if (running != null) {
+            async.await(running);
+        }
+    }
+
+    func _run(): void {
+        let backplane = this;
+        let dispatch = func(any message): void {
+            backplane._dispatch(message);
+        };
+        let stop = func(): bool {
+            return backplane.closed.load() == 1;
+        };
+        while (this.closed.load() == 0) {
+            let current = this._currentSubscriber();
+            try {
+                if (current instanceof contract.ManagedMessageTopic) {
+                    current.subscribeUntil(dispatch, stop);
+                } else {
+                    current.subscribe(dispatch);
+                }
+            } catch (Error e) {
+                if (this.closed.load() == 0) {
+                    (this.logSink)("warn", "gebweb broadcast: the messaging subscription failed: " + e.message, {});
+                }
+            }
+            if (this.closed.load() == 1) {
+                return;
+            }
+            if (this.topicOptions == null) {
+                (this.logSink)("warn", "gebweb broadcast: the messaging subscription ended; build the backplane from topic options to reconnect", {});
+                return;
+            }
+            time.sleep(this.restartDelayMs);
+            if (this.closed.load() == 1) {
+                return;
+            }
+            try {
+                let fresh = messaging.topic(this.topicOptions as dict<string, any>);
+                this._stateLock.lock();
+                try {
+                    this.subscriber = fresh;
+                } finally {
+                    this._stateLock.unlock();
+                }
+                if (this.closed.load() == 1) {
+                    this._closeQuietly(fresh);
+                }
+            } catch (Error e) {
+                (this.logSink)("warn", "gebweb broadcast: reconnecting the messaging subscription failed: " + e.message, {});
+            }
+        }
+    }
+
+    func _dispatch(any message): void {
+        any body = message instanceof dict ? ((message as dict<string, any>)["body"] ?? null) : message;
+        if (body instanceof bytes) {
+            body = bytes.toString(body as bytes);
+        }
+        any envelope = body;
+        if (body instanceof string) {
+            try {
+                envelope = json.parse(body as string);
+            } catch (Error e) {
+                return;
+            }
+        }
+        if (!(envelope instanceof dict)) {
+            return;
+        }
+        let env = envelope as dict<string, any>;
+        let channel = env["channel"] ?? null;
+        let payload = env["payload"] ?? null;
+        if (!(channel instanceof string) || !(payload instanceof string)) {
+            return;
+        }
+        this.handlers.deliver(channel as string, payload as string, this.logSink);
+    }
+
+    func _currentSubscriber(): any {
+        this._stateLock.lock();
+        try {
+            return this.subscriber;
+        } finally {
+            this._stateLock.unlock();
+        }
+    }
+
+    func _closeQuietly(any handle): void {
+        try {
+            handle.close();
+        } catch (Error e) {
+            /* Already closed. */
+        }
+    }
+}
+
+/**
+ * Backplane over a `messaging` topic. `topic` is a MessageTopic handle, or
+ * the options for `messaging.topic`, in which case separate publishing and
+ * subscribing handles are opened and the subscriber reconnects after a
+ * failure. Options: `restartDelayMs` (default 1000), `logSink`.
+ */
+export func messagingBackplane(any topic, dict<string, any> opts = {}): MessagingBackplane {
+    if (topic instanceof dict) {
+        let topicOptions = topic as dict<string, any>;
+        return MessagingBackplane(messaging.topic(topicOptions), messaging.topic(topicOptions), topicOptions, opts);
+    }
+    if (!(topic instanceof contract.MessageTopic)) {
+        throw ValueError("messagingBackplane: topic must be a messaging.MessageTopic or messaging.topic options");
+    }
+    return MessagingBackplane(topic, topic, null, opts);
+}
+
+/**
+ * Publishes through one Redis pub/sub channel shared by every hub channel,
+ * through a connection pool, and listens on a dedicated connection that
+ * resubscribes after a failure.
+ */
+export class RedisBackplane implements Backplane {
+    redisbk.RedisPool pool;
+    string redisChannel;
+    ChannelHandlers handlers;
+    sync.Mutex _stateLock;
+    atomic.AtomicInt closed;
+    atomic.AtomicInt listening;
+    any task;
+    int restartDelayMs;
+    callable logSink;
+
+    func RedisBackplane(redisbk.RedisPool pool, dict<string, any> opts) {
+        this.pool = pool;
+        this.redisChannel = (opts["channel"] ?? DEFAULT_CHANNEL) as string;
+        if (this.redisChannel.isEmpty()) {
+            throw ValueError("redisBackplane channel must not be empty");
+        }
+        this.handlers = ChannelHandlers();
+        this._stateLock = sync.Mutex();
+        this.closed = atomic.AtomicInt();
+        this.listening = atomic.AtomicInt();
+        this.task = null;
+        this.restartDelayMs = (opts["restartDelayMs"] ?? 1000) as int;
+        if (this.restartDelayMs < 1) {
+            throw ValueError("redisBackplane restartDelayMs must be positive");
+        }
+        this.logSink = (opts["logSink"] ?? loggingmod.stderrSink()) as callable;
+    }
+
+    /* A pooled connection the server dropped fails once; the retry runs on a fresh connection. */
+    func publish(string channel, string payload): void {
+        if (this.closed.load() == 1) {
+            throw RuntimeError("gebweb broadcast: the redis backplane is closed");
+        }
+        string message = json.stringify({"channel": channel, "payload": payload});
+        string target = this.redisChannel;
+        let send = func(any client): any {
+            return client.publish(target, message);
+        };
+        try {
+            this.pool.withClient(send);
+        } catch (Error e) {
+            this.pool.withClient(send);
+        }
+    }
+
+    /* The first subscription connects synchronously so messages published right after it are not missed. */
+    func subscribe(string channel, callable handler): int {
+        int id = this.handlers.add(channel, handler);
+        this._stateLock.lock();
+        try {
+            if (this.task == null && this.closed.load() == 0) {
+                ?redis.Subscription first = null;
+                try {
+                    first = this._open();
+                } catch (Error e) {
+                    (this.logSink)("warn", "gebweb broadcast: subscribing to redis failed; retrying: " + e.message, {});
+                }
+                let backplane = this;
+                let initial = first;
+                this.task = async.run(func(): void {
+                    backplane._run(initial);
+                });
+            }
+        } finally {
+            this._stateLock.unlock();
+        }
+        return id;
+    }
+
+    func unsubscribe(int id): void {
+        this.handlers.remove(id);
+    }
+
+    /** True while the subscriber connection is subscribed. */
+    func isListening(): bool {
+        return this.listening.load() == 1;
+    }
+
+    /** Stop the subscriber task; the pool stays open for its other users. */
+    func close(): void {
+        if (!this.closed.compareAndSwap(0, 1)) {
+            return;
+        }
+        this.handlers.clear();
+        any running = null;
+        this._stateLock.lock();
+        try {
+            running = this.task;
+        } finally {
+            this._stateLock.unlock();
+        }
+        if (running != null) {
+            async.await(running);
+        }
+    }
+
+    func _open(): redis.Subscription {
+        let client = this.pool.connectOne() as redis.Client;
+        try {
+            let sub = client.subscribe(this.redisChannel);
+            this.listening.store(1);
+            return sub;
+        } catch (Error e) {
+            client.close();
+            throw e;
+        }
+    }
+
+    func _run(?redis.Subscription initial): void {
+        let backplane = this;
+        let dispatch = func(dict<string, any> message): void {
+            backplane._dispatch(message["message"]);
+        };
+        let stop = func(): bool {
+            return backplane.closed.load() == 1;
+        };
+        ?redis.Subscription current = initial;
+        while (this.closed.load() == 0) {
+            if (current == null) {
+                try {
+                    current = this._open();
+                } catch (Error e) {
+                    (this.logSink)("warn", "gebweb broadcast: reconnecting the redis subscription failed: " + e.message, {});
+                }
+            }
+            if (current != null) {
+                try {
+                    (current as redis.Subscription).consumeUntil(dispatch, stop);
+                } catch (Error e) {
+                    if (this.closed.load() == 0) {
+                        (this.logSink)("warn", "gebweb broadcast: the redis subscription failed: " + e.message, {});
+                    }
+                }
+                this.listening.store(0);
+                try {
+                    (current as redis.Subscription).client.close();
+                } catch (Error e) {
+                    /* Already closed. */
+                }
+                current = null;
+            }
+            int waited = 0;
+            while (waited < this.restartDelayMs && this.closed.load() == 0) {
+                time.sleep(25);
+                waited = waited + 25;
+            }
+        }
+    }
+
+    func _dispatch(any body): void {
+        if (!(body instanceof string)) {
+            return;
+        }
+        any envelope = null;
+        try {
+            envelope = json.parse(body as string);
+        } catch (Error e) {
+            return;
+        }
+        if (!(envelope instanceof dict)) {
+            return;
+        }
+        let env = envelope as dict<string, any>;
+        let channel = env["channel"] ?? null;
+        let payload = env["payload"] ?? null;
+        if (!(channel instanceof string) || !(payload instanceof string)) {
+            return;
+        }
+        this.handlers.deliver(channel as string, payload as string, this.logSink);
+    }
+}
+
+/**
+ * Backplane over Redis pub/sub. Options: `address` with `password`, `db` and
+ * `poolSize`, or a shared `pool` from `gebweb.redisPool`; `channel` (the Redis
+ * channel, default "gebweb.broadcast"), `restartDelayMs` (default 1000) and
+ * `logSink`.
+ */
+export func redisBackplane(dict<string, any> opts): RedisBackplane {
+    for (key in opts.keys()) {
+        if (!["address", "password", "db", "poolSize", "pool", "channel", "restartDelayMs", "logSink"].contains(key)) {
+            throw ValueError("redisBackplane: unknown option '" + key + "'");
+        }
+    }
+    if (opts.contains("pool")) {
+        if (!(opts["pool"] instanceof redisbk.RedisPool)) {
+            throw ValueError("redisBackplane: pool must be a gebweb.redisPool");
+        }
+        return RedisBackplane(opts["pool"] as redisbk.RedisPool, opts);
+    }
+    if (!(opts["address"] instanceof string)) {
+        throw ValueError("redisBackplane: pass 'address' or 'pool'");
+    }
+    dict<string, any> poolOpts = {"address": opts["address"]};
+    for (key in ["password", "db", "poolSize"]) {
+        if (opts.contains(key)) {
+            poolOpts[key] = opts[key];
+        }
+    }
+    return RedisBackplane(redisbk.RedisPool(poolOpts), opts);
 }

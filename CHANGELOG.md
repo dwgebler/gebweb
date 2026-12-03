@@ -99,6 +99,136 @@ Requires Geblang 1.48.0 or later.
 - Factories and seeders join `TestClient(app, {"transaction": true})` test
   transactions, so `client.rollback()` discards their rows.
 - `gebweb.entityClasses()` and `gebweb.entitySchema()`.
+- Full-text search: `@Searchable("field", ..., weights:, language:,
+  tokenizer:)` on an entity, and `SqlRepository.search(text, opts)` and
+  `searchCount` rank matches by relevance, with `limit`, `offset` or `page`,
+  `where` criteria and prefix matching. User text is reduced to plain words,
+  so it cannot cause FTS syntax errors; `{"mode": "raw"}` is explicit.
+  SQLite uses an external-content FTS5 table kept in sync by triggers, and
+  PostgreSQL a generated `tsvector` column with a GIN index. MySQL raises a
+  clear error. `gebweb migrate diff` writes and reverses the index, and
+  `gebweb search reindex [Entity]` rebuilds it. New manual chapter: Full-text
+  search (06f).
+- Added HTMX request predicates on `gebweb.Request`: `isHtmx()`,
+  `isBoosted()`, `isHistoryRestore()`, `htmxTarget()`, `htmxTrigger()`,
+  `htmxTriggerName()` and `htmxCurrentUrl()`.
+- A route whose handler reads an htmx request header through these predicates
+  now adds that header to the response's `Vary` header, including cached and
+  idempotent-replayed responses.
+- Added htmx response helpers on `gebweb.Controller` and the facade:
+  `htmxTrigger` (with JSON detail merged across calls),
+  `htmxTriggerAfterSettle`, `htmxTriggerAfterSwap`, `htmxRedirect`,
+  `htmxLocation`, `htmxRefresh`, `htmxRetarget`, `htmxReswap`, `htmxReselect`,
+  `htmxPushUrl` and `htmxReplaceUrl`. They accept an `http.Response`, a
+  response dict, or null for an empty 200 response.
+- `this.partial(request, name, ctx, oob: [...])` appends out-of-band
+  fragments; each entry is a template name or a `{"template", "context"}`
+  dict.
+- Added `TestResponse.assertMatchesSchema()`, which checks the declared
+  status, content type and JSON body (including Problem Details errors)
+  against the app's generated OpenAPI document. Failures name the route, the
+  status and the JSON path.
+- Added `TestClient(app, {"validateSchemas": true})` to check every documented
+  response automatically.
+- Added `TestResponse.header(name)` for case-insensitive response header
+  lookup.
+- Feature flags: `@Feature("name")` on a route, controller or `@ApiResource`
+  class answers 404 while the flag is off, exactly like an unknown path and
+  before authentication.
+- `gebweb.useFeatures(app)` and `gebweb.flags(app)`: `enabled(name, user,
+  context)` and `enabledFor(request, name)` check flags with sticky percentage
+  rollout hashed on the flag name and user id, plus user, tenant and role
+  allow-lists.
+- Flags are defined in the `features:` section of services.yaml by default, or
+  in the new `DatabaseFlagStore` and `RedisFlagStore`, behind the
+  `gebweb.FlagStore` interface. Definitions are cached in-process for
+  `cacheTtl` seconds and checked when set.
+- `GEBWEB_FEATURE_<NAME>=on|off` overrides a flag on one instance.
+- Templates get a `feature("name")` helper once `useFeatures` is called.
+- Distributed locks: `gebweb.useLocks(app)` and
+  `gebweb.locks(app).acquire(key, ttlSeconds)` return an owner-token `Lock`
+  with `release()` and `extend(ttl)`. `withLock(key, ttl, fn, waitSeconds)`
+  runs a callback under the lock and throws `gebweb.LockUnavailableError` if
+  it stays held.
+- Lock stores: `DatabaseLockStore` (table `gebweb_locks` on SQLite, PostgreSQL
+  and MySQL), `RedisLockStore` (SET NX PX with token-checked release and
+  extend) and `MemoryLockStore`, selected from the `locks:` configuration
+  section.
+- `@Scheduled(..., withoutOverlapping: true, lockTtl: N)` skips a run while an
+  earlier run of the same task still holds its lock on any instance, in both
+  direct and queued scheduling.
+- New manual chapters: Feature flags (31a) and Distributed locks (18a).
+- Cross-instance broadcasting: a `Hub` can publish through a backplane so the
+  hubs of every app instance deliver its messages. `gebweb.memoryBackplane()`
+  covers hubs in one process; `gebweb.messagingBackplane(topic)` runs over a
+  `messaging` topic (RabbitMQ, STOMP, Kafka, SNS). Local-only is still the
+  default.
+- `gebweb.newHub` accepts `backplane`, `channel` and `instanceId`. A hub drops
+  backplane messages carrying its own instance id, and remote messages use the
+  same bounded per-subscriber queues. `hub.withChannel(name)` creates room
+  hubs that share the backplane. `hub.close()` also stops receiving from the
+  backplane.
+- `gebweb.useBroadcast(app, opts)` registers the shared `Hub`, configured by a
+  new `broadcast:` section in services.yaml. `gebweb.broadcastHub(app)`
+  returns it. Implement `gebweb.Backplane` for a custom transport.
+- Resilient outbound HTTP clients: `gebweb.registerHttpClient(app, name,
+  opts)`, `gebweb.httpClient(app, name)` and `gebweb.newHttpClient(name,
+  opts)`, plus an `httpClients:` section in services.yaml. Each client is
+  registered as the service `httpClient.<name>` and supports a base URL, a
+  timeout, default headers and bearer/basic/header auth.
+- HTTP client retries use exponential backoff with jitter for idempotent
+  methods only, unless a request sets `idempotent: true`, and honour `Retry-
+  After`. Each client has a circuit breaker (`gebweb.CircuitOpenError`) and an
+  optional bulkhead (`gebweb.BulkheadFullError`) that rejects or waits.
+- HTTP clients report each attempt to an `onEvent` hook and log through the
+  app logger. With `useMetrics`, `/metrics` adds
+  `gebweb_http_client_requests_total`, `gebweb_http_client_retries_total` and
+  a request duration summary.
+- OIDC provider calls (token exchange, key-set fetch, GitHub profile) now go
+  through a per-provider HTTP client. Pass `httpClient` to `oidcGoogle`,
+  `oidcGithub` or `oidcGeneric` to supply your own. The token exchange is
+  never retried.
+- Webhook delivery now goes through an HTTP client that never retries, so the
+  job queue's retry remains the only retry. `useWebhooks` accepts
+  `httpClient`: a client or the name of a registered one.
+- `gebweb generate` has new kinds: `entity`, `migration`, `test`, `job`,
+  `listener`, `scheduled`, `message`, `middleware`, `plugin`, `mail`, `seeder`
+  and `factory`. Each one writes a module that passes `geblang check
+  --strict`; tagged handlers are picked up by `gebweb.discover`.
+- `gebweb generate migration <Name>` writes the same timestamped up/down file
+  as `gebweb migrate create`.
+- `gebweb generate test <Name>` writes a `TestClient` test for the controller
+  from `gebweb generate controller <Name>`.
+- `gebweb generate mail <Name>` writes a `Mailable` subclass and its
+  `templates/emails/<name>.html` template.
+- New Redis broadcast backplane: `gebweb.redisBackplane(opts)` carries hub
+  messages between instances over Redis pub/sub. It publishes through a Redis
+  pool, listens on a dedicated connection that resubscribes after a failure,
+  and reports its state with `isListening()`.
+- `useBroadcast` accepts `backplane: redis` with a `redis` setting: a
+  host:port address, backplane options (address, password, db, poolSize, pool,
+  channel, restartDelayMs), or `@service-id` of a `gebweb.redisPool`. A Redis
+  backplane built by `useBroadcast` is closed on shutdown.
+- Named HTTP clients accept connectTimeoutMs and readTimeoutMs, per client
+  (options or services.yaml httpClients entries) and per request; a timeout
+  raises TimeoutError naming the limit and counts as a failed attempt for
+  retries and the circuit breaker.
+
+- Account flows over an application `gebweb.UserProvider`:
+  `gebweb.authFlows(app, provider, opts)` provides email verification by
+  signed link, single-use expiring password reset that ends every session,
+  rotating remember-me tokens with theft detection, TOTP two-factor sign-in
+  (RFC 6238) with hashed single-use recovery codes, and lockout after repeated
+  failures per account and per client address. `flows.authenticator()` plugs
+  into `useAuth`.
+- `gebweb.useAuthFlows(app, opts)` mounts `/auth/...` routes that answer JSON
+  or HTML forms with CSRF, with replaceable page templates and mail views.
+- `@RequiresVerified` admits only users with a verified email address.
+- `gebweb.migrateAuthFlows(conn)` and `gebweb migrate create NAME
+  --auth-flows` create the `gebweb_auth_*` tables; an `auth_flows:`
+  configuration section supplies option defaults.
+- `gebweb.totpCode` and `gebweb.totpUri`.
+- `Mailable.html()` supplies the body when `template()` is empty.
 
 ### Changed
 
@@ -191,6 +321,16 @@ Requires Geblang 1.48.0 or later.
 - `TestResponse.assertStatus` throws `AssertionError` instead of
   `RuntimeError`, matching the test assertions, so a `catch (RuntimeError e)`
   around it no longer hides a failing status check.
+- `gebweb.compress` now adds `Accept-Encoding` to an existing `Vary` header
+  instead of replacing it.
+- `gebweb generate` rejects names that are not PascalCase, and writes nothing
+  when any target file already exists.
+- `gebweb generate controller` writes `src/<snake_name>_controller.gb` with a
+  module declaration and an exported class.
+- `TestResponse.headers` names each header the way a real HTTP client receives
+  it (`Etag`, `Www-Authenticate`, `X-Request-Id`), whatever casing the app set
+  it with, and holds one entry per header. Look headers up with `header(name)`
+  to ignore casing.
 
 ### Fixed
 
@@ -218,6 +358,13 @@ Requires Geblang 1.48.0 or later.
 - `redisRateLimit` times refills with the Redis server's clock instead of each
   instance's wall clock, so instances whose clocks disagree or step no longer
   corrupt a shared bucket.
+- `gebweb generate resource` with a multi-word name produced files that failed
+  `geblang check`; it now uses snake_case file and module names.
+- With the engine's per-command Redis deadlines, the Redis connection pool,
+  Redis cache store and Redis rate limiter keep working after connections sit
+  idle for more than 5 seconds.
+- `i18n.formatDate` with the `"long"` style no longer throws `TypeError` for a
+  month outside 1 to 12; it prints the month number instead of a name.
 
 ## 1.11.2
 

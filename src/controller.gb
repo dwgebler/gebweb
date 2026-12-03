@@ -5,7 +5,7 @@ module gebweb.controller;
  * builders (json, html, text, created, accepted, noContent, stream,
  * problem, redirect), HTTP-error throwers (badRequest, unauthorized,
  * forbidden, notFound, conflict, unprocessable), and server-rendered
- * helpers (view, partial, flash, back, redirectWithFlash). Plain
+ * helpers (view, partial, flash, back, redirectWithFlash, htmx*). Plain
  * classes with @Get / @Post decorators work without subclassing.
  */
 
@@ -13,6 +13,7 @@ import http;
 import gebweb.app as appmod;
 import gebweb.errors as errorsmod;
 import gebweb.flash as flashmod;
+import gebweb.htmx as htmxmod;
 import gebweb.request as reqmod;
 import gebweb.response as responsemod;
 import gebweb.views as viewsmod;
@@ -133,17 +134,89 @@ export class Controller {
     }
 
     /**
-     * Render `name` and return an HTML fragment - identical to
-     * `view` but the response sets `Vary: HX-Request` and the
-     * template author is expected to skip the layout. Use for
-     * HTMX / Turbo-Frame partials. The route can branch on the
-     * `HX-Request` header to choose between view() and partial().
+     * Render `name` as an HTML fragment with `Vary: HX-Request`. Each
+     * `oob` entry (a template name, or a dict with `template` and an
+     * optional `context` merged over `context`) is rendered and
+     * appended for htmx out-of-band swaps.
      */
-    func partial(any request, string name, dict<string, any> context = {}): http.Response {
+    func partial(any request, string name, dict<string, any> context = {}, list<any> oob = []): http.Response {
         let body = this.renderTemplate(request, name, context, "partial");
+        for (entry in oob) {
+            body = body + this.renderOob(request, entry, context);
+        }
         return http.response(body, 200)
             .withHeader("Content-Type", "text/html; charset=utf-8")
             .withHeader("Vary", "HX-Request");
+    }
+
+    func renderOob(any request, any entry, dict<string, any> context): string {
+        if (entry instanceof string) {
+            return this.renderTemplate(request, entry as string, context.copy(), "partial");
+        }
+        if (!(entry instanceof dict) || !(entry as dict<string, any>).contains("template")) {
+            throw ValueError("partial oob entries are template names or dicts with a \"template\" key");
+        }
+        let spec = entry as dict<string, any>;
+        dict<string, any> merged = context.copy();
+        for (k, v in ((spec["context"] ?? {}) as dict<string, any>).items()) {
+            merged[k as string] = v;
+        }
+        return this.renderTemplate(request, spec["template"] as string, merged, "partial");
+    }
+
+    /** Adds `event` (with optional JSON `detail`) to HX-Trigger, merged with events already set. */
+    func htmxTrigger(any response, string event, any detail = null): any {
+        return htmxmod.trigger(response, event, detail);
+    }
+
+    /** Adds `event` to HX-Trigger-After-Settle. */
+    func htmxTriggerAfterSettle(any response, string event, any detail = null): any {
+        return htmxmod.triggerAfterSettle(response, event, detail);
+    }
+
+    /** Adds `event` to HX-Trigger-After-Swap. */
+    func htmxTriggerAfterSwap(any response, string event, any detail = null): any {
+        return htmxmod.triggerAfterSwap(response, event, detail);
+    }
+
+    /** HX-Redirect; pass null as `response` for an empty 200 response. */
+    func htmxRedirect(any response, string url): any {
+        return htmxmod.redirect(response, url);
+    }
+
+    /** HX-Location from a path or a dict with `path` and htmx context keys. */
+    func htmxLocation(any response, any target): any {
+        return htmxmod.location(response, target);
+    }
+
+    /** HX-Refresh: the client reloads the page. */
+    func htmxRefresh(any response): any {
+        return htmxmod.refresh(response);
+    }
+
+    /** HX-Retarget: a CSS selector replacing the request's target. */
+    func htmxRetarget(any response, string selector): any {
+        return htmxmod.retarget(response, selector);
+    }
+
+    /** HX-Reswap: a swap specification. */
+    func htmxReswap(any response, string spec): any {
+        return htmxmod.reswap(response, spec);
+    }
+
+    /** HX-Reselect: the part of the response to swap. */
+    func htmxReselect(any response, string selector): any {
+        return htmxmod.reselect(response, selector);
+    }
+
+    /** HX-Push-Url: a URL string, or false to prevent a history push. */
+    func htmxPushUrl(any response, any url): any {
+        return htmxmod.pushUrl(response, url);
+    }
+
+    /** HX-Replace-Url: a URL string, or false to prevent a history replace. */
+    func htmxReplaceUrl(any response, any url): any {
+        return htmxmod.replaceUrl(response, url);
     }
 
     /** 303 redirect to the request's same-origin `Referer` path, or `fallback`. */

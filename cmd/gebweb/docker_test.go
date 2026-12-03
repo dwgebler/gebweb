@@ -20,10 +20,10 @@ func readFile(t *testing.T, path string) string {
 // and compose.yaml with the right service shape.
 func TestGenerateDockerPerDB(t *testing.T) {
 	cases := []struct {
-		db          string
-		wantImage   string // expected db image, "" for sqlite (no db service)
-		wantVolume  string
-		wantHealth  bool
+		db         string
+		wantImage  string // expected db image, "" for sqlite (no db service)
+		wantVolume string
+		wantHealth bool
 	}{
 		{"sqlite", "", "appdata:", false},
 		{"postgres", "image: postgres:16", "dbdata:", true},

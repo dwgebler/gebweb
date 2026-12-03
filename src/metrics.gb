@@ -80,9 +80,52 @@ export func renderPrometheus(MetricsConfig config): string {
     }
     strbuilder.append(sb, "# TYPE gebweb_http_requests_in_flight gauge\n");
     strbuilder.append(sb, "gebweb_http_requests_in_flight " + ((counters.get("inflight") ?? 0) as string) + "\n");
+    renderClientMetrics(sb, counters);
     string out = strbuilder.build(sb);
     strbuilder.dispose(sb);
     return out;
+}
+
+/* Outbound gebweb.httpclient counters; omitted until a client records one. */
+func renderClientMetrics(any sb, store.Store counters): void {
+    list<string> keys = sortedKeys(counters);
+    bool found = false;
+    for (k in keys) {
+        if ((k as string).startsWith("hc_")) {
+            found = true;
+        }
+    }
+    if (!found) {
+        return;
+    }
+    strbuilder.append(sb, "# TYPE gebweb_http_client_requests_total counter\n");
+    for (k in keys) {
+        string key = k as string;
+        if (key.startsWith("hc_req|")) {
+            let parts = key.split("|");
+            strbuilder.append(sb, "gebweb_http_client_requests_total{client=\"" + (parts[1] as string)
+                + "\",method=\"" + (parts[2] as string)
+                + "\",outcome=\"" + (parts[3] as string) + "\"} "
+                + (counters.get(key) as string) + "\n");
+        }
+    }
+    strbuilder.append(sb, "# TYPE gebweb_http_client_retries_total counter\n");
+    for (k in keys) {
+        string key = k as string;
+        if (key.startsWith("hc_retry|")) {
+            strbuilder.append(sb, "gebweb_http_client_retries_total{client=\"" + key.substring(9, key.length()) + "\"} " + (counters.get(key) as string) + "\n");
+        }
+    }
+    strbuilder.append(sb, "# TYPE gebweb_http_client_request_duration_milliseconds summary\n");
+    for (k in keys) {
+        string key = k as string;
+        if (key.startsWith("hc_dur_sum|")) {
+            string client = key.substring(11, key.length());
+            string labels = "{client=\"" + client + "\"}";
+            strbuilder.append(sb, "gebweb_http_client_request_duration_milliseconds_sum" + labels + " " + (counters.get(key) as string) + "\n");
+            strbuilder.append(sb, "gebweb_http_client_request_duration_milliseconds_count" + labels + " " + ((counters.get("hc_dur_count|" + client) ?? 0) as string) + "\n");
+        }
+    }
 }
 
 func sortedKeys(store.Store counters): list<string> {

@@ -294,21 +294,201 @@ require secrets; give CI the configuration its startup needs.
 
 ## `gebweb generate <kind> <Name>`
 
-Emits boilerplate under `src/`:
+Emits starting-point files for one class or file. `Name` must be PascalCase
+(letters and digits, starting with a capital). File and module names use its
+snake_case form, so `OrderLine` becomes `order_line`. The command checks every
+target first and writes nothing when any of them already exists.
 
-    gebweb generate controller User    # src/user_controller.gb
-    gebweb generate dto User           # src/user_dto.gb
-    gebweb generate repository User    # src/user_repository.gb: entity + SqlRepository
-    gebweb generate resource Widget    # full bundle: controller + dto + repository + test
+    gebweb generate controller Invoice    # src/invoice_controller.gb
+    gebweb generate test Invoice          # src/invoice_controller_test.gb
+    gebweb generate job SendInvoice       # src/send_invoice_job.gb
+    gebweb generate mail Welcome          # src/welcome_mail.gb + templates/emails/welcome.html
+    gebweb generate migration AddEmails   # migrations/<timestamp>_add_emails.sql
 
-`Name` must be PascalCase. The snippets are starting points: replace placeholder
-fields and persistence logic before using them in an application.
-The CLI refuses to overwrite an existing file.
+| Kind | Writes | Contents |
+|------|--------|----------|
+| `controller` | `src/<name>_controller.gb` | Exported `<Name>Controller` with `GET /<names>` and `GET /<names>/{id}` stubs. |
+| `test` | `src/<name>_controller_test.gb` | `TestClient` test for the controller that `generate controller <Name>` writes. |
+| `dto` | `src/<name>_dto.gb` | Class with example fields to replace. |
+| `entity` | `src/<name>.gb` | `@Entity("<name>s")` class with an `@Id` and a `name` field, and its `CREATE TABLE` in a comment. |
+| `repository` | `src/<name>_repository.gb` | An entity plus `<Name>Repository` extending `gebweb.SqlRepository`. |
+| `factory` | `src/<name>_factory.gb` | `<Name>Factory` extending `gebweb.Factory` for the `generate entity <Name>` class. |
+| `seeder` | `src/<name>_seeder.gb` | `<Name>Seeder` extending `gebweb.Seeder`. |
+| `migration` | `migrations/<timestamp>_<name>.sql` | The same up/down file as `gebweb migrate create <name>`. |
+| `resource` | `src/<name>.gb`, `src/<name>_test.gb` | `@ApiResource` class with an in-memory repository and a `TestClient` test. |
+| `job` | `src/<name>_job.gb` | `@Tag("job.handler")` `<Name>Job` with a `@Job("<name>")` handler. |
+| `listener` | `src/<name>_listener.gb` | `@Tag("event.subscriber")` `<Name>Listener`; `InvoicePaid` listens for `invoice.paid`. |
+| `scheduled` | `src/<name>_task.gb` | `@Tag("scheduled")` `<Name>Task` with an hourly `@Scheduled` method, id `"<name>"`. |
+| `message` | `src/<name>_message_handler.gb` | `@Tag("message.handler")` `<Name>MessageHandler` for handle `"<name>"`. |
+| `middleware` | `src/<name>_middleware.gb` | Request and response middleware functions and `install(app)`. |
+| `plugin` | `src/<name>_plugin.gb` | `<Name>Plugin` extending `gebweb.Plugin`. |
+| `mail` | `src/<name>_mail.gb`, `templates/emails/<name>.html` | `<Name>Mail` extending `gebweb.Mailable` and its template. |
+
+Generated classes are exported, pass `geblang check --strict` and run on both
+runtimes. Tagged handlers are picked up by `gebweb.discover(app)` once their
+module is imported; see [Background jobs](18-background-jobs.md),
+[Events](19-events.md) and [Message brokers](22-messaging.md). Replace the
+placeholder fields, payload checks and routes before relying on them.
+
+### Generated code
+
+`gebweb generate controller Invoice` writes:
+
+<!-- doctest:file invoice_controller.gb -->
+```gb
+module invoice_controller;
+
+export class InvoiceController {
+    @Get("/invoices")
+    func list(): list<any> {
+        return [];
+    }
+
+    @Get("/invoices/{id}")
+    func get(int id): dict<string, any> {
+        return {"id": id};
+    }
+}
+```
+
+and `gebweb generate test Invoice` writes a test that `geblang test src/` runs:
+
+<!-- doctest:file invoice_controller_test.gb -->
+```gb
+import gebweb;
+import test;
+import invoice_controller as controller;
+
+class InvoiceControllerTest extends test.Test {
+    gebweb.TestClient client;
+
+    func setup(): void {
+        this.client = gebweb.TestClient(
+            gebweb.app([controller.InvoiceController()], {"docs": false})
+        );
+    }
+
+    @test
+    func listRespondsOk(): void {
+        let response = this.client.get("/invoices");
+        response.assertStatus(200);
+    }
+
+    @test
+    func getReturnsTheRequestedId(): void {
+        let response = this.client.get("/invoices/7");
+        response.assertStatus(200);
+        this.assertEquals(7, response.json()["id"]);
+    }
+
+    @test
+    func unknownRouteIsNotFound(): void {
+        let response = this.client.get("/invoices/7/missing");
+        response.assertStatus(404);
+    }
+}
+```
+
+`gebweb generate job SendInvoice` writes a handler that rejects a payload
+without an id, so a bad enqueue fails in the worker rather than silently:
+
+<!-- doctest:file send_invoice_job.gb -->
+```gb
+module send_invoice_job;
+import gebweb;
+
+@Tag("job.handler")
+export class SendInvoiceJob {
+    @Job("send_invoice")
+    func handle(gebweb.Job job): void {
+        any id = job.payload["id"];
+        if (!(id instanceof string) || (id as string).isEmpty()) {
+            throw ValueError("send_invoice needs a non-empty string id");
+        }
+    }
+}
+```
+
+`gebweb generate mail Welcome` writes the mailable and its template:
+
+<!-- doctest:file templates/emails/welcome.html -->
+```html
+<p>Hello {{ name }}</p>
+```
+
+<!-- doctest:file welcome_mail.gb -->
+```gb
+module welcome_mail;
+import gebweb;
+
+export class WelcomeMail extends gebweb.Mailable {
+    string name;
+
+    func WelcomeMail(string to, string name) {
+        parent();
+        this.to = to;
+        this.name = name;
+    }
+
+    func subject(): string {
+        return "Hello, " + this.name;
+    }
+
+    func template(): string {
+        return "emails/welcome.html";
+    }
+
+    func context(): dict<string, any> {
+        return {"name": this.name};
+    }
+}
+```
+
+Importing the modules is enough for discovery to register the job handler.
+This program drains one job, then sends one message through a memory mailer on
+an app without a job queue, so delivery is synchronous:
+
+<!-- doctest:run -->
+```gb
+/** @allowUnusedImports */
+import db;
+import gebweb;
+import gebweb.jobs as jobsmod;
+import io;
+import invoice_controller;
+import send_invoice_job;
+import welcome_mail;
+
+let conn = db.connect("sqlite", ":memory:");
+let app = gebweb.app([invoice_controller.InvoiceController()], {"docs": false});
+gebweb.useJobs(app, conn, {"pollIntervalMs": 1});
+gebweb.discover(app);
+gebweb.enqueue(app, "send_invoice", {"id": "inv-1"});
+gebweb.runWorker(app, {"drainOnce": true});
+io.println(jobsmod.stats(app.jobConfig as jobsmod.JobConfig)["completed"]);
+io.println(gebweb.TestClient(app).get("/invoices/7").text());
+
+let mailApp = gebweb.app([], {"docs": false});
+let transport = gebweb.memoryMailer();
+gebweb.useViews(mailApp, "templates");
+gebweb.useMailer(mailApp, transport);
+gebweb.send(mailApp, welcome_mail.WelcomeMail("ada@example.test", "Ada"));
+io.println(transport.sent[0]["subject"]);
+conn.close();
+```
+
+```text
+1
+{"id":7}
+Hello, Ada
+```
 
 `generate repository OrderLine` writes `src/order_line_repository.gb` with an
 `@Entity("order_lines")` class and an `OrderLineRepository` that extends
-`gebweb.SqlRepository`; a comment gives the `CREATE TABLE` statement it
-expects. See [Entities and repositories](06d-entities.md).
+`gebweb.SqlRepository`. `generate entity`, `factory` and `seeder` with the same
+name fit together: the factory imports the entity module and fills its `name`
+field. See [Entities and repositories](06d-entities.md) and
+[Factories and seeders](06e-factories-and-seeders.md).
 
 ## `gebweb generate client <spec> <Name>`
 
@@ -371,6 +551,7 @@ See [Database migrations](17-migrations.md) for the file format
 and the full subcommand reference.
 
     gebweb migrate create add_users     # writes migrations/<timestamp>_add_users.sql
+    gebweb migrate create auth_flows --auth-flows   # the account-flow tables
     gebweb migrate up                   # applies all pending
     gebweb migrate down --steps 1       # rolls back the most recent
     gebweb migrate status               # prints applied / pending
@@ -394,6 +575,20 @@ Runs the app's seeders: every loaded `gebweb.Seeder` subclass, in ascending
 Like `routes`, it runs the entry with an environment variable set, here
 `GEBWEB_SEED`, and `gebweb.cli` or `gebweb.serve` seeds instead of serving. See
 [Factories and seeders](06e-factories-and-seeders.md).
+
+## `gebweb search reindex [<Entity>]`
+
+Rebuilds the full-text index of every `@Searchable` entity, or of the entity
+class named on the command line, from the rows already in its table.
+
+    gebweb search reindex                    # every searchable entity
+    gebweb search reindex Article            # one entity class
+    gebweb search reindex --entry src/main.gb
+
+It runs the entry with `GEBWEB_SEARCH_REINDEX` set, and `gebweb.cli` or
+`gebweb.serve` reindexes instead of serving. It prints one line per entity and
+fails for a name that is not a searchable entity, or on MySQL. See
+[Full-text search](06f-full-text-search.md#rebuilding-an-index).
 
 ## `gebweb secrets <init|edit|set|get|list>`
 
@@ -489,6 +684,7 @@ when the app configures its own job engine.
 | `gebweb generate` | Boilerplate; emit a new class skeleton. |
 | `gebweb migrate` | Schema versioning; apply / roll back SQL, generate it from entities. |
 | `gebweb db seed` | Development and demos; fill the database from seeders. |
+| `gebweb search reindex` | Maintenance; rebuild full-text indexes. |
 | `gebweb worker` | Long-running; drain the background-job queue. |
 | `gebweb secrets` | One-off; manage the encrypted secrets file (see [services.yaml](29-services-yaml.md)). |
 
@@ -516,7 +712,7 @@ cp -r .claude/skills/gebweb ~/.claude/skills/gebweb
 | `gebweb help [COMMAND]` | Help for all commands or one command. |
 | `gebweb version` | Installed CLI version. |
 | `gebweb licenses` | Third-party attribution notices. |
-| `gebweb dev`, `gebweb routes`, `gebweb migrate diff`, `gebweb db seed` | Run `src/main.gb`; override with `--entry PATH`. |
+| `gebweb dev`, `gebweb routes`, `gebweb migrate diff`, `gebweb db seed`, `gebweb search reindex` | Run `src/main.gb`; override with `--entry PATH`. |
 | `gebweb build` | Build `src/main.gb` to `build/app`. |
 | `gebweb worker --entry MODULE` | Pass worker operations to the module entry point. |
 

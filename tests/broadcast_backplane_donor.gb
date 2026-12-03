@@ -1,0 +1,145 @@
+module broadcast_backplane_donor;
+
+import async.sync as sync;
+import bytes;
+import gebweb;
+import messaging.contract as contract;
+import store;
+import time;
+
+/* A user backplane in another module that records what it publishes. */
+export class RecordingBackplane extends gebweb.MemoryBackplane {
+    store.Store published = store.Store();
+
+    func publish(string channel, string payload): void {
+        this.published.incr(channel);
+        parent.publish(channel, payload);
+    }
+}
+
+export class FailingBackplane implements gebweb.Backplane {
+    func publish(string channel, string payload): void {
+        throw IOError("backplane unavailable");
+    }
+
+    func subscribe(string channel, callable handler): int {
+        return 1;
+    }
+
+    func unsubscribe(int id): void {
+    }
+
+    func close(): void {
+    }
+}
+
+/* An in-process broker: every topic handle opened on it sees every publish. */
+export class LoopbackBroker {
+    sync.Mutex _lock = sync.Mutex();
+    list<LoopbackTopic> topics = [];
+    bool asBytes = false;
+
+    func topic(): LoopbackTopic {
+        return this.register(LoopbackTopic(this));
+    }
+
+    func managedTopic(): ManagedLoopbackTopic {
+        return this.register(ManagedLoopbackTopic(this)) as ManagedLoopbackTopic;
+    }
+
+    func register(LoopbackTopic t): LoopbackTopic {
+        this._lock.lock();
+        try {
+            this.topics.push(t);
+        } finally {
+            this._lock.unlock();
+        }
+        return t;
+    }
+
+    func deliver(any payload): void {
+        list<LoopbackTopic> targets = [];
+        this._lock.lock();
+        try {
+            targets = this.topics.copy();
+        } finally {
+            this._lock.unlock();
+        }
+        any body = this.asBytes ? bytes.fromString(payload as string) : payload;
+        for (t in targets) {
+            (t as LoopbackTopic).enqueue({"body": body, "id": "m"});
+        }
+    }
+}
+
+export class LoopbackTopic implements contract.MessageTopic {
+    LoopbackBroker broker;
+    store.Store state = store.Store();
+    sync.Mutex _lock = sync.Mutex();
+    list<dict<string, any>> inbox = [];
+
+    func LoopbackTopic(LoopbackBroker broker) {
+        this.broker = broker;
+    }
+
+    func publish(any payload): void {
+        this.broker.deliver(payload);
+    }
+
+    func enqueue(dict<string, any> message): void {
+        if (this.state.get("closed") == true) {
+            return;
+        }
+        this._lock.lock();
+        try {
+            this.inbox.push(message);
+        } finally {
+            this._lock.unlock();
+        }
+    }
+
+    func subscribe(callable handler): void {
+        while (this.state.get("closed") != true) {
+            list<dict<string, any>> batch = [];
+            this._lock.lock();
+            try {
+                batch = this.inbox.copy();
+                this.inbox.clear();
+            } finally {
+                this._lock.unlock();
+            }
+            for (m in batch) {
+                handler(m);
+            }
+            time.sleep(2);
+        }
+    }
+
+    func close(): void {
+        this.state.set("closed", true);
+    }
+}
+
+export class ManagedLoopbackTopic extends LoopbackTopic implements contract.ManagedMessageTopic {
+    func ManagedLoopbackTopic(LoopbackBroker broker) {
+        parent(broker);
+    }
+
+    func subscribeUntil(callable handler, callable shouldStop): void {
+        this.state.set("managed", true);
+        while (!shouldStop() && this.state.get("closed") != true) {
+            list<dict<string, any>> batch = [];
+            this._lock.lock();
+            try {
+                batch = this.inbox.copy();
+                this.inbox.clear();
+            } finally {
+                this._lock.unlock();
+            }
+            for (m in batch) {
+                handler(m);
+            }
+            time.sleep(2);
+        }
+    }
+}

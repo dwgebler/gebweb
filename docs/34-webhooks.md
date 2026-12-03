@@ -197,7 +197,8 @@ does not invoke custom signers.
 ## Retries and dead-lettering
 
 A final 2xx response succeeds. A non-2xx response or network error throws and
-lets the job queue retry. The HTTP client follows redirects, so the final
+lets the job queue retry; the [HTTP client](34a-http-client.md#gebwebs-own-outbound-calls)
+makes one attempt per delivery. The HTTP client follows redirects, so the final
 response determines success. Queue configuration controls retry count and
 backoff; by default there are five attempts, with retry delays drawn from
 `[1000, 5000, 30000, 120000, 600000]` milliseconds. The fifth failed attempt
@@ -231,3 +232,4 @@ escape through the worker failure path.
 | `deadLetter` | `null` | Failure callback at or above the webhook threshold. |
 | `maxAttempts` | `5` | Callback threshold; keep aligned with queue retries. |
 | `timestampSkewSeconds` | `300` | Stored only; no freshness check. |
+| `httpClient` | a `webhooks` client | A `gebweb.HttpClient` or the name of a registered client; client retries are never used. |

@@ -6,6 +6,7 @@ module gebweb.redisbackend;
  */
 import redis;
 import async.channel as ch;
+import async.sync as sync;
 import http;
 import io;
 import json;
@@ -54,6 +55,37 @@ export class RedisPool {
             throw e;
         }
     }
+}
+
+/* One caller at a time: a single connection cannot interleave commands from concurrent requests. */
+export class SharedClientPool {
+    any client;
+    sync.Mutex gate;
+
+    func SharedClientPool(any client) {
+        this.client = client;
+        this.gate = sync.Mutex();
+    }
+
+    func withClient(callable fn): any {
+        this.gate.lock();
+        defer this.gate.unlock();
+        return fn(this.client);
+    }
+}
+
+/** The pool a store should use: opts `pool` (a RedisPool), `client` (one redis client), or `address` with password/db/poolSize. */
+export func clientPool(dict<string, any> opts): any {
+    if (opts.contains("pool")) {
+        return opts["pool"] as RedisPool;
+    }
+    if (opts.contains("client")) {
+        return SharedClientPool(opts["client"]);
+    }
+    if (!(opts["address"] instanceof string)) {
+        throw ValueError("gebweb redis: pass 'address', 'client' or 'pool'");
+    }
+    return RedisPool(opts);
 }
 
 export class RedisCacheStore {

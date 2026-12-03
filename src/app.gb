@@ -17,6 +17,7 @@ module gebweb.app;
 
 import async;
 import async.atomic as atomic;
+import async.sync as syncmod;
 import time;
 import db;
 import errors;
@@ -35,9 +36,11 @@ import gebweb.response as respmod;
 import gebweb.auth as authmod;
 import gebweb.authentication as authentication;
 import gebweb.binding as binding;
+import gebweb.broadcast as broadcastmod;
 import gebweb.cache as cachemod;
 import gebweb.config as configmod;
 import gebweb.csrf as csrfmod;
+import gebweb.features as featuresmod;
 import gebweb.flash as flashmod;
 import gebweb.metrics as metricsmod;
 import gebweb.typedconfig as typedconfigmod;
@@ -45,6 +48,7 @@ import store as storemod;
 import gebweb.i18n as i18nmod;
 import gebweb.tenancy as tenancymod;
 import gebweb.health as healthmod;
+import gebweb.httpclient as httpclientmod;
 import gebweb.oidc as oidcmod;
 import gebweb.webhooks as webhooksmod;
 import gebweb.etag as etagmod;
@@ -62,6 +66,7 @@ import gebweb.events as eventsmod;
 import gebweb.logging as loggingmod;
 import log;
 import gebweb.jobs as jobsmod;
+import gebweb.locks as locksmod;
 import gebweb.mailing as mailingmod;
 import gebweb.messaging as messagingmod;
 import gebweb.scheduler as schedmod;
@@ -123,8 +128,20 @@ class GebwebApp {
     list<string> sessionIdentityKeys;
     /* The `session:` section of the loaded configuration, used when useSession gets no store. */
     ?dict<string, any> sessionConfig;
+    /* The `features:` section of the loaded configuration. */
+    ?dict<string, any> featuresConfig;
+    ?featuresmod.FeatureFlags featureFlags;
+    /* The `locks:` section of the loaded configuration. */
+    ?dict<string, any> locksConfig;
+    ?locksmod.Locks lockService;
+    /* The `broadcast:` section of the loaded configuration, read by useBroadcast. */
+    ?dict<string, any> broadcastConfig;
     ?txmod.TransactionConfig transactionConfig;
     ?signedmod.SignedUrlConfig signedUrlConfig;
+    /* The AuthFlows service from gebweb.authFlows; typed any because that module imports this one. */
+    ?any authFlows;
+    ?callable verifiedCheck;
+    ?dict<string, any> authFlowsConfig;
     /* Plugins registered via gebweb.plugin(app, ...). Order of
      * registration is preserved; findPlugin walks linearly. */
     list<pluginmod.PluginContract> plugins;
@@ -192,8 +209,16 @@ class GebwebApp {
         this.sessionCookieOptions = {};
         this.sessionIdentityKeys = DEFAULT_SESSION_IDENTITY_KEYS.copy();
         this.sessionConfig = null;
+        this.featuresConfig = null;
+        this.featureFlags = null;
+        this.locksConfig = null;
+        this.lockService = null;
+        this.broadcastConfig = null;
         this.transactionConfig = null;
         this.signedUrlConfig = null;
+        this.authFlows = null;
+        this.verifiedCheck = null;
+        this.authFlowsConfig = null;
         this.docsGuard = null;
         this.plugins = [];
         this.viewEngine = null;
@@ -541,6 +566,7 @@ export func useOidc(GebwebApp app, dict<string, any> opts): GebwebApp {
     let store = app.sessionStore;
     for (provider in cfg.providers) {
         let p = provider as oidcmod.OidcProvider;
+        attachHttpClient(app, p.client);
         string callbackPath = cfg.callbackPathPrefix + "/" + p.name + "/callback";
         webrouter.route(app.router, "GET", callbackPath, makeOidcCallback(app, p, cfg, store));
     }
@@ -743,7 +769,13 @@ export func oidcLoginUrl(GebwebApp app, string providerName, any request): dict<
  * the same app so the call chains with other `use*` setup.
  */
 export func useWebhooks(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
-    let cfg = webhooksmod.newConfig(opts);
+    dict<string, any> settings = opts;
+    if (opts["httpClient"] instanceof string) {
+        settings = opts.copy();
+        settings["httpClient"] = httpClient(app, opts["httpClient"] as string);
+    }
+    let cfg = webhooksmod.newConfig(settings);
+    attachHttpClient(app, cfg.client);
     app.webhookConfig = cfg;
     if (app.jobConfig != null) {
         jobsmod.registerHandlers(app.jobConfig as jobsmod.JobConfig, [
@@ -964,6 +996,9 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending):
                     ),
                     makeCanEnforcer(app)
                 );
+                if (deco.policySource(cls, handler, "RequiresVerified") != null) {
+                    adapter = wrapRequiresVerified(app, adapter, className + "." + (name as string));
+                }
                 if (deco.policySource(cls, handler, "Transactional") != null) {
                     adapter = txmod.wrapRouteTransaction(
                         adapter,
@@ -1009,6 +1044,7 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending):
                 if (deprecated) {
                     adapter = mwmod.wrapRouteDeprecation(adapter, sunset);
                 }
+                adapter = wrapRouteFeatures(app, adapter, featuresmod.featureNames(cls, handler));
                 /* Outermost of all: metrics observe the final status of
                  * every wrap (rate-limit 429s, CSRF 403s, ...). */
                 adapter = metricsmod.wrapRouteMetrics(adapter, makeMetricsLookup(app), method, path);
@@ -1195,6 +1231,44 @@ export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"
             throw RuntimeError("gebweb config: the session section must be a mapping with a driver key");
         }
         app.sessionConfig = cfg["session"] as dict<string, any>;
+    }
+    if (cfg.contains("features")) {
+        if (!(cfg["features"] instanceof dict)) {
+            throw RuntimeError("gebweb config: the features section must be a mapping");
+        }
+        app.featuresConfig = cfg["features"] as dict<string, any>;
+    }
+    if (cfg.contains("locks")) {
+        if (!(cfg["locks"] instanceof dict)) {
+            throw RuntimeError("gebweb config: the locks section must be a mapping");
+        }
+        app.locksConfig = cfg["locks"] as dict<string, any>;
+    }
+    if (cfg.contains("broadcast")) {
+        if (!(cfg["broadcast"] instanceof dict)) {
+            throw RuntimeError("gebweb config: the broadcast section must be a mapping");
+        }
+        app.broadcastConfig = cfg["broadcast"] as dict<string, any>;
+    }
+    if (cfg.contains("httpClients")) {
+        if (!(cfg["httpClients"] instanceof dict)) {
+            throw RuntimeError("gebweb config: the httpClients section must map client names to options");
+        }
+        for (name, entry in cfg["httpClients"] as dict<string, any>) {
+            if (entry != null && !(entry instanceof dict)) {
+                throw RuntimeError("gebweb config: httpClients entry '" + (name as string) + "' must be a mapping");
+            }
+            let raw = (entry ?? {}) as dict<string, any>;
+            registerHttpClientFactory(app, name as string, func(): dict<string, any> {
+                return resolveParamValue(app, raw, [] as set<string>) as dict<string, any>;
+            });
+        }
+    }
+    if (cfg.contains("auth_flows")) {
+        if (!(cfg["auth_flows"] instanceof dict)) {
+            throw RuntimeError("gebweb config: the auth_flows section must be a mapping of options");
+        }
+        app.authFlowsConfig = cfg["auth_flows"] as dict<string, any>;
     }
     /* Detection runs in discover() too; calling here covers apps
      * that wire only via YAML and never call discover. The check
@@ -1483,6 +1557,7 @@ func registerResourceRoutes(GebwebApp app, any resourceClass): void {
                 reflect.className(resourceClass)
             );
         }
+        adapter = wrapRouteFeatures(app, adapter, featuresmod.featureNames(null, resourceClass));
         webrouter.route(
             app.router,
             route["method"] as string,
@@ -1914,6 +1989,7 @@ export func useScheduler(GebwebApp app, dict<string, any> opts): GebwebApp {
     }
     app.schedulerConfig = schedmod.newConfig(conn, effective);
     (app.schedulerConfig as schedmod.ScheduleConfig).logSink = appLogSink(app);
+    (app.schedulerConfig as schedmod.ScheduleConfig).lockLookup = func(): ?locksmod.Locks { return app.lockService; };
     return app;
 }
 
@@ -1945,6 +2021,180 @@ export func useMessaging(GebwebApp app): GebwebApp {
         (app.messagingConfig as messagingmod.MessagingConfig).logSink = appLogSink(app);
     }
     return app;
+}
+
+/**
+ * Register the shared `Hub`, configured by the `broadcast:` configuration
+ * section with `opts` taking precedence. `backplane` is "local" (default),
+ * "memory", "messaging" (with `topic`), "redis" (with `redis`), a Backplane or "@service-id".
+ */
+export func useBroadcast(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    dict<string, any> settings = {};
+    if (app.broadcastConfig != null) {
+        settings = resolveParamValue(app, app.broadcastConfig, [] as set<string>) as dict<string, any>;
+    }
+    for (key, value in opts) {
+        settings[key] = value;
+    }
+    for (key in settings.keys()) {
+        if (!["backplane", "topic", "redis", "channel", "instanceId", "queueSize", "restartDelayMs"].contains(key)) {
+            throw ValueError("gebweb.useBroadcast: unknown option '" + key + "'");
+        }
+    }
+    if (!app.opsStore.compareAndSet("broadcastConfigured", null, true)) {
+        throw RuntimeError("gebweb.useBroadcast: broadcasting is already configured");
+    }
+    any spec = settings["backplane"] ?? "local";
+    bool owned = spec == "memory" || spec == "messaging" || spec == "redis";
+    any backplane = spec instanceof string ? namedBackplane(app, spec as string, settings) : spec;
+    dict<string, any> hubOpts = {
+        "backplane": backplane,
+        "channel": settings["channel"] ?? "gebweb.broadcast",
+        "queueSize": settings["queueSize"] ?? 64,
+        "logSink": appLogSink(app),
+    };
+    if (settings.contains("instanceId")) {
+        hubOpts["instanceId"] = settings["instanceId"];
+    }
+    let hub = broadcastmod.newHub(hubOpts);
+    di.registerInstance(app.container, broadcastmod.Hub, hub);
+    onShutdown(app, "broadcast", func(): void {
+        hub.close();
+        if (owned) {
+            (backplane as broadcastmod.Backplane).close();
+        }
+    });
+    return app;
+}
+
+/** The shared Hub: the one useBroadcast registered, or a local hub. */
+export func broadcastHub(GebwebApp app): broadcastmod.Hub {
+    return di.resolveWith(app.container, broadcastmod.Hub, parameterResolverFor(app)) as broadcastmod.Hub;
+}
+
+func namedBackplane(GebwebApp app, string kind, dict<string, any> settings): any {
+    if (kind == "local") {
+        return null;
+    }
+    if (kind == "memory") {
+        return broadcastmod.memoryBackplane();
+    }
+    if (kind == "messaging") {
+        return broadcastmod.messagingBackplane(broadcastTopic(app, settings["topic"] ?? null), {
+            "restartDelayMs": settings["restartDelayMs"] ?? 1000,
+            "logSink": appLogSink(app),
+        });
+    }
+    if (kind == "redis") {
+        dict<string, any> redisOpts = broadcastRedisOptions(app, settings["redis"] ?? null);
+        if (!redisOpts.contains("restartDelayMs")) {
+            redisOpts["restartDelayMs"] = settings["restartDelayMs"] ?? 1000;
+        }
+        redisOpts["logSink"] = appLogSink(app);
+        return broadcastmod.redisBackplane(redisOpts);
+    }
+    if (kind.startsWith("@")) {
+        return broadcastService(app, kind, "backplane");
+    }
+    throw ValueError("gebweb.useBroadcast: unknown backplane '" + kind + "' (use local, memory, messaging, redis or @service-id)");
+}
+
+/* `redis` is a host:port address, redisBackplane options, or "@service-id" of a gebweb.redisPool. */
+func broadcastRedisOptions(GebwebApp app, any spec): dict<string, any> {
+    if (spec == null) {
+        throw ValueError("gebweb.useBroadcast: the redis backplane needs 'redis' (an address, redisBackplane options or @service-id)");
+    }
+    if (spec instanceof string && (spec as string).startsWith("@")) {
+        return {"pool": broadcastService(app, spec as string, "redis")};
+    }
+    if (spec instanceof string) {
+        return {"address": spec};
+    }
+    if (!(spec instanceof dict)) {
+        throw ValueError("gebweb.useBroadcast: 'redis' must be an address, a dict of options or @service-id");
+    }
+    dict<string, any> out = {};
+    for (key, value in spec as dict<string, any>) {
+        if (key == "pool" && value instanceof string && (value as string).startsWith("@")) {
+            out[key] = broadcastService(app, value as string, "redis.pool");
+            continue;
+        }
+        out[key] = value;
+    }
+    return out;
+}
+
+func broadcastTopic(GebwebApp app, any topic): any {
+    if (topic == null) {
+        throw ValueError("gebweb.useBroadcast: the messaging backplane needs a 'topic' (messaging.topic options or @service-id)");
+    }
+    if (topic instanceof string && (topic as string).startsWith("@")) {
+        return broadcastService(app, topic as string, "topic");
+    }
+    return topic;
+}
+
+func broadcastService(GebwebApp app, string ref, string key): any {
+    string id = stripAtPrefix(ref);
+    if (!di.hasService(app.container, id)) {
+        throw ValueError("gebweb.useBroadcast: '" + key + "' references unknown service id '" + id + "'");
+    }
+    return di.resolveService(app.container, id, parameterResolverFor(app));
+}
+
+/** Register a named outbound client as service `httpClient.<name>`, logging and recording metrics through the app. */
+export func registerHttpClient(GebwebApp app, string name, dict<string, any> opts = {}): httpclientmod.HttpClient {
+    let client = attachHttpClient(app, httpclientmod.HttpClient(name, opts));
+    registerHttpClientFactory(app, name, func(): any {
+        return client;
+    });
+    return client;
+}
+
+/** The client registered under `name` in code or in the `httpClients:` configuration section. */
+export func httpClient(GebwebApp app, string name): httpclientmod.HttpClient {
+    string id = "httpClient." + name;
+    if (!di.hasService(app.container, id)) {
+        throw RuntimeError("gebweb.httpClient: no HTTP client named '" + name + "'");
+    }
+    return di.resolveService(app.container, id, parameterResolverFor(app)) as httpclientmod.HttpClient;
+}
+
+/* Builds on first resolution so markers like %env(...)% resolve only for clients in use. */
+func registerHttpClientFactory(GebwebApp app, string name, callable source): void {
+    string id = "httpClient." + name;
+    if (di.hasService(app.container, id)) {
+        throw RuntimeError("gebweb: an HTTP client named '" + name + "' is already registered");
+    }
+    let lock = syncmod.Mutex();
+    let holder = [] as list<httpclientmod.HttpClient>;
+    /* Not shared, so a constructor typed HttpClient never silently receives one named client. */
+    di.registerServiceFactory(app.container, id, httpclientmod.HttpClient, func(): any {
+        lock.lock();
+        try {
+            if (holder.isEmpty()) {
+                let made = source();
+                holder.push(made instanceof httpclientmod.HttpClient
+                    ? made as httpclientmod.HttpClient
+                    : attachHttpClient(app, httpclientmod.HttpClient(name, made as dict<string, any>)));
+            }
+            return holder[0];
+        } finally {
+            lock.unlock();
+        }
+    }, ["gebweb.http_client"], false);
+}
+
+func attachHttpClient(GebwebApp app, httpclientmod.HttpClient client): httpclientmod.HttpClient {
+    if (client.logSink == null) {
+        client.logSink = appLogSink(app);
+    }
+    if (client.metrics == null) {
+        client.metrics = func(): any {
+            return app.metricsConfig;
+        };
+    }
+    return client;
 }
 
 /** Returns the registered messaging config or null. */
@@ -2381,6 +2631,128 @@ export func sessionStoreFromConfig(GebwebApp app, dict<string, any> config): ses
     return sessmod.storeFromConfig(options);
 }
 
+/** Turn on feature flags from `store`, else the `features:` section; registers the `feature(name)` view helper. */
+export func useFeatures(GebwebApp app, ?featuresmod.FlagStore store = null, dict<string, any> opts = {}): GebwebApp {
+    dict<string, any> configured = app.featuresConfig == null ? {} : resolveParamValue(app, app.featuresConfig, [] as set<string>) as dict<string, any>;
+    ?featuresmod.FlagStore chosen = store;
+    if (chosen == null) {
+        chosen = featureStoreFromConfig(app, configured);
+    }
+    let cacheTtl = opts["cacheTtl"] ?? configured["cacheTtl"] ?? 5;
+    if (!(cacheTtl instanceof int)) {
+        throw ValueError("gebweb.useFeatures: cacheTtl must be an int number of seconds");
+    }
+    app.featureFlags = featuresmod.FeatureFlags(
+        chosen as featuresmod.FlagStore,
+        cacheTtl as int,
+        makeAuthLookup(app),
+        appLogSink(app)
+    );
+    registerViewContext(app, "feature", func(reqmod.Request request): callable {
+        return func(string name): bool {
+            return flags(app).enabledFor(request, name);
+        };
+    });
+    return app;
+}
+
+/** Builds a FlagStore from a `{driver, ...}` dictionary; `connection` and `client` may name DI services as `@id`. */
+export func featureStoreFromConfig(GebwebApp app, dict<string, any> config): featuresmod.FlagStore {
+    dict<string, any> options = {};
+    for (key, value in config) {
+        if ((key == "connection" || key == "client") && value instanceof string) {
+            string id = stripAtPrefix(value as string);
+            if (!di.hasService(app.container, id)) {
+                throw ValueError("gebweb features config: '" + key + "' references unknown service id '" + id + "'");
+            }
+            options[key] = di.resolveService(app.container, id, parameterResolverFor(app));
+            continue;
+        }
+        options[key] = value;
+    }
+    if (options["driver"] == "database" && !options.contains("connection")) {
+        let conn = registeredConnection(app);
+        if (conn == null) {
+            throw ValueError("gebweb features config: the database driver needs 'connection' or a registered db.Connection");
+        }
+        options["connection"] = conn;
+    }
+    return featuresmod.storeFromConfig(options);
+}
+
+export func flags(GebwebApp app): featuresmod.FeatureFlags {
+    if (app.featureFlags == null) {
+        throw RuntimeError("gebweb.flags: call gebweb.useFeatures(app) first");
+    }
+    return app.featureFlags as featuresmod.FeatureFlags;
+}
+
+/** Turn on distributed locks from `store`, else the `locks:` section (database on the registered connection by default). */
+export func useLocks(GebwebApp app, ?locksmod.LockStore store = null, dict<string, any> opts = {}): GebwebApp {
+    dict<string, any> configured = app.locksConfig == null ? {} : resolveParamValue(app, app.locksConfig, [] as set<string>) as dict<string, any>;
+    ?locksmod.LockStore chosen = store;
+    if (chosen == null) {
+        chosen = lockStoreFromConfig(app, configured);
+    }
+    let pollMs = opts["pollMs"] ?? configured["pollMs"] ?? 100;
+    if (!(pollMs instanceof int)) {
+        throw ValueError("gebweb.useLocks: pollMs must be an int number of milliseconds");
+    }
+    app.lockService = locksmod.Locks(chosen as locksmod.LockStore, pollMs as int);
+    return app;
+}
+
+/** Builds a LockStore from a `{driver, ...}` dictionary; `connection` and `client` may name DI services as `@id`. */
+export func lockStoreFromConfig(GebwebApp app, dict<string, any> config): locksmod.LockStore {
+    dict<string, any> options = {};
+    for (key, value in config) {
+        if ((key == "connection" || key == "client") && value instanceof string) {
+            string id = stripAtPrefix(value as string);
+            if (!di.hasService(app.container, id)) {
+                throw ValueError("gebweb locks config: '" + key + "' references unknown service id '" + id + "'");
+            }
+            options[key] = di.resolveService(app.container, id, parameterResolverFor(app));
+            continue;
+        }
+        options[key] = value;
+    }
+    if ((options["driver"] ?? "database") == "database" && !options.contains("connection")) {
+        let conn = registeredConnection(app);
+        if (conn == null) {
+            throw ValueError("gebweb locks config: the database driver needs 'connection' or a registered db.Connection");
+        }
+        options["connection"] = conn;
+    }
+    return locksmod.storeFromConfig(options);
+}
+
+export func locks(GebwebApp app): locksmod.Locks {
+    if (app.lockService == null) {
+        throw RuntimeError("gebweb.locks: call gebweb.useLocks(app) first");
+    }
+    return app.lockService as locksmod.Locks;
+}
+
+/* A disabled flag answers exactly like an unknown path, so the route stays hidden. */
+func wrapRouteFeatures(GebwebApp app, callable adapter, list<string> names): callable {
+    if (names.isEmpty()) {
+        return adapter;
+    }
+    return func(dict<string, any> request): dict<string, any> {
+        if (app.featureFlags == null) {
+            return weberrors.problemResponse(weberrors.InternalServerError("@Feature routes need gebweb.useFeatures(app)"));
+        }
+        let service = app.featureFlags as featuresmod.FeatureFlags;
+        let wrapped = reqmod.Request(request);
+        for (name in names) {
+            if (!service.enabledFor(wrapped, name)) {
+                return {"status": 404, "headers": {}, "body": "not found"};
+            }
+        }
+        return adapter(request) as dict<string, any>;
+    };
+}
+
 func registeredConnection(GebwebApp app): ?db.Connection {
     if (app.container.cache.contains(db.Connection) || app.container.factories.contains(db.Connection)) {
         return di.resolveWith(app.container, db.Connection, parameterResolverFor(app)) as db.Connection;
@@ -2436,6 +2808,34 @@ export func repositoryFor(GebwebApp app, any entityClass): entitiesmod.SqlReposi
 
 func repositoryTypeName(any entityClass): string {
     return "SqlRepository<" + (reflect.className(entityClass) as string) + ">";
+}
+
+/** Rebuilds the index of every `@Searchable` entity, or of `target` (a class or class name). */
+export func reindexSearch(GebwebApp app, any target = null): list<dict<string, any>> {
+    list<any> chosen = [];
+    for (cls in entitiesmod.searchableClasses()) {
+        if (target == null || (target instanceof string ? reflect.className(cls) == target : cls == target)) {
+            chosen.push(cls);
+        }
+    }
+    if (target != null && chosen.isEmpty()) {
+        string name = target instanceof string ? target as string : reflect.className(target) as string;
+        throw ValueError("no @Searchable entity named '${name}'");
+    }
+    list<dict<string, any>> done = [];
+    let work = func(): void {
+        for (cls in chosen) {
+            let repo = entitiesmod.SqlRepository(repositoryDatabase(app), cls);
+            int rows = repo.reindexSearch();
+            done.push({"entity": reflect.className(cls) as string, "table": repo.table(), "rows": rows});
+        }
+    };
+    if (app.transactionConfig == null) {
+        work();
+    } else {
+        txmod.runWork(app.transactionConfig as txmod.TransactionConfig, work);
+    }
+    return done;
 }
 
 export func repositoryDatabase(GebwebApp app): txmod.Database {
@@ -2503,6 +2903,34 @@ func routeTemplate(GebwebApp app, string routeOrPath): string {
         }
     }
     throw ValueError("gebweb.signedUrl: no GET route " + routeOrPath);
+}
+
+/** The `auth_flows:` configuration section with markers resolved, overlaid by `opts`. */
+export func authFlowsSettings(GebwebApp app, dict<string, any> opts): dict<string, any> {
+    if (app.authFlowsConfig == null) {
+        return opts;
+    }
+    let merged = (resolveParamValue(app, app.authFlowsConfig, [] as set<string>) as dict<string, any>).copy();
+    for (key, value in opts) {
+        merged[key] = value;
+    }
+    return merged;
+}
+
+/* Answers 403 for a signed-in user whose email address is not verified; signed-out requests reach the auth gate. */
+func wrapRequiresVerified(GebwebApp app, callable adapter, string routeName): callable {
+    return func(dict<string, any> request): dict<string, any> {
+        if (app.verifiedCheck == null) {
+            throw RuntimeError("@RequiresVerified on " + routeName + " needs gebweb.authFlows(app, provider, opts)");
+        }
+        if (app.auth != null) {
+            let result = authmod.authenticate(app.auth as authmod.AuthConfig, reqmod.Request(request));
+            if (result.status == "authenticated" && !((app.verifiedCheck as callable)(result.user) as bool)) {
+                return weberrors.problemResponse(weberrors.ForbiddenError("Email address is not verified."));
+            }
+        }
+        return adapter(request) as dict<string, any>;
+    };
 }
 
 export func signedUrl(GebwebApp app, string routeOrPath, dict<string, any> params = {}, int ttlSeconds = 3600, dict<string, any> opts = {}): string {

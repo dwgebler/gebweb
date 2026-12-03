@@ -1,0 +1,343 @@
+module gebweb.search;
+
+/**
+ * Full-text search SQL for `@Searchable` entities: index DDL, reindex
+ * statements and ranked queries for SQLite FTS5 and PostgreSQL tsvector.
+ * User text is reduced to plain terms before it reaches the index, so it
+ * cannot carry FTS operators or cause a query syntax error.
+ */
+
+import re;
+import gebweb.query as querymod;
+
+/** Most terms a plain-mode query keeps; later terms are ignored. */
+export const MAX_SEARCH_TERMS = 32;
+
+/** The generated tsvector column on PostgreSQL. */
+export const SEARCH_COLUMN = "search_vector";
+
+export const SEARCH_DRIVERS = ["sqlite", "postgres"];
+
+let termPattern = re.compile("[\\p{L}\\p{N}\\p{M}]+");
+let wordPattern = re.compile("^[A-Za-z_][A-Za-z0-9_]*$");
+let tokenizerPattern = re.compile("^[A-Za-z0-9_ ]+$");
+
+/** What one `@Searchable` entity indexes. Weights follow `columns`. */
+export class SearchSpec {
+    string table;
+    string idColumn;
+    list<string> columns;
+    list<float> weights;
+    string language;
+    string tokenizer;
+
+    func SearchSpec(string table, string idColumn, list<string> columns, list<float> weights, string language, string tokenizer) {
+        if (columns.isEmpty()) {
+            throw ValueError("name at least one field");
+        }
+        if (weights.length() != columns.length()) {
+            throw ValueError("give one weight per field");
+        }
+        list<float> distinct = [];
+        for (w in weights) {
+            if (w <= 0.0) {
+                throw ValueError("weights must be positive");
+            }
+            if (!distinct.contains(w)) {
+                distinct.push(w);
+            }
+        }
+        if (distinct.length() > 4) {
+            throw ValueError("at most 4 distinct weights are allowed, as PostgreSQL has 4 weight classes");
+        }
+        if (!wordPattern.test(language)) {
+            throw ValueError("language must be a PostgreSQL text search configuration name, such as 'english'");
+        }
+        if (!tokenizerPattern.test(tokenizer)) {
+            throw ValueError("tokenizer may contain only letters, digits, underscores and spaces");
+        }
+        if (columns.contains(SEARCH_COLUMN)) {
+            throw ValueError("the column name '${SEARCH_COLUMN}' is reserved for the PostgreSQL index");
+        }
+        this.table = table;
+        this.idColumn = idColumn;
+        this.columns = columns;
+        this.weights = weights;
+        this.language = language;
+        this.tokenizer = tokenizer;
+    }
+
+    func ftsTable(): string {
+        return this.table + "_fts";
+    }
+
+    func indexName(): string {
+        return this.table + "_search_idx";
+    }
+}
+
+export func requireSupported(string driver): void {
+    if (!SEARCH_DRIVERS.contains(driver)) {
+        throw RuntimeError("full-text search is not supported on ${driver}; use sqlite or postgres");
+    }
+}
+
+/** The plain terms of user text: runs of letters, digits and combining marks, at most MAX_SEARCH_TERMS. */
+export func searchTerms(string text): list<string> {
+    let found = termPattern.findAll(text);
+    return found.length() > MAX_SEARCH_TERMS ? found.slice(0, MAX_SEARCH_TERMS) : found;
+}
+
+/** An FTS5 MATCH expression requiring every term, each a quoted string. */
+export func ftsMatchText(list<string> terms, bool prefix): string {
+    list<string> parts = [];
+    for (t in terms) {
+        parts.push("\"" + t + "\"" + (prefix ? "*" : ""));
+    }
+    return parts.join(" ");
+}
+
+/** A `to_tsquery` input requiring every term. */
+export func tsQueryText(list<string> terms, bool prefix): string {
+    list<string> parts = [];
+    for (t in terms) {
+        parts.push(prefix ? t + ":*" : t);
+    }
+    return parts.join(" & ");
+}
+
+func quote(string ident): string {
+    return "\"" + ident.replace("\"", "\"\"") + "\"";
+}
+
+func literal(string text): string {
+    return "'" + text.replace("'", "''") + "'";
+}
+
+func numberText(float value): string {
+    return "${value}";
+}
+
+func regconfig(SearchSpec spec): string {
+    return literal(spec.language) + "::regconfig";
+}
+
+/* Postgres has four weight classes; distinct weights map to A, B, C, D from the largest down. */
+func weightClasses(SearchSpec spec): list<float> {
+    list<float> distinct = [];
+    for (w in spec.weights) {
+        if (!distinct.contains(w)) {
+            distinct.push(w);
+        }
+    }
+    return distinct.sortBy(func(float w): float { return -w; });
+}
+
+func weightLetter(SearchSpec spec, float weight): string {
+    return ["A", "B", "C", "D"][weightClasses(spec).indexOf(weight)];
+}
+
+/* ts_rank takes the class weights as {D, C, B, A}, each within 0..1. */
+func rankWeights(SearchSpec spec): string {
+    let classes = weightClasses(spec);
+    float top = classes[0];
+    list<string> out = [];
+    for (i in [3, 2, 1, 0]) {
+        out.push(i < classes.length() ? numberText(classes[i] / top) : "0");
+    }
+    return "'{" + out.join(", ") + "}'::float4[]";
+}
+
+func columnList(SearchSpec spec, string prefix): string {
+    list<string> out = [];
+    for (c in spec.columns) {
+        out.push(prefix + quote(c));
+    }
+    return out.join(", ");
+}
+
+func ftsCreate(SearchSpec spec): string {
+    return "CREATE VIRTUAL TABLE "
+        + quote(spec.ftsTable())
+        + " USING fts5("
+        + columnList(spec, "")
+        + ", content="
+        + literal(spec.table)
+        + ", content_rowid='rowid', tokenize="
+        + literal(spec.tokenizer)
+        + ")";
+}
+
+func ftsRow(SearchSpec spec, string row, bool deleting): string {
+    string fts = quote(spec.ftsTable());
+    string target = deleting ? fts + " (" + fts + ", rowid, " : fts + " (rowid, ";
+    string values = deleting ? "'delete', " + row + ".rowid, " : row + ".rowid, ";
+    return "INSERT INTO " + target + columnList(spec, "") + ") VALUES (" + values + columnList(spec, row + ".") + ");";
+}
+
+func trigger(SearchSpec spec, string suffix, string event, list<string> body): string {
+    return "CREATE TRIGGER "
+        + quote(spec.ftsTable() + suffix)
+        + " AFTER "
+        + event
+        + " ON "
+        + quote(spec.table)
+        + " BEGIN\n    "
+        + body.join("\n    ")
+        + "\nEND;";
+}
+
+func tsvectorExpression(SearchSpec spec): string {
+    list<string> parts = [];
+    for (let i = 0; i < spec.columns.length(); i = i + 1) {
+        parts.push("setweight(to_tsvector("
+            + regconfig(spec)
+            + ", coalesce("
+            + quote(spec.columns[i])
+            + ", '')), "
+            + literal(weightLetter(spec, spec.weights[i]))
+            + ")");
+    }
+    return parts.join(" || ");
+}
+
+/** The marker comment that lets `gebweb migrate diff` see whether a PostgreSQL index is current. */
+export func postgresSignature(SearchSpec spec): string {
+    list<string> parts = [];
+    for (let i = 0; i < spec.columns.length(); i = i + 1) {
+        parts.push(spec.columns[i] + "=" + weightLetter(spec, spec.weights[i]));
+    }
+    return "gebweb search: " + spec.language + "; " + parts.join(", ");
+}
+
+/**
+ * The statements that create and drop the index on `driver`, plus a
+ * `signature` that identifies the current definition.
+ */
+export func indexStatements(SearchSpec spec, string driver): dict<string, any> {
+    requireSupported(driver);
+    if (driver == "sqlite") {
+        string fts = quote(spec.ftsTable());
+        return {
+            "up": [
+                ftsCreate(spec) + ";",
+                trigger(spec, "_ai", "INSERT", [ftsRow(spec, "new", false)]),
+                trigger(spec, "_ad", "DELETE", [ftsRow(spec, "old", true)]),
+                trigger(spec, "_au", "UPDATE", [
+                    ftsRow(spec, "old", true),
+                    ftsRow(spec, "new", false),
+                ]),
+                "INSERT INTO " + fts + " (" + fts + ") VALUES ('rebuild');",
+            ],
+            "down": [
+                "DROP TRIGGER " + quote(spec.ftsTable() + "_au") + ";",
+                "DROP TRIGGER " + quote(spec.ftsTable() + "_ad") + ";",
+                "DROP TRIGGER " + quote(spec.ftsTable() + "_ai") + ";",
+                "DROP TABLE " + fts + ";",
+            ],
+            "signature": ftsCreate(spec),
+        };
+    }
+    string table = quote(spec.table);
+    string column = quote(SEARCH_COLUMN);
+    return {
+        "up": [
+            "ALTER TABLE " + table + " ADD COLUMN " + column + " tsvector GENERATED ALWAYS AS (" + tsvectorExpression(spec) + ") STORED;",
+            "CREATE INDEX " + quote(spec.indexName()) + " ON " + table + " USING GIN (" + column + ");",
+            "COMMENT ON COLUMN " + table + "." + column + " IS " + literal(postgresSignature(spec)) + ";",
+        ],
+        "down": [
+            "DROP INDEX " + quote(spec.indexName()) + ";",
+            "ALTER TABLE " + table + " DROP COLUMN " + column + ";",
+        ],
+        "signature": postgresSignature(spec),
+    };
+}
+
+/** Rebuilds the index from the table's rows. */
+export func reindexStatement(SearchSpec spec, string driver): string {
+    requireSupported(driver);
+    if (driver == "sqlite") {
+        string fts = quote(spec.ftsTable());
+        return "INSERT INTO " + fts + " (" + fts + ") VALUES ('rebuild')";
+    }
+    return "REINDEX INDEX " + quote(spec.indexName());
+}
+
+/**
+ * A ranked search statement as `{text, params}`. `matchText` is the FTS5
+ * expression or `to_tsquery` input; `filter` narrows the rows; `orderFirst`
+ * holds ORDER BY entries placed before the relevance rank. `count` builds a
+ * COUNT(*) instead, which ignores ordering and paging.
+ */
+export func searchStatement(SearchSpec spec, string driver, list<string> columns, string matchText, ?querymod.Where filter, list<string> orderFirst, int limit, int offset, bool count): dict<string, any> {
+    requireSupported(driver);
+    list<string> cols = [];
+    for (c in columns) {
+        cols.push(quote(c));
+    }
+    string head = count ? "SELECT COUNT(*) AS \"count\"" : "SELECT " + cols.join(", ");
+    string table = quote(spec.table);
+    list<any> params = [matchText];
+    list<string> conditions = [];
+    string rank = "";
+    string sql = "";
+    if (driver == "sqlite") {
+        string fts = quote(spec.ftsTable());
+        list<string> weights = [];
+        for (w in spec.weights) {
+            weights.push(numberText(w));
+        }
+        sql = head
+            + " FROM "
+            + table
+            + " JOIN (SELECT rowid AS \"gebweb_search_id\", bm25("
+            + fts
+            + ", "
+            + weights.join(", ")
+            + ") AS \"gebweb_search_rank\" FROM "
+            + fts
+            + " WHERE "
+            + fts
+            + " MATCH ?) AS \"gebweb_search\""
+            + " ON \"gebweb_search\".\"gebweb_search_id\" = "
+            + table
+            + ".rowid";
+        rank = "\"gebweb_search\".\"gebweb_search_rank\"";
+    } else {
+        string query = "to_tsquery(" + regconfig(spec) + ", ?)";
+        sql = head + " FROM " + table;
+        conditions.push(quote(SEARCH_COLUMN) + " @@ " + query);
+        rank = "ts_rank(" + rankWeights(spec) + ", " + quote(SEARCH_COLUMN) + ", " + query + ") DESC";
+    }
+    if (filter != null) {
+        let w = filter as querymod.Where;
+        conditions.push("(" + w.sql + ")");
+        for (p in w.params) {
+            params.push(p);
+        }
+    }
+    if (!conditions.isEmpty()) {
+        sql = sql + " WHERE " + conditions.join(" AND ");
+    }
+    if (count) {
+        return {"text": sql, "params": params};
+    }
+    list<string> order = [];
+    for (o in orderFirst) {
+        order.push(o);
+    }
+    order.push(rank);
+    order.push(quote(spec.idColumn));
+    if (driver == "postgres") {
+        params.push(matchText);
+    }
+    sql = sql + " ORDER BY " + order.join(", ");
+    if (limit >= 0) {
+        sql = sql + " LIMIT " + (limit as string);
+    }
+    if (offset > 0) {
+        sql = sql + (limit < 0 && driver == "sqlite" ? " LIMIT -1" : "") + " OFFSET " + (offset as string);
+    }
+    return {"text": sql, "params": params};
+}

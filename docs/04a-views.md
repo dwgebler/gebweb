@@ -294,9 +294,135 @@ Other call names resolve to the context callable. Pipe filters such as
 | Function | Returns | Use |
 |----------|---------|-----|
 | `this.view(request, name, ctx = {}, status = 200)` | response | A page from a controller. |
-| `this.partial(request, name, ctx = {})` | response | A fragment for HTMX or Turbo, with `Vary: HX-Request`. |
+| `this.partial(request, name, ctx = {}, oob = [])` | response | A fragment with `Vary: HX-Request`; see [HTMX](#htmx). |
 | `gebweb.htmlView(app, request, name, ctx = {}, status = 200, headers = null)` | response dict | A page outside a controller. |
 | `gebweb.view(app, name, ctx = {}, request = null)` | `string` | Rendered text, such as an email body; pass the request to run injectors. |
+
+## HTMX
+
+An htmx request carries `HX-*` headers that describe what the browser is
+doing. One route can answer both a full page load and an htmx swap by checking
+`request.isHtmx()` and returning `this.partial(...)` for the swap. These
+templates render one book row and a counter that is swapped out of band:
+
+<!-- doctest:file templates/books/row.html -->
+```html
+<li id="book-{{ book.id }}">{{ book.title }}</li>
+```
+
+<!-- doctest:file templates/books/count.html -->
+```html
+<span id="book-count" hx-swap-oob="true">{{ total }} books</span>
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class Row {
+    int id;
+    string title;
+
+    func Row(int id, string title) {
+        this.id = id;
+        this.title = title;
+    }
+}
+
+@Controller("/shelf")
+class ShelfPages extends gebweb.Controller {
+    @Post("")
+    func add(gebweb.Request request): any {
+        let row = Row(3, "Dune");
+        if (!request.isHtmx()) {
+            return this.redirect("/shelf", 303);
+        }
+        let response = this.partial(request, "books/row.html", {"book": row, "total": 3}, oob: [
+            "books/count.html",
+        ]);
+        return this.htmxTrigger(response, "bookAdded", {"id": row.id});
+    }
+}
+
+let app = gebweb.app();
+gebweb.useViews(app, "templates");
+let client = gebweb.TestClient(app);
+let swap = client.request("POST", "/shelf", "", {"HX-Request": "true"});
+io.println(swap.text().trim());
+io.println("HX-Trigger: ${swap.header("HX-Trigger")}");
+io.println("Vary: ${swap.header("Vary")}");
+let plain = client.post("/shelf", "");
+io.println("${plain.status} Vary: ${plain.header("Vary")}");
+```
+
+Output:
+
+```text
+<li id="book-3">Dune</li>
+<span id="book-count" hx-swap-oob="true">3 books</span>
+HX-Trigger: {"bookAdded":{"id":3}}
+Vary: HX-Request
+303 Vary: HX-Request
+```
+
+### Request predicates
+
+| Method on `gebweb.Request` | Header | Returns |
+|----------------------------|--------|---------|
+| `isHtmx()` | `HX-Request` | `true` when the value is `true`. |
+| `isBoosted()` | `HX-Boosted` | `true` for an `hx-boost` link or form. |
+| `isHistoryRestore()` | `HX-History-Restore-Request` | `true` when htmx asks for the full page after a history cache miss. |
+| `htmxTarget()` | `HX-Target` | The target element id, or null. |
+| `htmxTrigger()` | `HX-Trigger` | The triggering element id, or null. |
+| `htmxTriggerName()` | `HX-Trigger-Name` | The triggering element name, or null. |
+| `htmxCurrentUrl()` | `HX-Current-URL` | The browser URL, or null. |
+
+A response whose content depends on these headers must say so, or a shared
+cache may serve the fragment to a full page load. Each predicate records the
+header it read, and the route adds every recorded header to the response's
+`Vary` header, keeping any values already there. Plain `request.header(...)`
+reads are not tracked. `this.partial` always sends `Vary: HX-Request`. The
+response cache keys only on the headers listed in `@Cache(vary: [...])`, so a
+cached route that branches on htmx lists them: `@Cache(ttl: 60, vary:
+["HX-Request"])`.
+
+### Out-of-band swaps
+
+`this.partial(request, name, ctx = {}, oob = [])` appends one rendered
+template per `oob` entry after the main fragment. An entry is a template name,
+rendered with the same context, or a dict `{"template": name, "context":
+{...}}` whose context is merged over the main one. Each out-of-band template
+carries its own `hx-swap-oob` attribute and element id. Any other entry is a
+`ValueError`.
+
+### Response headers
+
+Each helper takes a response and returns the same kind with the header set:
+an `http.Response` from the controller builders, a response dict from
+`gebweb.html` or `gebweb.htmlView`, or null for an empty 200 response. The
+helpers are methods on `gebweb.Controller` and facade functions with the same
+names, such as `gebweb.htmxRedirect(null, "/login")`.
+
+| Helper | Header | Value |
+|--------|--------|-------|
+| `htmxTrigger(response, event, detail = null)` | `HX-Trigger` | Adds `event`; see below. |
+| `htmxTriggerAfterSettle(response, event, detail = null)` | `HX-Trigger-After-Settle` | As `htmxTrigger`. |
+| `htmxTriggerAfterSwap(response, event, detail = null)` | `HX-Trigger-After-Swap` | As `htmxTrigger`. |
+| `htmxRedirect(response, url)` | `HX-Redirect` | A full page redirect. |
+| `htmxLocation(response, target)` | `HX-Location` | A path, or a dict with `path` and other htmx keys such as `target`; a dict without `path` is a `ValueError`. |
+| `htmxRefresh(response)` | `HX-Refresh` | `true`: reload the page. |
+| `htmxRetarget(response, selector)` | `HX-Retarget` | A CSS selector for the swap target. |
+| `htmxReswap(response, spec)` | `HX-Reswap` | A swap such as `outerHTML`. |
+| `htmxReselect(response, selector)` | `HX-Reselect` | The part of the response to swap. |
+| `htmxPushUrl(response, url)` | `HX-Push-Url` | A URL, or `false` to prevent a history push. |
+| `htmxReplaceUrl(response, url)` | `HX-Replace-Url` | A URL, or `false`. |
+
+Trigger helpers merge with events already on the response. When no event has
+a detail, the header is a comma-separated list of names. Once any event has a
+detail, which can be any JSON value, the header is a JSON object from event
+name to detail, with null for events without one. Adding an event again
+replaces its detail.
 
 ## Compilation, caching and reloading
 
@@ -335,3 +461,4 @@ others.
 | `gebweb.view(app, name, ctx = {}, request = null)` | Render to a string. |
 | `gebweb.htmlView(app, request, name, ctx = {}, status = 200, headers = null)` | Render to an HTML response dict. |
 | `this.view` / `this.partial` | Render from a controller. |
+| `this.htmx*` / `gebweb.htmx*` | Set htmx response headers; see [HTMX](#htmx). |

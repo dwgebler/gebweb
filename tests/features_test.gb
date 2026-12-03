@@ -1,0 +1,563 @@
+/**
+ * @title Feature flags
+ * @summary Flag stores, rollout, allow-lists, environment overrides, @Feature gating and the view helper.
+ */
+import test;
+import db;
+import io;
+import sys;
+import time;
+import gebweb;
+import gebweb.features as featuresmod;
+import gebweb.repository as repository;
+import features_donor as donor;
+
+class Member {
+    string id;
+    list<string> roles;
+
+    func Member(string id, list<string> roles = []) {
+        this.id = id;
+        this.roles = roles;
+    }
+}
+
+class Account {
+    string accountId;
+    list<string> groups;
+
+    func Account(string accountId, list<string> groups) {
+        this.accountId = accountId;
+        this.groups = groups;
+    }
+}
+
+class BetaController {
+    @Get("/beta")
+    @Feature("beta")
+    func beta(): dict<string, any> {
+        return {"beta": true};
+    }
+
+    @Get("/open")
+    func open(): dict<string, any> {
+        return {"open": true};
+    }
+
+    @Get("/both")
+    @Feature("beta")
+    @Feature("gamma")
+    func both(): dict<string, any> {
+        return {"both": true};
+    }
+}
+
+@Feature("admin-panel")
+class PanelController {
+    @Get("/panel")
+    func panel(): dict<string, any> {
+        return {"panel": true};
+    }
+}
+
+class RolloutController {
+    @Get("/checkout")
+    @Feature("checkout")
+    func checkout(gebweb.Request request): dict<string, any> {
+        return {"user": (request.user() as Member).id};
+    }
+
+    @Get("/tenant-only")
+    @Feature("tenant-only")
+    func tenantOnly(): dict<string, any> {
+        return {"tenant": true};
+    }
+
+    @Get("/signed-in")
+    @Auth
+    @Feature("staff-tools")
+    func signedIn(): dict<string, any> {
+        return {"staff": true};
+    }
+}
+
+class ViewController {
+    gebweb.GebwebApp app;
+
+    func ViewController(gebweb.GebwebApp app) {
+        this.app = app;
+    }
+
+    @Get("/page")
+    func page(gebweb.Request request): dict<string, any> {
+        return gebweb.htmlView(this.app, request.toDict(), "feature.html", {});
+    }
+}
+
+class Gadget {
+    string id;
+}
+
+class GadgetRepo implements repository.Repository<Gadget> {
+    func find(string id): ?Gadget {
+        let g = Gadget();
+        g.id = id;
+        return g;
+    }
+
+    func list(repository.Page page): list<Gadget> {
+        return [];
+    }
+
+    func save(Gadget entity): Gadget {
+        return entity;
+    }
+
+    func delete(string id): void {}
+}
+
+@Feature("gadgets")
+@ApiResource("/gadgets")
+class FlaggedGadget extends Gadget {
+    static func repositoryClass(): any { return GadgetRepo; }
+}
+
+func tokenUser(any request): ?any {
+    let headers = (request["headers"] ?? {}) as dict<string, any>;
+    if (!headers.contains("Authorization")) {
+        return null;
+    }
+    let parts = (headers["Authorization"] as string).split(":");
+    list<string> roles = parts.length() > 1 && !parts[1].isEmpty() ? parts[1].split(",") : [];
+    return Member(parts[0], roles);
+}
+
+func configFlags(dict<string, any> flags): gebweb.FlagStore {
+    return gebweb.ConfigFlagStore(flags);
+}
+
+func flagsFor(dict<string, any> flags): gebweb.FeatureFlags {
+    let app = gebweb.app([], {"docs": false});
+    gebweb.useFeatures(app, configFlags(flags));
+    return gebweb.flags(app);
+}
+
+class FeatureEvaluationTest extends test.Test {
+    @test
+    func boolFlagsAndUnknownFlags(): void {
+        let flags = flagsFor({"on": true, "off": false});
+        this.assertTrue(flags.enabled("on"));
+        this.assertFalse(flags.enabled("off"));
+        this.assertFalse(flags.enabled("missing"));
+    }
+
+    @test
+    func mappingWithoutRulesIsOnUnlessDisabled(): void {
+        let flags = flagsFor({"a": {}, "b": {"enabled": false, "users": ["1"], "percentage": 100}});
+        this.assertTrue(flags.enabled("a"));
+        this.assertFalse(flags.enabled("b", "1"));
+    }
+
+    @test
+    func userAllowListAcceptsObjectsDictsAndIds(): void {
+        let flags = flagsFor({"f": {"users": ["7", "alice"]}});
+        this.assertTrue(flags.enabled("f", Member("7")));
+        this.assertTrue(flags.enabled("f", {"id": 7}));
+        this.assertTrue(flags.enabled("f", 7));
+        this.assertTrue(flags.enabled("f", "alice"));
+        this.assertFalse(flags.enabled("f", "bob"));
+        this.assertFalse(flags.enabled("f"));
+    }
+
+    @test
+    func roleAndTenantAllowLists(): void {
+        let flags = flagsFor({"f": {"roles": ["staff"], "tenants": ["acme"]}});
+        this.assertTrue(flags.enabled("f", Member("1", ["staff"])));
+        this.assertTrue(flags.enabled("f", {"id": 1, "roles": ["staff"]}));
+        this.assertFalse(flags.enabled("f", Member("1", ["user"])));
+        this.assertTrue(flags.enabled("f", Member("1"), {"tenant": "acme"}));
+        this.assertTrue(flags.enabled("f", null, {"tenant": gebweb.Tenant("acme")}));
+        this.assertTrue(flags.enabled("f", "1", {"roles": ["staff"]}));
+        this.assertFalse(flags.enabled("f", Member("1", ["staff"]), {"roles": []}));
+        this.assertFalse(flags.enabled("f", null, {"tenant": "other"}));
+    }
+
+    @test
+    func appExtractorsDecideIdAndRoles(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useAuthenticator(app, Account, func(any request): ?any { return null; });
+        gebweb.useRoleExtractor(app, func(any user): list<string> { return (user as Account).groups; });
+        gebweb.useUserScope(app, func(any user): any { return (user as Account).accountId; });
+        gebweb.useFeatures(app, configFlags({"f": {"users": ["acc-1"]}, "g": {"roles": ["ops"]}}));
+        this.assertTrue(gebweb.flags(app).enabled("f", Account("acc-1", [])));
+        this.assertFalse(gebweb.flags(app).enabled("f", Account("acc-2", [])));
+        this.assertTrue(gebweb.flags(app).enabled("g", Account("acc-2", ["ops"])));
+    }
+
+    @test
+    func percentageRolloutIsStickyAndHashedOnTheFlagName(): void {
+        let flags = flagsFor({"half": {"percentage": 50}, "other": {"percentage": 50}});
+        int on = 0;
+        int differs = 0;
+        for (i in range(0, 400)) {
+            string id = "user-${i}";
+            bool first = flags.enabled("half", id);
+            this.assertEquals(first, flags.enabled("half", id));
+            this.assertEquals(featuresmod.bucket("half", id) < 50, first);
+            if (first) {
+                on += 1;
+            }
+            if (first != flags.enabled("other", id)) {
+                differs += 1;
+            }
+        }
+        this.assertTrue(on > 150 && on < 250);
+        this.assertTrue(differs > 0);
+    }
+
+    @test
+    func percentageBoundsAndAnonymousUsers(): void {
+        let flags = flagsFor({"none": {"percentage": 0}, "all": {"percentage": 100}, "half": {"percentage": 50}});
+        this.assertFalse(flags.enabled("none", "u1"));
+        this.assertTrue(flags.enabled("all", "u1"));
+        this.assertTrue(flags.enabled("all"));
+        this.assertFalse(flags.enabled("half"));
+    }
+
+    @test
+    func environmentOverridesWin(): void {
+        let flags = flagsFor({"env-on": false, "env.off": true});
+        sys.setenv("GEBWEB_FEATURE_ENV_ON", "on");
+        sys.setenv("GEBWEB_FEATURE_ENV_OFF", "OFF");
+        this.assertTrue(flags.enabled("env-on"));
+        this.assertFalse(flags.enabled("env.off"));
+        this.assertTrue(flags.enabled("env-on-missing") == false);
+        sys.setenv("GEBWEB_FEATURE_ENV_ON", "maybe");
+        this.assertThrows(func(): void { flags.enabled("env-on"); });
+        sys.setenv("GEBWEB_FEATURE_ENV_ON", "");
+        sys.setenv("GEBWEB_FEATURE_ENV_OFF", "");
+        this.assertFalse(flags.enabled("env-on"));
+        this.assertEquals("GEBWEB_FEATURE_NEW_CHECKOUT_2", featuresmod.envVariable("new-checkout.2"));
+    }
+
+    @test
+    func environmentEnablesAFlagNoStoreDefines(): void {
+        let flags = flagsFor({});
+        sys.setenv("GEBWEB_FEATURE_GHOST", "1");
+        this.assertTrue(flags.enabled("ghost"));
+        sys.setenv("GEBWEB_FEATURE_GHOST", "");
+    }
+
+    @test
+    func invalidDefinitionsAreRejected(): void {
+        this.assertThrows(func(): void { configFlags({"f": {"percent": 5}}); });
+        this.assertThrows(func(): void { configFlags({"f": {"percentage": 101}}); });
+        this.assertThrows(func(): void { configFlags({"f": {"users": "1"}}); });
+        this.assertThrows(func(): void { configFlags({"f": "yes"}); });
+        let flags = flagsFor({});
+        this.assertThrows(func(): void { flags.set("f", {"enabled": "yes"}); });
+    }
+
+    @test
+    func setDeleteAndNamesThroughTheService(): void {
+        let flags = flagsFor({"b": true});
+        flags.set("a", {"users": ["1"]});
+        this.assertEquals(["a", "b"], flags.names());
+        this.assertTrue(flags.enabled("a", "1"));
+        flags.delete("a");
+        this.assertFalse(flags.enabled("a", "1"));
+    }
+
+    @test
+    func flagsBeforeUseFeaturesThrows(): void {
+        let app = gebweb.app([], {"docs": false});
+        this.assertThrows(func(): void { gebweb.flags(app); });
+    }
+}
+
+class FeatureStoreTest extends test.Test {
+    @test
+    func databaseStoreRoundTripAndUpsert(): void {
+        let conn = db.connect("sqlite", ":memory:");
+        let store = gebweb.DatabaseFlagStore(conn);
+        this.assertTrue(store.get("x") == null);
+        store.set("x", {"percentage": 10});
+        store.set("x", {"users": ["9"]});
+        store.set("y", false);
+        this.assertEquals(["x", "y"], store.names());
+        this.assertEquals({"users": ["9"]}, store.get("x"));
+        this.assertEquals(false, store.get("y"));
+        store.delete("x");
+        this.assertEquals(["y"], store.names());
+    }
+
+    @test
+    func databaseStoreRejectsUnsafeTableNames(): void {
+        let conn = db.connect("sqlite", ":memory:");
+        this.assertThrows(func(): void { gebweb.DatabaseFlagStore(conn, "flags; drop table x"); });
+    }
+
+    @test
+    func cacheHoldsDefinitionsForTheTtl(): void {
+        let conn = db.connect("sqlite", ":memory:");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useFeatures(app, gebweb.DatabaseFlagStore(conn), {"cacheTtl": 60});
+        let flags = gebweb.flags(app);
+        flags.set("cached", true);
+        this.assertTrue(flags.enabled("cached"));
+        conn.exec("UPDATE gebweb_feature_flags SET definition = 'false' WHERE name = 'cached'");
+        this.assertTrue(flags.enabled("cached"));
+        flags.clearCache();
+        this.assertFalse(flags.enabled("cached"));
+    }
+
+    @test
+    func zeroTtlReadsTheStoreEveryTime(): void {
+        let store = donor.CountingFlagStore({"f": true});
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useFeatures(app, store, {"cacheTtl": 0});
+        gebweb.flags(app).enabled("f");
+        gebweb.flags(app).enabled("f");
+        this.assertEquals(2, store.reads);
+    }
+
+    @test
+    func cachedReadsAndUnknownFlagsAreCached(): void {
+        let store = donor.CountingFlagStore({"f": true});
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useFeatures(app, store);
+        let flags = gebweb.flags(app);
+        flags.enabled("f");
+        flags.enabled("f");
+        flags.enabled("nope");
+        flags.enabled("nope");
+        this.assertEquals(2, store.reads);
+    }
+
+    @test
+    func storeFailureTurnsUnseenFlagsOff(): void {
+        let store = donor.FailingFlagStore();
+        store.failing = true;
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useFeatures(app, store, {"cacheTtl": 0});
+        this.assertFalse(gebweb.flags(app).enabled("unseen"));
+    }
+
+    @test
+    func storeFailureKeepsTheLastKnownDefinition(): void {
+        let store = donor.FailingFlagStore();
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useFeatures(app, store, {"cacheTtl": 60});
+        let flags = gebweb.flags(app);
+        this.assertTrue(flags.enabled("seen"));
+        store.failing = true;
+        flags.cacheTtlMs = 1;
+        time.sleep(5);
+        this.assertTrue(flags.enabled("seen"));
+    }
+
+    @test
+    func redisStoreLive(): void {
+        string addr = sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
+        if (addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
+        let store = gebweb.RedisFlagStore({"address": addr, "key": "gbtest:features"});
+        store.delete("r");
+        this.assertTrue(store.get("r") == null);
+        store.set("r", {"roles": ["ops"]});
+        this.assertEquals({"roles": ["ops"]}, store.get("r"));
+        this.assertTrue(store.names().contains("r"));
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useFeatures(app, store);
+        this.assertTrue(gebweb.flags(app).enabled("r", Member("1", ["ops"])));
+        store.delete("r");
+    }
+
+    @test
+    func redisStoreNeedsAConnection(): void {
+        this.assertThrows(func(): void { gebweb.RedisFlagStore({}); });
+    }
+}
+
+func writeConfig(string yaml): string {
+    let dir = io.tempDir("gebweb-features-");
+    string path = dir + "/services.yaml";
+    io.writeText(path, yaml);
+    return path;
+}
+
+class FeatureConfigTest extends test.Test {
+    @test
+    func featuresSectionIsTheDefaultStore(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, writeConfig("features:\n  cacheTtl: 0\n  flags:\n    beta: true\n    rollout:\n      percentage: 100\n      roles: [staff]\n"));
+        gebweb.useFeatures(app);
+        let flags = gebweb.flags(app);
+        this.assertTrue(flags.enabled("beta"));
+        this.assertTrue(flags.enabled("rollout", "x"));
+        this.assertEquals(0, flags.cacheTtlMs);
+        this.assertTrue(flags.store instanceof gebweb.ConfigFlagStore);
+    }
+
+    @test
+    func noSectionMeansAnEmptyConfigStore(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useFeatures(app);
+        this.assertFalse(gebweb.flags(app).enabled("anything"));
+    }
+
+    @test
+    func databaseDriverUsesTheRegisteredConnection(): void {
+        let app = gebweb.app([], {"docs": false});
+        let conn = db.connect("sqlite", ":memory:");
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.loadConfig(app, writeConfig("features:\n  driver: database\n  table: app_flags\n"));
+        gebweb.useFeatures(app);
+        gebweb.flags(app).set("db-flag", true);
+        this.assertEquals(1, conn.query("SELECT COUNT(*) AS n FROM app_flags").all()[0]["n"]);
+        this.assertTrue(gebweb.flags(app).enabled("db-flag"));
+    }
+
+    @test
+    func configErrorsNameTheProblem(): void {
+        let app = gebweb.app([], {"docs": false});
+        this.assertThrows(func(): void { gebweb.featureStoreFromConfig(app, {"driver": "file"}); });
+        this.assertThrows(func(): void { gebweb.featureStoreFromConfig(app, {"driver": "config", "table": "x"}); });
+        this.assertThrows(func(): void { gebweb.featureStoreFromConfig(app, {"driver": "database"}); });
+        this.assertThrows(func(): void { gebweb.featureStoreFromConfig(app, {"driver": "redis", "client": "@missing"}); });
+        this.assertThrows(func(): void { gebweb.useFeatures(app, null, {"cacheTtl": "5"}); });
+        this.assertThrows(func(): void { gebweb.useFeatures(app, null, {"cacheTtl": -1}); });
+    }
+}
+
+class FeatureRouteTest extends test.Test {
+    func client(dict<string, any> flags, list<any> controllers): gebweb.TestClient {
+        let app = gebweb.app(controllers, {"docs": false});
+        gebweb.useFeatures(app, configFlags(flags));
+        return gebweb.TestClient(app);
+    }
+
+    @test
+    func disabledRouteLooksLikeAnUnknownPath(): void {
+        let c = this.client({"beta": false}, [BetaController()]);
+        let gated = c.get("/beta");
+        let unknown = c.get("/does-not-exist");
+        this.assertEquals(404, gated.status);
+        this.assertEquals(unknown.body, gated.body);
+        this.assertEquals(200, c.get("/open").status);
+    }
+
+    @test
+    func enabledRouteRuns(): void {
+        let c = this.client({"beta": true}, [BetaController()]);
+        this.assertEquals(200, c.get("/beta").status);
+        this.assertEquals({"beta": true}, c.get("/beta").json());
+    }
+
+    @test
+    func everyFeatureOnARouteMustBeOn(): void {
+        this.assertEquals(404, this.client({"beta": true}, [BetaController()]).get("/both").status);
+        this.assertEquals(200, this.client({"beta": true, "gamma": true}, [BetaController()]).get("/both").status);
+    }
+
+    @test
+    func controllerLevelFeature(): void {
+        this.assertEquals(404, this.client({}, [PanelController()]).get("/panel").status);
+        this.assertEquals(200, this.client({"admin-panel": true}, [PanelController()]).get("/panel").status);
+    }
+
+    @test
+    func crossModuleBaseAndSubclassControllers(): void {
+        this.assertEquals(404, this.client({}, [donor.ReportsBase()]).get("/reports").status);
+        this.assertEquals(200, this.client({"reports": true}, [donor.ReportsBase()]).get("/reports").status);
+        let child = this.client({"reports": true}, [donor.ReportsChild()]);
+        this.assertEquals(200, child.get("/reports").status);
+        this.assertEquals(404, child.get("/reports/export").status);
+        this.assertEquals(200, this.client({"reports": true, "exports": true}, [donor.ReportsChild()]).get("/reports/export").status);
+        /* Class decorators are not inherited, as for every Gebweb class decorator. */
+        let ungated = this.client({"exports": true}, [donor.ReportsChild()]);
+        this.assertEquals(200, ungated.get("/reports/export").status);
+        this.assertEquals(200, ungated.get("/reports").status);
+    }
+
+    @test
+    func resourceClassFeatureGatesGeneratedRoutes(): void {
+        let off = gebweb.app([FlaggedGadget], {"docs": false});
+        gebweb.register(off, GadgetRepo, func(): GadgetRepo { return GadgetRepo(); });
+        gebweb.useFeatures(off, configFlags({}));
+        this.assertEquals(404, gebweb.TestClient(off).get("/gadgets/g1").status);
+        this.assertEquals(404, gebweb.TestClient(off).get("/gadgets").status);
+        let on = gebweb.app([FlaggedGadget], {"docs": false});
+        gebweb.register(on, GadgetRepo, func(): GadgetRepo { return GadgetRepo(); });
+        gebweb.useFeatures(on, configFlags({"gadgets": true}));
+        this.assertEquals(200, gebweb.TestClient(on).get("/gadgets/g1").status);
+    }
+
+    @test
+    func environmentOverrideOpensARoute(): void {
+        let c = this.client({}, [PanelController()]);
+        sys.setenv("GEBWEB_FEATURE_ADMIN_PANEL", "on");
+        this.assertEquals(200, c.get("/panel").status);
+        sys.setenv("GEBWEB_FEATURE_ADMIN_PANEL", "");
+        this.assertEquals(404, c.get("/panel").status);
+    }
+
+    @test
+    func missingUseFeaturesIsAServerError(): void {
+        let c = gebweb.TestClient(gebweb.app([BetaController()], {"docs": false}));
+        this.assertEquals(500, c.get("/beta").status);
+        this.assertEquals(200, c.get("/open").status);
+    }
+
+    @test
+    func rolloutUsesTheAuthenticatedUser(): void {
+        let app = gebweb.app([RolloutController()], {"docs": false});
+        gebweb.useAuthenticator(app, Member, tokenUser);
+        gebweb.useFeatures(app, configFlags({"checkout": {"users": ["7"], "roles": ["beta"]}}));
+        let c = gebweb.TestClient(app);
+        this.assertEquals(404, c.get("/checkout").status);
+        this.assertEquals(404, c.request("GET", "/checkout", null, {"Authorization": "8:"}).status);
+        let allowed = c.request("GET", "/checkout", null, {"Authorization": "7:"});
+        this.assertEquals(200, allowed.status);
+        this.assertEquals({"user": "7"}, allowed.json());
+        this.assertEquals(200, c.request("GET", "/checkout", null, {"Authorization": "9:beta"}).status);
+    }
+
+    @test
+    func disabledFeatureHidesAnAuthRouteBeforeAuthentication(): void {
+        let app = gebweb.app([RolloutController()], {"docs": false});
+        gebweb.useAuthenticator(app, Member, tokenUser);
+        gebweb.useFeatures(app, configFlags({"staff-tools": {"roles": ["staff"]}}));
+        let c = gebweb.TestClient(app);
+        this.assertEquals(404, c.get("/signed-in").status);
+        this.assertEquals(404, c.request("GET", "/signed-in", null, {"Authorization": "1:user"}).status);
+        this.assertEquals(200, c.request("GET", "/signed-in", null, {"Authorization": "1:staff"}).status);
+    }
+
+    @test
+    func tenantAllowListUsesTheResolvedTenant(): void {
+        let app = gebweb.app([RolloutController()], {"docs": false});
+        gebweb.useTenant(app, func(any request): ?gebweb.Tenant {
+            let headers = request["headers"] as dict<string, any>;
+            return headers.contains("X-Tenant") ? gebweb.Tenant(headers["X-Tenant"] as string) : null;
+        }, {"required": false});
+        gebweb.useFeatures(app, configFlags({"tenant-only": {"tenants": ["acme"]}}));
+        let c = gebweb.TestClient(app);
+        this.assertEquals(404, c.request("GET", "/tenant-only", null, {"X-Tenant": "other"}).status);
+        this.assertEquals(200, c.request("GET", "/tenant-only", null, {"X-Tenant": "acme"}).status);
+    }
+
+    @test
+    func viewHelperChecksTheRequestUser(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useViews(app, "tests/fixtures/views");
+        gebweb.addControllers(app, [ViewController(app)]);
+        gebweb.useAuthenticator(app, Member, tokenUser);
+        gebweb.useFeatures(app, configFlags({"beta": {"users": ["5"]}}));
+        let c = gebweb.TestClient(app);
+        this.assertEquals("classic\n", c.get("/page").text());
+        this.assertEquals("beta\n", c.request("GET", "/page", null, {"Authorization": "5:"}).text());
+    }
+}

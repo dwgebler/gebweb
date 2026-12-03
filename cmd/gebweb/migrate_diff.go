@@ -42,6 +42,7 @@ type entityTable struct {
 	Class   string         `json:"class"`
 	Table   string         `json:"table"`
 	Columns []entityColumn `json:"columns"`
+	Search  *entitySearch  `json:"search"`
 }
 
 type liveColumn struct {
@@ -53,6 +54,7 @@ type liveColumn struct {
 type liveTable struct {
 	Name    string
 	Columns []liveColumn
+	Search  *liveSearch
 }
 
 // introspectRow is one column as a dialect's catalog query reports it.
@@ -115,12 +117,15 @@ func runMigrateDiff(args []string) int {
 	}
 	defer db.Close()
 	dialect := dialectOf(db)
-	rows, err := introspect(db, dialect)
+	live, err := readLive(db, dialect)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb migrate diff: reading the schema: %v\n", err)
 		return 1
 	}
-	diff := diffSchema(dialect, entities, liveTables(rows), ignore)
+	for _, w := range searchWarnings(dialect, entities) {
+		fmt.Fprintf(os.Stderr, "gebweb migrate diff: warning: %s\n", w)
+	}
+	diff := diffSchema(dialect, entities, live, ignore)
 	if diff.empty() {
 		fmt.Println("no changes")
 		return 0
@@ -296,6 +301,11 @@ func diffSchema(dialect sqlDialect, entities []entityTable, live map[string]live
 		t, exists := live[e.Table]
 		if !exists {
 			d.changes = append(d.changes, createTableChange(dialect, e))
+			if e.Search != nil {
+				if c := searchChange(dialect, e, nil); c.summary != "" {
+					d.changes = append(d.changes, c)
+				}
+			}
 			continue
 		}
 		have := map[string]liveColumn{}
@@ -325,6 +335,15 @@ func diffSchema(dialect sqlDialect, entities []entityTable, live map[string]live
 		for _, lc := range t.Columns {
 			if !wanted[lc.Name] {
 				reviews = append(reviews, dropColumnChange(dialect, e.Table, e.Class, lc))
+			}
+		}
+		if e.Search != nil || t.Search != nil {
+			if c := searchChange(dialect, e, t.Search); c.summary != "" {
+				if c.review != "" {
+					reviews = append(reviews, c)
+				} else {
+					adds = append(adds, c)
+				}
 			}
 		}
 	}

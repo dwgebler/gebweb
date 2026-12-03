@@ -37,6 +37,7 @@ module gebweb.scheduler;
  */
 
 import datetime;
+import db;
 import gebweb.decorators as gwdec;
 import gebweb.logging as loggingmod;
 import reflect;
@@ -46,6 +47,7 @@ import crypt;
 import secrets;
 import jobs as core;
 import gebweb.jobs as jobsmod;
+import gebweb.locks as locksmod;
 import async.sync as sync;
 
 /** Per-app scheduler configuration: the DB connection (used for
@@ -68,8 +70,12 @@ export class ScheduleConfig {
     bool started;
     int prunedMinute;
     callable logSink;
+    callable lockLookup;
+    ?locksmod.Locks defaultLocks;
 
     func ScheduleConfig(any conn) {
+        this.lockLookup = func(): ?locksmod.Locks { return null; };
+        this.defaultLocks = null;
         this.logSink = loggingmod.stderrSink();
         this.conn = conn;
         this.tickIntervalMs = 30000;
@@ -157,28 +163,32 @@ export func registerTasks(ScheduleConfig config, list<any> instances): void {
             if (cronText == "") {
                 continue;
             }
+            dict<string, any> named = {};
+            for (metadata in gwdec.decoratorsOf(methodRef)) {
+                if (metadata["name"] == "Scheduled") {
+                    named = (metadata["namedArgs"] ?? {}) as dict<string, any>;
+                }
+            }
+            string id = (named["id"] ?? (className + "." + methodName)) as string;
+            callable run = methodRef as callable;
+            if (named["withoutOverlapping"] ?? false) {
+                run = withoutOverlapping(config, id, named["lockTtl"] ?? 3600, run);
+            }
             let task = {
                 "name": className + "." + methodName,
                 "cron": parseCron(cronText),
                 "instance": instance,
-                "method": methodRef,
+                "method": run,
                 "lastFiredMinute": 0,
             };
             config.tasks = config.tasks.push(task as dict<string, any>);
             if (config.publisher != null) {
-                dict<string, any> named = {};
-                for (metadata in gwdec.decoratorsOf(methodRef)) {
-                    if (metadata["name"] == "Scheduled") {
-                        named = (metadata["namedArgs"] ?? {}) as dict<string, any>;
-                    }
-                }
-                string id = (named["id"] ?? (className + "." + methodName)) as string;
                 string jobName = "scheduled:" + crypt.sha256(id);
                 let jobs = config.jobConfig as jobsmod.JobConfig;
                 if (jobs._registered || jobs.handlers.contains(jobName)) {
                     throw core.ConflictError("gebweb: duplicate or late scheduled job registration " + id);
                 }
-                let dispatch = methodRef as callable;
+                let dispatch = run;
                 jobs.handlers[jobName] = {
                     "instance": instance,
                     "method": func(jobsmod.Job job): void {
@@ -208,6 +218,31 @@ export func registerTasks(ScheduleConfig config, list<any> instances): void {
             }
         }
     }
+}
+
+/* Skips a run while another run of the same task, on any instance, still holds `scheduler:<id>`. */
+func withoutOverlapping(ScheduleConfig config, string id, any lockTtl, callable run): callable {
+    if (!(lockTtl instanceof int) || (lockTtl as int) <= 0) {
+        throw ValueError("gebweb: @Scheduled lockTtl must be a positive number of seconds");
+    }
+    if (config.defaultLocks == null) {
+        config.defaultLocks = locksmod.Locks(locksmod.DatabaseLockStore(config.conn as db.Connection));
+    }
+    int ttl = lockTtl as int;
+    string key = "scheduler:" + id;
+    return func(): void {
+        let locks = ((config.lockLookup)() ?? config.defaultLocks) as locksmod.Locks;
+        let lock = locks.acquire(key, ttl);
+        if (lock == null) {
+            (config.logSink)("info", "scheduled task " + id + " skipped: a previous run still holds its lock", {"task": id});
+            return;
+        }
+        try {
+            run();
+        } finally {
+            (lock as locksmod.Lock).release();
+        }
+    };
 }
 
 /** Returns the cron string in `@Scheduled("expr")` or "" when

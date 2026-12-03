@@ -698,6 +698,49 @@ gebweb worker --entry welcome_worker --scheduler-only
 That command requires the entry module to configure a scheduler; add
 `useScheduler` and scheduled-handler registration to its factory first.
 
+### Runs that must not overlap
+
+`withoutOverlapping: true` holds a [distributed lock](18a-distributed-locks.md)
+named `scheduler:<id>` while the task runs, in either execution mode. A run
+that finds the lock held by an earlier run, on this instance or another, is
+skipped and logged. The lock expires after `lockTtl` seconds (default `3600`)
+even if its holder crashes, so set it above the longest expected run:
+
+<!-- doctest:run -->
+```gb
+import db;
+import gebweb;
+import io;
+
+class Rebuild {
+    @Scheduled("* * * * *", withoutOverlapping: true, lockTtl: 600)
+    func run(): void {
+        io.println("rebuilding");
+    }
+}
+
+let conn = db.connect("sqlite", ":memory:");
+let app = gebweb.app();
+gebweb.useJobs(app, conn);
+gebweb.useScheduler(app);
+gebweb.useLocks(app, gebweb.DatabaseLockStore(conn));
+gebweb.registerScheduledTasks(app, [Rebuild()]);
+let busy = gebweb.locks(app).acquire("scheduler:Rebuild.run", 60);
+gebweb.tickScheduler(app);
+io.println(busy != null);
+conn.close();
+```
+
+```text
+gebweb: scheduled task Rebuild.run skipped: a previous run still holds its lock
+true
+```
+
+The run was skipped because the lock was already held. The lock comes from
+`gebweb.useLocks` when the app calls it, and otherwise from a database store on
+the scheduler's connection. The `id` argument, when given, replaces
+`Class.method` in the lock name in both modes.
+
 ## Maintenance migration
 
 Migration from `gebweb_jobs` is an operator step, not normal request startup.
@@ -752,6 +795,7 @@ have been checked.
 | `gebweb.useScheduler(app, opts = {})` | Configure direct or queued scheduling. |
 | `gebweb.registerScheduledTasks(app, instances)` | Register decorated no-argument scheduled methods. |
 | `gebweb.tickScheduler(app)` | Execute one scheduler check. |
+| `gebweb.useLocks(app, store = null, opts = {})` | Configure the locks `withoutOverlapping` uses; see [Distributed locks](18a-distributed-locks.md). |
 | `gebweb.scheduler.parseCron(text)` | Parse a supported numeric five-field expression. |
 | `gebweb.migrateJobs(conn, opts = {})` | Validate or migrate the legacy job table during maintenance. |
 

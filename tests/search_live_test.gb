@@ -1,0 +1,111 @@
+/**
+ * @title Full-text search on PostgreSQL and MySQL
+ * @summary The tsvector column and GIN index on PostgreSQL: ranked, filtered,
+ * paged and prefix searches, sync on writes, reindex and hostile user text.
+ * MySQL refuses search clearly. Gated on GEBLANG_PG_DSN / GEBLANG_MYSQL_DSN.
+ */
+import test;
+import db;
+import sys;
+import gebweb;
+import gebweb.repository as repository;
+
+@Entity("fts_live_posts")
+@Searchable("title", "body", weights: {"title": 2, "body": 1}, language: "english")
+class LivePost {
+    @Id
+    ?int id = null;
+
+    string title = "";
+
+    ?string body = null;
+
+    string status = "draft";
+}
+
+func add(gebweb.SqlRepository<LivePost> repo, string title, ?string body, string status): LivePost {
+    let p = LivePost();
+    p.title = title;
+    p.body = body;
+    p.status = status;
+    return repo.save(p);
+}
+
+func titles(list<LivePost> posts): list<string> {
+    return posts.map(func(LivePost p): string { return p.title; });
+}
+
+class SearchLiveTest extends test.Test {
+    @test
+    func postgres(): void {
+        let dsn = sys.getenv("GEBLANG_PG_DSN") ?? "";
+        if (dsn == "") {
+            this.skip("GEBLANG_PG_DSN not set");
+        }
+        let conn = db.Connection("postgres", dsn);
+        defer conn.close();
+        conn.exec("drop table if exists fts_live_posts");
+        conn.exec(
+            "create table fts_live_posts (id serial primary key, title text not null, body text, status text not null)"
+        );
+        let repo = gebweb.SqlRepository<LivePost>(conn, LivePost);
+        repo.createSearchIndex();
+        add(repo, "Running engines", "notes about geblang", "published");
+        add(repo, "Geblang runs", null, "published");
+        add(repo, "Cooking", "a recipe", "draft");
+
+        this.assertEquals(["Geblang runs", "Running engines"], titles(repo.search("geblang")));
+        this.assertEquals(2, repo.searchCount("run"));
+        this.assertEquals(["Geblang runs"], titles(repo.search("geblang", {"limit": 1})));
+        this.assertEquals(
+            ["Running engines"],
+            titles(repo.search("geblang", {"page": repository.makePage(1, 1, "", "asc")}))
+        );
+        this.assertEquals(
+            ["Cooking"],
+            titles(repo.search("cook", {"prefix": true, "where": {"status": "draft"}}))
+        );
+        this.assertEquals(
+            0,
+            repo.searchCount("cook", {"prefix": true, "where": {"status": "published"}})
+        );
+
+        let cooking = repo.findOneBy({"title": "Cooking"}) as LivePost;
+        cooking.body = "geblang recipe";
+        repo.save(cooking);
+        this.assertEquals(3, repo.searchCount("geblang"));
+        repo.delete(cooking);
+        this.assertEquals(2, repo.searchCount("geblang"));
+
+        for (text in ["'", "geblang & !", "a:*", "(((", "geblang | run <-> x", "'; drop table fts_live_posts; --", "\\", "", "the"]) {
+            repo.search(text);
+            repo.searchCount(text);
+        }
+        this.assertEquals(
+            ["Geblang runs"],
+            titles(repo.search("geblang & !engine", {"mode": "raw"}))
+        );
+        this.assertEquals(2, repo.reindexSearch());
+        this.assertEquals(2, repo.count());
+    }
+
+    @test
+    func mysqlIsNotSupported(): void {
+        let dsn = sys.getenv("GEBLANG_MYSQL_DSN") ?? "";
+        if (dsn == "") {
+            this.skip("GEBLANG_MYSQL_DSN not set");
+        }
+        let conn = db.Connection("mysql", dsn);
+        defer conn.close();
+        let repo = gebweb.SqlRepository<LivePost>(conn, LivePost);
+        this.assertThrows(func(): void {
+            repo.search("geblang");
+        }, "full-text search is not supported on mysql");
+        this.assertThrows(func(): void {
+            repo.createSearchIndex();
+        }, "full-text search is not supported on mysql");
+        this.assertThrows(func(): void {
+            repo.reindexSearch();
+        }, "full-text search is not supported on mysql");
+    }
+}

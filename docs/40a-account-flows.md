@@ -1,0 +1,494 @@
+# Account flows
+
+<!-- doctest:strict -->
+
+Use Geblang 1.48.0 or later with Gebweb 1.12.0.
+
+Most applications with password sign-in need the same account flows. Gebweb's
+auth flows kit supplies them as services over your own user store:
+
+- email verification with signed links and a `@RequiresVerified` gate;
+- password reset with single-use, expiring links;
+- remember-me cookies that rotate on use and detect copied tokens;
+- TOTP two-factor sign-in (RFC 6238) with recovery codes;
+- lockout after repeated failed sign-ins, per account and per client address.
+
+`gebweb.useAuthFlows` can also mount ready-made `/auth/...` routes that answer
+JSON to API clients and HTML forms to browsers. Read
+[Building authentication](40-authentication.md) and [Authentication and roles](08-auth.md)
+first; this chapter builds on sessions, [signed URLs](27b-signed-urls.md),
+[CSRF](23-csrf.md) and the [mailer](20-mailer.md).
+
+## Connect your user store
+
+The kit never owns your user table. It reaches accounts through a
+`gebweb.UserProvider` that you implement. Ids are strings at this boundary; convert
+them in the provider if your ids are integers.
+
+| Method | Contract |
+|--------|----------|
+| `findByEmail(email)` | The account for an address, or null. Match case-insensitively if your app treats addresses that way. |
+| `findById(id)` | The account for an id, or null. Return null for a malformed id rather than throwing. |
+| `idOf(user)` | The stable account id as a string. |
+| `emailOf(user)` | The current address. |
+| `passwordHashOf(user)` | The stored `crypt.passwordHash` value. |
+| `setPasswordHash(user, hash)` | Persist a new hash. |
+| `isVerified(user)` / `markVerified(user)` | Read and set the verified flag. |
+
+The application below keeps its accounts in an `@Entity` table with a
+`SqlRepository`, implements the provider, and wires the flows. Put it in
+`src/accounts_app.gb`:
+
+<!-- doctest:file accounts_app.gb -->
+```gb
+module accounts_app;
+import db;
+import gebweb;
+import web.session as session;
+
+@Entity("users")
+export class User {
+    @Id
+    ?int id = null;
+
+    string email = "";
+
+    string passwordHash = "";
+
+    bool verified = false;
+}
+
+export class UserRepository extends gebweb.SqlRepository<User> {
+    func UserRepository(any database) {
+        parent(database, User);
+    }
+}
+
+export class Users implements gebweb.UserProvider {
+    UserRepository users;
+
+    func Users(UserRepository users) {
+        this.users = users;
+    }
+
+    func findByEmail(string email): ?any {
+        return this.users.findOneBy({"email": email.lower()});
+    }
+
+    func findById(string id): ?any {
+        try {
+            return this.users.find(id.toInt());
+        } catch (ValueError e) {
+            return null;
+        }
+    }
+
+    func idOf(any user): string {
+        return (user as User).id as string;
+    }
+
+    func emailOf(any user): string {
+        return (user as User).email;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as User).passwordHash;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        let account = user as User;
+        account.passwordHash = hash;
+        this.users.save(account);
+    }
+
+    func isVerified(any user): bool {
+        return (user as User).verified;
+    }
+
+    func markVerified(any user): void {
+        let account = user as User;
+        account.verified = true;
+        this.users.save(account);
+    }
+}
+
+@Controller("")
+class AccountController {
+    @Get("/me")
+    @Auth
+    func me(User user): dict<string, any> {
+        return {"email": user.email};
+    }
+
+    @Get("/reports")
+    @RequiresVerified
+    func reports(User user): dict<string, any> {
+        return {"owner": user.email};
+    }
+}
+
+export func build(db.Connection conn, string secret, any mailer): gebweb.GebwebApp {
+    conn.migrate([
+        {
+            "id": "001_users",
+            "sql": "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)",
+        },
+    ]);
+    gebweb.migrateAuthFlows(conn);
+    let app = gebweb.app();
+    gebweb.useSession(app, session.memorySessionStore(3600));
+    gebweb.useSignedUrls(app, {"keys": [secret]});
+    gebweb.useMailer(app, mailer);
+    let flows = gebweb.authFlows(app, Users(UserRepository(conn)), {
+        "connection": conn,
+        "secret": secret,
+        "issuer": "Example",
+    });
+    gebweb.useAuth(app, User, [flows.authenticator()]);
+    gebweb.useAuthFlows(app);
+    return app;
+}
+```
+
+The order matters only in that `authFlows` comes before `useAuthFlows`, and
+the session store must exist before the first request. `flows.authenticator()`
+reads the flow's session and remember-me cookie; give it to `useAuth` with your
+user class so `@Auth`, user injection and `@RequiresVerified` work. The
+`secret` derives the keys that seal TOTP secrets and hash recovery codes; keep
+it out of source control, and keep it stable, because changing it invalidates
+enrolled authenticators. Without `opts.secret`, the CSRF secret from `useCsrf`
+is used.
+
+This check signs a user in, shows the generic failure, and runs a password
+reset through the in-memory mailer:
+
+<!-- doctest:run -->
+```gb
+import accounts_app;
+import crypt;
+import db;
+import gebweb;
+import io;
+
+let conn = db.connect("sqlite", ":memory:");
+let mailer = gebweb.memoryMailer();
+let app = accounts_app.build(conn, "example-only-secret-of-at-least-32-chars", mailer);
+let user = accounts_app.User();
+user.email = "ada@example.test";
+user.passwordHash = crypt.passwordHash("correct horse");
+accounts_app.UserRepository(conn).save(user);
+
+let client = gebweb.TestClient(app);
+io.println(client.post("/auth/login", {"email": "ada@example.test", "password": "wrong"}).status);
+io.println(client.post("/auth/login", {"email": "nobody@example.test", "password": "wrong"}).status);
+let login = client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"});
+io.println(login.json()["status"]);
+let setCookie = login.headers["Set-Cookie"];
+string sid = ((setCookie instanceof list ? (setCookie as list<any>)[0] : setCookie) as string).split(";")[0] as string;
+io.println(client.request("GET", "/me", null, {"Cookie": sid}).json()["email"]);
+io.println(client.request("GET", "/reports", null, {"Cookie": sid}).status);
+
+io.println(client.post("/auth/password/forgot", {"email": "nobody@example.test"}).status);
+io.println(client.post("/auth/password/forgot", {"email": "ada@example.test"}).status);
+io.println(mailer.sent.length());
+string body = mailer.sent[0]["body"] as string;
+string link = body.substring(body.indexOf("href=\"") + 6, body.indexOf("\">")).replace("&amp;", "&");
+string token = link.substring(link.indexOf("token=") + 6, link.indexOf("&expires="));
+io.println(
+    client.post("/auth/password/reset", {"token": token, "password": "a new passphrase"}).status
+);
+io.println(client.post("/auth/password/reset", {"token": token, "password": "another one"}).status);
+io.println(client.request("GET", "/me", null, {"Cookie": sid}).status);
+conn.close();
+```
+
+```text
+401
+401
+ok
+ada@example.test
+403
+202
+202
+1
+200
+400
+401
+```
+
+The two failed sign-ins return the same 401, so the response does not say
+whether an account exists. `/reports` answers 403 because the address is not
+verified yet. Both forgotten-password requests answer 202, but only the real
+account receives mail. The reset link works once, and resetting the password
+ends the earlier session.
+
+## Routes
+
+`gebweb.useAuthFlows(app, opts)` mounts these routes. They are registered
+explicitly, never discovered, so an app that does not call it has none of them.
+
+| Route | Purpose |
+|-------|---------|
+| `GET /auth/login`, `POST /auth/login` | Sign-in form; `email`, `password`, optional `remember`. JSON answers `{"status": "ok"}` or `{"status": "two_factor_required"}`; a browser is redirected. |
+| `POST /auth/logout` | Ends the session and revokes this device's remember-me token. |
+| `GET /auth/two-factor`, `POST /auth/two-factor` | Second step for accounts with TOTP; `code` takes a TOTP code or a recovery code. |
+| `GET /auth/verify-email/{id}` | The signed verification link. |
+| `POST /auth/verify-email/resend` | Mails a new link to the signed-in user (202). |
+| `GET /auth/password/forgot`, `POST /auth/password/forgot` | Request a reset link; always 202 with the same body. |
+| `GET /auth/password/reset`, `POST /auth/password/reset` | The signed reset link shows the form; the form posts `token` and `password`. |
+| `POST /auth/password/change` | Signed in: `current` and `password`. Other sessions end; this one continues. |
+| `POST /auth/two-factor/enroll` | Signed in: returns `secret` and `uri` for a new authenticator. |
+| `POST /auth/two-factor/confirm` | Confirms enrolment with a first `code`; returns `recoveryCodes`. |
+| `POST /auth/two-factor/recovery-codes` | Replaces the recovery codes after a current TOTP `code`. |
+| `POST /auth/two-factor/disable` | Turns two-factor off after a current code or recovery code. |
+
+A request whose `Accept` header prefers `text/html` gets HTML: forms, re-rendered
+forms with an error, and 303 redirects after a successful sign-in or sign-out.
+Other requests get JSON, with Problem Details for failures. Typical failures
+are 401 for bad credentials or codes, 429 with `Retry-After` when locked out,
+422 for a password that is too short or a wrong enrolment code, and 400 for a
+spent or expired reset token.
+
+With `gebweb.useCsrf`, every `POST` above needs a CSRF token, as for any other
+route; the built-in forms include the `_csrf` field, and JSON clients send the
+`X-CSRF-Token` header. Sign-in, the second step and sign-out rotate the session
+id and the CSRF token. Every `POST` route except sign-out and enrolment carries
+`@RateLimit(2, 10)` per client address, in addition to the lockout below.
+
+The routes that need a signed-in user resolve it through the app's `useAuth`
+configuration, so a JWT or API-key authenticator in the same chain also works
+for the JSON routes.
+
+`opts` accepts:
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `homePath` | `"/"` | Where browsers go after signing in or out. |
+| `views` | `{}` | Template names for the pages `login`, `twoFactor`, `forgot`, `reset` and `message`, rendered through `useViews`. |
+
+A replacement template receives the request's view context (including `csrf`)
+plus `title`, `error`, and per page `email`, `token`, or `message`, `link` and
+`linkText`. Post to the same routes and name the fields as in the table above.
+Pages are sent with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`,
+so a reset token in the address bar is not leaked to linked sites.
+
+## Email verification
+
+`flows.sendVerification(user)` mails a signed link to
+`/auth/verify-email/{id}`, unless the user is already verified; it returns
+whether it sent one. Send it after sign-up. The link is a
+[signed URL](27b-signed-urls.md), so it needs `useSignedUrls` (or `useCsrf`, whose
+secret signs links by default), and it lasts `verifyTtl` seconds (24 hours). It
+also carries a keyed hash of the address, so a link stops working when the user
+changes their address. Opening the link calls `markVerified`; opening it again
+is harmless.
+
+`@RequiresVerified` on a route or controller implies `@Auth`: a signed-out
+request gets 401 and a signed-in, unverified user gets 403. It needs
+`gebweb.authFlows` to be configured, since it asks the provider's
+`isVerified`.
+
+## Password reset
+
+`flows.requestPasswordReset(email)` does nothing visible for an unknown address.
+For an account, it replaces any earlier reset token and mails a signed link to
+`/auth/password/reset` lasting `resetTtl` seconds (one hour). The token in the
+link is a random selector and validator; only a SHA-256 hash of the validator
+is stored, and it is compared in constant time. `flows.resetPassword(token,
+password)` deletes the token as it is used, so a token works once even under
+concurrent requests, then:
+
+- stores `crypt.passwordHash(password)` through the provider;
+- ends every session of the user on every device and revokes their remember-me tokens;
+- clears the account's sign-in and two-factor lockouts.
+
+The reset request needs a mailer and fails loudly without one, for every
+address, so a missing mailer does not reveal which addresses exist. A failed
+delivery is logged without the link and the response stays the same. When the
+app uses [background jobs](18-background-jobs.md), mail goes through the queue,
+and the queued payload contains the link until the job completes.
+
+`flows.changePassword(user, current, password)` is the signed-in variant; it
+returns false for a wrong current password. Both throw `ValueError` for a
+password shorter than `passwordMinLength`; `flows.passwordProblem(password)`
+returns that message, or null, for form validation.
+
+## Sessions and remember-me
+
+A completed sign-in writes `userId` and `authEpoch` into a fresh session.
+Every user has a session epoch in `gebweb_auth_state`;
+`flows.invalidateSessions(userId)` increments it, and the authenticator rejects
+any session carrying an older epoch. This ends sessions in every store,
+including the encrypted cookie store, whose sessions the server cannot delete.
+
+With `remember` set, sign-in also issues a `geb_remember` cookie (HttpOnly,
+SameSite=Lax, Secure over HTTPS, the `useSession` cookie overrides apply) for
+`rememberTtl` seconds (30 days). Its value is `selector.validator`; the table
+stores the selector and a hash of the validator. When a request has no signed-in
+session but has the cookie, the authenticator checks it, starts a new session,
+and replaces the validator. The selector and the original expiry stay the same.
+
+If a known selector arrives with the wrong validator, someone is using a copy
+of an older cookie. Gebweb then revokes all of that user's remember-me tokens
+and ends their sessions. Two simultaneous requests from the same browser that
+both carry the old cookie look the same, so a browser that fires parallel
+requests before its first response arrives can be signed out; the session
+cookie set by the first response prevents this afterwards. Sign-out revokes the
+device's token, and a password change or reset revokes all of them.
+
+## Two-factor authentication
+
+Enrolment is two steps. `flows.beginTotpEnrollment(user)` returns `secret` (base32)
+and `uri`, an `otpauth://totp/` URI to show as a QR code. The secret is stored
+encrypted with AES-GCM under a key derived from `opts.secret`. The user confirms
+with a first code: `flows.confirmTotpEnrollment(user, code)` returns ten
+recovery codes such as `k3vqa-7xh2m`, or null for a wrong code. Show the codes
+once; only keyed HMAC-SHA256 hashes are stored.
+
+After the password, an enrolled user is not signed in. Sign-in stores a pending
+state in the session (for `pendingTtl` seconds, five minutes) and answers
+`two_factor_required`; `POST /auth/two-factor` with a TOTP code or a recovery
+code completes it. A code is accepted for the current 30-second step and
+`totpWindow` steps either side (one), and each step's code works only once, so
+an observed code cannot be replayed. A recovery code works once, ignoring case
+and the hyphen. Failed second-factor attempts count towards the same lockout
+policy as passwords, per account.
+
+Authenticator apps expect HMAC-SHA1, six digits and 30 seconds, which are the
+`totpAlgorithm`, `totpDigits` and `totpPeriod` defaults. `"SHA256"` and
+`"SHA512"`, which RFC 6238 also defines, are accepted for apps that support
+them.
+
+`gebweb.totpCode(secret, unixSeconds, opts)` and `gebweb.totpUri(secret, issuer,
+account, opts)` are available for your own tests and screens:
+
+<!-- doctest:run -->
+```gb
+import encoding;
+import gebweb;
+import io;
+
+string secret = encoding.base32Encode(bytes.fromString("12345678901234567890"));
+io.println(gebweb.totpCode(secret, 59, {"digits": 8}));
+io.println(gebweb.totpUri("JBSWY3DPEHPK3PXP", "Example", "ada@example.test"));
+```
+
+```text
+94287082
+otpauth://totp/Example:ada%40example.test?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA1&digits=6&period=30
+```
+
+The first line is the RFC 6238 SHA-1 test vector.
+
+## Lockout
+
+`flows.attempt(email, password, clientIp)` is the sign-in check behind
+`POST /auth/login`. It returns a `LoginResult` whose `status` is `ok`,
+`two_factor`, `invalid` or `locked` (with `retryAfter` seconds). It counts
+failures under two keys:
+
+- the address, whether or not an account uses it, so lockout does not reveal accounts:
+  `lockoutMaxFailures` failures (5) within `lockoutWindow` seconds (900) lock it
+  for `lockoutSeconds` (900);
+- the client address from `request.clientIp()` (see trusted proxies in
+  [deployment](37-deployment.md)): `ipMaxFailures` failures (20) in the same
+  window lock it for the same time.
+
+While either key is locked, even the right password is refused with 429 and a
+`Retry-After` header. A successful sign-in clears the account counter but not
+the address counter. A password reset clears the account's sign-in and
+two-factor counters. An unknown address still costs a password-hash
+verification, so its response time is close to that of a wrong password.
+
+The counters are stored in the database, so they hold across app instances and
+restarts. The `@RateLimit` on the routes is an in-process token bucket that
+slows bursts from one address; the lockout is the durable limit.
+
+## Storage
+
+The flows use five tables, all named `gebweb_auth_*`, which `gebweb migrate diff`
+never proposes to drop:
+
+| Table | Holds |
+|-------|-------|
+| `gebweb_auth_tokens` | Remember-me and reset tokens: selector, purpose, user id, validator hash, expiry. |
+| `gebweb_auth_state` | Each user's session epoch. |
+| `gebweb_auth_throttle` | Failure counters and lock expiry, keyed by a SHA-256 of the address or client address. |
+| `gebweb_auth_totp` | The sealed TOTP secret, whether enrolment is confirmed, and the last accepted step. |
+| `gebweb_auth_recovery_codes` | Hashes of the unused recovery codes. |
+
+Create them in one of two ways:
+
+- `gebweb.migrateAuthFlows(conn)` creates whatever is missing, like the example
+  above. It is safe to call at every start.
+- `gebweb migrate create auth_flows --auth-flows` writes a versioned migration
+  with the same tables, an index on `gebweb_auth_tokens.user_id` and a `down`
+  block; apply it with `gebweb migrate up`. See [migrations](17-migrations.md).
+
+The flows use `opts.connection` directly, never the request transaction from
+`useTransactions`, so a failed sign-in is counted even when the request rolls
+back.
+
+## Configuration
+
+`gebweb.authFlows(app, provider, opts)` configures the flows once per app and
+returns them; `gebweb.authFlows(app)` returns them later, and the `AuthFlows`
+type is registered for constructor injection. An `auth_flows:` section in
+`config/services.yaml` supplies defaults for every option except `connection`
+and `clock`, with the usual markers:
+
+```yaml
+auth_flows:
+  secret: "%secret(auth_flows_secret)%"
+  passwordMinLength: 12
+  lockoutMaxFailures: 10
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `connection` | required | The `db.Connection` holding the flow tables. |
+| `secret` | the CSRF secret | At least 32 characters; derives the sealing and hashing keys. |
+| `clock` | system time | A callable returning Unix seconds; inject one in tests. |
+| `issuer` | the app title | The issuer shown in authenticator apps. |
+| `passwordMinLength` | `8` | Minimum length for reset and change. |
+| `verifyTtl`, `resetTtl`, `rememberTtl`, `pendingTtl` | `86400`, `3600`, `2592000`, `300` | Lifetimes in seconds. |
+| `rememberCookie` | `"geb_remember"` | The remember-me cookie name. |
+| `lockoutMaxFailures`, `lockoutWindow`, `lockoutSeconds`, `ipMaxFailures` | `5`, `900`, `900`, `20` | Lockout policy. |
+| `totpAlgorithm`, `totpDigits`, `totpPeriod`, `totpWindow` | `"SHA1"`, `6`, `30`, `1` | TOTP parameters: algorithm `SHA1`, `SHA256` or `SHA512`. |
+| `recoveryCodeCount` | `10` | Codes issued per enrolment or regeneration. |
+| `mailFrom` | the mailer's default | Sender address for flow mail. |
+| `verifySubject`, `resetSubject` | `"Confirm your email address"`, `"Reset your password"` | Mail subjects. |
+| `verifyMailTemplate`, `resetMailTemplate` | built-in HTML | View templates for the mail bodies. |
+
+An unknown option is an error. A mail template receives `url` and `email`, plus
+`expiresInHours` (verification) or `expiresInMinutes` (reset).
+
+## Testing
+
+Inject a clock to test expiry, lockout and TOTP steps without waiting, and use
+`gebweb.memoryMailer()` to read the links that would be mailed. Run the tests
+with an in-memory SQLite database on both runtimes. `TestClient` does not keep
+cookies, so carry `geb_sid`, `geb_remember` and `geb_csrf` between requests
+yourself; see [testing](14-testing.md).
+
+## Reference
+
+| Surface | Purpose |
+|---------|---------|
+| `gebweb.authFlows(app, provider, opts)` / `gebweb.authFlows(app)` | Configure, then fetch, the `AuthFlows` service. |
+| `gebweb.useAuthFlows(app, opts)` | Mount the `/auth/...` routes. |
+| `gebweb.migrateAuthFlows(conn)` | Create missing flow tables. |
+| `gebweb.UserProvider` | The account-store contract you implement. |
+| `flows.authenticator()` | Session and remember-me authenticator for `useAuth`. |
+| `flows.attempt`, `completeLogin`, `beginTwoFactor`, `logout` | Sign-in building blocks for custom routes. |
+| `flows.sendVerification`, `verifyEmail` | Email verification. |
+| `flows.requestPasswordReset`, `resetPassword`, `changePassword`, `passwordProblem` | Passwords. |
+| `flows.invalidateSessions`, `revokeRememberTokens` | End a user's sessions or remember-me tokens. |
+| `flows.beginTotpEnrollment`, `confirmTotpEnrollment`, `verifySecondFactor`, `regenerateRecoveryCodes`, `disableTwoFactor`, `hasTwoFactor` | Two-factor. |
+| `gebweb.totpCode`, `gebweb.totpUri` | TOTP helpers. |
+| `@RequiresVerified` | Route gate for verified addresses. |
+
+Related chapters: [Building authentication](40-authentication.md),
+[Authentication and roles](08-auth.md), [Session stores](24a-session-stores.md),
+[CSRF](23-csrf.md), [Signed URLs](27b-signed-urls.md), [Mailer](20-mailer.md)
+and [Migrations](17-migrations.md).

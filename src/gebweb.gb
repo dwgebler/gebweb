@@ -45,6 +45,8 @@ import json;
 import gebweb.app as appmod;
 import gebweb.authz as authzmod;
 import gebweb.authentication as authentication;
+import gebweb.authflows as authflowsmod;
+import gebweb.authflowsroutes as authflowsroutesmod;
 import gebweb.broadcast as broadcastmod;
 import gebweb.idempotency as idemmod;
 import gebweb.cli as climod;
@@ -53,16 +55,20 @@ import gebweb.controller as controllermod;
 import gebweb.discovery as discoverymod;
 import gebweb.errors as errorsmod;
 import gebweb.events as eventsmod;
+import gebweb.features as featuresmod;
 import gebweb.flash as flashmod;
 import gebweb.forms as formsmod;
 import gebweb.i18n as i18nmod;
 import gebweb.tenancy as tenancymod;
 import gebweb.health as healthmod;
+import gebweb.htmx as htmxmod;
+import gebweb.httpclient as httpclientmod;
 import gebweb.oidc as oidcmod;
 import gebweb.webhooks as webhooksmod;
 import gebweb.softdelete as softdeletemod;
 import errors;
 import gebweb.jobs as jobsmod;
+import gebweb.locks as locksmod;
 import gebweb.mailing as mailingmod;
 import gebweb.messaging as messagingmod;
 import gebweb.storage as storagemod;
@@ -87,6 +93,7 @@ import sys;
 import gebweb.request as requestmod;
 import gebweb.transactions as txmod;
 import gebweb.entities as entitiesmod;
+import gebweb.search as searchmod;
 import gebweb.factories as factoriesmod;
 import gebweb.seeders as seedersmod;
 import web.session as sessmod;
@@ -148,6 +155,56 @@ export type Hub = broadcastmod.Hub;
 
 export func newHub(dict<string, any> opts = {}): broadcastmod.Hub {
     return broadcastmod.newHub(opts);
+}
+
+/** Carries hub messages between app instances; implement it for a custom transport. */
+export interface Backplane extends broadcastmod.Backplane {}
+export type MemoryBackplane = broadcastmod.MemoryBackplane;
+export type MessagingBackplane = broadcastmod.MessagingBackplane;
+export type RedisBackplane = broadcastmod.RedisBackplane;
+
+/** In-process backplane: hubs in this process on the same channel share messages. */
+export func memoryBackplane(): broadcastmod.MemoryBackplane {
+    return broadcastmod.memoryBackplane();
+}
+
+/** Backplane over a `messaging` topic handle or `messaging.topic` options. */
+export func messagingBackplane(any topic, dict<string, any> opts = {}): broadcastmod.MessagingBackplane {
+    return broadcastmod.messagingBackplane(topic, opts);
+}
+
+/** Backplane over Redis pub/sub: `address` (with password/db/poolSize) or a `pool`, plus `channel` and `restartDelayMs`. */
+export func redisBackplane(dict<string, any> opts): broadcastmod.RedisBackplane {
+    return broadcastmod.redisBackplane(opts);
+}
+
+/** Register the shared Hub from the `broadcast:` configuration section and `opts`. */
+export func useBroadcast(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useBroadcast(app, opts);
+}
+
+export type HttpClient = httpclientmod.HttpClient;
+export type CircuitOpenError = httpclientmod.CircuitOpenError;
+export type BulkheadFullError = httpclientmod.BulkheadFullError;
+
+/** A standalone outbound client with retry, circuit breaker and bulkhead. */
+export func newHttpClient(string name, dict<string, any> opts = {}): httpclientmod.HttpClient {
+    return httpclientmod.newClient(name, opts);
+}
+
+/** Register a named outbound client (service `httpClient.<name>`) that logs and records metrics through the app. */
+export func registerHttpClient(appmod.GebwebApp app, string name, dict<string, any> opts = {}): httpclientmod.HttpClient {
+    return appmod.registerHttpClient(app, name, opts);
+}
+
+/** The client named `name`, from `registerHttpClient` or the `httpClients:` configuration section. */
+export func httpClient(appmod.GebwebApp app, string name): httpclientmod.HttpClient {
+    return appmod.httpClient(app, name);
+}
+
+/** The app's shared Hub. */
+export func broadcastHub(appmod.GebwebApp app): broadcastmod.Hub {
+    return appmod.broadcastHub(app);
 }
 
 /** Builds a Gebweb app from optional controller entries. With an empty list,
@@ -370,6 +427,14 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
             (sys.getenv("GEBWEB_SEED_CLASS") ?? "") as string
         );
         io.writeText(seedOut as string, json.stringify(ran));
+        return true;
+    }
+    let reindexOut = sys.getenv("GEBWEB_SEARCH_REINDEX");
+    if (reindexOut != null && !(reindexOut as string).isEmpty()) {
+        ensureDiscovered(app, discoveryCachePath(opts));
+        string only = (sys.getenv("GEBWEB_SEARCH_ENTITY") ?? "") as string;
+        let done = appmod.reindexSearch(app, only.isEmpty() ? null : only);
+        io.writeText(reindexOut as string, json.stringify(done));
         return true;
     }
     let printRoutes = sys.getenv("GEBWEB_PRINT_ROUTES");
@@ -964,6 +1029,62 @@ export func sessionStoreFromConfig(appmod.GebwebApp app, dict<string, any> confi
     return appmod.sessionStoreFromConfig(app, config);
 }
 
+/** Where feature flag definitions live; see the Feature flags chapter. */
+export type FlagStore = featuresmod.FlagStore;
+
+export type FeatureFlags = featuresmod.FeatureFlags;
+
+export type ConfigFlagStore = featuresmod.ConfigFlagStore;
+
+export type DatabaseFlagStore = featuresmod.DatabaseFlagStore;
+
+export type RedisFlagStore = featuresmod.RedisFlagStore;
+
+/** Turn on feature flags from `store`, or from the `features:` configuration section when null. */
+export func useFeatures(appmod.GebwebApp app, ?featuresmod.FlagStore store = null, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useFeatures(app, store, opts);
+}
+
+/** Build a flag store from a `{driver, ...}` dictionary; `@id` strings name DI services. */
+export func featureStoreFromConfig(appmod.GebwebApp app, dict<string, any> config): featuresmod.FlagStore {
+    return appmod.featureStoreFromConfig(app, config);
+}
+
+/** The app's feature flags: `flags(app).enabled("name", user)`. */
+export func flags(appmod.GebwebApp app): featuresmod.FeatureFlags {
+    return appmod.flags(app);
+}
+
+/** Holds lock leases; see the Distributed locks chapter. */
+export type LockStore = locksmod.LockStore;
+
+export type Locks = locksmod.Locks;
+
+export type Lock = locksmod.Lock;
+
+export type LockUnavailableError = locksmod.LockUnavailableError;
+
+export type MemoryLockStore = locksmod.MemoryLockStore;
+
+export type DatabaseLockStore = locksmod.DatabaseLockStore;
+
+export type RedisLockStore = locksmod.RedisLockStore;
+
+/** Turn on distributed locks from `store`, or from the `locks:` configuration section when null. */
+export func useLocks(appmod.GebwebApp app, ?locksmod.LockStore store = null, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useLocks(app, store, opts);
+}
+
+/** Build a lock store from a `{driver, ...}` dictionary; `@id` strings name DI services. */
+export func lockStoreFromConfig(appmod.GebwebApp app, dict<string, any> config): locksmod.LockStore {
+    return appmod.lockStoreFromConfig(app, config);
+}
+
+/** The app's locks: `locks(app).acquire(key, ttlSeconds)` and `withLock`. */
+export func locks(appmod.GebwebApp app): locksmod.Locks {
+    return appmod.locks(app);
+}
+
 export type Database = txmod.Database;
 
 /**
@@ -1019,6 +1140,32 @@ export func entitySchema(?list<any> classes = null): list<dict<string, any>> {
     return entitiesmod.entitySchema(classes ?? entitiesmod.entityClasses());
 }
 
+export type SearchSpec = searchmod.SearchSpec;
+
+/** `@Searchable` entities ranked by relevance to `text`; see the Full-text search chapter for `opts`. */
+export func search(appmod.GebwebApp app, any entityClass, string text, dict<string, any> opts = {}): list<any> {
+    return appmod.repositoryFor(app, entityClass).search(text, opts);
+}
+
+/** Rebuilds the index of every `@Searchable` entity, or of `target` (a class or class name). */
+export func reindexSearch(appmod.GebwebApp app, any target = null): list<dict<string, any>> {
+    return appmod.reindexSearch(app, target);
+}
+
+/** The statements that create (`up`) and drop (`down`) an entity's search index on `driver`. */
+export func searchIndexStatements(any entityClass, string driver): dict<string, any> {
+    let info = entitiesmod.entityInfo(entityClass);
+    if (info.search == null) {
+        throw ValueError("${info.className} is not searchable: add @Searchable(\"field\", ...)");
+    }
+    return searchmod.indexStatements(info.search as searchmod.SearchSpec, driver);
+}
+
+/** The plain terms a search keeps from user text. */
+export func searchTerms(string text): list<string> {
+    return searchmod.searchTerms(text);
+}
+
 /** Builds and persists `@Entity` instances; see the Factories and seeders chapter. */
 export type Factory = factoriesmod.Factory;
 
@@ -1070,6 +1217,69 @@ export func verifySignedUrl(appmod.GebwebApp app, any request): string {
 /** Before-middleware that answers 403 unless the request carries a valid signature. */
 export func requireValidSignature(appmod.GebwebApp app): callable {
     return appmod.requireValidSignature(app);
+}
+
+/** Email verification, password reset, remember-me, TOTP and lockout services; see the Account flows chapter. */
+export type AuthFlows = authflowsmod.AuthFlows;
+
+export type LoginResult = authflowsmod.LoginResult;
+
+/** The application's account store as the auth flows see it. */
+export interface UserProvider extends authflowsmod.UserProvider {}
+
+/**
+ * Configures the app's auth flows over `provider` and returns the service;
+ * later calls with only the app return it. `opts.connection` (a
+ * `db.Connection`) is required; the `auth_flows:` configuration section
+ * supplies defaults for the other options.
+ */
+export func authFlows(appmod.GebwebApp app, ?authflowsmod.UserProvider provider = null, dict<string, any> opts = {}): authflowsmod.AuthFlows {
+    if (provider == null) {
+        if (app.authFlows == null) {
+            throw RuntimeError("gebweb.authFlows: not configured; call gebweb.authFlows(app, provider, opts) first");
+        }
+        return app.authFlows as authflowsmod.AuthFlows;
+    }
+    if (app.authFlows != null) {
+        throw RuntimeError("gebweb.authFlows: already configured for this app");
+    }
+    let flows = authflowsmod.AuthFlows(
+        app,
+        provider as authflowsmod.UserProvider,
+        appmod.authFlowsSettings(app, opts),
+        func(mailingmod.Mailable mail): void { send(app, mail); }
+    );
+    app.authFlows = flows;
+    app.verifiedCheck = func(any user): bool { return flows.provider.isVerified(user); };
+    registerInstance(app, authflowsmod.AuthFlows, flows);
+    after(app, func(any request, any response): any {
+        let raw = (request as requestmod.Request).toDict();
+        if (!raw.contains("_authFlowsRemembered") && !raw.contains("_authFlowsForget")) {
+            return response;
+        }
+        return flows.finishRequest(raw, (response as http.Response).toDict());
+    });
+    return flows;
+}
+
+/** Mounts the default `/auth/...` routes (opts: `views`, `homePath`); configure `authFlows` first. */
+export func useAuthFlows(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.addControllers(app, [authflowsroutesmod.AuthFlowsController(authFlows(app), opts)]);
+}
+
+/** Creates the `gebweb_auth_*` tables when they are missing. */
+export func migrateAuthFlows(db.Connection conn): void {
+    authflowsmod.install(conn);
+}
+
+/** The RFC 6238 code for a base32 secret at `unixSeconds` (opts: algorithm, digits, period). */
+export func totpCode(string secret, int unixSeconds, dict<string, any> opts = {}): string {
+    return authflowsmod.totpCode(secret, unixSeconds, opts);
+}
+
+/** An `otpauth://totp/` URI for authenticator apps. */
+export func totpUri(string secret, string issuer, string account, dict<string, any> opts = {}): string {
+    return authflowsmod.totpUri(secret, issuer, account, opts);
 }
 
 /**
@@ -2122,6 +2332,57 @@ export func file(string path, ?dict<string, any> opts = null): dict<string, any>
  */
 export func stream(callable handler, ?dict<string, any> opts = null): dict<string, any> {
     return responsemod.stream(handler, opts);
+}
+
+/**
+ * HTMX response headers. Each helper takes an `http.Response`, a
+ * response dict, or null (an empty 200 response) and returns the same
+ * kind with the header set. See `gebweb.htmx`.
+ *
+ *   return gebweb.htmxTrigger(this.partial(request, "row.html", ctx), "saved", {"id": id});
+ */
+export func htmxTrigger(any response, string event, any detail = null): any {
+    return htmxmod.trigger(response, event, detail);
+}
+
+export func htmxTriggerAfterSettle(any response, string event, any detail = null): any {
+    return htmxmod.triggerAfterSettle(response, event, detail);
+}
+
+export func htmxTriggerAfterSwap(any response, string event, any detail = null): any {
+    return htmxmod.triggerAfterSwap(response, event, detail);
+}
+
+export func htmxRedirect(any response, string url): any {
+    return htmxmod.redirect(response, url);
+}
+
+export func htmxLocation(any response, any target): any {
+    return htmxmod.location(response, target);
+}
+
+export func htmxRefresh(any response): any {
+    return htmxmod.refresh(response);
+}
+
+export func htmxRetarget(any response, string selector): any {
+    return htmxmod.retarget(response, selector);
+}
+
+export func htmxReswap(any response, string spec): any {
+    return htmxmod.reswap(response, spec);
+}
+
+export func htmxReselect(any response, string selector): any {
+    return htmxmod.reselect(response, selector);
+}
+
+export func htmxPushUrl(any response, any url): any {
+    return htmxmod.pushUrl(response, url);
+}
+
+export func htmxReplaceUrl(any response, any url): any {
+    return htmxmod.replaceUrl(response, url);
 }
 
 /* Re-export the HTTP-shaped exceptions as factory functions so user

@@ -1,0 +1,339 @@
+/**
+ * @title OpenAPI contract tests
+ * @summary TestResponse.assertMatchesSchema and TestClient's
+ * validateSchemas option check status, content type and body against
+ * the app's generated OpenAPI document.
+ */
+import test;
+import http;
+import gebweb;
+import gebweb.errors as errors;
+import gebweb.contract as contractmod;
+import gebweb.testclient as testclient;
+from contract_donor import Book, Hardback, Shelf;
+
+@Controller("/books")
+class BookController extends gebweb.Controller {
+    @Get("/{id}")
+    @ApiResponse(404, "Not found", schema: errors.Problem)
+    func show(int id): Book {
+        if (id == 0) {
+            this.notFound("no book 0");
+        }
+        return Book(id, "Dune", 9.99);
+    }
+
+    @Get("/featured")
+    func featured(): Hardback {
+        return Hardback(1, "Emma", 12.5, 474);
+    }
+
+    @Get("/missing/{id}")
+    func missing(int id): Book {
+        throw gebweb.notFound("gone");
+    }
+
+    @Get("/raw")
+    @ApiResponse(200, "A book", schema: Book)
+    func raw(string variant = "good"): http.Response {
+        if (variant == "badType") {
+            return this.json({"id": "7", "title": "Dune", "subtitle": null, "price": 1});
+        }
+        if (variant == "missing") {
+            return this.json({"id": 7, "subtitle": null, "price": 1});
+        }
+        if (variant == "text") {
+            return this.text("Dune");
+        }
+        if (variant == "invalid") {
+            return http.response("{nope", 200).withHeader("Content-Type", "application/json");
+        }
+        return this.json({"id": 7, "title": "Dune", "subtitle": "Part one", "price": 1.5, "extra": true});
+    }
+
+    @Get("/shelf")
+    @ApiResponse(200, "A shelf", schema: Shelf)
+    func shelf(bool broken = false): http.Response {
+        list<dict<string, any>> books = [
+            {"id": 1, "title": "Emma", "subtitle": null, "price": 2},
+        ];
+        if (broken) {
+            books.push({"id": 2, "subtitle": null, "price": 3});
+        }
+        return this.json({"name": "Classics", "books": books});
+    }
+
+    @Get("/list")
+    func listAll(): list<Book> {
+        return [Book(1, "Emma", 2.0), Book(2, "Dune", 3.0)];
+    }
+
+    @Delete("/{id}")
+    func remove(int id): void {
+    }
+
+    @Get("/opaque")
+    func opaque(): http.Response {
+        return this.text("anything");
+    }
+
+    @Get("/created")
+    func created(): http.Response {
+        return this.created({"id": 1}, "/books/1");
+    }
+}
+
+@Controller("/late")
+class LateController {
+    @Get("")
+    func index(): Book {
+        return Book(5, "Late", 1.0);
+    }
+}
+
+func failureOf(callable fn): string {
+    try {
+        fn();
+    } catch (AssertionError e) {
+        return e.message;
+    }
+    return "";
+}
+
+class ContractTest extends test.Test {
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.app = gebweb.app([BookController()]);
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    @test
+    func typedReturnMatches(): void {
+        this.client.get("/books/3").assertMatchesSchema();
+        this.client.get("/books/list").assertMatchesSchema();
+    }
+
+    @test
+    func inheritedFieldsFromAnotherModuleAreChecked(): void {
+        let r = this.client.get("/books/featured");
+        this.assertEquals(474, (r.json() as dict<string, any>)["pages"]);
+        r.assertMatchesSchema();
+    }
+
+    @test
+    func literalSegmentBeatsParameter(): void {
+        let r = this.client.get("/books/featured");
+        r.assertStatus(200);
+        r.assertMatchesSchema();
+    }
+
+    @test
+    func declaredProblemDetailsMatch(): void {
+        let r = this.client.get("/books/0");
+        r.assertStatus(404);
+        r.assertMatchesSchema();
+    }
+
+    @test
+    func undeclaredStatusFails(): void {
+        let r = this.client.get("/books/missing/4");
+        let msg = failureOf(func(): void { r.assertMatchesSchema(); });
+        this.assertEquals("GET /books/missing/{id} -> 404: status 404 is not declared (declared: 200)", msg);
+    }
+
+    @test
+    func wrongTypeNamesTheJsonPath(): void {
+        let r = this.client.get("/books/raw?variant=badType");
+        let msg = failureOf(func(): void { r.assertMatchesSchema(); });
+        this.assertEquals("GET /books/raw -> 200: $.id: expected integer, got string", msg);
+    }
+
+    @test
+    func missingRequiredPropertyFails(): void {
+        let r = this.client.get("/books/raw?variant=missing");
+        let msg = failureOf(func(): void { r.assertMatchesSchema(); });
+        this.assertEquals("GET /books/raw -> 200: $: missing required property \"title\"", msg);
+    }
+
+    @test
+    func nestedListItemsNameTheIndex(): void {
+        this.client.get("/books/shelf").assertMatchesSchema();
+        let r = this.client.get("/books/shelf?broken=true");
+        let msg = failureOf(func(): void { r.assertMatchesSchema(); });
+        this.assertEquals("GET /books/shelf -> 200: $.books[1]: missing required property \"title\"", msg);
+    }
+
+    @test
+    func extraPropertiesAndNullableFieldsAreAllowed(): void {
+        this.client.get("/books/raw").assertMatchesSchema();
+    }
+
+    @test
+    func contentTypeMustBeDeclared(): void {
+        let r = this.client.get("/books/raw?variant=text");
+        let msg = failureOf(func(): void { r.assertMatchesSchema(); });
+        this.assertEquals("GET /books/raw -> 200: content type text/plain is not declared (declared: application/json)", msg);
+    }
+
+    @test
+    func invalidJsonFails(): void {
+        let r = this.client.get("/books/raw?variant=invalid");
+        let msg = failureOf(func(): void { r.assertMatchesSchema(); });
+        this.assertTrue(msg.startsWith("GET /books/raw -> 200: body is not valid JSON"));
+    }
+
+    @test
+    func noContentAndOpaqueResponses(): void {
+        let r = this.client.delete("/books/2");
+        r.assertStatus(204);
+        r.assertMatchesSchema();
+        this.client.get("/books/opaque").assertMatchesSchema();
+        let created = this.client.get("/books/created");
+        let msg = failureOf(func(): void { created.assertMatchesSchema(); });
+        this.assertEquals("GET /books/created -> 201: status 201 is not declared (declared: 200)", msg);
+    }
+
+    @test
+    func undocumentedRequestFailsExplicitCheck(): void {
+        let r = this.client.get("/nowhere");
+        r.assertStatus(404);
+        let msg = failureOf(func(): void { r.assertMatchesSchema(); });
+        this.assertEquals("GET /nowhere: no documented route matches this request", msg);
+        let other = this.client.request("PATCH", "/books/1", "", {});
+        this.assertEquals("PATCH /books/1: no documented route matches this request", failureOf(func(): void { other.assertMatchesSchema(); }));
+    }
+
+    @test
+    func headMirrorsGet(): void {
+        let r = this.client.request("HEAD", "/books/3", null, {});
+        r.assertMatchesSchema();
+    }
+
+    @test
+    func validateSchemasChecksEveryResponse(): void {
+        let strict = gebweb.TestClient(this.app, {"validateSchemas": true});
+        strict.get("/books/3").assertStatus(200);
+        strict.get("/books/0").assertStatus(404);
+        strict.get("/nowhere").assertStatus(404);
+        let msg = failureOf(func(): void { strict.get("/books/raw?variant=badType"); });
+        this.assertEquals("GET /books/raw -> 200: $.id: expected integer, got string", msg);
+        this.assertEquals(
+            "GET /books/missing/{id} -> 404: status 404 is not declared (declared: 200)",
+            failureOf(func(): void { strict.get("/books/missing/1"); })
+        );
+    }
+
+    @test
+    func routesAddedLaterAreDocumented(): void {
+        let strict = gebweb.TestClient(this.app, {"validateSchemas": true});
+        strict.get("/books/3");
+        gebweb.addControllers(this.app, [LateController()]);
+        let r = strict.get("/late");
+        r.assertStatus(200);
+        r.assertMatchesSchema();
+    }
+
+    @test
+    func responsesBuiltByHandNeedTheClient(): void {
+        let r = testclient.TestResponse(200, {}, "");
+        this.assertEquals("assertMatchesSchema needs a response returned by TestClient", failureOf(func(): void { r.assertMatchesSchema(); }));
+    }
+}
+
+class ContractUnitTest extends test.Test {
+    contractmod.Contract contract;
+
+    func setUp(): void {
+        this.contract = contractmod.Contract({
+            "paths": {
+                "/items/{id}": {
+                    "get": {
+                        "responses": {
+                            "200": {"description": "OK", "content": {"application/vnd.item+json": {"schema": {"$ref": "#/components/schemas/Item"}}}},
+                            "4XX": {"description": "Client error"},
+                            "default": {"description": "Other", "content": {"application/problem+json": {"schema": {"type": "object", "required": ["title"]}}}},
+                        },
+                    },
+                },
+            },
+            "components": {
+                "schemas": {
+                    "Item": {
+                        "type": "object",
+                        "required": ["kind", "count"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["a", "b"]},
+                            "count": {"type": "integer"},
+                            "owner": {"oneOf": [{"$ref": "#/components/schemas/Owner"}, {"type": "null"}]},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                    "Owner": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}},
+                },
+            },
+        });
+    }
+
+    func check(int status, string contentType, string body): ?string {
+        return this.contract.check("GET", "/items/1", status, {"content-type": contentType}, body, true);
+    }
+
+    @test
+    func vendorJsonMediaTypeIsValidated(): void {
+        this.assertNull(this.check(200, "application/vnd.item+json; charset=utf-8", "{\"kind\": \"a\", \"count\": 3.0, \"owner\": null, \"tags\": [\"x\"]}"));
+        this.assertEquals(
+            "GET /items/{id} -> 200: $.count: expected integer, got number",
+            this.check(200, "application/vnd.item+json", "{\"kind\": \"a\", \"count\": 3.5}")
+        );
+    }
+
+    @test
+    func enumAndClosedObjects(): void {
+        this.assertEquals(
+            "GET /items/{id} -> 200: $.kind: \"c\" is not one of [\"a\",\"b\"]",
+            this.check(200, "application/vnd.item+json", "{\"kind\": \"c\", \"count\": 1}")
+        );
+        this.assertEquals(
+            "GET /items/{id} -> 200: $.extra: property is not allowed",
+            this.check(200, "application/vnd.item+json", "{\"kind\": \"a\", \"count\": 1, \"extra\": 1}")
+        );
+    }
+
+    @test
+    func oneOfReportsTheBranchFailures(): void {
+        let msg = this.check(200, "application/vnd.item+json", "{\"kind\": \"a\", \"count\": 1, \"owner\": {}}") ?? "";
+        this.assertTrue(msg.startsWith("GET /items/{id} -> 200: $.owner: matches none of the allowed schemas ("));
+        this.assertTrue(msg.contains("$.owner: missing required property \"name\""));
+        this.assertNull(this.check(200, "application/vnd.item+json", "{\"kind\": \"a\", \"count\": 1, \"owner\": {\"name\": \"Lin\"}}"));
+    }
+
+    @test
+    func arrayItemsAreIndexed(): void {
+        this.assertEquals(
+            "GET /items/{id} -> 200: $.tags[1]: expected string, got integer",
+            this.check(200, "application/vnd.item+json", "{\"kind\": \"a\", \"count\": 1, \"tags\": [\"x\", 2]}")
+        );
+    }
+
+    @test
+    func statusRangesAndDefault(): void {
+        this.assertNull(this.check(409, "text/plain", "conflict"));
+        this.assertNull(this.check(500, "application/problem+json", "{\"title\": \"boom\"}"));
+        this.assertEquals(
+            "GET /items/{id} -> 503: $: missing required property \"title\"",
+            this.check(503, "application/problem+json", "{}")
+        );
+    }
+
+    @test
+    func emptyParameterSegmentDoesNotMatch(): void {
+        this.assertNull(this.contract.check("GET", "/items/", 200, {}, "", false));
+        this.assertEquals(
+            "GET /items/: no documented route matches this request",
+            this.contract.check("GET", "/items/", 200, {}, "", true)
+        );
+    }
+}

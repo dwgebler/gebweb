@@ -10,10 +10,10 @@ import (
 
 // dockerOptions controls Dockerfile + compose.yaml generation.
 type dockerOptions struct {
-	db       string // sqlite | postgres | pgvector | mysql
-	port     int
-	binary   string // path to the built binary the Dockerfile COPYs
-	force    bool
+	db     string // sqlite | postgres | pgvector | mysql
+	port   int
+	binary string // path to the built binary the Dockerfile COPYs
+	force  bool
 }
 
 var validDBs = map[string]bool{"sqlite": true, "postgres": true, "pgvector": true, "mysql": true}

@@ -67,12 +67,43 @@ func runMigrate(args []string) int {
 	}
 }
 
+// authFlowsStatements mirrors schemaStatements in gebweb/src/authflows.gb.
+var authFlowsStatements = []string{
+	"CREATE TABLE IF NOT EXISTS gebweb_auth_tokens (selector VARCHAR(64) NOT NULL PRIMARY KEY, purpose VARCHAR(16) NOT NULL, user_id VARCHAR(255) NOT NULL, validator_hash VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL, created_at BIGINT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS gebweb_auth_state (user_id VARCHAR(255) NOT NULL PRIMARY KEY, session_epoch BIGINT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS gebweb_auth_throttle (throttle_key VARCHAR(80) NOT NULL PRIMARY KEY, failures BIGINT NOT NULL, window_start BIGINT NOT NULL, locked_until BIGINT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS gebweb_auth_totp (user_id VARCHAR(255) NOT NULL PRIMARY KEY, secret TEXT NOT NULL, confirmed BIGINT NOT NULL, last_step BIGINT NOT NULL, created_at BIGINT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS gebweb_auth_recovery_codes (user_id VARCHAR(255) NOT NULL, code_hash VARCHAR(64) NOT NULL, PRIMARY KEY (user_id, code_hash))",
+}
+
+func authFlowsMigration() string {
+	var b strings.Builder
+	b.WriteString("-- Tables for the Gebweb auth flows (gebweb.authFlows).\n\n-- +gebweb up\n")
+	for _, stmt := range authFlowsStatements {
+		b.WriteString(stmt + ";\n")
+	}
+	b.WriteString("CREATE INDEX gebweb_auth_tokens_user ON gebweb_auth_tokens (user_id);\n\n-- +gebweb down\n")
+	for _, table := range []string{"gebweb_auth_recovery_codes", "gebweb_auth_totp", "gebweb_auth_throttle", "gebweb_auth_state", "gebweb_auth_tokens"} {
+		b.WriteString("DROP TABLE " + table + ";\n")
+	}
+	return b.String()
+}
+
 func runMigrateCreate(args []string) int {
-	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: gebweb migrate create <name>")
+	var names []string
+	authFlows := false
+	for _, arg := range args {
+		if arg == "--auth-flows" {
+			authFlows = true
+			continue
+		}
+		names = append(names, arg)
+	}
+	if len(names) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: gebweb migrate create <name> [--auth-flows]")
 		return 2
 	}
-	name := sanitiseMigrationName(args[0])
+	name := sanitiseMigrationName(names[0])
 	if name == "" {
 		fmt.Fprintln(os.Stderr, "gebweb migrate create: name must be non-empty after sanitisation")
 		return 2
@@ -81,15 +112,23 @@ func runMigrateCreate(args []string) int {
 		fmt.Fprintf(os.Stderr, "gebweb migrate create: %v\n", err)
 		return 1
 	}
-	ts := time.Now().UTC().Format("20060102150405")
-	path := filepath.Join(migrationsDir, ts+"_"+name+".sql")
-	content := "-- +gebweb up\n-- write the forward migration here\n\n-- +gebweb down\n-- write the rollback here\n"
+	path, content := newMigrationFile(name, time.Now())
+	if authFlows {
+		content = authFlowsMigration()
+	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb migrate create: %v\n", err)
 		return 1
 	}
 	fmt.Printf("wrote %s\n", path)
 	return 0
+}
+
+// newMigrationFile returns the path and up/down skeleton for a sanitised migration name.
+func newMigrationFile(name string, now time.Time) (string, string) {
+	ts := now.UTC().Format("20060102150405")
+	path := filepath.Join(migrationsDir, ts+"_"+name+".sql")
+	return path, "-- +gebweb up\n-- write the forward migration here\n\n-- +gebweb down\n-- write the rollback here\n"
 }
 
 func runMigrateUp(args []string) int {

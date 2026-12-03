@@ -289,6 +289,34 @@ class RedisSharedPoolTest extends test.Test {
         this.assertEquals(429, limited.status);
         this.assertEquals("1", limited.headers["Retry-After"]);
     }
+
+    @test
+    func pooledConnectionOutlivesTheClientTimeout(): void {
+        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        /* One slot, so the cache and the limiter reuse the connection opened before the idle gap. */
+        let pool = gebweb.redisPool({"address": this.addr, "poolSize": 1});
+        list<string> warnings = [];
+        let store = gebweb.redisCacheStore({"pool": pool, "ttl": 30, "logger": func(string m): void { warnings.push(m); }});
+        string ckey = "gbtest:idle:cache";
+        store.set(ckey, "before");
+        time.sleep(5500);
+        this.assertEquals("before", store.get(ckey) as string);
+        store.delete(ckey);
+        let app = gebweb.app([_RedisCachedController()]);
+        gebweb.before(app, gebweb.redisRateLimit({
+            "pool": pool,
+            "perSecond": 10,
+            "burst": 5,
+            "prefix": "gbtest:rl:idle:",
+            "failOpen": false,
+            "keyFn": rlHeaderKeyFn,
+        }));
+        time.sleep(5500);
+        let client = gebweb.TestClient(app);
+        let ok = client.request("GET", "/rc", null, {"X-Client-Ip": "60.0.0.1"});
+        this.assertEquals(200, ok.status);
+        this.assertEquals(0, warnings.length());
+    }
 }
 
 class RedisCacheStoreIntegrationTest extends test.Test {

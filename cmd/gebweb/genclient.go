@@ -533,16 +533,16 @@ func (e *emitter) writeHeaderHelper() {
 /* -- Per-operation method emission --------------------------------- */
 
 type opPlan struct {
-	path        string
-	method      string // GET / POST / ...
-	methodName  string
-	op          *apiOperation
-	pathParams  []*apiParam
-	queryParams []*apiParam
+	path         string
+	method       string // GET / POST / ...
+	methodName   string
+	op           *apiOperation
+	pathParams   []*apiParam
+	queryParams  []*apiParam
 	headerParams []*apiParam
-	bodyType    string // Geblang type for the request body, "" if none
-	bodyJSON    bool   // whether content-type is application/json
-	returnType  string // Geblang type for the response
+	bodyType     string // Geblang type for the request body, "" if none
+	bodyJSON     bool   // whether content-type is application/json
+	returnType   string // Geblang type for the response
 }
 
 func (e *emitter) writeMethods() {

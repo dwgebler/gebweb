@@ -253,6 +253,167 @@ shared service, for example in a `gebweb.register` factory. `queueSize: 0`
 sends directly on the broadcasting task, one subscriber at a time, with no
 queue.
 
+## Broadcasting across instances
+
+A hub reaches the connections of its own process only. When the app runs as
+several instances behind a load balancer, give the hub a backplane: each
+`broadcast` is delivered locally as before and also published on the
+backplane, and every other instance's hub delivers it to its own
+subscribers. Local-only stays the default.
+
+Each hub has an instance id (random unless you set `instanceId`) and ignores
+backplane messages carrying its own id, so the sender's subscribers get a
+message once. `broadcastExcept` excludes the subscriber on the sending
+instance only. Messages arriving from the backplane go through the same
+bounded per-subscriber queues, so a slow connection is still dropped rather
+than stalling the hub.
+
+Two hubs on a shared in-process backplane behave like two instances:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class Inbox {
+    list<string> received = [];
+
+    func sendText(string message): void {
+        this.received.push(message);
+    }
+}
+
+let backplane = gebweb.memoryBackplane();
+let web1 = gebweb.newHub({"backplane": backplane, "instanceId": "web-1"});
+let web2 = gebweb.newHub({"backplane": backplane, "instanceId": "web-2"});
+let ada = Inbox();
+let lin = Inbox();
+web1.join(ada);
+web2.join(lin);
+
+io.println(web1.broadcast("deploy finished"));
+web1.close();
+web2.close();
+io.println("ada: ${ada.received}");
+io.println("lin: ${lin.received}");
+```
+
+Output:
+
+```text
+1
+ada: ["deploy finished"]
+lin: ["deploy finished"]
+```
+
+`broadcast` still returns the number of local subscribers it queued for.
+A failed publish is logged as a warning; local delivery is unaffected.
+
+### Configuring the shared hub
+
+`gebweb.useBroadcast(app)` registers the hub that controllers receive when
+they ask for a `gebweb.Hub`, configured from the `broadcast:` section of
+`config/services.yaml`. To fan out through a broker topic from the
+`messaging` module:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+broadcast:
+  backplane: messaging
+  topic:
+    driver: rabbitmq
+    url: "%env(AMQP_URL)%"
+    topic: chat.broadcast
+  channel: chat
+  instanceId: "%env(HOSTNAME)%"
+```
+
+Then, during setup:
+
+<!-- doctest:fragment context=script -->
+```gb
+let app = gebweb.app();
+gebweb.useBroadcast(app);
+```
+
+Options passed to `useBroadcast(app, opts)` override the section, so code can
+configure the hub without YAML, for example
+`gebweb.useBroadcast(app, {"backplane": gebweb.messagingBackplane(topic)})`.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `backplane` | `local` | `local` (no backplane), `memory` (hubs in this process), `messaging` (with `topic`), `redis` (with `redis`), a `gebweb.Backplane`, or `"@service-id"`. |
+| `topic` | none | For `messaging`: options for `messaging.topic`, a topic handle, or `"@service-id"`. |
+| `redis` | none | For `redis`: a `host:port` address, `gebweb.redisBackplane` options, or `"@service-id"` of a `gebweb.redisPool`. |
+| `channel` | `gebweb.broadcast` | The backplane channel the hub publishes and listens on. |
+| `instanceId` | random | This instance's id; echoes carrying it are dropped. Keep it unique per instance. |
+| `queueSize` | `64` | Per-subscriber queue length, as for `newHub`. |
+| `restartDelayMs` | `1000` | For `messaging` and `redis`: the wait before resubscribing after the subscription fails. |
+
+The messaging backplane carries every channel over the one topic. Built from
+topic options, it opens separate publishing and subscribing handles and
+resubscribes after a broker failure; given a topic handle, it uses that
+handle for both and stops listening if the subscription ends. A backplane
+that `useBroadcast` builds is closed by `gebweb.shutdown`.
+
+### Redis backplane
+
+`backplane: redis` carries hub messages over Redis pub/sub, so instances
+that already share a Redis server need no broker:
+
+<!-- doctest:skip replaces the messaging example's config/services.yaml -->
+```yaml
+broadcast:
+  backplane: redis
+  redis:
+    address: "%env(REDIS_ADDR)%"
+    channel: chat.broadcast
+  instanceId: "%env(HOSTNAME)%"
+```
+
+Like the messaging backplane, it carries every hub channel over one Redis
+channel (`channel`, default `gebweb.broadcast`) and each hub keeps the
+messages for its own channel. Publishing goes through a connection pool;
+listening uses a dedicated connection, because a subscribed Redis
+connection cannot run other commands. The first hub to attach subscribes
+before `useBroadcast` returns, so a message published straight away is not
+missed. If Redis drops the listening connection, the backplane reconnects
+after `restartDelayMs` and resubscribes; messages published while it was
+disconnected are not replayed. When Redis is unreachable at startup, local
+delivery still works, a warning is logged and the backplane keeps retrying.
+
+The `redis` setting takes `address` with `password`, `db` and `poolSize`, or
+`pool`: a `gebweb.redisPool` (also accepted as `"@service-id"`) shared with
+the Redis cache store and rate limiter. In code, build one with
+`gebweb.redisBackplane({"address": "localhost:6379"})`; `isListening()`
+reports whether its subscription is live, and `close()` stops listening
+without closing a shared pool.
+
+### Rooms
+
+`hub.withChannel(name)` returns a hub on another channel that shares the
+backplane, instance id and queue size, so each room is fanned out
+separately:
+
+<!-- doctest:fragment context=script -->
+```gb
+let lobby = gebweb.newHub({"backplane": gebweb.memoryBackplane()});
+let room = lobby.withChannel("room:42");
+room.broadcast("only room 42 sees this");
+room.close();
+lobby.close();
+```
+
+Keep one hub per room per instance, for example in a `store.Store` keyed by
+room name, and close a hub when its room is no longer needed.
+
+### Custom transports
+
+A backplane implements `gebweb.Backplane`: `publish(channel, payload)`,
+`subscribe(channel, handler)` returning an id, `unsubscribe(id)` and
+`close()`. `publish` must reach every subscriber of the channel on every
+instance, including the publisher's own; the hub drops its own echoes.
+
 ## Testing
 
 `TestClient` runs `@Sse` routes, as above, but it cannot perform a WebSocket
@@ -268,4 +429,10 @@ behaviour against a real server started with `gebweb.listen`, using
 - `this.stream(handler, opts)` / `gebweb.stream(handler, opts)`: write a
   response as it is produced; see [Responses](04-responses.md#streaming).
 - `gebweb.Hub`: `join(subscriber)`, `leave(sub)`, `broadcast(message)`,
-  `broadcastExcept(message, sub)`, `size()`; also `gebweb.newHub()`.
+  `broadcastExcept(message, sub)`, `size()`, `withChannel(name)`, `close()`
+  (which also stops receiving from the backplane); also
+  `gebweb.newHub({queueSize, backplane, channel, instanceId})`.
+- `gebweb.useBroadcast(app, opts)` / `gebweb.broadcastHub(app)`: the shared
+  hub, configured from the `broadcast:` section.
+- `gebweb.memoryBackplane()`, `gebweb.messagingBackplane(topic, opts)`,
+  `gebweb.redisBackplane(opts)` and the `gebweb.Backplane` interface.

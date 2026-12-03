@@ -1,0 +1,469 @@
+module gebweb.features;
+
+/**
+ * @title gebweb.features
+ * @summary Feature flags: flag stores, sticky percentage rollout, allow-lists and environment overrides.
+ */
+import crypt;
+import db;
+import json;
+import store as storemod;
+import sys;
+import time;
+import gebweb.auth as authmod;
+import gebweb.decorators as gwdec;
+import gebweb.redisbackend as redisbk;
+import gebweb.request as reqmod;
+import gebweb.tenancy as tenancymod;
+
+const DEFINITION_KEYS = ["enabled", "percentage", "users", "tenants", "roles"];
+
+/** Where flag definitions live. A definition is a bool or a dictionary with
+ *  `enabled`, `percentage`, `users`, `tenants` and `roles`. */
+export interface FlagStore {
+    /** The stored definition, or null when the store has no such flag. */
+    func get(string name): any;
+    func set(string name, any definition): void;
+    func delete(string name): void;
+    func names(): list<string>;
+}
+
+/** Flags from the `features.flags` configuration; changes made at run time stay in this process. */
+export class ConfigFlagStore implements FlagStore {
+    storemod.Store flags;
+
+    func ConfigFlagStore(dict<string, any> flags = {}) {
+        this.flags = storemod.Store();
+        for (name, definition in flags) {
+            normalize(name, definition);
+            this.flags.set(name, definition);
+        }
+    }
+
+    func get(string name): any {
+        return this.flags.get(name);
+    }
+
+    func set(string name, any definition): void {
+        this.flags.set(name, definition);
+    }
+
+    func delete(string name): void {
+        this.flags.delete(name);
+    }
+
+    func names(): list<string> {
+        list<string> out = [];
+        for (key in this.flags.keys()) {
+            out.push(key as string);
+        }
+        return out.sorted();
+    }
+}
+
+/** Flags in a SQL table (`gebweb_feature_flags` by default), one JSON definition per row. */
+export class DatabaseFlagStore implements FlagStore {
+    db.Connection conn;
+    string table;
+
+    func DatabaseFlagStore(db.Connection conn, string table = "gebweb_feature_flags", bool install = true) {
+        this.conn = conn;
+        this.table = checkedTable(table);
+        if (install) {
+            this.install();
+        }
+    }
+
+    func install(): void {
+        this.conn.exec("CREATE TABLE IF NOT EXISTS " + this.table + " (name VARCHAR(191) NOT NULL PRIMARY KEY, definition TEXT NOT NULL)");
+    }
+
+    func get(string name): any {
+        let rows = this.conn.query("SELECT definition FROM " + this.table + " WHERE name = ?", name).all();
+        if (rows.length() == 0) {
+            return null;
+        }
+        return json.parse(rows[0]["definition"] as string);
+    }
+
+    func set(string name, any definition): void {
+        string sql = "INSERT INTO " + this.table + " (name, definition) VALUES (?, ?) ";
+        if (this.conn.driver() == "mysql") {
+            sql += "ON DUPLICATE KEY UPDATE definition = VALUES(definition)";
+        } else {
+            sql += "ON CONFLICT (name) DO UPDATE SET definition = excluded.definition";
+        }
+        this.conn.exec(sql, name, json.stringify(definition));
+    }
+
+    func delete(string name): void {
+        this.conn.exec("DELETE FROM " + this.table + " WHERE name = ?", name);
+    }
+
+    func names(): list<string> {
+        list<string> out = [];
+        for (row in this.conn.query("SELECT name FROM " + this.table + " ORDER BY name").all()) {
+            out.push(row["name"] as string);
+        }
+        return out;
+    }
+}
+
+/** Flags in one Redis hash (`gebweb:features` by default), one JSON definition per field. */
+export class RedisFlagStore implements FlagStore {
+    any pool;
+    string key;
+
+    func RedisFlagStore(dict<string, any> opts) {
+        this.pool = redisbk.clientPool(opts);
+        this.key = (opts["key"] ?? "gebweb:features") as string;
+    }
+
+    func get(string name): any {
+        string hash = this.key;
+        let raw = this.pool.withClient(func(any c): any { return c.hget(hash, name); });
+        return raw == null ? null : json.parse(raw as string);
+    }
+
+    func set(string name, any definition): void {
+        string hash = this.key;
+        string payload = json.stringify(definition);
+        this.pool.withClient(func(any c): any { return c.hset(hash, name, payload); });
+    }
+
+    func delete(string name): void {
+        string hash = this.key;
+        this.pool.withClient(func(any c): any { return c.hdel(hash, name); });
+    }
+
+    func names(): list<string> {
+        string hash = this.key;
+        let all = this.pool.withClient(func(any c): any { return c.hgetAll(hash); }) as dict<string, any>;
+        list<string> out = [];
+        for (name in all.keys()) {
+            out.push(name as string);
+        }
+        return out.sorted();
+    }
+}
+
+/** Evaluates flags from a FlagStore, caching each definition for `cacheTtl` seconds. */
+export class FeatureFlags {
+    FlagStore store;
+    int cacheTtlMs;
+    storemod.Store cache;
+    callable authLookup;
+    callable logSink;
+
+    func FeatureFlags(FlagStore store, int cacheTtl = 5, ?callable authLookup = null, ?callable logSink = null) {
+        if (cacheTtl < 0) {
+            throw ValueError("gebweb features: cacheTtl must not be negative");
+        }
+        this.store = store;
+        this.cacheTtlMs = cacheTtl * 1000;
+        this.cache = storemod.Store();
+        this.authLookup = authLookup ?? func(): any { return null; };
+        this.logSink = logSink ?? func(string level, string message, dict<string, any> fields): void {};
+    }
+
+    /** True when `name` is on for `user` (an object, a dictionary or an id); `context` may give `tenant` and `roles`. */
+    func enabled(string name, any user = null, dict<string, any> context = {}): bool {
+        let forced = envOverride(name);
+        if (forced != null) {
+            return forced as bool;
+        }
+        let definition = this.definition(name);
+        if (definition == null || !(definition["enabled"] as bool)) {
+            return false;
+        }
+        if (!targeted(definition as dict<string, any>)) {
+            return true;
+        }
+        let auth = (this.authLookup)() as ?authmod.AuthConfig;
+        let tenant = context["tenant"] ?? null;
+        let roles = context.contains("roles") ? stringList(context["roles"]) : userRoles(auth, user);
+        return matches(name, definition as dict<string, any>, userId(auth, user), tenantId(tenant), roles);
+    }
+
+    /** `enabled` for the request's authenticated user, tenant and roles. */
+    func enabledFor(reqmod.Request request, string name): bool {
+        let forced = envOverride(name);
+        if (forced != null) {
+            return forced as bool;
+        }
+        let definition = this.definition(name);
+        if (definition == null || !(definition["enabled"] as bool)) {
+            return false;
+        }
+        if (!targeted(definition as dict<string, any>)) {
+            return true;
+        }
+        let auth = (this.authLookup)() as ?authmod.AuthConfig;
+        ?any user = request.contains("_user") ? request["_user"] : null;
+        if (user == null && auth != null) {
+            try {
+                user = authmod.authenticate(auth as authmod.AuthConfig, request).user;
+            } catch (Error e) {
+                user = null;
+            }
+        }
+        return matches(name, definition as dict<string, any>, userId(auth, user), tenantId(tenancymod.currentTenant(request.toDict())), userRoles(auth, user));
+    }
+
+    /** The normalized definition of `name`, or null when no store defines it. */
+    func definition(string name): ?dict<string, any> {
+        int now = time.monotonic();
+        let cached = this.cache.get(name);
+        if (cached != null && this.cacheTtlMs > 0 && now - (cached["at"] as int) < this.cacheTtlMs) {
+            return cached["definition"] as ?dict<string, any>;
+        }
+        any raw = null;
+        try {
+            raw = this.store.get(name);
+        } catch (Error e) {
+            (this.logSink)("warn", "feature flag store failed; using the last known definition", {"flag": name, "error": e.message});
+            return cached == null ? null : cached["definition"] as ?dict<string, any>;
+        }
+        ?dict<string, any> normalized = raw == null ? null : normalize(name, raw);
+        if (this.cacheTtlMs > 0) {
+            this.cache.set(name, {"at": now, "definition": normalized});
+        }
+        return normalized;
+    }
+
+    /** Stores a definition after checking its shape. */
+    func set(string name, any definition): void {
+        normalize(name, definition);
+        this.store.set(name, definition);
+        this.cache.delete(name);
+    }
+
+    func delete(string name): void {
+        this.store.delete(name);
+        this.cache.delete(name);
+    }
+
+    func names(): list<string> {
+        return this.store.names();
+    }
+
+    /** Drops cached definitions so the next check reads the store. */
+    func clearCache(): void {
+        this.cache.clear();
+    }
+}
+
+/** Builds a FlagStore from the `features:` section shape: `driver` config (default), database or redis. */
+export func storeFromConfig(dict<string, any> config): FlagStore {
+    string driver = (config["driver"] ?? "config") as string;
+    dict<string, list<string>> accepted = {
+        "config": ["flags"],
+        "database": ["connection", "table", "install"],
+        "redis": ["client", "pool", "address", "password", "db", "poolSize", "key"],
+    };
+    if (!accepted.contains(driver)) {
+        throw ValueError("gebweb features config: unknown driver '" + driver + "'; use config, database or redis");
+    }
+    for (key in config.keys()) {
+        if (key != "driver" && key != "cacheTtl" && !accepted[driver].contains(key)) {
+            throw ValueError("gebweb features config: the " + driver + " driver does not accept '" + key + "'");
+        }
+    }
+    if (driver == "config") {
+        let flags = config["flags"] ?? {};
+        if (!(flags instanceof dict)) {
+            throw ValueError("gebweb features config: flags must be a mapping of flag names to definitions");
+        }
+        return ConfigFlagStore(flags as dict<string, any>);
+    }
+    if (driver == "database") {
+        if (!(config["connection"] instanceof db.Connection)) {
+            throw ValueError("gebweb features config: the database driver needs a db.Connection in 'connection'");
+        }
+        return DatabaseFlagStore(
+            config["connection"] as db.Connection,
+            (config["table"] ?? "gebweb_feature_flags") as string,
+            (config["install"] ?? true) as bool
+        );
+    }
+    return RedisFlagStore(config);
+}
+
+/** Checks a definition and returns it as a dictionary with every key present. */
+export func normalize(string name, any definition): dict<string, any> {
+    if (definition instanceof bool) {
+        return {"enabled": definition, "percentage": null, "users": [], "tenants": [], "roles": []};
+    }
+    if (!(definition instanceof dict)) {
+        throw ValueError("gebweb feature '" + name + "': a definition must be a bool or a mapping");
+    }
+    let raw = definition as dict<string, any>;
+    for (key in raw.keys()) {
+        if (!DEFINITION_KEYS.contains(key as string)) {
+            throw ValueError("gebweb feature '" + name + "': unknown key '" + (key as string) + "'");
+        }
+    }
+    let enabled = raw["enabled"] ?? true;
+    if (!(enabled instanceof bool)) {
+        throw ValueError("gebweb feature '" + name + "': enabled must be a bool");
+    }
+    let percentage = raw["percentage"] ?? null;
+    if (percentage != null && (!(percentage instanceof int) || (percentage as int) < 0 || (percentage as int) > 100)) {
+        throw ValueError("gebweb feature '" + name + "': percentage must be an int from 0 to 100");
+    }
+    dict<string, any> out = {"enabled": enabled, "percentage": percentage};
+    for (key in ["users", "tenants", "roles"]) {
+        let values = raw[key] ?? [];
+        if (!(values instanceof list)) {
+            throw ValueError("gebweb feature '" + name + "': " + key + " must be a list");
+        }
+        list<string> items = [];
+        for (v in values as list<any>) {
+            items.push("${v}");
+        }
+        out[key] = items;
+    }
+    return out;
+}
+
+/** GEBWEB_FEATURE_<NAME> (on/off, true/false, 1/0, yes/no), or null when unset. */
+export func envOverride(string name): ?bool {
+    string variable = envVariable(name);
+    let raw = sys.getenv(variable);
+    if (raw == null || (raw as string).trim().isEmpty()) {
+        return null;
+    }
+    string value = (raw as string).trim().lower();
+    if (value == "on" || value == "true" || value == "1" || value == "yes") {
+        return true;
+    }
+    if (value == "off" || value == "false" || value == "0" || value == "no") {
+        return false;
+    }
+    throw ValueError("gebweb features: " + variable + " must be on or off, got '" + (raw as string) + "'");
+}
+
+/** The environment variable that overrides `name`: upper case, other characters as `_`. */
+export func envVariable(string name): string {
+    string out = "GEBWEB_FEATURE_";
+    for (ch in name.upper()) {
+        string c = ch as string;
+        out += ("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".contains(c)) ? c : "_";
+    }
+    return out;
+}
+
+/** The sticky rollout bucket (0-99) of a user id for a flag. */
+export func bucket(string name, string userId): int {
+    string digest = crypt.sha256(name + ":" + userId);
+    return (("0x" + digest.substring(0, 8)) as int) % 100;
+}
+
+/** Flag names from `@Feature("name")` on the method and on its controller class. */
+export func featureNames(?any controllerClass, any handler): list<string> {
+    list<string> out = [];
+    list<any> targets = controllerClass == null ? [handler] : [controllerClass, handler];
+    for (target in targets) {
+        for (decorator in gwdec.decoratorsOf(target)) {
+            if (decorator["name"] != "Feature") {
+                continue;
+            }
+            let args = decorator["args"] as list<any>;
+            let named = decorator["namedArgs"] as dict<string, any>;
+            let value = args.length() > 0 ? args[0] : named["name"] ?? null;
+            if (!(value instanceof string) || (value as string).isEmpty()) {
+                throw ValueError("@Feature needs a flag name");
+            }
+            if (!out.contains(value as string)) {
+                out.push(value as string);
+            }
+        }
+    }
+    return out;
+}
+
+func targeted(dict<string, any> definition): bool {
+    return definition["percentage"] != null
+        || (definition["users"] as list<string>).length() > 0
+        || (definition["tenants"] as list<string>).length() > 0
+        || (definition["roles"] as list<string>).length() > 0;
+}
+
+func matches(string name, dict<string, any> definition, string user, string tenant, list<string> roles): bool {
+    if (!user.isEmpty() && (definition["users"] as list<string>).contains(user)) {
+        return true;
+    }
+    if (!tenant.isEmpty() && (definition["tenants"] as list<string>).contains(tenant)) {
+        return true;
+    }
+    for (role in roles) {
+        if ((definition["roles"] as list<string>).contains(role)) {
+            return true;
+        }
+    }
+    let percentage = definition["percentage"];
+    if (percentage == null) {
+        return false;
+    }
+    if ((percentage as int) >= 100) {
+        return true;
+    }
+    return !user.isEmpty() && bucket(name, user) < (percentage as int);
+}
+
+func userId(?authmod.AuthConfig auth, any user): string {
+    if (user == null) {
+        return "";
+    }
+    if (user instanceof string || user instanceof int) {
+        return "${user}";
+    }
+    if (user instanceof dict) {
+        let id = (user as dict<string, any>)["id"] ?? null;
+        return id == null ? "" : "${id}";
+    }
+    let id = auth == null ? authmod.defaultUserScopeExtractor(user) : ((auth as authmod.AuthConfig).userScopeExtractor)(user);
+    return id == null ? "" : "${id}";
+}
+
+func userRoles(?authmod.AuthConfig auth, any user): list<string> {
+    if (user == null || user instanceof string || user instanceof int) {
+        return [];
+    }
+    if (user instanceof dict) {
+        return stringList((user as dict<string, any>)["roles"] ?? []);
+    }
+    return stringList(auth == null ? authmod.defaultRoleExtractor(user) : ((auth as authmod.AuthConfig).roleExtractor)(user));
+}
+
+func tenantId(any tenant): string {
+    if (tenant == null) {
+        return "";
+    }
+    if (tenant instanceof tenancymod.Tenant) {
+        return (tenant as tenancymod.Tenant).id;
+    }
+    return "${tenant}";
+}
+
+func stringList(any values): list<string> {
+    list<string> out = [];
+    if (values instanceof list) {
+        for (v in values as list<any>) {
+            out.push("${v}");
+        }
+    }
+    return out;
+}
+
+func checkedTable(string table): string {
+    if (table.isEmpty()) {
+        throw ValueError("gebweb: table name must not be empty");
+    }
+    for (ch in table) {
+        if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch as string)) {
+            throw ValueError("gebweb: table name '" + table + "' may only use letters, digits and _");
+        }
+    }
+    return table;
+}

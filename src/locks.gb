@@ -1,0 +1,299 @@
+module gebweb.locks;
+
+/**
+ * @title gebweb.locks
+ * @summary Distributed locks: owner-token leases in a database table, Redis or process memory.
+ */
+import async.sync as sync;
+import db;
+import secrets;
+import time;
+import gebweb.redisbackend as redisbk;
+
+let REDIS_RELEASE = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
+let REDIS_EXTEND = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end";
+let REDIS_ACQUIRE = "if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return 1 else return 0 end";
+
+/** Holds leases by key. Each call names the owner's token; release and extend succeed only for the owner of an unexpired lease. */
+export interface LockStore {
+    func acquire(string key, string token, int ttlMs): bool;
+    func release(string key, string token): bool;
+    func extend(string key, string token, int ttlMs): bool;
+}
+
+/** Raised by withLock when the lock stays held by someone else. */
+export class LockUnavailableError extends RuntimeError {
+    string key;
+
+    func LockUnavailableError(string key) {
+        parent("gebweb: lock '" + key + "' is held by another owner");
+        this.key = key;
+    }
+}
+
+/** A held lock. */
+export class Lock {
+    string key;
+    string token;
+    LockStore store;
+
+    func Lock(string key, string token, LockStore store) {
+        this.key = key;
+        this.token = token;
+        this.store = store;
+    }
+
+    /** Releases the lock; false when it had already expired or been released. */
+    func release(): bool {
+        return this.store.release(this.key, this.token);
+    }
+
+    /** Sets the lock to expire `ttlSeconds` from now; false when it is no longer held. */
+    func extend(int ttlSeconds): bool {
+        return this.store.extend(this.key, this.token, ttlMillis(ttlSeconds));
+    }
+}
+
+export class Locks {
+    LockStore store;
+    int pollMs;
+
+    func Locks(LockStore store, int pollMs = 100) {
+        if (pollMs <= 0) {
+            throw ValueError("gebweb locks: pollMs must be positive");
+        }
+        this.store = store;
+        this.pollMs = pollMs;
+    }
+
+    /** The lock on `key` for `ttlSeconds`, or null when another owner holds it. */
+    func acquire(string key, int ttlSeconds): ?Lock {
+        checkKey(key);
+        string token = secrets.randomHex(16);
+        if (this.store.acquire(key, token, ttlMillis(ttlSeconds))) {
+            return Lock(key, token, this.store);
+        }
+        return null;
+    }
+
+    /** Runs `fn` holding `key`, waiting up to `waitSeconds` for it; throws LockUnavailableError when it stays held. */
+    func withLock(string key, int ttlSeconds, callable fn, int waitSeconds = 0): any {
+        if (waitSeconds < 0) {
+            throw ValueError("gebweb locks: waitSeconds must not be negative");
+        }
+        int deadline = time.monotonic() + waitSeconds * 1000;
+        ?Lock lock = this.acquire(key, ttlSeconds);
+        while (lock == null && time.monotonic() < deadline) {
+            time.sleep(this.pollMs);
+            lock = this.acquire(key, ttlSeconds);
+        }
+        if (lock == null) {
+            throw LockUnavailableError(key);
+        }
+        let held = lock as Lock;
+        try {
+            return fn();
+        } finally {
+            held.release();
+        }
+    }
+}
+
+/** Leases in this process only: for tests, development and single-instance apps. */
+export class MemoryLockStore implements LockStore {
+    dict<string, dict<string, any>> leases;
+    sync.Mutex gate;
+
+    func MemoryLockStore() {
+        this.leases = {};
+        this.gate = sync.Mutex();
+    }
+
+    func acquire(string key, string token, int ttlMs): bool {
+        this.gate.lock();
+        defer this.gate.unlock();
+        int now = time.monotonic();
+        if (this.leases.length() > 1024) {
+            for (held in this.leases.keys()) {
+                if ((this.leases[held]["expiresAt"] as int) <= now) {
+                    this.leases.remove(held);
+                }
+            }
+        }
+        if (this.leases.contains(key) && (this.leases[key]["expiresAt"] as int) > now) {
+            return false;
+        }
+        this.leases[key] = {"token": token, "expiresAt": now + ttlMs};
+        return true;
+    }
+
+    func release(string key, string token): bool {
+        this.gate.lock();
+        defer this.gate.unlock();
+        if (!this.leases.contains(key) || this.leases[key]["token"] != token) {
+            return false;
+        }
+        bool live = (this.leases[key]["expiresAt"] as int) > time.monotonic();
+        this.leases.remove(key);
+        return live;
+    }
+
+    func extend(string key, string token, int ttlMs): bool {
+        this.gate.lock();
+        defer this.gate.unlock();
+        int now = time.monotonic();
+        if (!this.leases.contains(key) || this.leases[key]["token"] != token || (this.leases[key]["expiresAt"] as int) <= now) {
+            return false;
+        }
+        this.leases[key]["expiresAt"] = now + ttlMs;
+        return true;
+    }
+}
+
+/** Leases in a SQL table (`gebweb_locks` by default). Expiry uses each instance's clock, so keep clocks in sync. */
+export class DatabaseLockStore implements LockStore {
+    db.Connection conn;
+    string table;
+
+    func DatabaseLockStore(db.Connection conn, string table = "gebweb_locks", bool install = true) {
+        this.conn = conn;
+        this.table = checkedTable(table);
+        if (install) {
+            this.install();
+        }
+    }
+
+    func install(): void {
+        this.conn.exec("CREATE TABLE IF NOT EXISTS " + this.table + " (lock_key VARCHAR(191) NOT NULL PRIMARY KEY, owner VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL)");
+    }
+
+    func acquire(string key, string token, int ttlMs): bool {
+        int now = time.now();
+        string insert = "INSERT INTO " + this.table + " (lock_key, owner, expires_at) VALUES (?, ?, ?)";
+        if (this.conn.driver() == "mysql") {
+            insert += " ON DUPLICATE KEY UPDATE lock_key = lock_key";
+        } else {
+            insert += " ON CONFLICT DO NOTHING";
+        }
+        if (affected(this.conn.exec(insert, key, token, now + ttlMs)) > 0) {
+            return true;
+        }
+        return affected(this.conn.exec(
+            "UPDATE " + this.table + " SET owner = ?, expires_at = ? WHERE lock_key = ? AND expires_at <= ?",
+            token,
+            now + ttlMs,
+            key,
+            now
+        )) > 0;
+    }
+
+    func release(string key, string token): bool {
+        if (affected(this.conn.exec("DELETE FROM " + this.table + " WHERE lock_key = ? AND owner = ? AND expires_at > ?", key, token, time.now())) > 0) {
+            return true;
+        }
+        this.conn.exec("DELETE FROM " + this.table + " WHERE lock_key = ? AND owner = ?", key, token);
+        return false;
+    }
+
+    func extend(string key, string token, int ttlMs): bool {
+        int now = time.now();
+        return affected(this.conn.exec(
+            "UPDATE " + this.table + " SET expires_at = ? WHERE lock_key = ? AND owner = ? AND expires_at > ?",
+            now + ttlMs,
+            key,
+            token,
+            now
+        )) > 0;
+    }
+}
+
+/** Leases as Redis keys (`gebweb:lock:<key>`) set with NX and PX, so expiry follows the Redis clock. */
+export class RedisLockStore implements LockStore {
+    any pool;
+    string prefix;
+
+    func RedisLockStore(dict<string, any> opts) {
+        this.pool = redisbk.clientPool(opts);
+        this.prefix = (opts["prefix"] ?? "gebweb:lock:") as string;
+    }
+
+    func acquire(string key, string token, int ttlMs): bool {
+        return this.script(REDIS_ACQUIRE, key, [token, ttlMs as string]);
+    }
+
+    func release(string key, string token): bool {
+        return this.script(REDIS_RELEASE, key, [token]);
+    }
+
+    func extend(string key, string token, int ttlMs): bool {
+        return this.script(REDIS_EXTEND, key, [token, ttlMs as string]);
+    }
+
+    func script(string source, string key, list<string> args): bool {
+        string full = this.prefix + key;
+        let result = this.pool.withClient(func(any c): any { return c.eval(source, [full], args); });
+        return (result as int) == 1;
+    }
+}
+
+/** Builds a LockStore from the `locks:` section shape: `driver` database (default), redis or memory. */
+export func storeFromConfig(dict<string, any> config): LockStore {
+    string driver = (config["driver"] ?? "database") as string;
+    dict<string, list<string>> accepted = {
+        "database": ["connection", "table", "install"],
+        "redis": ["client", "pool", "address", "password", "db", "poolSize", "prefix"],
+        "memory": [],
+    };
+    if (!accepted.contains(driver)) {
+        throw ValueError("gebweb locks config: unknown driver '" + driver + "'; use database, redis or memory");
+    }
+    for (key in config.keys()) {
+        if (key != "driver" && key != "pollMs" && !accepted[driver].contains(key)) {
+            throw ValueError("gebweb locks config: the " + driver + " driver does not accept '" + key + "'");
+        }
+    }
+    if (driver == "memory") {
+        return MemoryLockStore();
+    }
+    if (driver == "database") {
+        if (!(config["connection"] instanceof db.Connection)) {
+            throw ValueError("gebweb locks config: the database driver needs a db.Connection in 'connection'");
+        }
+        return DatabaseLockStore(
+            config["connection"] as db.Connection,
+            (config["table"] ?? "gebweb_locks") as string,
+            (config["install"] ?? true) as bool
+        );
+    }
+    return RedisLockStore(config);
+}
+
+func ttlMillis(int ttlSeconds): int {
+    if (ttlSeconds <= 0) {
+        throw ValueError("gebweb locks: ttl must be a positive number of seconds");
+    }
+    return ttlSeconds * 1000;
+}
+
+func checkKey(string key): void {
+    if (key.isEmpty() || key.length() > 191) {
+        throw ValueError("gebweb locks: a key must be 1 to 191 characters");
+    }
+}
+
+func affected(any result): int {
+    let count = (result as dict<string, any>)["rowsAffected"] ?? 0;
+    return count as int;
+}
+
+func checkedTable(string table): string {
+    if (table.isEmpty()) {
+        throw ValueError("gebweb: table name must not be empty");
+    }
+    for (ch in table) {
+        if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch as string)) {
+            throw ValueError("gebweb: table name '" + table + "' may only use letters, digits and _");
+        }
+    }
+    return table;
+}

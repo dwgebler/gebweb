@@ -321,8 +321,8 @@ These are the presets shipped with the framework:
 | `oidcGithub(clientId, clientSecret, opts = {})` | GitHub OAuth2 endpoints; default scopes `read:user`, `user:email`. |
 | `oidcGeneric(opts)` | Explicit provider configuration; no automatic discovery-document fetch. |
 
-The Google/GitHub preset options override `scopes`; they do not override all
-endpoint fields. Generic provider options are:
+The Google/GitHub preset options override `scopes` and `httpClient`; they do
+not override all endpoint fields. Generic provider options are:
 
 | Field | Default / requirement |
 |-------|-----------------------|
@@ -333,10 +333,12 @@ endpoint fields. Generic provider options are:
 | `jwksUri` | Empty; configure the provider's trusted key-set URL for signature verification. |
 | `scopes` | `["openid", "profile", "email"]` |
 | `userinfoEndpoint` | Empty; used by the GitHub flavor, not for generic OIDC profile enrichment. |
+| `httpClient` | A client named `oidc.<name>`; a `gebweb.HttpClient` for the provider's calls. |
 
 Keep endpoints and issuer in trusted application configuration. Use HTTPS for
-provider traffic. The facade does not expose a separate per-provider HTTP
-timeout/retry policy.
+provider traffic. Calls to the provider go through its
+[HTTP client](34a-http-client.md#gebwebs-own-outbound-calls), which sets the
+timeout, retry and circuit-breaker policy.
 
 GitHub does not use the ID-token path here. The adapter fetches the configured
 profile endpoint with the access token and synthesizes `sub` from the profile

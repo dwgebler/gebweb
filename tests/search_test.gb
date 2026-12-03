@@ -1,0 +1,519 @@
+/**
+ * @title Full-text search
+ * @summary `@Searchable` entities get an FTS5 index on SQLite kept in sync by
+ * triggers. `SqlRepository.search` ranks by weighted relevance, pages, filters
+ * with criteria, and reduces user text to plain terms so FTS syntax cannot
+ * reach the index. Covers cross-module entities and repositories, inherited
+ * fields, string ids, request transactions, reindexing and the PostgreSQL DDL.
+ */
+import test;
+import db;
+import gebweb;
+import gebweb.query as q;
+import gebweb.repository as repository;
+import gebweb.search as searchmod;
+import search_donor as donor;
+
+@Entity("fts_plain")
+class PlainRow {
+    @Id
+    ?int id = null;
+
+    string name = "";
+}
+
+@Entity("fts_bad_field")
+@Searchable("missing")
+class BadField {
+    @Id
+    ?int id = null;
+}
+
+@Entity("fts_bad_type")
+@Searchable("count")
+class BadType {
+    @Id
+    ?int id = null;
+
+    int count = 0;
+}
+
+@Entity("fts_bad_option")
+@Searchable("name", boost: 2)
+class BadOption {
+    @Id
+    ?int id = null;
+
+    string name = "";
+}
+
+@Entity("fts_bad_language")
+@Searchable("name", language: "english'; drop table x; --")
+class BadLanguage {
+    @Id
+    ?int id = null;
+
+    string name = "";
+}
+
+@Entity("fts_bad_tokenizer")
+@Searchable("name", tokenizer: "porter', content='x")
+class BadTokenizer {
+    @Id
+    ?int id = null;
+
+    string name = "";
+}
+
+@Entity("fts_bad_weights")
+@Searchable("a", "b", "c", "d", "e", weights: {"a": 5, "b": 4, "c": 3, "d": 2, "e": 1})
+class TooManyWeights {
+    @Id
+    ?int id = null;
+
+    string a = "";
+    string b = "";
+    string c = "";
+    string d = "";
+    string e = "";
+}
+
+@Entity("fts_zero_weight")
+@Searchable("name", weights: {"name": 0})
+class ZeroWeight {
+    @Id
+    ?int id = null;
+
+    string name = "";
+}
+
+@Entity("fts_stray_weight")
+@Searchable("name", weights: {"other": 2})
+class StrayWeight {
+    @Id
+    ?int id = null;
+
+    string name = "";
+
+    string other = "";
+}
+
+@Entity("fts_twice")
+@Searchable("name", "name")
+class Twice {
+    @Id
+    ?int id = null;
+
+    string name = "";
+}
+
+class NewPost {
+    string title;
+    string body = "";
+}
+
+@Controller("/posts")
+class PostController extends gebweb.Controller {
+    donor.PostRepository posts;
+
+    func PostController(donor.PostRepository posts) {
+        this.posts = posts;
+    }
+
+    @Get("/search")
+    func find(string q, int offset = 0): list<string> {
+        let page = repository.makePage(offset, 2, "", "asc");
+        return this.posts.search(q, {"page": page}).map(
+            func(donor.Post p): string { return p.title; }
+        );
+    }
+
+    @Post("")
+    @Transactional
+    func create(NewPost body): gebweb.Response {
+        let post = donor.Post();
+        post.title = body.title;
+        post.body = body.body;
+        this.posts.save(post);
+        return this.json({"id": post.id}, 201);
+    }
+}
+
+func database(): gebweb.Database {
+    let database = gebweb.Database(db.Connection("sqlite", ":memory:"));
+    donor.schema(database);
+    donor.PostRepository(database).createSearchIndex();
+    return database;
+}
+
+func post(donor.PostRepository repo, string title, ?string body, string status = "draft", int views = 0): donor.Post {
+    let p = donor.Post();
+    p.title = title;
+    p.body = body;
+    p.status = status;
+    p.views = views;
+    return repo.save(p);
+}
+
+func titles(list<donor.Post> posts): list<string> {
+    return posts.map(func(donor.Post p): string { return p.title; });
+}
+
+func seeded(): donor.PostRepository {
+    let repo = donor.PostRepository(database());
+    post(repo, "Cooking with herbs", "A geblang kitchen story", "published", 5);
+    post(repo, "Geblang internals", "How the engine works", "published", 9);
+    post(repo, "Gardening", null, "draft", 1);
+    post(repo, "Geblang drafts", "unfinished geblang notes", "draft", 3);
+    return repo;
+}
+
+class SearchTest extends test.Test {
+    @test
+    func readsTheSearchableDecorator(): void {
+        let spec = gebweb.entityInfo(donor.Post).search as gebweb.SearchSpec;
+        this.assertEquals(["title", "body"], spec.columns);
+        this.assertEquals("simple", spec.language);
+        this.assertEquals("unicode61", spec.tokenizer);
+        this.assertEquals("4 1", "${spec.weights[0]} ${spec.weights[1]}");
+        this.assertNull(gebweb.entityInfo(PlainRow).search);
+        let described = gebweb.entitySchema([donor.Post, PlainRow]);
+        this.assertEquals(
+            ["title", "body"],
+            (described[0]["search"] as dict<string, any>)["columns"]
+        );
+        this.assertNull(described[1]["search"]);
+    }
+
+    @test
+    func rejectsInvalidDeclarations(): void {
+        let cases = [
+            [BadField, "missing is not a persisted field"],
+            [BadType, "count is not a string field"],
+            [BadOption, "unknown option 'boost'"],
+            [BadLanguage, "language must be a PostgreSQL text search configuration name"],
+            [BadTokenizer, "tokenizer may contain only"],
+            [TooManyWeights, "at most 4 distinct weights"],
+            [ZeroWeight, "weights must be positive"],
+            [StrayWeight, "weights names other"],
+            [Twice, "name is listed twice"],
+        ];
+        for (c in cases) {
+            this.assertThrows(func(): void {
+                gebweb.entityInfo(c[0]);
+            }, c[1] as string);
+        }
+    }
+
+    @test
+    func ranksByWeightedRelevanceThenId(): void {
+        let repo = seeded();
+        this.assertEquals(
+            ["Geblang drafts", "Geblang internals", "Cooking with herbs"],
+            titles(repo.search("geblang"))
+        );
+        this.assertEquals(3, repo.searchCount("geblang"));
+        this.assertEquals(["Geblang internals"], titles(repo.search("ENGINE works")));
+        this.assertEquals([], repo.search("engine missing"));
+    }
+
+    @test
+    func pagesWithLimitOffsetAndPage(): void {
+        let repo = seeded();
+        this.assertEquals(["Geblang drafts"], titles(repo.search("geblang", {"limit": 1})));
+        this.assertEquals(
+            ["Geblang internals", "Cooking with herbs"],
+            titles(repo.search("geblang", {"offset": 1}))
+        );
+        this.assertEquals(
+            ["Cooking with herbs"],
+            titles(repo.search("geblang", {"limit": 5, "offset": 2}))
+        );
+        this.assertEquals(
+            ["Geblang internals"],
+            titles(repo.search("geblang", {"page": repository.makePage(1, 1, "", "asc")}))
+        );
+        this.assertEquals(
+            ["Geblang drafts", "Cooking with herbs", "Geblang internals"],
+            titles(repo.search("geblang", {"page": repository.makePage(0, 10, "views", "asc")}))
+        );
+        this.assertThrows(func(): void {
+            repo.search("geblang", {"page": repository.Page(), "limit": 1});
+        }, "not both");
+        this.assertThrows(func(): void {
+            repo.search("geblang", {"page": repository.makePage(0, 10, "secret", "asc")});
+        }, "no persisted field 'secret'");
+    }
+
+    @test
+    func filtersWithCriteriaAndQueryConditions(): void {
+        let repo = seeded();
+        this.assertEquals(
+            ["Geblang internals", "Cooking with herbs"],
+            titles(repo.published("geblang"))
+        );
+        this.assertEquals(2, repo.searchCount("geblang", {"where": {"status": "published"}}));
+        this.assertEquals(
+            ["Geblang drafts", "Geblang internals"],
+            titles(
+                repo.search("geblang", {
+                    "where": q.ge("views", 3).and(q.neq("title", "Cooking with herbs")),
+                })
+            )
+        );
+        this.assertEquals(
+            ["Geblang drafts"],
+            titles(repo.search("geblang", {"where": {"views": "3"}}))
+        );
+        this.assertThrows(func(): void {
+            repo.search("geblang", {"where": {"nickname": "x"}});
+        }, "no persisted field 'nickname'");
+    }
+
+    @test
+    func prefixMatchesTermStarts(): void {
+        let repo = seeded();
+        this.assertEquals(0, repo.searchCount("gebl"));
+        this.assertEquals(3, repo.searchCount("gebl", {"prefix": true}));
+        this.assertEquals(["Gardening"], titles(repo.search("gard", {"prefix": true})));
+    }
+
+    @test
+    func keepsTheIndexInSyncOnWrites(): void {
+        let repo = seeded();
+        let gardening = repo.findOneBy({"title": "Gardening"}) as donor.Post;
+        gardening.body = "geblang in the garden";
+        repo.save(gardening);
+        this.assertEquals(4, repo.searchCount("geblang"));
+        gardening.body = null;
+        repo.update(gardening);
+        this.assertEquals(3, repo.searchCount("geblang"));
+        this.assertTrue(repo.delete(gardening));
+        this.assertEquals(0, repo.searchCount("gardening"));
+        this.assertEquals(1, repo.deleteBy({"status": "draft"}));
+        this.assertEquals(2, repo.searchCount("geblang"));
+        repo.database.exec(
+            "insert into fts_posts (title, body, status, views) values ('Raw geblang insert', null, 'draft', 0)"
+        );
+        repo.database.exec(
+            "update fts_posts set title = 'Renamed' where title = 'Cooking with herbs'"
+        );
+        this.assertEquals(["Renamed"], titles(repo.search("renamed")));
+        this.assertEquals(0, repo.searchCount("cooking"));
+        this.assertEquals(3, repo.searchCount("geblang"));
+    }
+
+    @test
+    func userTextCannotReachTheFtsSyntax(): void {
+        let repo = seeded();
+        for (text in [
+            "\"",
+            "geblang\"",
+            "title:geblang",
+            "NEAR(geblang engine)",
+            "geblang OR cooking",
+            "geblang AND",
+            "-geblang",
+            "*",
+            "^geblang",
+            "(((",
+            "'; drop table fts_posts; --",
+            "geblang + {title body}: engine",
+        ]) {
+            repo.search(text);
+            repo.searchCount(text);
+        }
+        this.assertEquals(1, repo.searchCount("internals: geblang"));
+        this.assertEquals(0, repo.searchCount("title:geblang"));
+        this.assertEquals(0, repo.searchCount("geblang OR cooking"));
+        this.assertEquals(4, repo.count());
+    }
+
+    @test
+    func emptyQueriesMatchNothing(): void {
+        let repo = seeded();
+        for (text in ["", "   ", "!!! ... ???", "\"\"", "\u{301}"]) {
+            this.assertEquals([], repo.search(text));
+            this.assertEquals(0, repo.searchCount(text));
+        }
+        this.assertEquals([], repo.search(" ", {"mode": "raw"}));
+    }
+
+    @test
+    func plainTermsAreCapped(): void {
+        list<string> words = [];
+        for (let i = 0; i < 40; i = i + 1) {
+            words.push("w${i}");
+        }
+        let terms = gebweb.searchTerms(words.join(" "));
+        this.assertEquals(searchmod.MAX_SEARCH_TERMS, terms.length());
+        this.assertEquals("w31", terms[31]);
+        this.assertEquals(
+            ["héllo", "wörld", "42", "日本"],
+            gebweb.searchTerms("héllo, wörld-42 日本!")
+        );
+    }
+
+    @test
+    func rawModeIsExplicit(): void {
+        let repo = seeded();
+        this.assertEquals(
+            ["Cooking with herbs"],
+            titles(repo.search("title:cooking", {"mode": "raw"}))
+        );
+        this.assertEquals(2, repo.searchCount("cooking OR internals", {"mode": "raw"}));
+        this.assertThrows(func(): void {
+            repo.search("NEAR(", {"mode": "raw"});
+        }, "");
+    }
+
+    @test
+    func validatesOptions(): void {
+        let repo = seeded();
+        this.assertThrows(func(): void {
+            repo.search("x", {"limt": 1});
+        }, "unknown option 'limt'");
+        this.assertThrows(func(): void {
+            repo.search("x", {"mode": "fuzzy"});
+        }, "mode must be");
+        this.assertThrows(func(): void {
+            repo.search("x", {"limit": -1});
+        }, "limit must be a non-negative int");
+        this.assertThrows(func(): void {
+            repo.search("x", {"offset": "2"});
+        }, "offset must be a non-negative int");
+        this.assertThrows(func(): void {
+            repo.search("x", {"prefix": "yes"});
+        }, "prefix must be a bool");
+        this.assertThrows(func(): void {
+            gebweb.SqlRepository<PlainRow>(db.Connection("sqlite", ":memory:"), PlainRow).search(
+                "x"
+            );
+        }, "PlainRow is not searchable");
+    }
+
+    @test
+    func inheritedFieldsAndStringIds(): void {
+        let database = database();
+        let notes = gebweb.SqlRepository<donor.StickyNote>(database, donor.StickyNote);
+        notes.createSearchIndex();
+        for (pair in [["n-b", "buy milk"], ["n-a", "milk the goat"], ["n-c", "call home"]]) {
+            let n = donor.StickyNote();
+            n.code = pair[0] as string;
+            n.text = pair[1] as string;
+            notes.save(n);
+        }
+        let found = notes.search("milk").map(func(donor.StickyNote n): string { return n.code; });
+        this.assertEquals(2, found.length());
+        this.assertTrue(found.contains("n-a") && found.contains("n-b"));
+        notes.delete("n-a");
+        this.assertEquals(1, notes.searchCount("milk"));
+    }
+
+    @test
+    func reindexRebuildsFromTheTable(): void {
+        let repo = seeded();
+        repo.database.exec("insert into fts_posts_fts (fts_posts_fts) values ('delete-all')");
+        this.assertEquals(0, repo.searchCount("geblang"));
+        this.assertEquals(4, repo.reindexSearch());
+        this.assertEquals(3, repo.searchCount("geblang"));
+    }
+
+    @test
+    func appSearchAndReindex(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useTransactions(app, conn);
+        donor.schema(gebweb.database(app));
+        let repo = gebweb.repositoryFor(app, donor.Post);
+        repo.createSearchIndex();
+        post(donor.PostRepository(gebweb.database(app)), "Geblang", null);
+        this.assertEquals(1, gebweb.search(app, donor.Post, "geblang").length());
+        gebweb.database(app).exec("insert into fts_posts_fts (fts_posts_fts) values ('delete-all')");
+        this.assertEquals(0, gebweb.search(app, donor.Post, "geblang").length());
+        let done = gebweb.reindexSearch(app, "Post");
+        this.assertEquals([{"entity": "Post", "table": "fts_posts", "rows": 1}], done);
+        this.assertEquals(1, gebweb.search(app, donor.Post, "geblang").length());
+        this.assertEquals(1, gebweb.reindexSearch(app, donor.Post).length());
+        this.assertThrows(func(): void {
+            gebweb.reindexSearch(app, "PlainRow");
+        }, "no @Searchable entity named 'PlainRow'");
+    }
+
+    @test
+    func searchJoinsRequestTransactions(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useTransactions(app, conn);
+        donor.schema(gebweb.database(app));
+        donor.PostRepository(gebweb.database(app)).createSearchIndex();
+        gebweb.addControllers(app, [PostController]);
+        let client = gebweb.TestClient(app, {"transaction": true});
+        for (title in ["Geblang one", "Geblang two", "Geblang three"]) {
+            this.assertEquals(201, client.post("/posts", {"title": title}).status);
+        }
+        this.assertEquals(
+            ["Geblang one", "Geblang two"],
+            client.get("/posts/search?q=geblang").json()
+        );
+        this.assertEquals(["Geblang three"], client.get("/posts/search?q=geblang&offset=2").json());
+        this.assertEquals([], client.get("/posts/search?q=%22%29%28NEAR").json());
+        client.rollback();
+        this.assertEquals(0, donor.PostRepository(gebweb.Database(conn)).searchCount("geblang"));
+    }
+
+    @test
+    func indexStatementsPerDriver(): void {
+        let sqlite = gebweb.searchIndexStatements(donor.Post, "sqlite");
+        let up = sqlite["up"] as list<any>;
+        this.assertEquals(
+            "CREATE VIRTUAL TABLE \"fts_posts_fts\" USING fts5(\"title\", \"body\", content='fts_posts', content_rowid='rowid', tokenize='unicode61');",
+            up[0]
+        );
+        this.assertEquals(5, up.length());
+        this.assertEquals(4, (sqlite["down"] as list<any>).length());
+        let pg = gebweb.searchIndexStatements(donor.Post, "postgres");
+        this.assertEquals(
+            "ALTER TABLE \"fts_posts\" ADD COLUMN \"search_vector\" tsvector GENERATED ALWAYS AS (setweight(to_tsvector('simple'::regconfig, coalesce(\"title\", '')), 'A') || setweight(to_tsvector('simple'::regconfig, coalesce(\"body\", '')), 'B')) STORED;",
+            (pg["up"] as list<any>)[0]
+        );
+        this.assertEquals(
+            "CREATE INDEX \"fts_posts_search_idx\" ON \"fts_posts\" USING GIN (\"search_vector\");",
+            (pg["up"] as list<any>)[1]
+        );
+        this.assertEquals("gebweb search: simple; title=A, body=B", pg["signature"]);
+        this.assertThrows(func(): void {
+            gebweb.searchIndexStatements(donor.Post, "mysql");
+        }, "full-text search is not supported on mysql");
+        this.assertThrows(func(): void {
+            gebweb.searchIndexStatements(PlainRow, "sqlite");
+        }, "PlainRow is not searchable");
+    }
+
+    @test
+    func postgresQueryShape(): void {
+        let spec = gebweb.entityInfo(donor.Post).search as gebweb.SearchSpec;
+        let stmt = searchmod.searchStatement(
+            spec,
+            "postgres",
+            ["id", "title"],
+            searchmod.tsQueryText(["geb", "eng"], true),
+            q.eq("status", "published"),
+            [],
+            10,
+            20,
+            false
+        );
+        this.assertEquals(
+            "SELECT \"id\", \"title\" FROM \"fts_posts\" WHERE \"search_vector\" @@ to_tsquery('simple'::regconfig, ?) AND (\"status\" = ?)" + " ORDER BY ts_rank('{0, 0, 0.25, 1}'::float4[], \"search_vector\", to_tsquery('simple'::regconfig, ?)) DESC, \"id\" LIMIT 10 OFFSET 20",
+            stmt["text"]
+        );
+        this.assertEquals(["geb:* & eng:*", "published", "geb:* & eng:*"], stmt["params"]);
+        let count = searchmod.searchStatement(spec, "postgres", [], "geb", null, [], -1, 0, true);
+        this.assertEquals(
+            "SELECT COUNT(*) AS \"count\" FROM \"fts_posts\" WHERE \"search_vector\" @@ to_tsquery('simple'::regconfig, ?)",
+            count["text"]
+        );
+        this.assertEquals("\"geb\"* \"eng\"*", searchmod.ftsMatchText(["geb", "eng"], true));
+    }
+}

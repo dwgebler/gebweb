@@ -364,6 +364,11 @@ A refresh flow needs its own stored, expiring credentials, atomic rotation and
 reuse detection. Do not implement refresh by repeatedly accepting an expired
 access token. These mechanisms are not supplied by `jwtIssue`.
 
+For browser sign-in with sessions, [Account flows](40a-account-flows.md)
+provides remember-me tokens that rotate on use, session invalidation on
+password change, email verification, password reset, two-factor sign-in and
+lockout.
+
 ## Hook into authentication and request handling
 
 Use a custom `Authenticator` or `CallbackAuthenticator` for another credential

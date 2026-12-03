@@ -1,0 +1,60 @@
+module locks_donor;
+
+import gebweb;
+import store;
+
+/** Records every call so tests can see what the framework asked for. */
+export class RecordingLockStore implements gebweb.LockStore {
+    gebweb.MemoryLockStore inner;
+    store.Store calls;
+
+    func RecordingLockStore() {
+        this.inner = gebweb.MemoryLockStore();
+        this.calls = store.Store();
+    }
+
+    func acquire(string key, string token, int ttlMs): bool {
+        this.calls.incr("acquire:" + key);
+        this.calls.set("ttl:" + key, ttlMs);
+        return this.inner.acquire(key, token, ttlMs);
+    }
+
+    func release(string key, string token): bool {
+        this.calls.incr("release:" + key);
+        return this.inner.release(key, token);
+    }
+
+    func extend(string key, string token, int ttlMs): bool {
+        return this.inner.extend(key, token, ttlMs);
+    }
+}
+
+let runs = store.Store();
+
+export func runCount(string name): int {
+    return (runs.get(name) ?? 0) as int;
+}
+
+export func resetRuns(): void {
+    runs.clear();
+}
+
+export class NightlyBase {
+    @Scheduled("* * * * *", withoutOverlapping: true, lockTtl: 120)
+    func rebuild(): void {
+        runs.incr("rebuild");
+    }
+
+    @Scheduled("* * * * *")
+    func overlapping(): void {
+        runs.incr("overlapping");
+    }
+}
+
+export class NightlyChild extends NightlyBase {
+    @Scheduled("* * * * *", withoutOverlapping: true, id: "child-report")
+    func report(): void {
+        runs.incr("report");
+        throw RuntimeError("report failed");
+    }
+}

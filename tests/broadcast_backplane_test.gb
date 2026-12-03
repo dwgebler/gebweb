@@ -1,0 +1,436 @@
+/**
+ * @title Broadcast backplane
+ * @summary Hubs on different instances share messages through a backplane:
+ * the in-process memory backplane, the messaging-topic backplane (over an
+ * in-process topic and, when GEBLANG_JOBS_AMQP_URL is set, RabbitMQ), echo
+ * dropping by instance id, channel isolation, back-pressure on remote
+ * delivery and useBroadcast configuration from code and services.yaml.
+ */
+import test;
+import async.atomic as atomic;
+import async.channel as ch;
+import gebweb;
+import io;
+import log;
+import path;
+import secrets;
+import store;
+import sys;
+import time;
+import broadcast_backplane_donor as donor;
+
+class Inbox {
+    store.Store state = store.Store();
+
+    func sendText(string msg): void {
+        this.state.update("messages", func(any current): any {
+            list<string> out = current == null ? [] : (current as list<string>).copy();
+            out.push(msg);
+            return out;
+        });
+    }
+
+    func messages(): list<string> {
+        return (this.state.get("messages") ?? []) as list<string>;
+    }
+}
+
+class GatedConn {
+    ch.Channel<bool> gate;
+    atomic.AtomicInt closed = atomic.AtomicInt();
+
+    func GatedConn(ch.Channel<bool> gate) {
+        this.gate = gate;
+    }
+
+    func sendText(string msg): void {
+        this.gate.recv();
+    }
+
+    func close(): void {
+        this.closed.store(1);
+    }
+}
+
+func waitFor(callable condition, int timeoutMs = 5000): bool {
+    int deadline = time.monotonic() + timeoutMs;
+    while (!(condition() as bool)) {
+        if (time.monotonic() > deadline) {
+            return false;
+        }
+        time.sleep(2);
+    }
+    return true;
+}
+
+class QuietSink implements log.LogInterface {
+    func handle(string level, string message, dict<string, any> fields): void {
+    }
+}
+
+func quiet(gebweb.GebwebApp app): void {
+    gebweb.useLogger(app, log.custom(QuietSink()));
+}
+
+func appWithYaml(string yaml): gebweb.GebwebApp {
+    let dir = io.tempDir("gebweb-broadcast-");
+    let p = path.join(dir, "services.yaml");
+    io.writeText(p, yaml);
+    let app = gebweb.app([], {"docs": false});
+    gebweb.loadConfig(app, p);
+    return app;
+}
+
+class BroadcastBackplaneTest extends test.Test {
+    @test
+    func memoryBackplaneFansOutAcrossInstancesWithoutEchoes(): void {
+        let bp = gebweb.memoryBackplane();
+        let a = gebweb.newHub({"backplane": bp, "instanceId": "a"});
+        let b = gebweb.newHub({"backplane": bp, "instanceId": "b"});
+        let onA = Inbox();
+        let onB1 = Inbox();
+        let onB2 = Inbox();
+        a.join(onA);
+        b.join(onB1);
+        b.join(onB2);
+
+        this.assertEquals(1, a.broadcast("from a"));
+        this.assertEquals(2, b.broadcast("from b"));
+        a.close();
+        b.close();
+
+        this.assertEquals(["from a", "from b"], onA.messages());
+        this.assertEquals(["from a", "from b"], onB1.messages());
+        this.assertEquals(["from a", "from b"], onB2.messages());
+    }
+
+    @test
+    func channelsAreIsolatedAndWithChannelSharesTheBackplane(): void {
+        let bp = gebweb.memoryBackplane();
+        let lobbyA = gebweb.newHub({"backplane": bp, "instanceId": "a"});
+        let lobbyB = gebweb.newHub({"backplane": bp, "instanceId": "b"});
+        let roomA = lobbyA.withChannel("room:1");
+        let roomB = lobbyB.withChannel("room:1");
+        this.assertEquals("a", roomA.instanceId);
+        this.assertEquals("room:1", roomA.channel);
+        let lobbyInbox = Inbox();
+        let roomInbox = Inbox();
+        lobbyB.join(lobbyInbox);
+        roomB.join(roomInbox);
+
+        roomA.broadcast("in the room");
+        lobbyA.broadcast("in the lobby");
+        lobbyB.close();
+        roomB.close();
+
+        this.assertEquals(["in the lobby"], lobbyInbox.messages());
+        this.assertEquals(["in the room"], roomInbox.messages());
+    }
+
+    @test
+    func broadcastExceptExcludesOnlyTheLocalSubscriber(): void {
+        let bp = gebweb.memoryBackplane();
+        let a = gebweb.newHub({"backplane": bp, "instanceId": "a"});
+        let b = gebweb.newHub({"backplane": bp, "instanceId": "b"});
+        let sender = Inbox();
+        let peer = Inbox();
+        let remote = Inbox();
+        let senderSub = a.join(sender);
+        a.join(peer);
+        b.join(remote);
+
+        this.assertEquals(1, a.broadcastExcept("hi", senderSub));
+        a.close();
+        b.close();
+
+        this.assertEquals([] as list<string>, sender.messages());
+        this.assertEquals(["hi"], peer.messages());
+        this.assertEquals(["hi"], remote.messages());
+    }
+
+    @test
+    func sameInstanceIdOnTwoHubsDropsTheMessageAsAnEcho(): void {
+        let bp = gebweb.memoryBackplane();
+        let a = gebweb.newHub({"backplane": bp, "instanceId": "same"});
+        let b = gebweb.newHub({"backplane": bp, "instanceId": "same"});
+        let onB = Inbox();
+        b.join(onB);
+        a.broadcast("ignored");
+        b.close();
+        this.assertEquals([] as list<string>, onB.messages());
+        this.assertTrue(gebweb.newHub().instanceId != gebweb.newHub().instanceId);
+    }
+
+    @test
+    func closedHubStopsReceivingFromTheBackplane(): void {
+        let bp = gebweb.memoryBackplane();
+        let a = gebweb.newHub({"backplane": bp, "instanceId": "a"});
+        let b = gebweb.newHub({"backplane": bp, "instanceId": "b"});
+        a.close();
+        let late = Inbox();
+        a.join(late);
+        b.broadcast("after close");
+        a.leave(a.join(Inbox()));
+        a.close();
+        this.assertEquals([] as list<string>, late.messages());
+    }
+
+    @test
+    func remoteDeliveryKeepsTheBoundedQueueAndDropsSlowSubscribers(): void {
+        let bp = gebweb.memoryBackplane();
+        let sender = gebweb.newHub({"backplane": bp, "instanceId": "a"});
+        let receiver = gebweb.newHub({"backplane": bp, "instanceId": "b", "queueSize": 2});
+        let gate = ch.Channel<bool>(0);
+        let slow = GatedConn(gate);
+        let fast = Inbox();
+        receiver.join(slow);
+        receiver.join(fast);
+        for (i in 0..<5) {
+            sender.broadcast("m" + (i as string));
+            let expected = i + 1;
+            this.assertTrue(waitFor(func(): bool { return fast.messages().length() >= expected; }));
+        }
+        this.assertEquals(1, slow.closed.load());
+        this.assertEquals(1, receiver.size());
+        gate.close();
+        receiver.close();
+        this.assertEquals(5, fast.messages().length());
+    }
+
+    @test
+    func malformedBackplanePayloadsAreIgnored(): void {
+        let bp = gebweb.memoryBackplane();
+        let hub = gebweb.newHub({"backplane": bp, "instanceId": "a"});
+        let inbox = Inbox();
+        hub.join(inbox);
+        bp.publish("gebweb.broadcast", "not json");
+        bp.publish("gebweb.broadcast", "[1, 2]");
+        bp.publish("gebweb.broadcast", "{\"origin\": \"b\", \"data\": 7}");
+        bp.publish("gebweb.broadcast", "{\"origin\": \"b\", \"data\": \"ok\"}");
+        hub.close();
+        this.assertEquals(["ok"], inbox.messages());
+    }
+
+    @test
+    func crossModuleBackplaneSubclassAndPublishFailures(): void {
+        let recording = donor.RecordingBackplane();
+        let hub = gebweb.newHub({"backplane": recording, "channel": "news"});
+        let peer = gebweb.newHub({"backplane": recording, "channel": "news"});
+        let inbox = Inbox();
+        peer.join(inbox);
+        hub.broadcast("one");
+        this.assertEquals(1, recording.published.get("news"));
+        this.assertEquals(["one"], (func(): list<string> { peer.close(); return inbox.messages(); })());
+
+        let logged = store.Store();
+        let failing = gebweb.newHub({
+            "backplane": donor.FailingBackplane(),
+            "logSink": func(string level, string message, dict<string, any> fields): void {
+                logged.set(level, message);
+            },
+        });
+        let local = Inbox();
+        failing.join(local);
+        this.assertEquals(1, failing.broadcast("still local"));
+        failing.close();
+        this.assertEquals(["still local"], local.messages());
+        this.assertTrue((logged.get("warn") as string).contains("backplane unavailable"));
+    }
+
+    @test
+    func newHubValidatesBackplaneOptions(): void {
+        this.assertThrows(func(): void { gebweb.newHub({"backplane": "redis"}); });
+        this.assertThrows(func(): void { gebweb.newHub({"channel": ""}); });
+        this.assertThrows(func(): void { gebweb.newHub({"instanceId": ""}); });
+        this.assertThrows(func(): void { gebweb.messagingBackplane("not a topic"); });
+        let broker = donor.LoopbackBroker();
+        this.assertThrows(func(): void { gebweb.messagingBackplane(broker.topic(), {"restartDelayMs": 0}); });
+    }
+
+    @test
+    func messagingBackplaneCarriesMessagesBetweenInstances(): void {
+        this.exerciseMessaging(donor.LoopbackBroker(), false);
+    }
+
+    @test
+    func messagingBackplaneDecodesBytesBodiesAndUsesManagedTopics(): void {
+        let broker = donor.LoopbackBroker();
+        broker.asBytes = true;
+        this.exerciseMessaging(broker, true);
+    }
+
+    func exerciseMessaging(donor.LoopbackBroker broker, bool managed): void {
+        let topicA = managed ? broker.managedTopic() : broker.topic();
+        let topicB = managed ? broker.managedTopic() : broker.topic();
+        let bpA = gebweb.messagingBackplane(topicA);
+        let bpB = gebweb.messagingBackplane(topicB);
+        let a = gebweb.newHub({"backplane": bpA, "instanceId": "a"});
+        let b = gebweb.newHub({"backplane": bpB, "instanceId": "b"});
+        let roomB = b.withChannel("room");
+        let onA = Inbox();
+        let onB = Inbox();
+        let onRoom = Inbox();
+        a.join(onA);
+        b.join(onB);
+        roomB.join(onRoom);
+
+        a.broadcast("hello");
+        a.withChannel("room").broadcast("room only");
+        this.assertTrue(waitFor(func(): bool { return onB.messages().length() == 1 && onRoom.messages().length() == 1; }));
+        b.broadcast("back");
+        this.assertTrue(waitFor(func(): bool { return onA.messages().length() == 2; }));
+
+        a.close();
+        b.close();
+        roomB.close();
+        bpA.close();
+        bpB.close();
+        bpB.close();
+        this.assertEquals(["hello", "back"], onA.messages());
+        this.assertEquals(["hello", "back"], onB.messages());
+        this.assertEquals(["room only"], onRoom.messages());
+        if (managed) {
+            this.assertEquals(true, topicA.state.get("managed"));
+        }
+        this.assertEquals(true, topicA.state.get("closed"));
+        this.assertThrows(func(): void { bpA.publish("x", "y"); });
+    }
+
+    @tag("integration")
+    @test
+    func rabbitMqTopicBackplane(): void {
+        string url = sys.getenv("GEBLANG_JOBS_AMQP_URL") ?? "";
+        if (url == "") {
+            this.skip("set GEBLANG_JOBS_AMQP_URL to run against RabbitMQ");
+            return;
+        }
+        dict<string, any> topic = {"driver": "rabbitmq", "url": url, "topic": "gebweb-bp-" + secrets.randomHex(6), "durable": false};
+        let bpA = gebweb.messagingBackplane(topic);
+        let bpB = gebweb.messagingBackplane(topic);
+        let a = gebweb.newHub({"backplane": bpA, "instanceId": "a"});
+        let b = gebweb.newHub({"backplane": bpB, "instanceId": "b"});
+        let onA = Inbox();
+        let onB = Inbox();
+        a.join(onA);
+        b.join(onB);
+        /* The fanout queue binds on the subscriber task; publish until it is live. */
+        this.assertTrue(waitFor(func(): bool {
+            a.broadcast("ping");
+            time.sleep(50);
+            return onB.messages().length() > 0;
+        }, 20000));
+        a.close();
+        b.close();
+        bpA.close();
+        bpB.close();
+        this.assertTrue(onB.messages().contains("ping"));
+        for (m in onA.messages()) {
+            this.assertEquals("ping", m);
+        }
+    }
+}
+
+class UseBroadcastTest extends test.Test {
+    @test
+    func defaultsToALocalHubRegisteredForInjection(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useBroadcast(app);
+        let hub = gebweb.resolve(app, gebweb.Hub) as gebweb.Hub;
+        this.assertTrue(hub == gebweb.broadcastHub(app));
+        this.assertNull(hub.backplane);
+        this.assertEquals("gebweb.broadcast", hub.channel);
+        this.assertThrows(func(): void { gebweb.useBroadcast(app); });
+    }
+
+    @test
+    func codeOptionsConfigureTheSharedHub(): void {
+        let bp = gebweb.memoryBackplane();
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useBroadcast(app, {"backplane": bp, "channel": "chat", "instanceId": "web-1", "queueSize": 8});
+        let hub = gebweb.broadcastHub(app);
+        this.assertTrue(hub.backplane == bp);
+        this.assertEquals("chat", hub.channel);
+        this.assertEquals("web-1", hub.instanceId);
+        this.assertEquals(8, hub.queueSize);
+
+        let other = gebweb.newHub({"backplane": bp, "channel": "chat", "instanceId": "web-2"});
+        let inbox = Inbox();
+        hub.join(inbox);
+        other.broadcast("cross");
+        hub.close();
+        this.assertEquals(["cross"], inbox.messages());
+    }
+
+    @test
+    func servicesYamlConfiguresTheHubAndOptionsOverrideIt(): void {
+        let app = appWithYaml(
+            "parameters:\n" +
+            "  node.name: node-7\n" +
+            "services:\n" +
+            "  app.backplane:\n" +
+            "    class: RecordingBackplane\n" +
+            "broadcast:\n" +
+            "  backplane: \"@app.backplane\"\n" +
+            "  channel: events\n" +
+            "  instanceId: \"%node.name%\"\n" +
+            "  queueSize: 4\n"
+        );
+        gebweb.useBroadcast(app, {"queueSize": 16});
+        let hub = gebweb.broadcastHub(app);
+        this.assertTrue(hub.backplane instanceof donor.RecordingBackplane);
+        this.assertTrue(hub.backplane == gebweb.service(app, "app.backplane"));
+        this.assertEquals("events", hub.channel);
+        this.assertEquals("node-7", hub.instanceId);
+        this.assertEquals(16, hub.queueSize);
+    }
+
+    @test
+    func servicesYamlMemoryAndMessagingBackplanes(): void {
+        let memoryApp = appWithYaml("broadcast:\n  backplane: memory\n");
+        gebweb.useBroadcast(memoryApp);
+        this.assertTrue(gebweb.broadcastHub(memoryApp).backplane instanceof gebweb.MemoryBackplane);
+
+        let messagingApp = appWithYaml(
+            "services:\n" +
+            "  app.topic:\n" +
+            "    class: LoopbackTopic\n" +
+            "broadcast:\n" +
+            "  backplane: messaging\n" +
+            "  topic: \"@app.topic\"\n" +
+            "  restartDelayMs: 5\n"
+        );
+        quiet(messagingApp);
+        gebweb.useBroadcast(messagingApp);
+        let hub = gebweb.broadcastHub(messagingApp);
+        this.assertTrue(hub.backplane instanceof gebweb.MessagingBackplane);
+        let topic = gebweb.service(messagingApp, "app.topic") as donor.LoopbackTopic;
+        this.assertEquals(5, (hub.backplane as gebweb.MessagingBackplane).restartDelayMs);
+        this.assertTrue(gebweb.shutdown(messagingApp, {"timeoutMs": 2000}));
+        this.assertEquals(true, topic.state.get("closed"));
+    }
+
+    @test
+    func invalidConfigurationIsRejected(): void {
+        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "redis"}); });
+        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "messaging"}); });
+        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "@missing"}); });
+        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"chanel": "typo"}); });
+        this.assertThrows(func(): void { appWithYaml("broadcast: memory\n"); });
+    }
+
+    @test
+    func messagingBackplaneFromCodeIsClosedOnShutdown(): void {
+        let broker = donor.LoopbackBroker();
+        let topic = broker.topic();
+        let app = gebweb.app([], {"docs": false});
+        quiet(app);
+        gebweb.useBroadcast(app, {"backplane": "messaging", "topic": topic, "instanceId": "x"});
+        let hub = gebweb.broadcastHub(app);
+        this.assertTrue(hub.backplane instanceof gebweb.MessagingBackplane);
+        let inbox = Inbox();
+        hub.join(inbox);
+        this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 2000}));
+        this.assertEquals(true, topic.state.get("closed"));
+        this.assertEquals(0, hub.size());
+    }
+}

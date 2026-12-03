@@ -109,11 +109,13 @@ Use `request` for headers on GET or for a DELETE body.
 
 ### Client address
 
-`TestClient(app, opts = {})` has one option:
+`TestClient(app, opts = {})` takes these options:
 
 | Option | Type | Default | Effect |
 |--------|------|---------|--------|
 | `clientIp` | `string` | `127.0.0.1` | Request address, also used to construct `remoteAddr`. |
+| `transaction` | `bool` | `false` | Run requests in a test transaction; see the reference below. |
+| `validateSchemas` | `bool` | `false` | Check every response against the OpenAPI contract; see [Contract tests](#contract-tests-against-openapi). |
 
 Use a different client address when testing IP-based policies. This is a
 synthetic request address; no connection is made to it:
@@ -294,14 +296,103 @@ ada@example.com
 | Member | Type | Meaning |
 |--------|------|---------|
 | `status` | `int` | HTTP response status. |
-| `headers` | `dict<string, any>` | Response headers; some values, such as multiple cookies, can be lists. |
+| `headers` | `dict<string, any>` | Response headers keyed by the names a real client receives (`Etag`, `Www-Authenticate`); some values, such as multiple cookies, can be lists. Use `header(name)` to look one up by any casing. |
 | `body` | `any` | Raw body value. |
 | `json()` | `any` | Parse a string body as JSON; otherwise return the body unchanged. |
 | `text()` | `string` | String body as-is, bytes converted to a string, other values JSON-encoded. |
+| `header(name)` | `?string` | A response header by case-insensitive name. |
 | `assertStatus(want)` | `void` | Throw `AssertionError` if the status differs. |
+| `assertMatchesSchema()` | `void` | Throw `AssertionError` unless the response matches the route's OpenAPI contract; see [Contract tests](#contract-tests-against-openapi). |
 
 Prefer assertions on meaningful fields to snapshots of an entire response
 whose unrelated fields can change. Avoid depending on JSON object key order.
+
+## Contract tests against OpenAPI
+
+The app's [OpenAPI document](13-openapi.md) is a contract: each route
+declares its statuses, content types and body schemas. `assertMatchesSchema()`
+checks a response against the document generated from the same app, so a
+handler that drifts from its documentation fails a test instead of a client.
+The check finds the route that matches the request, then requires:
+
+- the status is declared for that route, exactly or through a `4XX` style range
+  or `default`;
+- the response's media type is one the status declares, when it declares
+  content;
+- a JSON body, including `+json` media types such as
+  `application/problem+json`, matches the declared schema.
+
+Error responses are part of the contract: declare them with `@ApiResponse` and
+a `schema:` such as `errors.Problem`, and the Problem Details body is checked
+like any other. A failure names the route template, the status and the JSON
+path of the first mismatch:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import gebweb.errors as errors;
+import http;
+import io;
+
+class Article {
+    int id;
+    string title;
+
+    func Article(int id, string title) {
+        this.id = id;
+        this.title = title;
+    }
+}
+
+@Controller("/articles")
+class ArticleController extends gebweb.Controller {
+    @Get("/{id}")
+    @ApiResponse(404, "Not found", schema: errors.Problem)
+    func show(int id): Article {
+        if (id == 0) {
+            this.notFound("no article 0");
+        }
+        return Article(id, "Contracts");
+    }
+
+    @Get("/legacy")
+    @ApiResponse(200, "An article", schema: Article)
+    func legacy(): http.Response {
+        return this.json({"id": "7", "title": "Drifted"});
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app());
+client.get("/articles/1").assertMatchesSchema();
+client.get("/articles/0").assertMatchesSchema();
+try {
+    client.get("/articles/legacy").assertMatchesSchema();
+} catch (AssertionError e) {
+    io.println(e.message);
+}
+```
+
+Output:
+
+```text
+GET /articles/legacy -> 200: $.id: expected integer, got string
+```
+
+To check every response a client receives, pass `validateSchemas: true`. The
+first nonconforming response throws `AssertionError` from the request call
+itself. Requests that match no documented route, such as an unknown path, are
+not checked in this mode; `assertMatchesSchema()` on such a response fails:
+
+<!-- doctest:fragment context=app -->
+```gb
+let strict = gebweb.TestClient(app, {"validateSchemas": true});
+strict.get("/health").assertStatus(200);
+```
+
+A route documented only as `200` that answers `201` or `404` fails the check:
+add `@ApiResponse` entries for every status the route can return, including
+validation (`422`) and authentication (`401`) failures you exercise in tests.
+The document is rebuilt when routes are added after the client was created.
 
 ## Cookies and headers
 
@@ -440,11 +531,13 @@ for connection examples.
 
 - `gebweb.TestClient(app, opts = {}): TestClient`, where `opts.clientIp` defaults
   to `127.0.0.1` and `opts.transaction: true` runs the client's requests in a
-  test transaction that `client.rollback()` discards; see
-  [Request transactions](06c-transactions.md#testing-with-rollback). Build
+  test transaction that `client.rollback()` discards (see
+  [Request transactions](06c-transactions.md#testing-with-rollback)), and
+  `opts.validateSchemas: true` checks every response against the app's
+  OpenAPI document. Build
   test rows with factories and seeders; see
   [Factories and seeders](06e-factories-and-seeders.md).
 - Requests: `get`, `post`, `put`, `patch`, `delete`, `request`, `send`, `multipart`.
-- Results: `TestResponse.status`, `headers`, `body`, `json()`, `text()` and
-  `assertStatus(want)`.
+- Results: `TestResponse.status`, `headers`, `body`, `json()`, `text()`,
+  `header(name)`, `assertStatus(want)` and `assertMatchesSchema()`.
 - Runner: `geblang test tests/`; repeat with `--runtime=evaluator` for parity.

@@ -1,0 +1,190 @@
+module authflows_donor;
+import crypt;
+import db;
+import gebweb;
+import web.session as session;
+
+@Entity("accounts")
+export class Account {
+    @Id
+    ?int id = null;
+
+    string email = "";
+
+    string passwordHash = "";
+
+    bool verified = false;
+}
+
+export class AccountRepository extends gebweb.SqlRepository<Account> {
+    func AccountRepository(any database) {
+        parent(database, Account);
+    }
+}
+
+export class AccountProvider implements gebweb.UserProvider {
+    AccountRepository accounts;
+
+    func AccountProvider(AccountRepository accounts) {
+        this.accounts = accounts;
+    }
+
+    func findByEmail(string email): ?any {
+        return this.accounts.findOneBy({"email": email.lower()});
+    }
+
+    func findById(string id): ?any {
+        try {
+            return this.accounts.find(id.toInt());
+        } catch (ValueError e) {
+            return null;
+        }
+    }
+
+    func idOf(any user): string {
+        return (user as Account).id as string;
+    }
+
+    func emailOf(any user): string {
+        return (user as Account).email;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as Account).passwordHash;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        let account = user as Account;
+        account.passwordHash = hash;
+        this.accounts.save(account);
+    }
+
+    func isVerified(any user): bool {
+        return (user as Account).verified;
+    }
+
+    func markVerified(any user): void {
+        let account = user as Account;
+        account.verified = true;
+        this.accounts.save(account);
+    }
+}
+
+export class Clock {
+    int now = 1800000000;
+
+    func advance(int seconds): void {
+        this.now += seconds;
+    }
+}
+
+class AccountController {
+    @Get("/me")
+    @Auth
+    func me(Account user): dict<string, any> {
+        return {"email": user.email};
+    }
+
+    @Get("/verified-only")
+    @RequiresVerified
+    func verifiedOnly(Account user): dict<string, any> {
+        return {"email": user.email};
+    }
+}
+
+export class Harness {
+    db.Connection conn;
+    gebweb.GebwebApp app;
+    gebweb.AuthFlows flows;
+    AccountRepository accounts;
+    any mailer;
+    Clock clock;
+    gebweb.TestClient client;
+
+    func Harness(dict<string, any> opts = {}, dict<string, any> routeOpts = {}, bool csrf = false, string configPath = "") {
+        this.conn = db.connect("sqlite", ":memory:");
+        this.conn.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)");
+        gebweb.migrateAuthFlows(this.conn);
+        this.clock = Clock();
+        this.accounts = AccountRepository(this.conn);
+        this.app = gebweb.app([AccountController()]);
+        if (!configPath.isEmpty()) {
+            gebweb.loadConfig(this.app, configPath);
+        }
+        if (csrf) {
+            gebweb.useCsrf(this.app, {"secret": "csrf-secret-for-auth-flow-tests-0123456789"});
+        }
+        gebweb.useSession(this.app, session.memorySessionStore(3600));
+        gebweb.useSignedUrls(this.app, {"keys": ["signed-url-key-for-auth-flow-tests-0123456789"]});
+        this.mailer = gebweb.memoryMailer();
+        gebweb.useMailer(this.app, this.mailer);
+        let clock = this.clock;
+        dict<string, any> settings = {
+            "connection": this.conn,
+            "secret": "auth-flow-secret-for-tests-0123456789abcdef",
+            "clock": func(): int { return clock.now; },
+            "issuer": "Example App",
+        };
+        for (key, value in opts) {
+            settings[key] = value;
+        }
+        this.flows = gebweb.authFlows(this.app, AccountProvider(this.accounts), settings);
+        gebweb.useAuth(this.app, Account, [this.flows.authenticator()]);
+        gebweb.useAuthFlows(this.app, routeOpts);
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func addAccount(string email, string password, bool verified = false): Account {
+        let account = Account();
+        account.email = email;
+        account.passwordHash = crypt.passwordHash(password);
+        account.verified = verified;
+        return this.accounts.save(account);
+    }
+
+    func reload(Account account): Account {
+        return this.accounts.find(account.id) as Account;
+    }
+
+    func sent(): list<dict<string, any>> {
+        return this.mailer.sent as list<dict<string, any>>;
+    }
+
+    func close(): void {
+        this.conn.close();
+    }
+}
+
+/** The cookies a response sets, by name; an expired cookie maps to "". */
+export func setCookies(any response): dict<string, string> {
+    dict<string, string> out = {};
+    for (name, value in response.headers as dict<string, any>) {
+        if (name.lower() != "set-cookie") {
+            continue;
+        }
+        for (raw in value instanceof list ? value as list<any> : [value]) {
+            string first = (raw as string).split(";")[0] as string;
+            int eq = first.indexOf("=");
+            out[first.substring(0, eq).trim()] = (raw as string).contains("Max-Age=0") ? "" : first.substring(eq + 1);
+        }
+    }
+    return out;
+}
+
+/** A Cookie header from name/value pairs, skipping cleared cookies. */
+export func cookieHeader(dict<string, string> cookies): string {
+    list<string> parts = [];
+    for (name, value in cookies) {
+        if (!value.isEmpty()) {
+            parts.push(name + "=" + value);
+        }
+    }
+    return parts.join("; ");
+}
+
+/** The first link in a mail body. */
+export func linkIn(string body): string {
+    int start = body.indexOf("href=\"") + 6;
+    int end = body.substring(start).indexOf("\"") + start;
+    return body.substring(start, end).replace("&amp;", "&");
+}

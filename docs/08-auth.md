@@ -15,7 +15,8 @@ caller may do. Gebweb separates the two:
 Choose the credential to fit the client: sessions for a browser app, JWT
 bearer tokens for an API whose tokens come from an issuer, API keys for
 service accounts. For a complete password-login application, see
-[Building authentication](40-authentication.md).
+[Building authentication](40-authentication.md); for verification, password
+reset, remember-me and two-factor sign-in, see [Account flows](40a-account-flows.md).
 
 ## Signed tokens (JWT)
 
@@ -634,3 +635,4 @@ scheme, protected operations carry `x-authentication-required: true`. See
 | `gebweb.registerPolicies(app, policies)` | Register policy instances explicitly. |
 | `gebweb.useSecurityScheme(app, name, definition, setAsDefault)` | Add an OpenAPI security scheme. |
 | `@Auth`, `@RequiresRole(...)`, `@RequiresPermission(...)`, `@Can(action, type)`, `@Policy(type)` | Gates and policy methods. |
+| `@RequiresVerified` | Implies `@Auth`; 403 for a user whose email address is unverified. Needs [account flows](40a-account-flows.md#email-verification). |

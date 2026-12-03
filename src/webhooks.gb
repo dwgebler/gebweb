@@ -5,6 +5,7 @@ import json;
 import crypt;
 import datetime;
 import secrets as secstdlib;
+import gebweb.httpclient as httpclientmod;
 import gebweb.jobs as jobsmod;
 
 export class WebhookSubscription {
@@ -35,6 +36,8 @@ export class WebhookConfig {
     ?callable signer;
     ?callable deadLetter;
     int maxAttempts;
+    /* Deliveries never use client retries: the job queue retries them. */
+    httpclientmod.HttpClient client;
 
     func WebhookConfig(dict<string, any> opts) {
         this.subscriptions = opts.contains("seed") ? opts["seed"] as list<WebhookSubscription> : [];
@@ -44,6 +47,14 @@ export class WebhookConfig {
         this.signer = opts.contains("signer") ? opts["signer"] as callable : null;
         this.deadLetter = opts.contains("deadLetter") ? opts["deadLetter"] as callable : null;
         this.maxAttempts = opts.contains("maxAttempts") ? opts["maxAttempts"] as int : 5;
+        let client = opts["httpClient"] ?? null;
+        if (client != null && !(client instanceof httpclientmod.HttpClient)) {
+            throw ValueError("useWebhooks: httpClient must be a gebweb HttpClient or a registered client name");
+        }
+        /* One breaker across every subscriber URL would let one failing endpoint block the rest. */
+        this.client = client != null
+            ? client as httpclientmod.HttpClient
+            : httpclientmod.HttpClient("webhooks", {"retry": false, "circuitBreaker": false});
     }
 }
 
@@ -140,11 +151,7 @@ export func deliverNow(WebhookConfig cfg, WebhookSubscription sub, string event,
         string sig = cfg.signer != null ? (cfg.signer)(body, sub.secret) as string : defaultSign(body, sub.secret);
         headers[cfg.signatureHeader] = sig;
     }
-    let response = http.request(sub.url)
-        .withMethod("POST")
-        .withHeaders(headers)
-        .withBody(body)
-        .send();
+    let response = cfg.client.post(sub.url, null, {"headers": headers, "body": body, "retry": false});
     if (response.isSuccessful()) {
         return response;
     }

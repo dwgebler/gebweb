@@ -31,6 +31,8 @@ import datetime;
 import io;
 import web;
 import gebweb.app as appmod;
+import gebweb.contract as contractmod;
+import gebweb.openapi as openapi;
 import gebweb.request as reqmod;
 import gebweb.transactions as txmod;
 
@@ -38,11 +40,33 @@ export class TestResponse {
     int status;
     dict<string, any> headers;
     any body;
+    string method;
+    string path;
+    ?callable contractSource;
 
-    func TestResponse(int status, dict<string, any> headers, any body) {
+    func TestResponse(int status, dict<string, any> headers, any body, string method = "", string path = "", ?callable contractSource = null) {
         this.status = status;
         this.headers = headers;
         this.body = body;
+        this.method = method;
+        this.path = path;
+        this.contractSource = contractSource;
+    }
+
+    /**
+     * Throws an AssertionError unless the app's OpenAPI document declares
+     * this status for the matched route, the Content-Type, and a body
+     * matching the response schema.
+     */
+    func assertMatchesSchema(): void {
+        if (this.contractSource == null) {
+            throw AssertionError("assertMatchesSchema needs a response returned by TestClient");
+        }
+        let contract = (this.contractSource as callable)() as contractmod.Contract;
+        let failure = contract.check(this.method, this.path, this.status, this.headers, this.body, true);
+        if (failure != null) {
+            throw AssertionError(failure as string);
+        }
     }
 
     /** Returns the body parsed as JSON if it's a string, or as-is when
@@ -65,6 +89,16 @@ export class TestResponse {
         return json.stringify(this.body);
     }
 
+    /** Case-insensitive header lookup; null when absent. */
+    func header(string name): ?string {
+        for (k, v in this.headers.items()) {
+            if ((k as string).lower() == name.lower()) {
+                return v == null ? null : v as string;
+            }
+        }
+        return null;
+    }
+
     /** Throws an AssertionError when the status does not match. */
     func assertStatus(int want): void {
         if (this.status != want) {
@@ -79,6 +113,15 @@ export class TestResponse {
     }
 }
 
+/** Spells a header name the way a real client receives it off the wire. */
+func wireHeaderName(string name): string {
+    list<string> parts = [];
+    for (part in name.split("-")) {
+        parts.push(part.isEmpty() ? part : part.substring(0, 1).upper() + part.substring(1).lower());
+    }
+    return parts.join("-");
+}
+
 export class TestClient {
     appmod.GebwebApp app;
     /* dispatcher() is pure over the router, so cache once. */
@@ -86,23 +129,41 @@ export class TestClient {
 
     string clientIp;
     bool transactional;
+    bool validateSchemas;
+    ?contractmod.Contract contract;
+    int contractRoutes;
 
     /**
      * `opts.transaction: true` opens a transaction on the useTransactions
      * connection that every request and `gebweb.database(app)` call joins;
      * `rollback()` (in tearDown) discards everything the test wrote.
+     * `opts.validateSchemas: true` checks every response against the
+     * app's OpenAPI document and throws on the first mismatch.
      */
     func TestClient(appmod.GebwebApp app, dict<string, any> opts = {}) {
         this.app = app;
         this.dispatch = appmod.dispatcher(app);
         this.clientIp = opts.contains("clientIp") ? opts["clientIp"] as string : "127.0.0.1";
         this.transactional = (opts["transaction"] ?? false) as bool;
+        this.validateSchemas = (opts["validateSchemas"] ?? false) as bool;
+        this.contract = null;
+        this.contractRoutes = -1;
         if (this.transactional) {
             if (app.transactionConfig == null) {
                 throw RuntimeError("TestClient transaction option needs gebweb.useTransactions(app, conn) first");
             }
             txmod.beginTest(app.transactionConfig as txmod.TransactionConfig);
         }
+    }
+
+    /* Rebuilt when routes are added after the client was created. */
+    func contractFor(): contractmod.Contract {
+        int routes = this.app.routeMetadata.length();
+        if (this.contract == null || routes != this.contractRoutes) {
+            this.contract = contractmod.Contract(openapi.build(this.app.info, this.app.routeMetadata, this.app.auth));
+            this.contractRoutes = routes;
+        }
+        return this.contract as contractmod.Contract;
     }
 
     /** Rolls back the test transaction opened by `opts.transaction`. */
@@ -197,9 +258,10 @@ export class TestClient {
                 }
             }
         }
+        string decodedPath = reqmod.pathDecode(rawPath);
         let request = {
             "method": method,
-            "path": reqmod.pathDecode(rawPath),
+            "path": decodedPath,
             "query": query,
             "headers": headers,
             "body": rawBody,
@@ -213,7 +275,9 @@ export class TestClient {
         }
         dict<string, any> respHeaders = {};
         if (response.contains("headers")) {
-            respHeaders = response["headers"] as dict<string, any>;
+            for (k, v in (response["headers"] as dict<string, any>).items()) {
+                respHeaders[wireHeaderName(k as string)] = v;
+            }
         }
         any respBody = "";
         if (response.contains("body")) {
@@ -233,6 +297,16 @@ export class TestClient {
                 respBody = "Not Found\n";
             }
         }
-        return TestResponse(status, respHeaders, respBody);
+        TestClient client = this;
+        let result = TestResponse(status, respHeaders, respBody, method, decodedPath, func(): contractmod.Contract {
+            return client.contractFor();
+        });
+        if (this.validateSchemas) {
+            let failure = this.contractFor().check(method, decodedPath, status, respHeaders, respBody, false);
+            if (failure != null) {
+                throw AssertionError(failure as string);
+            }
+        }
+        return result;
     }
 }

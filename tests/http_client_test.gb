@@ -1,0 +1,706 @@
+/**
+ * @title Resilient outbound HTTP client
+ * @summary Named clients with base URL, headers and auth; retry with
+ * backoff for idempotent methods only, Retry-After, a consecutive-failure
+ * circuit breaker with a half-open probe, a bulkhead, event/log/metrics
+ * hooks, services.yaml registration, a cross-module subclass, and the
+ * OIDC and webhook call sites moved onto it.
+ */
+import test;
+import async;
+import datetime;
+import gebweb;
+import gebweb.httpclient as hc;
+import gebweb.oidc as oidc;
+import gebweb.webhooks as webhooks;
+import http;
+import io;
+import json;
+import log;
+import net;
+import path;
+import store;
+import time;
+import http_client_donor as donor;
+
+/* A local upstream: each path replays its scripted responses, then answers 200 with the request echoed. */
+class Upstream {
+    int server;
+    string base;
+    store.Store state;
+
+    func Upstream() {
+        this.state = store.Store();
+        let state = this.state;
+        this.server = http.listen("127.0.0.1:0", func(dict<string, any> request): dict<string, any> {
+            string p = request["path"] as string;
+            state.incr("hits:" + p);
+            state.incr("active");
+            try {
+                state.set("last:" + p, request);
+                let scripted = state.get("script:" + p);
+                dict<string, any> reply = {"status": 200};
+                if (scripted != null && (scripted as list<any>).length() > 0) {
+                    let queue = scripted as list<any>;
+                    reply = queue[0] as dict<string, any>;
+                    state.set("script:" + p, queue.slice(1, queue.length()));
+                }
+                int sleepMs = (reply["sleepMs"] ?? 0) as int;
+                if (sleepMs > 0) {
+                    time.sleep(sleepMs);
+                }
+                return {
+                    "status": reply["status"],
+                    "headers": reply["headers"] ?? {"Content-Type": "application/json"},
+                    "body": reply["body"] ?? json.stringify({"method": request["method"], "query": request["query"] ?? ""}),
+                };
+            } finally {
+                state.incr("active", -1);
+            }
+        });
+        this.base = "http://" + http.serverAddr(this.server);
+    }
+
+    func script(string p, list<dict<string, any>> replies): void {
+        this.state.set("script:" + p, replies);
+    }
+
+    func hits(string p): int {
+        return (this.state.get("hits:" + p) ?? 0) as int;
+    }
+
+    func last(string p): dict<string, any> {
+        return this.state.get("last:" + p) as dict<string, any>;
+    }
+
+    func close(): void {
+        http.shutdown(this.server, 1000);
+    }
+}
+
+class Events {
+    store.Store state = store.Store();
+
+    func hook(): callable {
+        let state = this.state;
+        return func(dict<string, any> event): void {
+            state.update("events", func(any current): any {
+                list<any> out = current == null ? [] : (current as list<any>).copy();
+                out.push(event);
+                return out;
+            });
+        };
+    }
+
+    func ofType(string kind): list<dict<string, any>> {
+        list<dict<string, any>> out = [];
+        for (e in (this.state.get("events") ?? []) as list<any>) {
+            if ((e as dict<string, any>)["type"] == kind) {
+                out.push(e as dict<string, any>);
+            }
+        }
+        return out;
+    }
+}
+
+class QuietSink implements log.LogInterface {
+    func handle(string level, string message, dict<string, any> fields): void {
+    }
+}
+
+func fastRetry(dict<string, any> extra = {}): dict<string, any> {
+    dict<string, any> out = {"maxAttempts": 3, "baseDelayMs": 1, "maxDelayMs": 5, "jitter": false};
+    for (k, v in extra) {
+        out[k] = v;
+    }
+    return out;
+}
+
+class HttpClientRequestTest extends test.Test {
+    Upstream up;
+
+    func setUp(): void {
+        this.up = Upstream();
+    }
+
+    func tearDown(): void {
+        this.up.close();
+    }
+
+    @test
+    func baseUrlHeadersAuthQueryAndBodies(): void {
+        let client = gebweb.newHttpClient("api", {
+            "baseUrl": this.up.base,
+            "headers": {"X-App": "shop"},
+            "auth": {"bearer": "t0ken"},
+        });
+        let r = client.get("/search", {"query": {"q": "red shoes", "tag": ["a", "b"], "skip": null}});
+        this.assertEquals(200, r.status());
+        let seen = this.up.last("/search");
+        this.assertEquals("q=red+shoes&tag=a&tag=b", seen["query"]);
+        this.assertEquals("Bearer t0ken", seen["headers"]["Authorization"]);
+        this.assertEquals("shop", seen["headers"]["X-App"]);
+
+        client.post("/items", {"name": "boot"});
+        this.assertEquals({"name": "boot"}, json.parse(this.up.last("/items")["body"] as string));
+        this.assertEquals("application/json", this.up.last("/items")["headers"]["Content-Type"]);
+
+        client.put("/form", null, {"form": {"a": "1 2", "b": "x&y"}});
+        this.assertEquals("a=1+2&b=x%26y", this.up.last("/form")["body"]);
+        this.assertEquals("application/x-www-form-urlencoded", this.up.last("/form")["headers"]["Content-Type"]);
+
+        let basic = gebweb.newHttpClient("basic", {"baseUrl": this.up.base, "auth": {"basic": {"username": "ada", "password": "pw"}}});
+        basic.get("/b");
+        this.assertEquals("Basic YWRhOnB3", this.up.last("/b")["headers"]["Authorization"]);
+        let keyed = gebweb.newHttpClient("keyed", {"baseUrl": this.up.base, "auth": {"header": {"name": "X-Api-Key", "value": "k1"}}});
+        keyed.delete("/k");
+        this.assertEquals("k1", this.up.last("/k")["headers"]["X-Api-Key"]);
+        this.assertEquals("DELETE", this.up.last("/k")["method"]);
+    }
+
+    @test
+    func idempotentMethodsRetryUntilSuccess(): void {
+        let events = Events();
+        let client = gebweb.newHttpClient("api", {"baseUrl": this.up.base, "retry": fastRetry(), "onEvent": events.hook()});
+        this.up.script("/flaky", [{"status": 503}, {"status": 502}]);
+        let r = client.get("/flaky");
+        this.assertEquals(200, r.status());
+        this.assertEquals(3, this.up.hits("/flaky"));
+        this.assertEquals(2, events.ofType("retry").length());
+        this.assertEquals("503", events.ofType("retry")[0]["reason"]);
+        this.assertEquals(3, events.ofType("response").length());
+
+        this.up.script("/down", [{"status": 503}, {"status": 503}, {"status": 503}, {"status": 503}]);
+        this.assertEquals(503, client.get("/down").status());
+        this.assertEquals(3, this.up.hits("/down"));
+        this.up.script("/missing", [{"status": 404}]);
+        this.assertEquals(404, client.get("/missing").status());
+        this.assertEquals(1, this.up.hits("/missing"));
+    }
+
+    @test
+    func nonIdempotentMethodsAreNotRetriedUnlessEnabled(): void {
+        let client = gebweb.newHttpClient("api", {"baseUrl": this.up.base, "retry": fastRetry()});
+        this.up.script("/post", [{"status": 503}, {"status": 503}]);
+        this.assertEquals(503, client.post("/post", {"n": 1}).status());
+        this.assertEquals(1, this.up.hits("/post"));
+        this.assertEquals(200, client.post("/post", {"n": 1}, {"idempotent": true}).status());
+        this.assertEquals(3, this.up.hits("/post"));
+
+        this.up.script("/patch", [{"status": 503}]);
+        this.assertEquals(503, client.patch("/patch").status());
+        this.assertEquals(1, this.up.hits("/patch"));
+
+        this.up.script("/get", [{"status": 503}]);
+        this.assertEquals(503, client.get("/get", {"retry": false}).status());
+        this.assertEquals(1, this.up.hits("/get"));
+
+        let posting = gebweb.newHttpClient("posting", {"baseUrl": this.up.base, "retry": fastRetry({"methods": ["post"]})});
+        this.up.script("/p2", [{"status": 503}]);
+        this.assertEquals(200, posting.post("/p2").status());
+        this.assertEquals(2, this.up.hits("/p2"));
+        let never = gebweb.newHttpClient("never", {"baseUrl": this.up.base, "retry": false});
+        this.up.script("/n", [{"status": 503}]);
+        this.assertEquals(503, never.get("/n").status());
+    }
+
+    @test
+    func transportErrorsAreRetriedThenRaised(): void {
+        let gone = Upstream();
+        string base = gone.base;
+        gone.close();
+        let events = Events();
+        let client = gebweb.newHttpClient("gone", {"baseUrl": base, "retry": fastRetry(), "circuitBreaker": false, "onEvent": events.hook()});
+        bool raised = false;
+        try {
+            client.get("/x");
+        } catch (IOError e) {
+            raised = true;
+        }
+        this.assertTrue(raised);
+        this.assertEquals(3, events.ofType("error").length());
+        this.assertEquals(2, events.ofType("retry").length());
+        this.assertEquals("error", events.ofType("retry")[0]["reason"]);
+    }
+
+    @test
+    func backoffIsExponentialCappedAndJittered(): void {
+        let events = Events();
+        let client = gebweb.newHttpClient("api", {
+            "baseUrl": this.up.base,
+            "retry": {"maxAttempts": 4, "baseDelayMs": 2, "maxDelayMs": 5, "jitter": false},
+            "onEvent": events.hook(),
+        });
+        this.up.script("/b", [{"status": 500}, {"status": 500}, {"status": 500}]);
+        client.get("/b");
+        list<int> delays = [];
+        for (e in events.ofType("retry")) {
+            delays.push(e["delayMs"] as int);
+        }
+        this.assertEquals([2, 4, 5], delays);
+
+        let jittered = hc.RetryPolicy({"baseDelayMs": 100, "maxDelayMs": 400});
+        for (i in 0..<20) {
+            int d = jittered.backoff(3);
+            this.assertTrue(d >= 0 && d <= 400);
+        }
+    }
+
+    @test
+    func retryAfterIsHonouredAndCapped(): void {
+        let client = gebweb.newHttpClient("api", {"baseUrl": this.up.base, "retry": fastRetry({"maxRetryAfterMs": 2000})});
+        this.up.script("/limited", [{"status": 429, "headers": {"Retry-After": "1"}}]);
+        int started = time.monotonic();
+        this.assertEquals(200, client.get("/limited").status());
+        this.assertTrue(time.monotonic() - started >= 900);
+        this.assertEquals(2, this.up.hits("/limited"));
+
+        this.up.script("/later", [{"status": 503, "headers": {"Retry-After": "120"}}]);
+        this.assertEquals(503, client.get("/later").status());
+        this.assertEquals(1, this.up.hits("/later"));
+
+        this.assertEquals(3000, hc.retryAfterMs("3"));
+        this.assertEquals(-1, hc.retryAfterMs("soon"));
+        this.assertEquals(-1, hc.retryAfterMs(null));
+        int future = hc.retryAfterMs(datetime.formatHTTP((datetime.nowUnix() as int) + 5));
+        this.assertTrue(future >= 3000 && future <= 5000);
+        this.assertEquals(0, hc.retryAfterMs(datetime.formatHTTP(1000)));
+    }
+
+    @test
+    func requestValidation(): void {
+        this.assertThrows(func(): void { gebweb.newHttpClient(""); });
+        this.assertThrows(func(): void { gebweb.newHttpClient("x", {"connectTimeout": 5}); });
+        this.assertThrows(func(): void { gebweb.newHttpClient("x", {"retry": {"maxAttempts": 0}}); });
+        this.assertThrows(func(): void { gebweb.newHttpClient("x", {"retry": {"tries": 2}}); });
+        this.assertThrows(func(): void { gebweb.newHttpClient("x", {"bulkhead": {"mode": "queue"}}); });
+        this.assertThrows(func(): void { gebweb.newHttpClient("x", {"circuitBreaker": {"failureThreshold": 0}}); });
+        this.assertThrows(func(): void { gebweb.newHttpClient("x", {"auth": {"token": "t"}}); });
+        let client = gebweb.newHttpClient("x", {"baseUrl": this.up.base});
+        this.assertThrows(func(): void { client.post("/a", null, {"json": 1, "body": "x"}); });
+        this.assertThrows(func(): void { client.get("/a", {"param": 1}); });
+    }
+
+    @test
+    func perCallTimeoutRaisesTimeoutError(): void {
+        let client = gebweb.newHttpClient("slow", {"baseUrl": this.up.base, "retry": false, "timeoutMs": 5000});
+        this.up.script("/slow", [{"status": 200, "sleepMs": 300}]);
+        bool timedOut = false;
+        try {
+            client.get("/slow", {"timeoutMs": 50});
+        } catch (TimeoutError e) {
+            timedOut = true;
+        }
+        this.assertTrue(timedOut);
+    }
+
+    @test
+    func readTimeoutFromClientAndRequest(): void {
+        let client = gebweb.newHttpClient("idle", {"baseUrl": this.up.base, "retry": false, "readTimeoutMs": 50});
+        this.up.script("/idle", [{"status": 200, "sleepMs": 300}, {"status": 200, "sleepMs": 300}]);
+        string message = "";
+        try {
+            client.get("/idle");
+        } catch (TimeoutError e) {
+            message = e.message;
+        }
+        this.assertTrue(message.startsWith("http readTimeoutMs (50ms) exceeded"));
+        this.assertEquals(200, client.get("/idle", {"readTimeoutMs": 2000}).status());
+    }
+
+    @test
+    func connectTimeoutBoundsTheHandshake(): void {
+        let stall = net.serve("127.0.0.1", 0, func(dict<string, any> sock): void { time.sleep(500); });
+        let client = gebweb.newHttpClient("stalled", {"baseUrl": "https://" + (stall["localAddr"] as string), "retry": false, "connectTimeoutMs": 50});
+        string message = "";
+        try {
+            client.get("/");
+        } catch (TimeoutError e) {
+            message = e.message;
+        }
+        net.closeListener(stall["handle"]);
+        this.assertTrue(message.startsWith("http connectTimeoutMs (50ms) exceeded"));
+    }
+}
+
+class HttpClientCircuitTest extends test.Test {
+    Upstream up;
+
+    func setUp(): void {
+        this.up = Upstream();
+    }
+
+    func tearDown(): void {
+        this.up.close();
+    }
+
+    @test
+    func opensAfterConsecutiveFailuresAndClosesAfterAProbe(): void {
+        let events = Events();
+        store.Store logged = store.Store();
+        let client = gebweb.newHttpClient("api", {
+            "baseUrl": this.up.base,
+            "retry": false,
+            "circuitBreaker": {"failureThreshold": 2, "cooldownMs": 80},
+            "onEvent": events.hook(),
+            "logSink": func(string level, string message, dict<string, any> fields): void {
+                logged.set(level, message);
+            },
+        });
+        this.up.script("/s", [{"status": 500}, {"status": 200}, {"status": 500}, {"status": 500}]);
+        client.get("/s");
+        client.get("/s");
+        this.assertEquals("closed", client.circuitState());
+        client.get("/s");
+        client.get("/s");
+        this.assertEquals("open", client.circuitState());
+        this.assertEquals(1, events.ofType("circuit_open").length());
+        this.assertTrue((logged.get("warn") as string).contains("circuit open"));
+
+        bool rejected = false;
+        try {
+            client.get("/s");
+        } catch (gebweb.CircuitOpenError e) {
+            rejected = true;
+            this.assertEquals("api", e.client);
+            this.assertTrue(e.retryAfterMs > 0 && e.retryAfterMs <= 80);
+        }
+        this.assertTrue(rejected);
+        this.assertEquals(4, this.up.hits("/s"));
+        this.assertEquals(1, events.ofType("rejected").length());
+
+        time.sleep(100);
+        this.assertEquals("half-open", client.circuitState());
+        this.assertEquals(200, client.get("/s").status());
+        this.assertEquals("closed", client.circuitState());
+        this.assertEquals(1, events.ofType("circuit_half_open").length());
+        this.assertEquals(1, events.ofType("circuit_closed").length());
+        this.assertTrue((logged.get("info") as string).contains("circuit closed"));
+    }
+
+    @test
+    func failedProbeReopensAndOnlyOneProbeRuns(): void {
+        let client = gebweb.newHttpClient("api", {
+            "baseUrl": this.up.base,
+            "retry": false,
+            "circuitBreaker": {"failureThreshold": 1, "cooldownMs": 30},
+        });
+        this.up.script("/s", [{"status": 503}, {"status": 503}]);
+        client.get("/s");
+        this.assertEquals("open", client.circuitState());
+        time.sleep(40);
+        this.assertEquals(503, client.get("/s").status());
+        this.assertEquals("open", client.circuitState());
+
+        time.sleep(40);
+        this.assertEquals("half-open", client.breaker.acquire("api"));
+        this.assertThrows(func(): void { client.breaker.acquire("api"); });
+        client.breaker.record(false);
+        this.assertEquals("closed", client.circuitState());
+
+        client.get("/s");
+        this.assertEquals("closed", client.circuitState());
+        client.resetCircuit();
+        this.assertEquals("closed", client.circuitState());
+    }
+
+    @test
+    func transportErrorsCountAndCircuitOpenStopsRetries(): void {
+        let gone = Upstream();
+        string base = gone.base;
+        gone.close();
+        let client = gebweb.newHttpClient("gone", {
+            "baseUrl": base,
+            "retry": fastRetry({"maxAttempts": 5}),
+            "circuitBreaker": {"failureThreshold": 2, "cooldownMs": 60000},
+        });
+        bool open = false;
+        try {
+            client.get("/x");
+        } catch (gebweb.CircuitOpenError e) {
+            open = true;
+        }
+        this.assertTrue(open);
+        this.assertEquals("open", client.circuitState());
+    }
+
+    @test
+    func clientErrorsDoNotTripTheBreaker(): void {
+        let client = gebweb.newHttpClient("api", {"baseUrl": this.up.base, "circuitBreaker": {"failureThreshold": 1}});
+        this.up.script("/c", [{"status": 404}, {"status": 429}, {"status": 400}]);
+        client.post("/c");
+        client.post("/c");
+        client.post("/c");
+        this.assertEquals("closed", client.circuitState());
+    }
+
+    @test
+    func crossModuleSubclassInheritsRetryAndBreaker(): void {
+        let catalog = donor.CatalogClient(this.up.base);
+        this.up.script("/items/7", [{"status": 503, "body": "busy"}, {"status": 200, "body": "{\"id\": \"7\"}"}]);
+        this.assertEquals("7", catalog.item("7")["id"]);
+        this.assertEquals(2, this.up.hits("/items/7"));
+        this.up.script("/items/8", [{"status": 500}, {"status": 500}, {"status": 500}]);
+        this.assertThrows(func(): void { catalog.item("8"); });
+        this.assertEquals("open", catalog.circuitState());
+        this.assertTrue(catalog instanceof gebweb.HttpClient);
+    }
+}
+
+class HttpClientBulkheadTest extends test.Test {
+    Upstream up;
+
+    func setUp(): void {
+        this.up = Upstream();
+    }
+
+    func tearDown(): void {
+        this.up.close();
+    }
+
+    func occupy(gebweb.HttpClient client): any {
+        this.up.script("/slow", [{"status": 200, "sleepMs": 300}]);
+        int before = this.up.hits("/slow");
+        let task = async.run(func(): int {
+            return client.get("/slow").status();
+        });
+        let up = this.up;
+        while (up.hits("/slow") == before) {
+            time.sleep(2);
+        }
+        return task;
+    }
+
+    @test
+    func rejectModeFailsFastWhenFull(): void {
+        let events = Events();
+        let client = gebweb.newHttpClient("api", {"baseUrl": this.up.base, "bulkhead": {"maxConcurrent": 1}, "onEvent": events.hook()});
+        let task = this.occupy(client);
+        bool rejected = false;
+        try {
+            client.get("/fast");
+        } catch (gebweb.BulkheadFullError e) {
+            rejected = true;
+            this.assertEquals("api", e.client);
+        }
+        this.assertTrue(rejected);
+        this.assertEquals(0, this.up.hits("/fast"));
+        this.assertEquals("bulkhead_full", events.ofType("rejected")[0]["reason"]);
+        this.assertEquals(200, async.await(task));
+        this.assertEquals(200, client.get("/fast").status());
+    }
+
+    @test
+    func waitModeQueuesUntilASlotFreesOrTimesOut(): void {
+        let waiting = gebweb.newHttpClient("api", {"baseUrl": this.up.base, "bulkhead": {"maxConcurrent": 1, "mode": "wait", "waitTimeoutMs": 5000}});
+        let task = this.occupy(waiting);
+        this.assertEquals(200, waiting.get("/fast").status());
+        this.assertEquals(0, (this.up.state.get("active") ?? 0) as int);
+        async.await(task);
+
+        let impatient = gebweb.newHttpClient("api2", {"baseUrl": this.up.base, "bulkhead": {"maxConcurrent": 1, "mode": "wait", "waitTimeoutMs": 20}});
+        let second = this.occupy(impatient);
+        this.assertThrows(func(): void { impatient.get("/fast"); });
+        async.await(second);
+    }
+
+    @test
+    func slotsAreReleasedAfterFailures(): void {
+        let gone = Upstream();
+        string base = gone.base;
+        gone.close();
+        let client = gebweb.newHttpClient("gone", {"baseUrl": base, "retry": false, "circuitBreaker": false, "bulkhead": {"maxConcurrent": 1}});
+        for (i in 0..<3) {
+            this.assertThrows(func(): void { client.get("/x"); });
+        }
+    }
+}
+
+class HttpClientAppTest extends test.Test {
+    Upstream up;
+
+    func setUp(): void {
+        this.up = Upstream();
+    }
+
+    func tearDown(): void {
+        this.up.close();
+    }
+
+    func appWithYaml(string yaml): gebweb.GebwebApp {
+        let dir = io.tempDir("gebweb-httpclient-");
+        let p = path.join(dir, "services.yaml");
+        io.writeText(p, yaml);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useLogger(app, log.custom(QuietSink()));
+        gebweb.loadConfig(app, p);
+        return app;
+    }
+
+    @test
+    func servicesYamlRegistersNamedClientsForInjection(): void {
+        let app = this.appWithYaml(
+            "parameters:\n" +
+            "  upstream.url: " + this.up.base + "\n" +
+            "  upstream.token: s3cret\n" +
+            "httpClients:\n" +
+            "  inventory:\n" +
+            "    baseUrl: \"%upstream.url%\"\n" +
+            "    timeoutMs: 2000\n" +
+            "    headers:\n" +
+            "      Accept: application/json\n" +
+            "    auth:\n" +
+            "      bearer: \"%upstream.token%\"\n" +
+            "    retry:\n" +
+            "      maxAttempts: 2\n" +
+            "      baseDelayMs: 1\n" +
+            "    circuitBreaker:\n" +
+            "      failureThreshold: 3\n" +
+            "    bulkhead:\n" +
+            "      maxConcurrent: 4\n" +
+            "  broken:\n" +
+            "    retries: 2\n" +
+            "services:\n" +
+            "  inventory.service:\n" +
+            "    class: InventoryService\n" +
+            "    args:\n" +
+            "      api: \"@httpClient.inventory\"\n"
+        );
+        let client = gebweb.httpClient(app, "inventory");
+        this.assertTrue(client == gebweb.httpClient(app, "inventory"));
+        this.assertTrue(client == gebweb.service(app, "httpClient.inventory"));
+        this.assertEquals(2, client.retry.maxAttempts);
+        this.assertEquals(3, client.breaker.failureThreshold);
+        this.assertEquals(4, client.bulkhead.maxConcurrent);
+
+        let svc = gebweb.service(app, "inventory.service") as donor.InventoryService;
+        this.assertTrue(svc.api == client);
+        this.up.script("/ping", [{"status": 503}]);
+        this.assertEquals(200, svc.ping());
+        this.assertEquals("Bearer s3cret", this.up.last("/ping")["headers"]["Authorization"]);
+        this.assertEquals("application/json", this.up.last("/ping")["headers"]["Accept"]);
+
+        this.assertThrows(func(): void { gebweb.httpClient(app, "broken"); });
+        this.assertThrows(func(): void { gebweb.httpClient(app, "nope"); });
+        this.assertThrows(func(): void { gebweb.registerHttpClient(app, "inventory"); });
+        this.assertThrows(func(): void { this.appWithYaml("httpClients:\n  - api\n"); });
+    }
+
+    @test
+    func servicesYamlPassesPhaseTimeouts(): void {
+        let app = this.appWithYaml(
+            "httpClients:\n" +
+            "  slow:\n" +
+            "    baseUrl: " + this.up.base + "\n" +
+            "    connectTimeoutMs: 1000\n" +
+            "    readTimeoutMs: 50\n" +
+            "    retry: false\n"
+        );
+        this.up.script("/slow", [{"status": 200, "sleepMs": 300}]);
+        string message = "";
+        try {
+            gebweb.httpClient(app, "slow").get("/slow");
+        } catch (TimeoutError e) {
+            message = e.message;
+        }
+        this.assertTrue(message.startsWith("http readTimeoutMs (50ms) exceeded"));
+    }
+
+    @test
+    func appClientsLogAndRecordMetrics(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useLogger(app, log.custom(QuietSink()));
+        gebweb.useMetrics(app);
+        let client = gebweb.registerHttpClient(app, "orders", {"baseUrl": this.up.base, "retry": fastRetry()});
+        this.assertTrue(client == gebweb.httpClient(app, "orders"));
+        this.up.script("/o", [{"status": 503}]);
+        client.get("/o");
+        client.post("/o", {"id": 1});
+
+        let body = gebweb.TestClient(app).get("/metrics").text();
+        this.assertTrue(body.contains("gebweb_http_client_requests_total{client=\"orders\",method=\"GET\",outcome=\"503\"} 1"));
+        this.assertTrue(body.contains("gebweb_http_client_requests_total{client=\"orders\",method=\"GET\",outcome=\"200\"} 1"));
+        this.assertTrue(body.contains("gebweb_http_client_requests_total{client=\"orders\",method=\"POST\",outcome=\"200\"} 1"));
+        this.assertTrue(body.contains("gebweb_http_client_retries_total{client=\"orders\"} 1"));
+        this.assertTrue(body.contains("gebweb_http_client_request_duration_milliseconds_count{client=\"orders\"} 3"));
+    }
+
+    @test
+    func metricsOmitClientSectionsUntilUsed(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useMetrics(app);
+        gebweb.registerHttpClient(app, "idle", {"baseUrl": this.up.base});
+        this.assertFalse(gebweb.TestClient(app).get("/metrics").text().contains("gebweb_http_client"));
+    }
+}
+
+class OutboundCallSitesTest extends test.Test {
+    Upstream up;
+
+    func setUp(): void {
+        this.up = Upstream();
+    }
+
+    func tearDown(): void {
+        this.up.close();
+    }
+
+    @test
+    func oidcProviderCallsGoThroughItsClient(): void {
+        let events = Events();
+        let client = gebweb.newHttpClient("idp", {"retry": fastRetry(), "onEvent": events.hook()});
+        let provider = oidc.github("cid", "secret", {"httpClient": client});
+        provider.userinfoEndpoint = this.up.base + "/user";
+        provider.tokenEndpoint = this.up.base + "/token";
+        this.up.script("/user", [{"status": 503}, {"status": 200, "body": "{\"id\": 9, \"login\": \"ada\"}"}]);
+        let claims = oidc.resolveClaims(provider, {"access_token": "tok"});
+        this.assertEquals("9", claims["sub"]);
+        this.assertEquals("token tok", this.up.last("/user")["headers"]["Authorization"]);
+        this.assertEquals(1, events.ofType("retry").length());
+
+        this.up.script("/token", [{"status": 503}, {"status": 200, "body": "{\"access_token\": \"a\"}"}]);
+        this.assertThrows(func(): void { oidc.exchangeCode(provider, "code", "http://localhost/cb", "verifier"); });
+        this.assertEquals(1, this.up.hits("/token"));
+        let tokens = oidc.exchangeCode(provider, "code", "http://localhost/cb", "verifier");
+        this.assertEquals("a", tokens["access_token"]);
+        this.assertTrue((this.up.last("/token")["body"] as string).contains("code_verifier=verifier"));
+
+        let plain = oidc.generic({"name": "corp", "authEndpoint": "a", "tokenEndpoint": "t", "clientId": "c"});
+        this.assertEquals("oidc.corp", plain.client.name);
+        this.assertThrows(func(): void { oidc.generic({"name": "x", "authEndpoint": "a", "tokenEndpoint": "t", "clientId": "c", "httpClient": "idp"}); });
+    }
+
+    @test
+    func useOidcAttachesTheAppLogAndMetrics(): void {
+        let app = gebweb.app([], {"docs": false});
+        let provider = oidc.github("cid", "secret");
+        this.assertNull(provider.client.logSink);
+        gebweb.useOidc(app, {
+            "providers": [provider],
+            "stateSecret": "s",
+            "userResolver": func(dict<string, any> claims, gebweb.OidcProvider p): dict<string, any> { return claims; },
+        });
+        this.assertNotNull(provider.client.logSink);
+        this.assertNotNull(provider.client.metrics);
+    }
+
+    @test
+    func webhookDeliveryNeverRetriesInTheClient(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useLogger(app, log.custom(QuietSink()));
+        gebweb.registerHttpClient(app, "hooks", {"retry": fastRetry(), "circuitBreaker": false});
+        gebweb.useWebhooks(app, {"httpClient": "hooks"});
+        let cfg = app.webhookConfig as webhooks.WebhookConfig;
+        this.assertTrue(cfg.client == gebweb.httpClient(app, "hooks"));
+        this.up.script("/hook", [{"status": 503}, {"status": 503}]);
+        let sub = webhooks.WebhookSubscription("created", this.up.base + "/hook", "k");
+        this.assertThrows(func(): void { webhooks.deliverNow(cfg, sub, "created", {"id": 1}); });
+        this.assertEquals(1, this.up.hits("/hook"));
+
+        let defaults = webhooks.newConfig();
+        this.assertEquals(1, defaults.client.retry.maxAttempts);
+        this.assertFalse(defaults.client.breaker.enabled);
+        this.assertThrows(func(): void { webhooks.newConfig({"httpClient": 5}); });
+        this.assertThrows(func(): void { gebweb.useWebhooks(gebweb.app([], {"docs": false}), {"httpClient": "missing"}); });
+    }
+}

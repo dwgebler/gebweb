@@ -16,6 +16,7 @@ import gebweb.decorators as deco;
 import gebweb.errors as errors;
 import gebweb.query as querymod;
 import gebweb.repository as repository;
+import gebweb.search as searchmod;
 import gebweb.transactions as txmod;
 import gebweb.types as types;
 
@@ -57,6 +58,7 @@ export class EntityInfo {
     EntityField id;
     list<EntityField> fields;
     dict<string, EntityField> byName;
+    ?searchmod.SearchSpec search = null;
 
     func EntityInfo(any entityClass, string className, string table, EntityField id, list<EntityField> fields) {
         this.entityClass = entityClass;
@@ -231,7 +233,71 @@ export func entityInfo(any entityClass): EntityInfo {
     if (idField == null) {
         throw ValueError("entity ${className} has no @Id field");
     }
-    return EntityInfo(entityClass, className, table, idField as EntityField, fields);
+    let info = EntityInfo(entityClass, className, table, idField as EntityField, fields);
+    for (dec in deco.decoratorsOf(entityClass)) {
+        if (dec["name"] == "Searchable") {
+            info.search = searchSpec(info, dec);
+        }
+    }
+    return info;
+}
+
+func searchSpec(EntityInfo info, dict<string, any> dec): searchmod.SearchSpec {
+    string where = "@Searchable on ${info.className}";
+    let named = (dec["namedArgs"] ?? {}) as dict<string, any>;
+    for (key in named.keys()) {
+        if (!["weights", "language", "tokenizer"].contains(key)) {
+            throw ValueError("${where}: unknown option '${key}' (allowed: weights, language, tokenizer)");
+        }
+    }
+    let weights = (named["weights"] ?? {}) as dict<string, any>;
+    list<string> names = [];
+    list<string> columns = [];
+    list<float> weightValues = [];
+    for (arg in (dec["args"] ?? []) as list<any>) {
+        if (!(arg instanceof string)) {
+            throw ValueError("${where}: fields are given as names, such as @Searchable(\"title\", \"body\")");
+        }
+        if (!info.byName.contains(arg as string)) {
+            throw ValueError("${where}: ${arg} is not a persisted field");
+        }
+        let f = info.byName[arg as string];
+        if (f.kind != "scalar" || types.baseTypeName(f.fieldType) != "string") {
+            throw ValueError("${where}: ${f.name} is not a string field");
+        }
+        if (names.contains(f.name)) {
+            throw ValueError("${where}: ${f.name} is listed twice");
+        }
+        names.push(f.name);
+        columns.push(f.column);
+        let w = weights[f.name] ?? 1;
+        if (!(w instanceof int || w instanceof float || w instanceof decimal)) {
+            throw ValueError("${where}: the weight of ${f.name} must be a number");
+        }
+        weightValues.push(w as float);
+    }
+    for (key in weights.keys()) {
+        if (!names.contains(key as string)) {
+            throw ValueError("${where}: weights names ${key}, which is not a searchable field");
+        }
+    }
+    for (option in ["language", "tokenizer"]) {
+        if (named.contains(option) && !(named[option] instanceof string)) {
+            throw ValueError("${where}: ${option} must be a string");
+        }
+    }
+    try {
+        return searchmod.SearchSpec(
+            info.table,
+            info.id.column,
+            columns,
+            weightValues,
+            (named["language"] ?? "simple") as string,
+            (named["tokenizer"] ?? "unicode61") as string
+        );
+    } catch (ValueError e) {
+        throw ValueError("${where}: ${e.message}");
+    }
 }
 
 /** Identifier quoting and statement adaptation for one driver. */
@@ -691,6 +757,111 @@ export class SqlRepository<T> {
         return out;
     }
 
+    /**
+     * Entities matching `text`, most relevant first. Options: `limit`,
+     * `offset` or `page` (a `gebweb.Page`), `where` (criteria dict or
+     * `Where`), `prefix` (match term prefixes), and `mode` ("plain" or "raw").
+     */
+    func search(string text, dict<string, any> opts = {}): list<T> {
+        let stmt = this.searchStatement(text, opts, false);
+        if (stmt == null) {
+            return [];
+        }
+        let s = stmt as dict<string, any>;
+        return this.query(s["text"] as string, ...(s["params"] as list<any>));
+    }
+
+    /** How many entities match `text`; takes the same `where`, `prefix` and `mode` options as `search`. */
+    func searchCount(string text, dict<string, any> opts = {}): int {
+        let stmt = this.searchStatement(text, opts, true);
+        if (stmt == null) {
+            return 0;
+        }
+        let s = stmt as dict<string, any>;
+        let row = this.database.query(s["text"] as string, ...(s["params"] as list<any>)).first();
+        return ((row ?? {"count": 0}) as dict<string, any>)["count"] as int;
+    }
+
+    /** Creates the search index on this database, for tables made without a migration. */
+    func createSearchIndex(): void {
+        for (stmt in searchmod.indexStatements(this.searchSpec(), this.dialect.driver)["up"] as list<any>) {
+            this.database.exec(stmt as string);
+        }
+    }
+
+    /** Rebuilds the search index from the table; returns the table's row count. */
+    func reindexSearch(): int {
+        this.database.exec(searchmod.reindexStatement(this.searchSpec(), this.dialect.driver));
+        return this.count();
+    }
+
+    func searchSpec(): searchmod.SearchSpec {
+        if (this.info.search == null) {
+            throw ValueError("${this.info.className} is not searchable: add @Searchable(\"field\", ...)");
+        }
+        searchmod.requireSupported(this.dialect.driver);
+        return this.info.search as searchmod.SearchSpec;
+    }
+
+    func searchStatement(string text, dict<string, any> opts, bool count): ?dict<string, any> {
+        let spec = this.searchSpec();
+        for (key in opts.keys()) {
+            if (!["limit", "offset", "page", "where", "prefix", "mode"].contains(key)) {
+                throw ValueError("search: unknown option '${key}' (allowed: limit, offset, page, where, prefix, mode)");
+            }
+        }
+        string mode = (opts["mode"] ?? "plain") as string;
+        if (mode != "plain" && mode != "raw") {
+            throw ValueError("search: mode must be \"plain\" or \"raw\"");
+        }
+        if (!((opts["prefix"] ?? false) instanceof bool) || !((opts["mode"] ?? "plain") instanceof string)) {
+            throw ValueError("search: prefix must be a bool and mode a string");
+        }
+        bool prefix = (opts["prefix"] ?? false) as bool;
+        string matchText = text;
+        if (mode == "plain") {
+            let terms = searchmod.searchTerms(text);
+            if (terms.isEmpty()) {
+                return null;
+            }
+            matchText = this.dialect.driver == "sqlite" ? searchmod.ftsMatchText(terms, prefix) : searchmod.tsQueryText(terms, prefix);
+        } else if (text.trim().isEmpty()) {
+            return null;
+        }
+        int limit = searchOption(opts, "limit", -1);
+        int offset = searchOption(opts, "offset", 0);
+        list<string> orderFirst = [];
+        if (opts.contains("page")) {
+            if (opts.contains("limit") || opts.contains("offset")) {
+                throw ValueError("search: pass page or limit and offset, not both");
+            }
+            let page = opts["page"] as repository.Page;
+            limit = page.size;
+            offset = page.offset;
+            if (!page.sort.isEmpty()) {
+                let sortField = this.info.field(page.sort);
+                orderFirst.push(
+                    this.dialect.quote(sortField.column) + (page.direction == "desc" ? " DESC" : " ASC")
+                );
+            }
+        }
+        ?querymod.Where filter = null;
+        if (opts.contains("where") && opts["where"] != null) {
+            filter = this.criteriaQuery(opts["where"]).filter;
+        }
+        return searchmod.searchStatement(
+            spec,
+            this.dialect.driver,
+            columnNames(this.info),
+            matchText,
+            filter,
+            orderFirst,
+            limit,
+            offset,
+            count
+        );
+    }
+
     func selectSql(): string {
         list<string> cols = [];
         for (f in this.info.fields) {
@@ -764,6 +935,17 @@ export class SqlRepository<T> {
     }
 }
 
+func searchOption(dict<string, any> opts, string name, int fallback): int {
+    if (!opts.contains(name)) {
+        return fallback;
+    }
+    let v = opts[name];
+    if (!(v instanceof int) || (v as int) < 0) {
+        throw ValueError("search: ${name} must be a non-negative int");
+    }
+    return v as int;
+}
+
 func columnNames(EntityInfo info): list<string> {
     list<string> out = [];
     for (f in info.fields) {
@@ -784,6 +966,21 @@ export func entityClasses(): list<any> {
         }
     }
     return found.sortBy(func(any cls): string { return entityInfo(cls).table; });
+}
+
+/** Every loaded class marked both `@Entity` and `@Searchable`, by class name. */
+export func searchableClasses(): list<any> {
+    list<any> found = [];
+    for (cls in reflect.classes()) {
+        list<string> names = [];
+        for (dec in deco.decoratorsOf(cls)) {
+            names.push(dec["name"] as string);
+        }
+        if (names.contains("Entity") && names.contains("Searchable")) {
+            found.push(cls);
+        }
+    }
+    return found.sortBy(func(any cls): string { return reflect.className(cls) as string; });
 }
 
 /* A backed enum's storage type shows only on a value, so a default instance is probed. */
@@ -835,7 +1032,20 @@ export func entitySchema(list<any> classes): list<dict<string, any>> {
                 "scale": f.scale,
             });
         }
-        out.push({"class": info.className, "table": info.table, "columns": columns});
+        ?dict<string, any> search = null;
+        if (info.search != null) {
+            let spec = info.search as searchmod.SearchSpec;
+            search = {"columns": spec.columns};
+            for (driver in searchmod.SEARCH_DRIVERS) {
+                search[driver] = searchmod.indexStatements(spec, driver);
+            }
+        }
+        out.push({
+            "class": info.className,
+            "table": info.table,
+            "columns": columns,
+            "search": search,
+        });
     }
     return out;
 }

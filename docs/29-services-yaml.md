@@ -18,6 +18,9 @@ Each section is optional:
 | `services` | Service IDs mapped to class/configuration entries or aliases. |
 | `bindings` | Interface names mapped to registered service IDs. |
 | `session` | The session store `gebweb.useSession(app)` builds; see [Session stores](24a-session-stores.md#choosing-the-store-in-configuration). |
+| `broadcast` | The shared hub `gebweb.useBroadcast(app)` registers; see [WebSockets and SSE](11-websockets-and-sse.md#configuring-the-shared-hub). |
+| `httpClients` | Named outbound HTTP clients; see [Outbound HTTP clients](34a-http-client.md#configuring-clients-in-servicesyaml). |
+| `auth_flows` | Default options for `gebweb.authFlows`; see [Account flows](40a-account-flows.md#configuration). |
 
 Unknown top-level sections are ignored. Check spelling: they do not produce a
 configuration validation error.

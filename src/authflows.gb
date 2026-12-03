@@ -1,0 +1,1033 @@
+module gebweb.authflows;
+
+/**
+ * Account flows built on an application-owned user store: email
+ * verification, password reset, remember-me, TOTP two-factor sign-in
+ * and login lockout. State lives in the `gebweb_auth_*` tables.
+ */
+
+import crypt;
+import db;
+import encoding;
+import secrets;
+import time;
+import gebweb.app as appmod;
+import gebweb.authentication as authentication;
+import gebweb.csrf as csrfmod;
+import gebweb.forms as formsmod;
+import gebweb.mailing as mailingmod;
+import gebweb.request as reqmod;
+
+/** The application's account store, as the flows need it. Ids are strings. */
+export interface UserProvider {
+    func findByEmail(string email): ?any;
+    func findById(string id): ?any;
+    func idOf(any user): string;
+    func emailOf(any user): string;
+    func passwordHashOf(any user): string;
+    func setPasswordHash(any user, string hash): void;
+    func isVerified(any user): bool;
+    func markVerified(any user): void;
+}
+
+/** Outcome of a password sign-in: "ok", "two_factor", "invalid" or "locked". */
+export class LoginResult {
+    string status;
+    ?any user;
+    int retryAfter;
+
+    func LoginResult(string status, ?any user = null, int retryAfter = 0) {
+        this.status = status;
+        this.user = user;
+        this.retryAfter = retryAfter;
+    }
+}
+
+/** An email sent by the flows: a template when configured, else built-in HTML. */
+export class AuthFlowMail extends mailingmod.Mailable {
+    string _subject;
+    string _template;
+    dict<string, any> _context;
+    string _html;
+
+    func AuthFlowMail(string to, string from, string subject, string template, dict<string, any> context, string html) {
+        parent();
+        this.to = to;
+        this.fromOverride = from;
+        this._subject = subject;
+        this._template = template;
+        this._context = context;
+        this._html = html;
+    }
+
+    func subject(): string {
+        return this._subject;
+    }
+
+    func template(): string {
+        return this._template;
+    }
+
+    func context(): dict<string, any> {
+        return this._context;
+    }
+
+    func html(): string {
+        return this._html;
+    }
+}
+
+let SESSION_USER = "userId";
+let SESSION_EPOCH = "authEpoch";
+let SESSION_PENDING = "authFlowsPendingUser";
+let SESSION_PENDING_AT = "authFlowsPendingAt";
+let SESSION_PENDING_REMEMBER = "authFlowsPendingRemember";
+
+let OPTION_NAMES = [
+    "connection", "secret", "clock", "issuer", "passwordMinLength", "verifyTtl", "resetTtl",
+    "rememberTtl", "rememberCookie", "pendingTtl", "lockoutMaxFailures", "lockoutWindow",
+    "lockoutSeconds", "ipMaxFailures", "totpAlgorithm", "totpDigits", "totpPeriod", "totpWindow",
+    "recoveryCodeCount", "mailFrom", "verifySubject", "resetSubject", "verifyMailTemplate",
+    "resetMailTemplate",
+];
+
+/** CREATE statements for the flow tables, portable across SQLite, PostgreSQL and MySQL. */
+export func schemaStatements(): list<string> {
+    return [
+        "CREATE TABLE IF NOT EXISTS gebweb_auth_tokens (selector VARCHAR(64) NOT NULL PRIMARY KEY, purpose VARCHAR(16) NOT NULL, user_id VARCHAR(255) NOT NULL, validator_hash VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL, created_at BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS gebweb_auth_state (user_id VARCHAR(255) NOT NULL PRIMARY KEY, session_epoch BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS gebweb_auth_throttle (throttle_key VARCHAR(80) NOT NULL PRIMARY KEY, failures BIGINT NOT NULL, window_start BIGINT NOT NULL, locked_until BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS gebweb_auth_totp (user_id VARCHAR(255) NOT NULL PRIMARY KEY, secret TEXT NOT NULL, confirmed BIGINT NOT NULL, last_step BIGINT NOT NULL, created_at BIGINT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS gebweb_auth_recovery_codes (user_id VARCHAR(255) NOT NULL, code_hash VARCHAR(64) NOT NULL, PRIMARY KEY (user_id, code_hash))",
+    ];
+}
+
+/** Creates the flow tables and the token user index when they are missing. */
+export func install(db.Connection conn): void {
+    for (sql in schemaStatements()) {
+        conn.exec(sql as string);
+    }
+    if (conn.driver() == "mysql") {
+        let found = conn.query(
+            "SELECT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?",
+            "gebweb_auth_tokens",
+            "gebweb_auth_tokens_user"
+        ).all();
+        if (found.isEmpty()) {
+            conn.exec("CREATE INDEX gebweb_auth_tokens_user ON gebweb_auth_tokens (user_id)");
+        }
+        return;
+    }
+    conn.exec("CREATE INDEX IF NOT EXISTS gebweb_auth_tokens_user ON gebweb_auth_tokens (user_id)");
+}
+
+func intOption(dict<string, any> opts, string name, int fallback, int min): int {
+    let value = opts[name] ?? fallback;
+    if (!(value instanceof int) || (value as int) < min) {
+        throw ValueError("gebweb.authFlows: " + name + " must be an integer of at least " + (min as string));
+    }
+    return value as int;
+}
+
+func stringOption(dict<string, any> opts, string name, string fallback): string {
+    let value = opts[name] ?? fallback;
+    if (!(value instanceof string)) {
+        throw ValueError("gebweb.authFlows: " + name + " must be a string");
+    }
+    return value as string;
+}
+
+func systemClock(): int {
+    return time.unixMilli() // 1000;
+}
+
+func counterBytes(int counter): bytes {
+    list<int> out = [];
+    int shift = 56;
+    while (shift >= 0) {
+        out.push((counter >> shift) & 255);
+        shift -= 8;
+    }
+    return bytes.fromList(out);
+}
+
+func totpHmac(string algorithm, bytes key, bytes message): bytes {
+    return crypt.hmacBytes(algorithm, key, message);
+}
+
+func totpAt(string algorithm, bytes key, int step, int digits): string {
+    let mac = totpHmac(algorithm, key, counterBytes(step));
+    int offset = (mac.get(mac.length() - 1) as int) & 15;
+    int binary = (((mac.get(offset) as int) & 127) << 24)
+        | (((mac.get(offset + 1) as int) & 255) << 16)
+        | (((mac.get(offset + 2) as int) & 255) << 8)
+        | ((mac.get(offset + 3) as int) & 255);
+    int modulus = 1;
+    for (i in zrange(digits)) {
+        modulus *= 10;
+    }
+    string code = (binary % modulus) as string;
+    while (code.length() < digits) {
+        code = "0" + code;
+    }
+    return code;
+}
+
+func totpSettings(dict<string, any> opts): dict<string, any> {
+    string algorithm = ((opts["algorithm"] ?? "SHA1") as string).upper();
+    if (!["SHA1", "SHA256", "SHA512"].contains(algorithm)) {
+        throw ValueError("gebweb TOTP: algorithm must be SHA1, SHA256 or SHA512");
+    }
+    int digits = (opts["digits"] ?? 6) as int;
+    int period = (opts["period"] ?? 30) as int;
+    if (digits < 6 || digits > 8 || period < 1) {
+        throw ValueError("gebweb TOTP: digits must be 6 to 8 and period positive");
+    }
+    return {"algorithm": algorithm, "digits": digits, "period": period};
+}
+
+/** The RFC 6238 code for a base32 `secret` at `unixSeconds` (opts: algorithm, digits, period). */
+export func totpCode(string secret, int unixSeconds, dict<string, any> opts = {}): string {
+    let s = totpSettings(opts);
+    return totpAt(s["algorithm"] as string, encoding.base32Decode(secret), unixSeconds // (s["period"] as int), s["digits"] as int);
+}
+
+func labelEncode(string text): string {
+    return encoding.urlEncode(text).replace("+", "%20");
+}
+
+/** An `otpauth://totp/` URI for authenticator apps and QR codes. */
+export func totpUri(string secret, string issuer, string account, dict<string, any> opts = {}): string {
+    let s = totpSettings(opts);
+    return "otpauth://totp/" + labelEncode(issuer) + ":" + labelEncode(account)
+        + "?secret=" + secret
+        + "&issuer=" + labelEncode(issuer)
+        + "&algorithm=" + (s["algorithm"] as string)
+        + "&digits=" + (s["digits"] as string)
+        + "&period=" + (s["period"] as string);
+}
+
+func newSecret(): string {
+    return encoding.base32Encode(secrets.randomBytes(20)).replace("=", "");
+}
+
+func digitsOnly(string text): bool {
+    if (text.isEmpty()) {
+        return false;
+    }
+    for (ch in text) {
+        if (!"0123456789".contains(ch as string)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Recovery codes are matched case- and separator-insensitively. */
+func normalizeRecoveryCode(string code): string {
+    return code.lower().replace("-", "").replace(" ", "");
+}
+
+func cookieHeader(string name, string value, int maxAge, dict<string, any> request, dict<string, any> overrides): string {
+    let opts = formsmod.sessionCookieOptions(request, overrides);
+    string header = name + "=" + value + "; Path=" + ((opts["path"] ?? "/") as string) + "; Max-Age=" + (maxAge as string);
+    if (opts.contains("domain")) {
+        header += "; Domain=" + (opts["domain"] as string);
+    }
+    if ((opts["httpOnly"] ?? true) as bool) {
+        header += "; HttpOnly";
+    }
+    if ((opts["secure"] ?? false) as bool) {
+        header += "; Secure";
+    }
+    string sameSite = (opts["sameSite"] ?? "Lax") as string;
+    if (!sameSite.isEmpty()) {
+        header += "; SameSite=" + sameSite;
+    }
+    return header;
+}
+
+/** Appends a Set-Cookie header, keeping any already on the response. */
+export func appendCookie(dict<string, any> response, string header): dict<string, any> {
+    if (!response.contains("headers")) {
+        response["headers"] = {};
+    }
+    let headers = response["headers"] as dict<string, any>;
+    list<string> cookies = [];
+    for (key in headers.keys()) {
+        if ((key as string).lower() == "set-cookie") {
+            let existing = headers[key as string];
+            for (v in existing instanceof list ? existing as list<any> : [existing]) {
+                cookies.push(v as string);
+            }
+            headers.delete(key as string);
+        }
+    }
+    cookies.push(header);
+    headers["Set-Cookie"] = cookies;
+    response["headers"] = headers;
+    return response;
+}
+
+/** The services behind the flows; reach them with `gebweb.authFlows(app)`. */
+export class AuthFlows {
+    appmod.GebwebApp app;
+    UserProvider provider;
+    db.Connection conn;
+    callable clock;
+    callable sendMail;
+    string issuer;
+    int passwordMinLength;
+    int verifyTtl;
+    int resetTtl;
+    int rememberTtl;
+    string rememberCookie;
+    int pendingTtl;
+    int lockoutMaxFailures;
+    int lockoutWindow;
+    int lockoutSeconds;
+    int ipMaxFailures;
+    dict<string, any> totp;
+    int totpWindow;
+    int recoveryCodeCount;
+    string mailFrom;
+    string verifySubject;
+    string resetSubject;
+    string verifyMailTemplate;
+    string resetMailTemplate;
+    string _hashKey;
+    bytes _totpKey;
+    string _dummyHash;
+
+    func AuthFlows(appmod.GebwebApp app, UserProvider provider, dict<string, any> opts, callable sendMail) {
+        for (key in opts.keys()) {
+            if (!OPTION_NAMES.contains(key)) {
+                throw ValueError("gebweb.authFlows: unknown option '" + (key as string) + "'");
+            }
+        }
+        let conn = opts["connection"] ?? null;
+        if (!(conn instanceof db.Connection)) {
+            throw ValueError("gebweb.authFlows: opts.connection must be a db.Connection");
+        }
+        ?string secret = opts["secret"] as ?string;
+        if (secret == null && app.csrfConfig != null) {
+            secret = (app.csrfConfig as csrfmod.CsrfConfig).secret;
+        }
+        if (secret == null || (secret as string).length() < 32) {
+            throw ValueError("gebweb.authFlows: opts.secret must be at least 32 characters (or call gebweb.useCsrf first)");
+        }
+        let clock = opts["clock"] ?? null;
+        if (clock != null && !(clock instanceof callable)) {
+            throw ValueError("gebweb.authFlows: clock must be a callable returning Unix seconds");
+        }
+        this.app = app;
+        this.provider = provider;
+        this.conn = conn as db.Connection;
+        this.clock = clock == null ? systemClock : clock as callable;
+        this.sendMail = sendMail;
+        this.issuer = stringOption(opts, "issuer", (app.info["title"] ?? "Gebweb") as string);
+        this.passwordMinLength = intOption(opts, "passwordMinLength", 8, 1);
+        this.verifyTtl = intOption(opts, "verifyTtl", 86400, 1);
+        this.resetTtl = intOption(opts, "resetTtl", 3600, 1);
+        this.rememberTtl = intOption(opts, "rememberTtl", 2592000, 1);
+        this.rememberCookie = stringOption(opts, "rememberCookie", "geb_remember");
+        this.pendingTtl = intOption(opts, "pendingTtl", 300, 1);
+        this.lockoutMaxFailures = intOption(opts, "lockoutMaxFailures", 5, 1);
+        this.lockoutWindow = intOption(opts, "lockoutWindow", 900, 1);
+        this.lockoutSeconds = intOption(opts, "lockoutSeconds", 900, 1);
+        this.ipMaxFailures = intOption(opts, "ipMaxFailures", 20, 1);
+        this.totp = totpSettings({
+            "algorithm": stringOption(opts, "totpAlgorithm", "SHA1"),
+            "digits": intOption(opts, "totpDigits", 6, 6),
+            "period": intOption(opts, "totpPeriod", 30, 1),
+        });
+        this.totpWindow = intOption(opts, "totpWindow", 1, 0);
+        this.recoveryCodeCount = intOption(opts, "recoveryCodeCount", 10, 1);
+        this.mailFrom = stringOption(opts, "mailFrom", "");
+        this.verifySubject = stringOption(opts, "verifySubject", "Confirm your email address");
+        this.resetSubject = stringOption(opts, "resetSubject", "Reset your password");
+        this.verifyMailTemplate = stringOption(opts, "verifyMailTemplate", "");
+        this.resetMailTemplate = stringOption(opts, "resetMailTemplate", "");
+        string key = secret as string;
+        this._hashKey = crypt.hmacSha256(key, "gebweb.auth-flows.hash.v1");
+        this._totpKey = crypt.hmacSha256Bytes(key, "gebweb.auth-flows.totp.v1");
+        this._dummyHash = crypt.passwordHash(secrets.randomHex(16));
+    }
+
+    func now(): int {
+        return (this.clock)() as int;
+    }
+
+    /* ----- passwords ----- */
+
+    /** A validation message for a proposed password, or null when it is acceptable. */
+    func passwordProblem(string password): ?string {
+        if (password.length() < this.passwordMinLength) {
+            return "Password must be at least " + (this.passwordMinLength as string) + " characters.";
+        }
+        return null;
+    }
+
+    func requireAcceptablePassword(string password): void {
+        let problem = this.passwordProblem(password);
+        if (problem != null) {
+            throw ValueError(problem as string);
+        }
+    }
+
+    /** Verifies the current password, then sets a new one and signs out other sessions. */
+    func changePassword(any user, string current, string newPassword): bool {
+        if (!crypt.passwordVerify(current, this.provider.passwordHashOf(user))) {
+            return false;
+        }
+        this.requireAcceptablePassword(newPassword);
+        this.setPassword(user, newPassword);
+        return true;
+    }
+
+    func setPassword(any user, string newPassword): void {
+        string id = this.provider.idOf(user);
+        this.provider.setPasswordHash(user, crypt.passwordHash(newPassword));
+        this.revokeRememberTokens(id);
+        this.invalidateSessions(id);
+    }
+
+    /* ----- sign-in and lockout ----- */
+
+    func throttleKey(string kind, string value): string {
+        return kind + ":" + crypt.sha256(value);
+    }
+
+    func accountKey(string email): string {
+        return this.throttleKey("account", email.trim().lower());
+    }
+
+    /** Seconds until `key` unlocks, or 0. */
+    func lockRemaining(string key): int {
+        let rows = this.conn.query("SELECT locked_until FROM gebweb_auth_throttle WHERE throttle_key = ?", key).all();
+        if (rows.isEmpty()) {
+            return 0;
+        }
+        int remaining = (rows[0]["locked_until"] as int) - this.now();
+        return remaining > 0 ? remaining : 0;
+    }
+
+    func recordFailure(string key, int maxFailures): void {
+        int now = this.now();
+        int windowStart = now - this.lockoutWindow;
+        let bumped = this.conn.exec(
+            "UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ? AND window_start > ?",
+            key,
+            windowStart
+        );
+        if ((bumped["rowsAffected"] as int) == 0) {
+            let reset = this.conn.exec(
+                "UPDATE gebweb_auth_throttle SET failures = 1, window_start = ? WHERE throttle_key = ? AND window_start <= ?",
+                now,
+                key,
+                windowStart
+            );
+            if ((reset["rowsAffected"] as int) == 0) {
+                try {
+                    this.conn.exec(
+                        "INSERT INTO gebweb_auth_throttle (throttle_key, failures, window_start, locked_until) VALUES (?, 1, ?, 0)",
+                        key,
+                        now
+                    );
+                } catch (Error e) {
+                    /* A concurrent failure inserted the row first. */
+                    this.conn.exec("UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ?", key);
+                }
+            }
+        }
+        this.conn.exec(
+            "UPDATE gebweb_auth_throttle SET locked_until = ? WHERE throttle_key = ? AND failures >= ? AND locked_until <= ?",
+            now + this.lockoutSeconds,
+            key,
+            maxFailures,
+            now
+        );
+    }
+
+    func clearThrottle(string key): void {
+        this.conn.exec("DELETE FROM gebweb_auth_throttle WHERE throttle_key = ?", key);
+    }
+
+    /** Clears the sign-in and two-factor lockouts of a user. */
+    func unlock(any user): void {
+        this.clearThrottle(this.accountKey(this.provider.emailOf(user)));
+        this.clearThrottle(this.throttleKey("totp", this.provider.idOf(user)));
+    }
+
+    /** Checks a password sign-in, counting failures per account and per client address. */
+    func attempt(string email, string password, string clientIp): LoginResult {
+        string account = this.accountKey(email);
+        string ip = this.throttleKey("ip", clientIp);
+        int locked = this.lockRemaining(account);
+        int ipLocked = this.lockRemaining(ip);
+        if (ipLocked > locked) {
+            locked = ipLocked;
+        }
+        if (locked > 0) {
+            return LoginResult("locked", null, locked);
+        }
+        let user = this.provider.findByEmail(email.trim());
+        bool ok = false;
+        if (user == null) {
+            crypt.passwordVerify(password, this._dummyHash);
+        } else {
+            ok = crypt.passwordVerify(password, this.provider.passwordHashOf(user));
+        }
+        if (!ok) {
+            this.recordFailure(account, this.lockoutMaxFailures);
+            this.recordFailure(ip, this.ipMaxFailures);
+            return LoginResult("invalid");
+        }
+        this.clearThrottle(account);
+        if (this.hasTwoFactor(this.provider.idOf(user))) {
+            return LoginResult("two_factor", user);
+        }
+        return LoginResult("ok", user);
+    }
+
+    /* ----- sessions ----- */
+
+    func sessionEpoch(string userId): int {
+        let rows = this.conn.query("SELECT session_epoch FROM gebweb_auth_state WHERE user_id = ?", userId).all();
+        return rows.isEmpty() ? 0 : rows[0]["session_epoch"] as int;
+    }
+
+    /** Ends every session the user has open, on every device. */
+    func invalidateSessions(string userId): void {
+        let bumped = this.conn.exec("UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?", userId);
+        if ((bumped["rowsAffected"] as int) == 0) {
+            try {
+                this.conn.exec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES (?, 1)", userId);
+            } catch (Error e) {
+                this.conn.exec("UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?", userId);
+            }
+        }
+    }
+
+    /** Session data for a signed-in user. */
+    func sessionData(string userId): dict<string, any> {
+        return {"userId": userId, "authEpoch": this.sessionEpoch(userId)};
+    }
+
+    /** The user a session belongs to, or null when it is signed out or was invalidated. */
+    func userFromSession(dict<string, any> data): ?any {
+        let id = data[SESSION_USER] ?? null;
+        if (!(id instanceof string) || (id as string).isEmpty()) {
+            return null;
+        }
+        let epoch = data[SESSION_EPOCH] ?? null;
+        if (!(epoch instanceof int) || (epoch as int) != this.sessionEpoch(id as string)) {
+            return null;
+        }
+        return this.provider.findById(id as string);
+    }
+
+    func requireSessionStore(): any {
+        let store = this.app.sessionStore;
+        if (store == null) {
+            throw RuntimeError("gebweb auth flows: call gebweb.useSession(app, store) first");
+        }
+        return store;
+    }
+
+    func cookieOptions(dict<string, any> request): dict<string, any> {
+        return formsmod.sessionCookieOptions(request, this.app.sessionCookieOptions);
+    }
+
+    func startSession(dict<string, any> request, dict<string, any> response, dict<string, any> data, bool rotateCsrf): dict<string, any> {
+        let out = formsmod.regenerateSession(this.requireSessionStore(), response, data, this.cookieOptions(request), request);
+        if (this.app.csrfConfig != null) {
+            out = csrfmod.rebindAfterSessionChange(this.app.csrfConfig as csrfmod.CsrfConfig, request, out, rotateCsrf);
+        }
+        return out;
+    }
+
+    /** Signs the user in on `response`: a fresh session, plus a remember-me cookie when asked. */
+    func completeLogin(dict<string, any> request, dict<string, any> response, any user, bool remember): dict<string, any> {
+        string id = this.provider.idOf(user);
+        let out = this.startSession(request, response, this.sessionData(id), true);
+        if (remember) {
+            out = appendCookie(out, cookieHeader(this.rememberCookie, this.issueRememberToken(id), this.rememberTtl, request, this.app.sessionCookieOptions));
+        }
+        return out;
+    }
+
+    /** Parks a password-verified user until the second factor is checked. */
+    func beginTwoFactor(dict<string, any> request, dict<string, any> response, any user, bool remember): dict<string, any> {
+        return this.startSession(request, response, {
+            "authFlowsPendingUser": this.provider.idOf(user),
+            "authFlowsPendingAt": this.now(),
+            "authFlowsPendingRemember": remember,
+        }, true);
+    }
+
+    /** The user awaiting a second factor in this request's session, or null. */
+    func pendingTwoFactorUser(dict<string, any> request): ?any {
+        let store = this.app.sessionStore;
+        if (store == null) {
+            return null;
+        }
+        let data = store.load(request) as dict<string, any>;
+        let id = data[SESSION_PENDING] ?? null;
+        let at = data[SESSION_PENDING_AT] ?? null;
+        if (!(id instanceof string) || !(at instanceof int) || this.now() - (at as int) > this.pendingTtl) {
+            return null;
+        }
+        return this.provider.findById(id as string);
+    }
+
+    func pendingRemember(dict<string, any> request): bool {
+        let data = this.requireSessionStore().load(request) as dict<string, any>;
+        return (data[SESSION_PENDING_REMEMBER] ?? false) == true;
+    }
+
+    /** Clears the session and the remember-me token for this request. */
+    func logout(dict<string, any> request, dict<string, any> response): dict<string, any> {
+        let cookie = reqmod.Request(request).cookie(this.rememberCookie);
+        if (cookie != null) {
+            this.revokeRememberToken(cookie as string);
+        }
+        let out = response;
+        let store = this.app.sessionStore;
+        if (store != null) {
+            out = store.clear(out, request) as dict<string, any>;
+            if (this.app.csrfConfig != null) {
+                out = csrfmod.rebindAfterSessionChange(this.app.csrfConfig as csrfmod.CsrfConfig, request, out, true);
+            }
+        }
+        return appendCookie(out, cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions));
+    }
+
+    /* ----- selector/validator tokens ----- */
+
+    func newToken(string purpose, string userId, int ttl, string selector = ""): string {
+        string sel = selector.isEmpty() ? secrets.randomHex(12) : selector;
+        string validator = secrets.randomHex(32);
+        int now = this.now();
+        this.conn.exec(
+            "INSERT INTO gebweb_auth_tokens (selector, purpose, user_id, validator_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            sel,
+            purpose,
+            userId,
+            crypt.sha256(validator),
+            now + ttl,
+            now
+        );
+        return sel + "." + validator;
+    }
+
+    func tokenRow(string purpose, string token): ?dict<string, any> {
+        int dot = token.indexOf(".");
+        if (dot <= 0 || dot == token.length() - 1) {
+            return null;
+        }
+        string selector = token.substring(0, dot);
+        let rows = this.conn.query(
+            "SELECT selector, user_id, validator_hash, expires_at FROM gebweb_auth_tokens WHERE selector = ? AND purpose = ?",
+            selector,
+            purpose
+        ).all();
+        if (rows.isEmpty()) {
+            return null;
+        }
+        let row = rows[0] as dict<string, any>;
+        row["validatorMatches"] = secrets.constantTimeEqual(crypt.sha256(token.substring(dot + 1)), row["validator_hash"] as string);
+        return row;
+    }
+
+    func issueRememberToken(string userId): string {
+        return this.newToken("remember", userId, this.rememberTtl);
+    }
+
+    /* A known selector with a wrong validator means a copied token, so all of the user's tokens and sessions go. */
+    func consumeRememberToken(string token): ?dict<string, any> {
+        let found = this.tokenRow("remember", token);
+        if (found == null) {
+            return null;
+        }
+        let row = found as dict<string, any>;
+        string userId = row["user_id"] as string;
+        if (row["validatorMatches"] != true) {
+            this.revokeRememberTokens(userId);
+            this.invalidateSessions(userId);
+            return null;
+        }
+        int remaining = (row["expires_at"] as int) - this.now();
+        if (remaining <= 0) {
+            this.conn.exec("DELETE FROM gebweb_auth_tokens WHERE selector = ?", row["selector"]);
+            return null;
+        }
+        let user = this.provider.findById(userId);
+        if (user == null) {
+            return null;
+        }
+        string validator = secrets.randomHex(32);
+        let rotated = this.conn.exec(
+            "UPDATE gebweb_auth_tokens SET validator_hash = ? WHERE selector = ? AND validator_hash = ?",
+            crypt.sha256(validator),
+            row["selector"],
+            row["validator_hash"]
+        );
+        if ((rotated["rowsAffected"] as int) != 1) {
+            return null;
+        }
+        return {"user": user, "token": (row["selector"] as string) + "." + validator, "maxAge": remaining};
+    }
+
+    func revokeRememberToken(string token): void {
+        int dot = token.indexOf(".");
+        if (dot > 0) {
+            this.conn.exec("DELETE FROM gebweb_auth_tokens WHERE selector = ? AND purpose = 'remember'", token.substring(0, dot));
+        }
+    }
+
+    func revokeRememberTokens(string userId): void {
+        this.conn.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'remember'", userId);
+    }
+
+    /** Session first, then a remember-me cookie; a valid session wins. */
+    func authenticate(reqmod.Request request): authentication.AuthResult {
+        let store = this.app.sessionStore;
+        if (store != null && request.cookie(authentication.sessionCookieName(store)) != null) {
+            let data = store.load(request.toDict()) as dict<string, any>;
+            if (data.contains(SESSION_USER)) {
+                let user = this.userFromSession(data);
+                return user == null ? authentication.AuthResult("rejected") : authentication.AuthResult("authenticated", user);
+            }
+        }
+        let cookie = request.cookie(this.rememberCookie);
+        if (cookie == null || (cookie as string).isEmpty()) {
+            return authentication.AuthResult("absent");
+        }
+        let remembered = this.consumeRememberToken(cookie as string);
+        if (remembered == null) {
+            request["_authFlowsForget"] = true;
+            return authentication.AuthResult("rejected");
+        }
+        let r = remembered as dict<string, any>;
+        request["_authFlowsRemembered"] = r;
+        return authentication.AuthResult("authenticated", r["user"]);
+    }
+
+    /** An authenticator for `gebweb.useAuth`, reading the flow session and remember-me cookie. */
+    func authenticator(): authentication.Authenticator {
+        let flows = this;
+        return authentication.CallbackAuthenticator("authFlows", func(reqmod.Request request): authentication.AuthResult {
+            return flows.authenticate(request);
+        }, {"cookieAuth": {"type": "apiKey", "in": "cookie", "name": flows.sessionCookieName()}});
+    }
+
+    func sessionCookieName(): string {
+        return this.app.sessionStore == null ? "geb_sid" : authentication.sessionCookieName(this.app.sessionStore);
+    }
+
+    /** Writes the cookies a remember-me sign-in produced: a session and the rotated token. */
+    func finishRequest(dict<string, any> request, dict<string, any> response): dict<string, any> {
+        let out = response;
+        if (request.contains("_authFlowsRemembered")) {
+            let r = request["_authFlowsRemembered"] as dict<string, any>;
+            if (this.app.sessionStore != null) {
+                out = this.startSession(request, out, this.sessionData(this.provider.idOf(r["user"])), false);
+            }
+            out = appendCookie(out, cookieHeader(this.rememberCookie, r["token"] as string, r["maxAge"] as int, request, this.app.sessionCookieOptions));
+        } else if (request.contains("_authFlowsForget")) {
+            out = appendCookie(out, cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions));
+        }
+        return out;
+    }
+
+    /* ----- email verification ----- */
+
+    func emailHash(string email): string {
+        return crypt.hmacSha256(this._hashKey, "verify:" + email.trim().lower()).substring(0, 32);
+    }
+
+    /** A signed link that verifies the user's current email address. */
+    func verificationUrl(any user): string {
+        return appmod.signedUrl(
+            this.app,
+            "/auth/verify-email/{id}",
+            {"id": this.provider.idOf(user), "h": this.emailHash(this.provider.emailOf(user))},
+            this.verifyTtl
+        );
+    }
+
+    /** Mails a verification link unless the address is already verified. */
+    func sendVerification(any user): bool {
+        if (this.provider.isVerified(user)) {
+            return false;
+        }
+        string url = this.verificationUrl(user);
+        string email = this.provider.emailOf(user);
+        string safe = encoding.htmlEscape(url);
+        (this.sendMail)(AuthFlowMail(
+            email,
+            this.mailFrom,
+            this.verifySubject,
+            this.verifyMailTemplate,
+            {"url": url, "email": email, "expiresInHours": this.verifyTtl // 3600},
+            "<p>Confirm your email address by opening this link:</p><p><a href=\"" + safe + "\">" + safe + "</a></p>"
+        ));
+        return true;
+    }
+
+    /** Marks the user verified when `emailHash` still matches their address; call after checking the signature. */
+    func verifyEmail(string userId, string emailHash): bool {
+        let user = this.provider.findById(userId);
+        if (user == null) {
+            return false;
+        }
+        if (!secrets.constantTimeEqual(this.emailHash(this.provider.emailOf(user)), emailHash)) {
+            return false;
+        }
+        if (!this.provider.isVerified(user)) {
+            this.provider.markVerified(user);
+        }
+        return true;
+    }
+
+    /* ----- password reset ----- */
+
+    /** Mails a single-use reset link when the address belongs to an account; silent otherwise. */
+    func requestPasswordReset(string email): void {
+        if (appmod.mailer(this.app) == null) {
+            throw RuntimeError("gebweb auth flows: password reset needs gebweb.useMailer(app, transport)");
+        }
+        let user = this.provider.findByEmail(email.trim());
+        if (user == null) {
+            return;
+        }
+        string id = this.provider.idOf(user);
+        this.conn.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'reset'", id);
+        string token = this.newToken("reset", id, this.resetTtl);
+        string url = appmod.signedUrl(this.app, "/auth/password/reset", {"token": token}, this.resetTtl);
+        string address = this.provider.emailOf(user);
+        string safe = encoding.htmlEscape(url);
+        try {
+            (this.sendMail)(AuthFlowMail(
+                address,
+                this.mailFrom,
+                this.resetSubject,
+                this.resetMailTemplate,
+                {"url": url, "email": address, "expiresInMinutes": this.resetTtl // 60},
+                "<p>Reset your password by opening this link:</p><p><a href=\"" + safe + "\">" + safe + "</a></p>"
+                    + "<p>If you did not ask for this, you can ignore this email.</p>"
+            ));
+        } catch (Error e) {
+            appmod.logAt(this.app, "error", "password reset email could not be sent", {"error": e.message});
+        }
+    }
+
+    /** True when `token` is a current, unused reset token. */
+    func resetTokenValid(string token): bool {
+        let row = this.tokenRow("reset", token);
+        return row != null && (row as dict<string, any>)["validatorMatches"] == true
+            && ((row as dict<string, any>)["expires_at"] as int) > this.now();
+    }
+
+    /** Spends a reset token and sets the password; signs out every session and unlocks the account. */
+    func resetPassword(string token, string newPassword): bool {
+        this.requireAcceptablePassword(newPassword);
+        let found = this.tokenRow("reset", token);
+        if (found == null) {
+            return false;
+        }
+        let row = found as dict<string, any>;
+        if (row["validatorMatches"] != true || (row["expires_at"] as int) <= this.now()) {
+            return false;
+        }
+        let spent = this.conn.exec(
+            "DELETE FROM gebweb_auth_tokens WHERE selector = ? AND validator_hash = ?",
+            row["selector"],
+            row["validator_hash"]
+        );
+        if ((spent["rowsAffected"] as int) != 1) {
+            return false;
+        }
+        let user = this.provider.findById(row["user_id"] as string);
+        if (user == null) {
+            return false;
+        }
+        this.setPassword(user, newPassword);
+        this.unlock(user);
+        return true;
+    }
+
+    /* ----- TOTP two-factor ----- */
+
+    func totpRow(string userId): ?dict<string, any> {
+        let rows = this.conn.query("SELECT secret, confirmed, last_step FROM gebweb_auth_totp WHERE user_id = ?", userId).all();
+        return rows.isEmpty() ? null : rows[0] as dict<string, any>;
+    }
+
+    func sealSecret(string userId, string secret): string {
+        let sealed = crypt.aesEncrypt(this._totpKey, secret, bytes.fromString(userId));
+        return (sealed["nonce"] as bytes).toHex() + ":" + (sealed["ciphertext"] as bytes).toHex();
+    }
+
+    func openSecret(string userId, string sealed): string {
+        let parts = sealed.split(":");
+        return crypt.aesDecrypt(this._totpKey, bytes.fromHex(parts[0] as string), bytes.fromHex(parts[1] as string), bytes.fromString(userId)).toString();
+    }
+
+    /** True when the user has confirmed a TOTP authenticator. */
+    func hasTwoFactor(string userId): bool {
+        let row = this.totpRow(userId);
+        return row != null && ((row as dict<string, any>)["confirmed"] as int) == 1;
+    }
+
+    /** Starts enrolment: a new secret and its otpauth URI; confirm it with a first code. */
+    func beginTotpEnrollment(any user): dict<string, any> {
+        string id = this.provider.idOf(user);
+        if (this.hasTwoFactor(id)) {
+            throw ValueError("two-factor authentication is already enabled");
+        }
+        string secret = newSecret();
+        this.conn.exec("DELETE FROM gebweb_auth_totp WHERE user_id = ?", id);
+        this.conn.exec(
+            "INSERT INTO gebweb_auth_totp (user_id, secret, confirmed, last_step, created_at) VALUES (?, ?, 0, 0, ?)",
+            id,
+            this.sealSecret(id, secret),
+            this.now()
+        );
+        return {"secret": secret, "uri": totpUri(secret, this.issuer, this.provider.emailOf(user), this.totp)};
+    }
+
+    /* Accepts a code within the skew window once; returns the matched step or -1. */
+    func matchTotp(string userId, string code, bool requireConfirmed): int {
+        let found = this.totpRow(userId);
+        if (found == null) {
+            return -1;
+        }
+        let row = found as dict<string, any>;
+        if (requireConfirmed != ((row["confirmed"] as int) == 1)) {
+            return -1;
+        }
+        string submitted = code.trim();
+        int digits = this.totp["digits"] as int;
+        if (submitted.length() != digits || !digitsOnly(submitted)) {
+            return -1;
+        }
+        let key = encoding.base32Decode(this.openSecret(userId, row["secret"] as string));
+        int current = this.now() // (this.totp["period"] as int);
+        int matched = -1;
+        int step = current - this.totpWindow;
+        while (step <= current + this.totpWindow) {
+            if (secrets.constantTimeEqual(totpAt(this.totp["algorithm"] as string, key, step, digits), submitted)) {
+                matched = step;
+            }
+            step += 1;
+        }
+        if (matched < 0) {
+            return -1;
+        }
+        let used = this.conn.exec(
+            "UPDATE gebweb_auth_totp SET last_step = ? WHERE user_id = ? AND last_step < ?",
+            matched,
+            userId,
+            matched
+        );
+        return (used["rowsAffected"] as int) == 1 ? matched : -1;
+    }
+
+    /** Confirms enrolment with a first code; returns the recovery codes, or null for a wrong code. */
+    func confirmTotpEnrollment(any user, string code): ?list<string> {
+        string id = this.provider.idOf(user);
+        if (this.matchTotp(id, code, false) < 0) {
+            return null;
+        }
+        this.conn.exec("UPDATE gebweb_auth_totp SET confirmed = 1 WHERE user_id = ?", id);
+        return this.newRecoveryCodes(id);
+    }
+
+    /** Checks a TOTP code or an unused recovery code for a second-factor sign-in. */
+    func verifySecondFactor(any user, string code): bool {
+        string id = this.provider.idOf(user);
+        string key = this.throttleKey("totp", id);
+        if (this.lockRemaining(key) > 0) {
+            return false;
+        }
+        bool ok = this.matchTotp(id, code, true) >= 0 || this.useRecoveryCode(id, code);
+        if (ok) {
+            this.clearThrottle(key);
+        } else {
+            this.recordFailure(key, this.lockoutMaxFailures);
+        }
+        return ok;
+    }
+
+    /** Seconds until second-factor attempts are allowed again for the user, or 0. */
+    func twoFactorLockRemaining(any user): int {
+        return this.lockRemaining(this.throttleKey("totp", this.provider.idOf(user)));
+    }
+
+    /** Turns two-factor off after checking a current code or recovery code. */
+    func disableTwoFactor(any user, string code): bool {
+        if (!this.verifySecondFactor(user, code)) {
+            return false;
+        }
+        string id = this.provider.idOf(user);
+        this.conn.exec("DELETE FROM gebweb_auth_totp WHERE user_id = ?", id);
+        this.conn.exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ?", id);
+        return true;
+    }
+
+    /* ----- recovery codes ----- */
+
+    func recoveryHash(string code): string {
+        return crypt.hmacSha256(this._hashKey, "recovery:" + normalizeRecoveryCode(code));
+    }
+
+    func newRecoveryCodes(string userId): list<string> {
+        this.conn.exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ?", userId);
+        list<string> codes = [];
+        while (codes.length() < this.recoveryCodeCount) {
+            string raw = encoding.base32Encode(secrets.randomBytes(7)).lower().substring(0, 10);
+            string code = raw.substring(0, 5) + "-" + raw.substring(5);
+            if (codes.contains(code)) {
+                continue;
+            }
+            codes.push(code);
+            this.conn.exec("INSERT INTO gebweb_auth_recovery_codes (user_id, code_hash) VALUES (?, ?)", userId, this.recoveryHash(code));
+        }
+        return codes;
+    }
+
+    /** Replaces the user's recovery codes after checking a current TOTP code. */
+    func regenerateRecoveryCodes(any user, string code): ?list<string> {
+        string id = this.provider.idOf(user);
+        if (!this.hasTwoFactor(id) || this.matchTotp(id, code, true) < 0) {
+            return null;
+        }
+        return this.newRecoveryCodes(id);
+    }
+
+    /** How many unused recovery codes the user has. */
+    func recoveryCodesRemaining(any user): int {
+        return this.conn.query(
+            "SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?",
+            this.provider.idOf(user)
+        ).all().length();
+    }
+
+    func useRecoveryCode(string userId, string code): bool {
+        string wanted = this.recoveryHash(code);
+        ?string matched = null;
+        for (row in this.conn.query("SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?", userId).all()) {
+            string stored = row["code_hash"] as string;
+            if (secrets.constantTimeEqual(stored, wanted)) {
+                matched = stored;
+            }
+        }
+        if (matched == null) {
+            return false;
+        }
+        let spent = this.conn.exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ? AND code_hash = ?", userId, matched);
+        return (spent["rowsAffected"] as int) == 1;
+    }
+}

@@ -1,0 +1,357 @@
+/**
+ * @title Distributed locks
+ * @summary Lock stores, withLock, configuration and @Scheduled(withoutOverlapping).
+ */
+import test;
+import async;
+import db;
+import io;
+import redis;
+import secrets;
+import sys;
+import time;
+import gebweb;
+import gebweb.scheduler as schedmod;
+import locks_donor as donor;
+
+func storeNamed(string kind): gebweb.LockStore {
+    if (kind == "memory") {
+        return gebweb.MemoryLockStore();
+    }
+    return gebweb.DatabaseLockStore(db.connect("sqlite", ":memory:"));
+}
+
+class LockStoreContract {
+    test.Test t;
+    gebweb.LockStore store;
+
+    func LockStoreContract(test.Test t, gebweb.LockStore store) {
+        this.t = t;
+        this.store = store;
+    }
+
+    func run(): void {
+        let locks = gebweb.Locks(this.store);
+        let first = locks.acquire("job:1", 30);
+        this.t.assertTrue(first != null);
+        this.t.assertNull(locks.acquire("job:1", 30));
+        let other = locks.acquire("job:2", 30);
+        this.t.assertTrue(other != null);
+
+        let forged = gebweb.Lock("job:1", "not-the-owner", this.store);
+        this.t.assertFalse(forged.release());
+        this.t.assertFalse(forged.extend(30));
+        this.t.assertNull(locks.acquire("job:1", 30));
+
+        let held = first as gebweb.Lock;
+        this.t.assertTrue(held.extend(60));
+        this.t.assertTrue(held.release());
+        this.t.assertFalse(held.release());
+        this.t.assertFalse(held.extend(60));
+        let again = locks.acquire("job:1", 30);
+        this.t.assertTrue(again != null);
+        (again as gebweb.Lock).release();
+
+        this.t.assertTrue(this.store.acquire("short", "old-owner", 20));
+        this.t.assertFalse(this.store.acquire("short", "new-owner", 20));
+        time.sleep(60);
+        this.t.assertTrue(this.store.acquire("short", "new-owner", 5000));
+        this.t.assertFalse(this.store.release("short", "old-owner"));
+        this.t.assertFalse(this.store.extend("short", "old-owner", 5000));
+        this.t.assertTrue(this.store.release("short", "new-owner"));
+
+        this.t.assertTrue(this.store.acquire("lapsed", "owner", 20));
+        time.sleep(60);
+        this.t.assertFalse(this.store.extend("lapsed", "owner", 5000));
+        this.t.assertFalse(this.store.release("lapsed", "owner"));
+        this.t.assertTrue(this.store.acquire("lapsed", "next", 5000));
+        this.t.assertTrue(this.store.release("lapsed", "next"));
+        this.t.assertTrue((other as gebweb.Lock).release());
+    }
+}
+
+class LockStoreTest extends test.Test {
+    @test
+    func memoryStoreContract(): void {
+        LockStoreContract(this, gebweb.MemoryLockStore()).run();
+    }
+
+    @test
+    func databaseStoreContract(): void {
+        LockStoreContract(this, storeNamed("database")).run();
+    }
+
+    @test
+    func customStoreFromAnotherModule(): void {
+        LockStoreContract(this, donor.RecordingLockStore()).run();
+    }
+
+    @test
+    func databaseStoreSharesLeasesAcrossInstances(): void {
+        let conn = db.connect("sqlite", ":memory:");
+        let a = gebweb.Locks(gebweb.DatabaseLockStore(conn));
+        let b = gebweb.Locks(gebweb.DatabaseLockStore(conn));
+        let lock = a.acquire("report", 30);
+        this.assertTrue(lock != null);
+        this.assertNull(b.acquire("report", 30));
+        conn.exec("UPDATE gebweb_locks SET expires_at = 0 WHERE lock_key = 'report'");
+        let taken = b.acquire("report", 30);
+        this.assertTrue(taken != null);
+        this.assertFalse((lock as gebweb.Lock).release());
+        this.assertEquals(1, conn.query("SELECT COUNT(*) AS n FROM gebweb_locks").all()[0]["n"]);
+        this.assertTrue((taken as gebweb.Lock).release());
+        this.assertEquals(0, conn.query("SELECT COUNT(*) AS n FROM gebweb_locks").all()[0]["n"]);
+    }
+
+    @test
+    func databaseStoreCustomTableAndNoInstall(): void {
+        let conn = db.connect("sqlite", ":memory:");
+        this.assertThrows(func(): void { gebweb.Locks(gebweb.DatabaseLockStore(conn, "app_locks", false)).acquire("k", 5); });
+        gebweb.DatabaseLockStore(conn, "app_locks").install();
+        this.assertTrue(gebweb.Locks(gebweb.DatabaseLockStore(conn, "app_locks", false)).acquire("k", 5) != null);
+        this.assertThrows(func(): void { gebweb.DatabaseLockStore(conn, "locks;drop"); });
+    }
+
+    @test
+    func concurrentAcquiresHaveOneWinner(): void {
+        for (kind in ["memory", "database"]) {
+            let locks = gebweb.Locks(storeNamed(kind));
+            list<any> tasks = [];
+            for (i in range(0, 20)) {
+                tasks.push(async.run(func(): bool {
+                    return locks.acquire("contended", 30) != null;
+                }));
+            }
+            int winners = 0;
+            for (task in tasks) {
+                if (async.await(task) as bool) {
+                    winners += 1;
+                }
+            }
+            this.assertEquals(1, winners);
+        }
+    }
+
+    @test
+    func invalidArgumentsAreRejected(): void {
+        let locks = gebweb.Locks(gebweb.MemoryLockStore());
+        this.assertThrows(func(): void { locks.acquire("", 5); });
+        this.assertThrows(func(): void { locks.acquire("k", 0); });
+        this.assertThrows(func(): void { locks.withLock("k", 5, func(): void {}, -1); });
+        this.assertThrows(func(): void { gebweb.Locks(gebweb.MemoryLockStore(), 0); });
+        let lock = locks.acquire("k", 5) as gebweb.Lock;
+        this.assertThrows(func(): void { lock.extend(-1); });
+    }
+
+    @test
+    func redisStoreLive(): void {
+        string addr = sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
+        if (addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
+        string prefix = "gbtest:lock:" + secrets.randomHex(4) + ":";
+        let pooled = gebweb.RedisLockStore({"address": addr, "prefix": prefix});
+        LockStoreContract(this, pooled).run();
+        let client = redis.connect(addr);
+        let shared = gebweb.RedisLockStore({"client": client, "prefix": prefix});
+        let lock = gebweb.Locks(pooled).acquire("shared", 30);
+        this.assertNull(gebweb.Locks(shared).acquire("shared", 30));
+        this.assertTrue(client.exists(prefix + "shared"));
+        this.assertTrue((lock as gebweb.Lock).release());
+        this.assertFalse(client.exists(prefix + "shared"));
+        client.close();
+    }
+
+    @test
+    func redisStoreNeedsAConnection(): void {
+        this.assertThrows(func(): void { gebweb.RedisLockStore({}); });
+    }
+}
+
+class WithLockTest extends test.Test {
+    @test
+    func returnsTheResultAndReleases(): void {
+        let locks = gebweb.Locks(gebweb.MemoryLockStore());
+        this.assertEquals(42, locks.withLock("k", 5, func(): int { return 42; }));
+        this.assertTrue(locks.acquire("k", 5) != null);
+    }
+
+    @test
+    func releasesWhenTheCallbackThrows(): void {
+        let locks = gebweb.Locks(storeNamed("database"));
+        this.assertThrows(func(): void {
+            locks.withLock("k", 5, func(): void { throw RuntimeError("boom"); });
+        });
+        this.assertTrue(locks.acquire("k", 5) != null);
+    }
+
+    @test
+    func throwsWhenHeld(): void {
+        let locks = gebweb.Locks(gebweb.MemoryLockStore());
+        locks.acquire("k", 30);
+        bool ran = false;
+        try {
+            locks.withLock("k", 5, func(): void { ran = true; });
+            this.fail("expected LockUnavailableError");
+        } catch (gebweb.LockUnavailableError e) {
+            this.assertEquals("k", e.key);
+        }
+        this.assertFalse(ran);
+    }
+
+    @test
+    func waitsForTheHolderToLetGo(): void {
+        let store = gebweb.MemoryLockStore();
+        let locks = gebweb.Locks(store, 10);
+        store.acquire("k", "holder", 150);
+        int started = time.monotonic();
+        this.assertEquals("done", locks.withLock("k", 5, func(): string { return "done"; }, 2));
+        this.assertTrue(time.monotonic() - started >= 100);
+    }
+
+    @test
+    func waitGivesUpAfterTheTimeout(): void {
+        let locks = gebweb.Locks(gebweb.MemoryLockStore(), 50);
+        locks.acquire("k", 30);
+        int started = time.monotonic();
+        this.assertThrows(func(): void { locks.withLock("k", 5, func(): void {}, 1); });
+        this.assertTrue(time.monotonic() - started >= 1000);
+    }
+}
+
+func writeConfig(string yaml): string {
+    let dir = io.tempDir("gebweb-locks-");
+    string path = dir + "/services.yaml";
+    io.writeText(path, yaml);
+    return path;
+}
+
+class LocksConfigTest extends test.Test {
+    @test
+    func databaseIsTheDefaultDriver(): void {
+        let app = gebweb.app([], {"docs": false});
+        let conn = db.connect("sqlite", ":memory:");
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.useLocks(app);
+        this.assertTrue(gebweb.locks(app).store instanceof gebweb.DatabaseLockStore);
+        gebweb.locks(app).acquire("k", 5);
+        this.assertEquals(1, conn.query("SELECT COUNT(*) AS n FROM gebweb_locks").all()[0]["n"]);
+    }
+
+    @test
+    func locksSectionChoosesTheStore(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, writeConfig("locks:\n  driver: memory\n  pollMs: 25\n"));
+        gebweb.useLocks(app);
+        this.assertTrue(gebweb.locks(app).store instanceof gebweb.MemoryLockStore);
+        this.assertEquals(25, gebweb.locks(app).pollMs);
+    }
+
+    @test
+    func explicitStoreWins(): void {
+        let app = gebweb.app([], {"docs": false});
+        let store = donor.RecordingLockStore();
+        gebweb.useLocks(app, store, {"pollMs": 5});
+        gebweb.locks(app).acquire("x", 7);
+        this.assertEquals(1, store.calls.get("acquire:x"));
+        this.assertEquals(7000, store.calls.get("ttl:x"));
+    }
+
+    @test
+    func configErrorsNameTheProblem(): void {
+        let app = gebweb.app([], {"docs": false});
+        this.assertThrows(func(): void { gebweb.locks(app); });
+        this.assertThrows(func(): void { gebweb.useLocks(app); });
+        this.assertThrows(func(): void { gebweb.lockStoreFromConfig(app, {"driver": "file"}); });
+        this.assertThrows(func(): void { gebweb.lockStoreFromConfig(app, {"driver": "memory", "table": "x"}); });
+        this.assertThrows(func(): void { gebweb.lockStoreFromConfig(app, {"driver": "redis", "client": "@nope"}); });
+        this.assertThrows(func(): void { gebweb.useLocks(app, gebweb.MemoryLockStore(), {"pollMs": "fast"}); });
+    }
+}
+
+class OverlapTest extends test.Test {
+    func directApp(db.Connection conn): gebweb.GebwebApp {
+        donor.resetRuns();
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useJobs(app, conn);
+        gebweb.useScheduler(app);
+        return app;
+    }
+
+    @test
+    func heldLockSkipsTheRunAndFreeLockRunsIt(): void {
+        let conn = db.connect("sqlite", ":memory:");
+        let app = this.directApp(conn);
+        gebweb.registerScheduledTasks(app, [donor.NightlyBase()]);
+        let other = gebweb.Locks(gebweb.DatabaseLockStore(conn));
+        let held = other.acquire("scheduler:NightlyBase.rebuild", 60);
+        gebweb.tickScheduler(app);
+        this.assertEquals(0, donor.runCount("rebuild"));
+        this.assertEquals(1, donor.runCount("overlapping"));
+        (held as gebweb.Lock).release();
+
+        let second = this.directApp(db.connect("sqlite", ":memory:"));
+        gebweb.registerScheduledTasks(second, [donor.NightlyBase()]);
+        gebweb.tickScheduler(second);
+        this.assertEquals(1, donor.runCount("rebuild"));
+    }
+
+    @test
+    func lockIsHeldDuringTheRunAndReleasedAfter(): void {
+        let conn = db.connect("sqlite", ":memory:");
+        let app = this.directApp(conn);
+        let store = donor.RecordingLockStore();
+        gebweb.useLocks(app, store);
+        gebweb.registerScheduledTasks(app, [donor.NightlyChild()]);
+        gebweb.tickScheduler(app);
+        this.assertEquals(1, donor.runCount("rebuild"));
+        this.assertEquals(1, donor.runCount("report"));
+        this.assertEquals(1, store.calls.get("acquire:scheduler:NightlyChild.rebuild"));
+        this.assertEquals(120000, store.calls.get("ttl:scheduler:NightlyChild.rebuild"));
+        this.assertEquals(3600000, store.calls.get("ttl:scheduler:child-report"));
+        this.assertEquals(1, store.calls.get("release:scheduler:child-report"));
+        this.assertTrue(gebweb.locks(app).acquire("scheduler:child-report", 5) != null);
+        this.assertNull(store.calls.get("acquire:scheduler:NightlyChild.overlapping"));
+    }
+
+    @test
+    func appLocksAreReadWhenTheTaskRuns(): void {
+        let app = this.directApp(db.connect("sqlite", ":memory:"));
+        gebweb.registerScheduledTasks(app, [donor.NightlyBase()]);
+        let store = gebweb.MemoryLockStore();
+        gebweb.useLocks(app, store);
+        store.acquire("scheduler:NightlyBase.rebuild", "elsewhere", 60000);
+        gebweb.tickScheduler(app);
+        this.assertEquals(0, donor.runCount("rebuild"));
+    }
+
+    @test
+    func invalidLockTtlIsRejected(): void {
+        let config = schedmod.newConfig(db.connect("sqlite", ":memory:"), {});
+        this.assertThrows(func(): void { schedmod.registerTasks(config, [BadTtl()]); });
+    }
+
+    @test
+    func queuedRunsAreGuardedToo(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        defer conn.close();
+        donor.resetRuns();
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useJobs(app, conn);
+        gebweb.useScheduler(app, {"execution": "queued"});
+        gebweb.useLocks(app, gebweb.MemoryLockStore());
+        gebweb.registerScheduledTasks(app, [donor.NightlyBase()]);
+        let held = gebweb.locks(app).acquire("scheduler:NightlyBase.rebuild", 60);
+        gebweb.tickScheduler(app);
+        gebweb.runWorker(app, {"drainOnce": true});
+        this.assertEquals(0, donor.runCount("rebuild"));
+        this.assertEquals(1, donor.runCount("overlapping"));
+        (held as gebweb.Lock).release();
+    }
+}
+
+class BadTtl {
+    @Scheduled("* * * * *", withoutOverlapping: true, lockTtl: 0)
+    func run(): void {}
+}

@@ -1,0 +1,592 @@
+module gebweb.httpclient;
+
+/**
+ * @title gebweb.httpclient
+ * @summary Named outbound HTTP clients with retry, a circuit breaker, a
+ * concurrency bulkhead and metrics/log hooks.
+ */
+
+import async.sync as sync;
+import bytes;
+import datetime;
+import http;
+import json;
+import secrets;
+import store;
+import time;
+import url;
+
+let ENGINE_OPTIONS = ["baseUrl", "headers", "timeoutMs", "connectTimeoutMs", "readTimeoutMs", "tls", "proxy", "proxyFromEnv", "followRedirects", "maxResponseBytes", "maxIdleConns", "keepAlive"];
+let CLIENT_OPTIONS = ["auth", "retry", "circuitBreaker", "bulkhead", "onEvent", "logSink", "metrics"];
+let REQUEST_OPTIONS = ["headers", "query", "body", "json", "form", "timeoutMs", "connectTimeoutMs", "readTimeoutMs", "idempotent", "retry"];
+let IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"];
+
+/** Raised without sending when the client's circuit is open. */
+export class CircuitOpenError extends IOError {
+    string client;
+    int retryAfterMs;
+
+    func CircuitOpenError(string client, int retryAfterMs) {
+        parent("http client '" + client + "': circuit open, retry in " + (retryAfterMs as string) + "ms");
+        this.client = client;
+        this.retryAfterMs = retryAfterMs;
+    }
+}
+
+/** Raised without sending when the client's bulkhead has no free slot. */
+export class BulkheadFullError extends IOError {
+    string client;
+
+    func BulkheadFullError(string client) {
+        parent("http client '" + client + "': too many requests in flight");
+        this.client = client;
+    }
+}
+
+export class RetryPolicy {
+    int maxAttempts;
+    int baseDelayMs;
+    int maxDelayMs;
+    bool jitter;
+    list<string> methods;
+    list<int> statuses;
+    int maxRetryAfterMs;
+
+    func RetryPolicy(any spec) {
+        dict<string, any> o = spec instanceof dict ? spec as dict<string, any> : {};
+        checkKeys("retry", o, ["maxAttempts", "baseDelayMs", "maxDelayMs", "jitter", "methods", "statuses", "maxRetryAfterMs"]);
+        this.maxAttempts = spec == false ? 1 : (o["maxAttempts"] ?? 3) as int;
+        this.baseDelayMs = (o["baseDelayMs"] ?? 100) as int;
+        this.maxDelayMs = (o["maxDelayMs"] ?? 5000) as int;
+        this.jitter = (o["jitter"] ?? true) as bool;
+        this.methods = [];
+        for (m in (o["methods"] ?? IDEMPOTENT_METHODS) as list<any>) {
+            this.methods.push((m as string).upper());
+        }
+        this.statuses = [];
+        for (s in (o["statuses"] ?? [408, 429, 500, 502, 503, 504]) as list<any>) {
+            this.statuses.push(s as int);
+        }
+        this.maxRetryAfterMs = (o["maxRetryAfterMs"] ?? 30000) as int;
+        if (this.maxAttempts < 1 || this.baseDelayMs < 0 || this.maxDelayMs < 0 || this.maxRetryAfterMs < 0) {
+            throw ValueError("http client retry: maxAttempts must be at least 1 and delays must not be negative");
+        }
+    }
+
+    /* Exponential backoff with full jitter for the wait after `attempt`. */
+    func backoff(int attempt): int {
+        int cap = this.baseDelayMs;
+        for (let i = 1; i < attempt && cap < this.maxDelayMs; i = i + 1) {
+            cap = cap * 2;
+        }
+        if (cap > this.maxDelayMs) {
+            cap = this.maxDelayMs;
+        }
+        if (!this.jitter || cap == 0) {
+            return cap;
+        }
+        return secrets.randomInt(0, cap);
+    }
+}
+
+/**
+ * Consecutive-failure circuit breaker. State lives in a store.Store so every
+ * request task sees one breaker; transitions are compare-and-set.
+ */
+export class CircuitBreaker {
+    bool enabled;
+    int failureThreshold;
+    int cooldownMs;
+    store.Store state;
+
+    func CircuitBreaker(any spec) {
+        dict<string, any> o = spec instanceof dict ? spec as dict<string, any> : {};
+        checkKeys("circuitBreaker", o, ["failureThreshold", "cooldownMs"]);
+        this.enabled = spec != false;
+        this.failureThreshold = (o["failureThreshold"] ?? 5) as int;
+        this.cooldownMs = (o["cooldownMs"] ?? 30000) as int;
+        if (this.failureThreshold < 1 || this.cooldownMs < 0) {
+            throw ValueError("http client circuitBreaker: failureThreshold must be at least 1 and cooldownMs must not be negative");
+        }
+        this.state = store.Store();
+        this.state.set("b", closedState());
+    }
+
+    func current(): string {
+        let s = this.state.get("b") as dict<string, any>;
+        if (s["state"] == "open" && time.monotonic() - (s["openedAt"] as int) >= this.cooldownMs) {
+            return "half-open";
+        }
+        return s["state"] as string;
+    }
+
+    /* Returns the transition taken ("" for none); throws when the call must not proceed. */
+    func acquire(string client): string {
+        if (!this.enabled) {
+            return "";
+        }
+        while (true) {
+            let old = this.state.get("b") as dict<string, any>;
+            string st = old["state"] as string;
+            if (st == "closed") {
+                return "";
+            }
+            int now = time.monotonic();
+            if (st == "open") {
+                int waited = now - (old["openedAt"] as int);
+                if (waited < this.cooldownMs) {
+                    throw CircuitOpenError(client, this.cooldownMs - waited);
+                }
+            } else if (old["probe"] == true) {
+                throw CircuitOpenError(client, 0);
+            }
+            if (this.state.compareAndSet("b", old, {"state": "half-open", "failures": old["failures"], "openedAt": old["openedAt"], "probe": true})) {
+                return st == "open" ? "half-open" : "";
+            }
+        }
+    }
+
+    /* Records an outcome; returns "open" or "closed" when it changed the state. */
+    func record(bool failed): string {
+        if (!this.enabled) {
+            return "";
+        }
+        while (true) {
+            let old = this.state.get("b") as dict<string, any>;
+            string st = old["state"] as string;
+            dict<string, any> next = old;
+            string transition = "";
+            if (st == "closed") {
+                int failures = failed ? (old["failures"] as int) + 1 : 0;
+                if (failures >= this.failureThreshold) {
+                    next = openState(failures);
+                    transition = "open";
+                } else {
+                    next = {"state": "closed", "failures": failures, "openedAt": 0, "probe": false};
+                }
+            } else if (st == "half-open") {
+                next = failed ? openState(old["failures"] as int) : closedState();
+                transition = failed ? "open" : "closed";
+            } else {
+                return "";
+            }
+            if (next == old || this.state.compareAndSet("b", old, next)) {
+                return transition;
+            }
+        }
+    }
+
+    func reset(): void {
+        this.state.set("b", closedState());
+    }
+}
+
+func closedState(): dict<string, any> {
+    return {"state": "closed", "failures": 0, "openedAt": 0, "probe": false};
+}
+
+func openState(int failures): dict<string, any> {
+    return {"state": "open", "failures": failures, "openedAt": time.monotonic(), "probe": false};
+}
+
+/** Caps in-flight requests; `mode` "reject" fails at once, "wait" queues up to `waitTimeoutMs`. */
+export class Bulkhead {
+    int maxConcurrent;
+    string mode;
+    int waitTimeoutMs;
+    ?sync.Semaphore permits;
+
+    func Bulkhead(any spec) {
+        dict<string, any> o = spec instanceof dict ? spec as dict<string, any> : {};
+        checkKeys("bulkhead", o, ["maxConcurrent", "mode", "waitTimeoutMs"]);
+        this.maxConcurrent = spec == false ? 0 : (o["maxConcurrent"] ?? 0) as int;
+        this.mode = (o["mode"] ?? "reject") as string;
+        this.waitTimeoutMs = (o["waitTimeoutMs"] ?? 1000) as int;
+        if (this.maxConcurrent < 0 || this.waitTimeoutMs < 0 || !(this.mode == "reject" || this.mode == "wait")) {
+            throw ValueError("http client bulkhead: maxConcurrent and waitTimeoutMs must not be negative and mode must be reject or wait");
+        }
+        this.permits = this.maxConcurrent > 0 ? sync.Semaphore(this.maxConcurrent) : null;
+    }
+
+    func acquire(string client): void {
+        if (this.permits == null) {
+            return;
+        }
+        let permits = this.permits as sync.Semaphore;
+        if (permits.tryAcquire()) {
+            return;
+        }
+        if (this.mode == "wait") {
+            int deadline = time.monotonic() + this.waitTimeoutMs;
+            while (time.monotonic() < deadline) {
+                time.sleep(1);
+                if (permits.tryAcquire()) {
+                    return;
+                }
+            }
+        }
+        throw BulkheadFullError(client);
+    }
+
+    func release(): void {
+        if (this.permits != null) {
+            (this.permits as sync.Semaphore).release();
+        }
+    }
+}
+
+/**
+ * A named outbound client. Options: the engine client's (`baseUrl`,
+ * `headers`, `timeoutMs`, `connectTimeoutMs`, `readTimeoutMs`, `tls`,
+ * `proxy`, ...), plus `auth`, `retry`, `circuitBreaker`, `bulkhead`,
+ * `onEvent`, `logSink` and `metrics`.
+ */
+export class HttpClient {
+    string name;
+    any engine;
+    RetryPolicy retry;
+    CircuitBreaker breaker;
+    Bulkhead bulkhead;
+    ?callable onEvent;
+    ?callable logSink;
+    /* Returns the gebweb.metrics MetricsConfig to record into, or null. */
+    ?callable metrics;
+
+    func HttpClient(string name, dict<string, any> opts = {}) {
+        if (name.isEmpty()) {
+            throw ValueError("http client name must not be empty");
+        }
+        list<string> allowed = ENGINE_OPTIONS.copy();
+        for (k in CLIENT_OPTIONS) {
+            allowed.push(k);
+        }
+        checkKeys("client '" + name + "'", opts, allowed);
+        this.name = name;
+        dict<string, any> engineOpts = {};
+        for (key in ENGINE_OPTIONS) {
+            if (opts.contains(key)) {
+                engineOpts[key] = opts[key];
+            }
+        }
+        dict<string, any> headers = {};
+        for (k, v in (opts["headers"] ?? {}) as dict<string, any>) {
+            headers[k] = v;
+        }
+        if (opts.contains("auth")) {
+            applyAuth(name, headers, opts["auth"]);
+        }
+        engineOpts["headers"] = headers;
+        this.engine = http.newClient(engineOpts);
+        this.retry = RetryPolicy(opts["retry"] ?? {});
+        this.breaker = CircuitBreaker(opts["circuitBreaker"] ?? {});
+        this.bulkhead = Bulkhead(opts["bulkhead"] ?? {});
+        this.onEvent = opts["onEvent"] as ?callable;
+        this.logSink = opts["logSink"] as ?callable;
+        this.metrics = opts["metrics"] as ?callable;
+    }
+
+    func get(string target, dict<string, any> opts = {}): http.Response {
+        return this.request("GET", target, opts);
+    }
+
+    func head(string target, dict<string, any> opts = {}): http.Response {
+        return this.request("HEAD", target, opts);
+    }
+
+    func delete(string target, dict<string, any> opts = {}): http.Response {
+        return this.request("DELETE", target, opts);
+    }
+
+    /** POST a JSON body (`body` set) or the request `opts` alone. */
+    func post(string target, any body = null, dict<string, any> opts = {}): http.Response {
+        return this.request("POST", target, withJsonBody(body, opts));
+    }
+
+    func put(string target, any body = null, dict<string, any> opts = {}): http.Response {
+        return this.request("PUT", target, withJsonBody(body, opts));
+    }
+
+    func patch(string target, any body = null, dict<string, any> opts = {}): http.Response {
+        return this.request("PATCH", target, withJsonBody(body, opts));
+    }
+
+    /** "closed", "open" or "half-open". */
+    func circuitState(): string {
+        return this.breaker.enabled ? this.breaker.current() : "closed";
+    }
+
+    func resetCircuit(): void {
+        this.breaker.reset();
+    }
+
+    /**
+     * Send a request. Options: `headers`, `query`, one of `body` (string),
+     * `json` or `form`, `timeoutMs`, `connectTimeoutMs`, `readTimeoutMs`,
+     * `idempotent` (retry this non-idempotent call) and `retry` (false
+     * disables retries for this call).
+     */
+    func request(string method, string target, dict<string, any> opts = {}): http.Response {
+        checkKeys("request", opts, REQUEST_OPTIONS);
+        string verb = method.upper();
+        dict<string, any> spec = this.requestSpec(verb, target, opts);
+        bool retryable = opts["retry"] != false
+            && (this.retry.methods.contains(verb) || opts["idempotent"] == true);
+        int attempts = retryable ? this.retry.maxAttempts : 1;
+        try {
+            this.bulkhead.acquire(this.name);
+        } catch (BulkheadFullError e) {
+            this.observe("rejected", verb, target, {"attempt": 1, "reason": "bulkhead_full"});
+            throw e;
+        }
+        try {
+            int attempt = 1;
+            while (true) {
+                string transition = "";
+                try {
+                    transition = this.breaker.acquire(this.name);
+                } catch (CircuitOpenError e) {
+                    this.observe("rejected", verb, target, {"attempt": attempt, "reason": "circuit_open"});
+                    throw e;
+                }
+                if (!transition.isEmpty()) {
+                    this.breakerChanged(transition);
+                }
+                int started = time.monotonic();
+                ?http.Response response = null;
+                ?IOError failure = null;
+                try {
+                    response = this.engine.request(spec) as http.Response;
+                } catch (TlsError e) {
+                    this.settle(true);
+                    this.observe("error", verb, target, {"attempt": attempt, "error": e.message, "durationMs": time.monotonic() - started});
+                    throw e;
+                } catch (IOError e) {
+                    failure = e;
+                }
+                int duration = time.monotonic() - started;
+                if (failure != null) {
+                    this.settle(true);
+                    let err = failure as IOError;
+                    this.observe("error", verb, target, {"attempt": attempt, "error": err.message, "durationMs": duration});
+                    if (attempt >= attempts) {
+                        throw err;
+                    }
+                    this.pause(verb, target, attempt, this.retry.backoff(attempt), "error");
+                    attempt = attempt + 1;
+                    continue;
+                }
+                let resp = response as http.Response;
+                int status = resp.status();
+                this.settle(status >= 500);
+                this.observe("response", verb, target, {"attempt": attempt, "status": status, "durationMs": duration});
+                if (attempt >= attempts || !this.retry.statuses.contains(status)) {
+                    return resp;
+                }
+                int delay = this.retry.backoff(attempt);
+                int retryAfter = retryAfterMs(resp.header("Retry-After"));
+                if (retryAfter > this.retry.maxRetryAfterMs) {
+                    return resp;
+                }
+                if (retryAfter > delay) {
+                    delay = retryAfter;
+                }
+                this.pause(verb, target, attempt, delay, status as string);
+                attempt = attempt + 1;
+            }
+        } finally {
+            this.bulkhead.release();
+        }
+    }
+
+    func requestSpec(string verb, string target, dict<string, any> opts): dict<string, any> {
+        string full = target;
+        if (opts.contains("query")) {
+            string encoded = encodePairs(opts["query"] as dict<string, any>);
+            if (!encoded.isEmpty()) {
+                full = full + (full.contains("?") ? "&" : "?") + encoded;
+            }
+        }
+        dict<string, any> headers = {};
+        for (k, v in (opts["headers"] ?? {}) as dict<string, any>) {
+            headers[k] = v;
+        }
+        dict<string, any> spec = {"method": verb, "url": full, "headers": headers, "retries": 1};
+        int bodies = 0;
+        if (opts.contains("body")) {
+            spec["body"] = opts["body"] as string;
+            bodies = bodies + 1;
+        }
+        if (opts.contains("json")) {
+            spec["body"] = json.stringify(opts["json"]);
+            setDefaultHeader(headers, "Content-Type", "application/json");
+            bodies = bodies + 1;
+        }
+        if (opts.contains("form")) {
+            spec["body"] = encodePairs(opts["form"] as dict<string, any>);
+            setDefaultHeader(headers, "Content-Type", "application/x-www-form-urlencoded");
+            bodies = bodies + 1;
+        }
+        if (bodies > 1) {
+            throw ValueError("http client request: use only one of body, json and form");
+        }
+        for (key in ["timeoutMs", "connectTimeoutMs", "readTimeoutMs"]) {
+            if (opts.contains(key)) {
+                spec[key] = opts[key] as int;
+            }
+        }
+        return spec;
+    }
+
+    func settle(bool failed): void {
+        string transition = this.breaker.record(failed);
+        if (!transition.isEmpty()) {
+            this.breakerChanged(transition);
+        }
+    }
+
+    func pause(string verb, string target, int attempt, int delay, string reason): void {
+        this.observe("retry", verb, target, {"attempt": attempt, "delayMs": delay, "reason": reason});
+        time.sleep(delay);
+    }
+
+    func breakerChanged(string transition): void {
+        this.emit({"type": "circuit_" + transition.replace("-", "_"), "client": this.name});
+        this.log(transition == "closed" ? "info" : "warn", "http client '" + this.name + "': circuit " + transition, {"client": this.name});
+    }
+
+    func observe(string kind, string verb, string target, dict<string, any> fields): void {
+        dict<string, any> event = {"type": kind, "client": this.name, "method": verb, "url": target};
+        for (k, v in fields) {
+            event[k] = v;
+        }
+        this.emit(event);
+        this.recordMetrics(event);
+        if (kind == "error") {
+            this.log("warn", "http client '" + this.name + "': " + verb + " " + target + " failed: " + (fields["error"] as string), {"client": this.name});
+        }
+    }
+
+    func emit(dict<string, any> event): void {
+        if (this.onEvent != null) {
+            (this.onEvent as callable)(event);
+        }
+    }
+
+    func log(string level, string message, dict<string, any> fields): void {
+        if (this.logSink != null) {
+            (this.logSink as callable)(level, message, fields);
+        }
+    }
+
+    func recordMetrics(dict<string, any> event): void {
+        if (this.metrics == null) {
+            return;
+        }
+        let cfg = (this.metrics as callable)();
+        if (cfg == null) {
+            return;
+        }
+        let counters = cfg.counters as store.Store;
+        string base = this.name + "|" + (event["method"] as string);
+        string kind = event["type"] as string;
+        if (kind == "retry") {
+            counters.incr("hc_retry|" + this.name);
+            return;
+        }
+        string outcome = kind == "response" ? (event["status"] as string) : (kind == "error" ? "error" : (event["reason"] ?? "rejected") as string);
+        counters.incr("hc_req|" + base + "|" + outcome);
+        if (event.contains("durationMs")) {
+            counters.incr("hc_dur_sum|" + this.name, event["durationMs"] as int);
+            counters.incr("hc_dur_count|" + this.name);
+        }
+    }
+}
+
+func withJsonBody(any body, dict<string, any> opts): dict<string, any> {
+    if (body == null) {
+        return opts;
+    }
+    dict<string, any> out = opts.copy();
+    out["json"] = body;
+    return out;
+}
+
+func setDefaultHeader(dict<string, any> headers, string name, string value): void {
+    for (k in headers.keys()) {
+        if ((k as string).lower() == name.lower()) {
+            return;
+        }
+    }
+    headers[name] = value;
+}
+
+func encodePairs(dict<string, any> pairs): string {
+    list<string> parts = [];
+    for (k, v in pairs) {
+        if (v == null) {
+            continue;
+        }
+        if (v instanceof list) {
+            for (item in v as list<any>) {
+                parts.push(url.encode(k as string) + "=" + url.encode("${item}"));
+            }
+        } else {
+            parts.push(url.encode(k as string) + "=" + url.encode("${v}"));
+        }
+    }
+    return parts.join("&");
+}
+
+func applyAuth(string name, dict<string, any> headers, any auth): void {
+    if (!(auth instanceof dict)) {
+        throw ValueError("http client '" + name + "': auth must be a mapping with bearer, basic or header");
+    }
+    let a = auth as dict<string, any>;
+    if (a.contains("bearer")) {
+        headers["Authorization"] = "Bearer " + (a["bearer"] as string);
+    } else if (a.contains("basic")) {
+        let basic = a["basic"] as dict<string, any>;
+        string pair = (basic["username"] as string) + ":" + ((basic["password"] ?? "") as string);
+        headers["Authorization"] = "Basic " + bytes.toBase64(bytes.fromString(pair));
+    } else if (a.contains("header")) {
+        let h = a["header"] as dict<string, any>;
+        headers[h["name"] as string] = h["value"] as string;
+    } else {
+        throw ValueError("http client '" + name + "': auth must set bearer, basic or header");
+    }
+}
+
+/* Retry-After as milliseconds from now; -1 when absent or unreadable. */
+export func retryAfterMs(any header): int {
+    if (!(header instanceof string)) {
+        return -1;
+    }
+    string raw = (header as string).trim();
+    if (raw.isEmpty()) {
+        return -1;
+    }
+    try {
+        int seconds = raw.toInt();
+        return seconds < 0 ? -1 : seconds * 1000;
+    } catch (Error e) {
+    }
+    try {
+        int at = datetime.parse(raw, "http") as int;
+        int ms = (at - (datetime.nowUnix() as int)) * 1000;
+        return ms < 0 ? 0 : ms;
+    } catch (Error e) {
+        return -1;
+    }
+}
+
+func checkKeys(string label, dict<string, any> opts, list<string> allowed): void {
+    for (key in opts.keys()) {
+        if (!allowed.contains(key as string)) {
+            throw ValueError("http client " + label + ": unknown option '" + (key as string) + "'");
+        }
+    }
+}
+
+export func newClient(string name, dict<string, any> opts = {}): HttpClient {
+    return HttpClient(name, opts);
+}

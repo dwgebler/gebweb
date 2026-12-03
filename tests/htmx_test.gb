@@ -1,0 +1,385 @@
+/**
+ * @title HTMX helpers
+ * @summary Request predicates, HX-* response headers on every response
+ * kind, trigger merging, out-of-band partials, and the automatic Vary
+ * header for handlers that read htmx request headers.
+ */
+import test;
+import io;
+import json;
+import http;
+import gebweb;
+import gebweb.htmx as htmx;
+import web.cache as cachemod;
+from htmx_donor import HtmxBaseController;
+
+@Controller("/hx")
+class HxController extends gebweb.Controller {
+    int cachedCalls;
+
+    func HxController() {
+        parent();
+        this.cachedCalls = 0;
+    }
+
+    @Get("/info")
+    func info(gebweb.Request request): dict<string, any> {
+        return {
+            "htmx": request.isHtmx(),
+            "boosted": request.isBoosted(),
+            "restore": request.isHistoryRestore(),
+            "target": request.htmxTarget(),
+            "trigger": request.htmxTrigger(),
+            "triggerName": request.htmxTriggerName(),
+            "currentUrl": request.htmxCurrentUrl(),
+        };
+    }
+
+    @Get("/branch")
+    func branch(gebweb.Request request): http.Response {
+        if (request.isHtmx()) {
+            return this.partial(request, "row.html", {"label": "row"});
+        }
+        return this.view(request, "page.html", {"label": "page"});
+    }
+
+    @Get("/target")
+    func target(gebweb.Request request): http.Response {
+        string t = request.htmxTarget() ?? "none";
+        return this.html("<p>${t}</p>");
+    }
+
+    @Get("/plain")
+    func plain(gebweb.Request request): http.Response {
+        return this.html("<p>${request.header("HX-Request") ?? "no"}</p>");
+    }
+
+    @Get("/oob")
+    func oob(gebweb.Request request): http.Response {
+        return this.partial(request, "row.html", {"label": "main", "count": 3}, oob: [
+            "counter.html",
+            {"template": "counter.html", "context": {"count": 9}},
+        ]);
+    }
+
+    @Get("/bad-oob")
+    func badOob(gebweb.Request request): http.Response {
+        return this.partial(request, "row.html", {"label": "x"}, oob: [42]);
+    }
+
+    @Get("/saved")
+    func saved(gebweb.Request request): any {
+        let r = this.htmxTrigger(this.html("<p>ok</p>"), "saved", {"id": 7});
+        r = this.htmxTrigger(r, "notify", "Book saved");
+        r = this.htmxTriggerAfterSettle(r, "settled");
+        r = this.htmxTriggerAfterSwap(r, "swapped");
+        r = this.htmxPushUrl(r, "/books/7");
+        return this.htmxReswap(r, "outerHTML");
+    }
+
+    @Get("/away")
+    func away(): any {
+        return this.htmxRedirect(null, "/login");
+    }
+
+    @Get("/dict")
+    func dictResponse(): any {
+        return gebweb.htmxRetarget(gebweb.html("<p>moved</p>"), "#errors");
+    }
+
+    @Get("/cached")
+    @Cache(ttl: 60, vary: ["HX-Request"])
+    func cached(gebweb.Request request): http.Response {
+        this.cachedCalls = this.cachedCalls + 1;
+        return this.html(request.isHtmx() ? "<li>c</li>" : "<html>c</html>");
+    }
+
+    @Post("/once")
+    @Idempotent
+    func once(gebweb.Request request): http.Response {
+        return this.html(request.isHtmx() ? "<li>once</li>" : "<html>once</html>");
+    }
+
+    @Post("/form")
+    func form(gebweb.Request request): http.Response {
+        return this.html(request.isHtmx() ? "<form></form>" : "<html></html>");
+    }
+}
+
+@Controller("/inherited")
+class InheritedController extends HtmxBaseController {
+    @Get("")
+    func index(gebweb.Request request): any {
+        return this.listOrPage(request, "inherited");
+    }
+}
+
+class HtmxTest extends test.Test {
+    string tmplDir;
+    string cacheDir;
+    HxController controller;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.tmplDir = io.tempDir("gebweb-htmx-*");
+        io.writeText(this.tmplDir + "/row.html", "<li>{{ label }}</li>");
+        io.writeText(this.tmplDir + "/page.html", "<html>{{ label }}</html>");
+        io.writeText(this.tmplDir + "/counter.html", "<span id=\"count\" hx-swap-oob=\"true\">{{ count }}</span>");
+        this.cacheDir = io.tempDir("gebweb-htmx-cache-*");
+        this.controller = HxController();
+        let app = gebweb.app([this.controller, InheritedController()]);
+        gebweb.useViews(app, this.tmplDir);
+        gebweb.useCacheStore(app, cachemod.fileCacheStore(this.cacheDir, 3600));
+        gebweb.useIdempotencyStore(app, gebweb.memoryIdempotencyStore());
+        this.client = gebweb.TestClient(app);
+    }
+
+    func htmxGet(string path, dict<string, any> headers = {}): gebweb.testclient.TestResponse {
+        headers["HX-Request"] = "true";
+        return this.client.request("GET", path, null, headers);
+    }
+
+    @test
+    func predicatesReadHtmxHeaders(): void {
+        let r = this.htmxGet("/hx/info", {
+            "HX-Boosted": "true",
+            "HX-History-Restore-Request": "true",
+            "HX-Target": "list",
+            "HX-Trigger": "save-btn",
+            "HX-Trigger-Name": "save",
+            "HX-Current-URL": "http://localhost/books",
+        });
+        let body = r.json() as dict<string, any>;
+        this.assertTrue(body["htmx"] as bool);
+        this.assertTrue(body["boosted"] as bool);
+        this.assertTrue(body["restore"] as bool);
+        this.assertEquals("list", body["target"]);
+        this.assertEquals("save-btn", body["trigger"]);
+        this.assertEquals("save", body["triggerName"]);
+        this.assertEquals("http://localhost/books", body["currentUrl"]);
+    }
+
+    @test
+    func predicatesAreFalseForPlainRequests(): void {
+        let body = this.client.get("/hx/info").json() as dict<string, any>;
+        this.assertFalse(body["htmx"] as bool);
+        this.assertFalse(body["boosted"] as bool);
+        this.assertFalse(body["restore"] as bool);
+        this.assertNull(body["target"]);
+        this.assertNull(body["currentUrl"]);
+    }
+
+    @test
+    func htmxRequestHeaderMustBeTrue(): void {
+        let r = this.client.request("GET", "/hx/info", null, {"HX-Request": "false"});
+        this.assertFalse((r.json() as dict<string, any>)["htmx"] as bool);
+    }
+
+    @test
+    func varyListsEveryHtmxHeaderTheHandlerRead(): void {
+        let vary = this.client.get("/hx/info").header("Vary") ?? "";
+        for (name in ["HX-Request", "HX-Boosted", "HX-History-Restore-Request", "HX-Target", "HX-Trigger", "HX-Trigger-Name", "HX-Current-URL"]) {
+            this.assertTrue(vary.contains(name as string));
+        }
+    }
+
+    @test
+    func branchingHandlerVariesForBothAnswers(): void {
+        let partial = this.htmxGet("/hx/branch");
+        this.assertEquals("<li>row</li>", partial.text());
+        this.assertEquals("HX-Request", partial.header("Vary"));
+        let full = this.client.get("/hx/branch");
+        this.assertEquals("<html>page</html>", full.text());
+        this.assertEquals("HX-Request", full.header("Vary"));
+    }
+
+    @test
+    func varyNamesOnlyTheHeaderRead(): void {
+        let r = this.client.request("GET", "/hx/target", null, {"HX-Target": "main"});
+        this.assertEquals("<p>main</p>", r.text());
+        this.assertEquals("HX-Target", r.header("Vary"));
+    }
+
+    @test
+    func handlersThatIgnoreHtmxGetNoVary(): void {
+        let r = this.htmxGet("/hx/plain");
+        this.assertNull(r.header("Vary"));
+    }
+
+    @test
+    func varyMergesWithCompression(): void {
+        let app = gebweb.app([HxController()]);
+        gebweb.useViews(app, this.tmplDir);
+        gebweb.use(app, gebweb.compress({"minBytes": 0}));
+        let r = gebweb.TestClient(app).request("GET", "/hx/branch", null, {"HX-Request": "true", "Accept-Encoding": "gzip"});
+        this.assertEquals("gzip", r.header("Content-Encoding"));
+        this.assertEquals("HX-Request, Accept-Encoding", r.header("Vary"));
+    }
+
+    @test
+    func cachedResponsesKeepVary(): void {
+        let first = this.htmxGet("/hx/cached");
+        let second = this.htmxGet("/hx/cached");
+        let page = this.client.get("/hx/cached");
+        this.assertEquals(2, this.controller.cachedCalls);
+        this.assertEquals("<li>c</li>", second.text());
+        this.assertEquals("HX-Request", first.header("Vary"));
+        this.assertEquals("HX-Request", second.header("Vary"));
+        this.assertEquals("<html>c</html>", page.text());
+        this.assertEquals("HX-Request", page.header("Vary"));
+    }
+
+    @test
+    func postHandlersVaryToo(): void {
+        let r = this.client.request("POST", "/hx/form", "", {"HX-Request": "true"});
+        this.assertEquals("<form></form>", r.text());
+        this.assertEquals("HX-Request", r.header("Vary"));
+    }
+
+    @test
+    func idempotentRoutesVaryAndReplayVary(): void {
+        dict<string, any> headers = {"HX-Request": "true", "Idempotency-Key": "hx-1"};
+        let first = this.client.request("POST", "/hx/once", "", headers);
+        let replay = this.client.request("POST", "/hx/once", "", headers);
+        this.assertEquals("<li>once</li>", first.text());
+        this.assertEquals("HX-Request", first.header("Vary"));
+        this.assertEquals("true", replay.header("Idempotent-Replayed"));
+        this.assertEquals("HX-Request", replay.header("Vary"));
+    }
+
+    @test
+    func partialAppendsOutOfBandFragments(): void {
+        let r = this.htmxGet("/hx/oob");
+        r.assertStatus(200);
+        this.assertEquals(
+            "<li>main</li><span id=\"count\" hx-swap-oob=\"true\">3</span><span id=\"count\" hx-swap-oob=\"true\">9</span>",
+            r.text()
+        );
+        this.assertEquals("HX-Request", r.header("Vary"));
+    }
+
+    @test
+    func partialRejectsMalformedOobEntries(): void {
+        this.assertThrows(func(): void { this.htmxGet("/hx/bad-oob"); });
+    }
+
+    @test
+    func controllerHelpersSetHeaders(): void {
+        let r = this.htmxGet("/hx/saved");
+        let trigger = json.parse(r.header("HX-Trigger") as string) as dict<string, any>;
+        this.assertEquals(7, (trigger["saved"] as dict<string, any>)["id"]);
+        this.assertEquals("Book saved", trigger["notify"]);
+        this.assertEquals("settled", r.header("HX-Trigger-After-Settle"));
+        this.assertEquals("swapped", r.header("HX-Trigger-After-Swap"));
+        this.assertEquals("/books/7", r.header("HX-Push-Url"));
+        this.assertEquals("outerHTML", r.header("HX-Reswap"));
+        this.assertEquals("<p>ok</p>", r.text());
+    }
+
+    @test
+    func nullResponseBecomesEmptyOk(): void {
+        let r = this.htmxGet("/hx/away");
+        r.assertStatus(200);
+        this.assertEquals("/login", r.header("HX-Redirect"));
+        this.assertEquals("", r.text());
+    }
+
+    @test
+    func facadeHelpersWorkOnResponseDicts(): void {
+        let r = this.htmxGet("/hx/dict");
+        this.assertEquals("#errors", r.header("HX-Retarget"));
+        this.assertEquals("<p>moved</p>", r.text());
+    }
+
+    @test
+    func inheritedCrossModuleHelperUsesHtmx(): void {
+        let r = this.htmxGet("/inherited");
+        this.assertEquals("<li>inherited</li>", r.text());
+        this.assertEquals("HX-Request", r.header("Vary"));
+        let trigger = json.parse(r.header("HX-Trigger") as string) as dict<string, any>;
+        this.assertEquals("inherited", (trigger["listed"] as dict<string, any>)["label"]);
+        let page = this.client.get("/inherited");
+        this.assertTrue(page.text().startsWith("<html>"));
+        this.assertNull(page.header("HX-Trigger"));
+    }
+
+    @test
+    func triggersWithoutDetailStayAList(): void {
+        let r = htmx.trigger(htmx.trigger(null, "a"), "b") as http.Response;
+        this.assertEquals("a, b", r.header("HX-Trigger"));
+    }
+
+    @test
+    func triggerDetailUpgradesAnExistingList(): void {
+        dict<string, any> d = {"status": 200, "headers": {"hx-trigger": "a, b"}, "body": ""};
+        let out = htmx.trigger(d, "c", {"n": 1}) as dict<string, any>;
+        let headers = out["headers"] as dict<string, any>;
+        this.assertFalse(headers.contains("hx-trigger"));
+        let parsed = json.parse(headers["HX-Trigger"] as string) as dict<string, any>;
+        this.assertNull(parsed["a"]);
+        this.assertNull(parsed["b"]);
+        this.assertEquals(1, (parsed["c"] as dict<string, any>)["n"]);
+        this.assertEquals("a, b", (d["headers"] as dict<string, any>)["hx-trigger"]);
+    }
+
+    @test
+    func repeatedTriggerReplacesItsDetail(): void {
+        let r = htmx.trigger(htmx.trigger(null, "saved", {"id": 1}), "saved", {"id": 2}) as http.Response;
+        let parsed = json.parse(r.header("HX-Trigger") as string) as dict<string, any>;
+        this.assertEquals(2, (parsed["saved"] as dict<string, any>)["id"]);
+        this.assertEquals(1, parsed.keys().length());
+    }
+
+    @test
+    func triggerMergesAcrossCallsOnResponseDicts(): void {
+        let r = gebweb.htmxTrigger(gebweb.html("<p>ok</p>"), "saved", {"id": 1});
+        r = gebweb.htmxTrigger(r, "notify", "done");
+        r = gebweb.htmxTrigger(r, "saved", {"id": 2});
+        let headers = (r as dict<string, any>)["headers"] as dict<string, any>;
+        let parsed = json.parse(headers["HX-Trigger"] as string) as dict<string, any>;
+        this.assertEquals(2, (parsed["saved"] as dict<string, any>)["id"]);
+        this.assertEquals("done", parsed["notify"]);
+        this.assertEquals(2, parsed.keys().length());
+        this.assertEquals("text/html; charset=utf-8", headers["Content-Type"]);
+    }
+
+    @test
+    func emptyTriggerNameIsRejected(): void {
+        this.assertThrows(func(): void { htmx.trigger(null, " "); });
+    }
+
+    @test
+    func locationTakesAPathOrAContextDict(): void {
+        this.assertEquals("/books", (htmx.location(null, "/books") as http.Response).header("HX-Location"));
+        let r = htmx.location(null, {"path": "/books", "target": "#main"}) as http.Response;
+        let parsed = json.parse(r.header("HX-Location") as string) as dict<string, any>;
+        this.assertEquals("/books", parsed["path"]);
+        this.assertEquals("#main", parsed["target"]);
+        this.assertThrows(func(): void { htmx.location(null, {"target": "#main"}); });
+        this.assertThrows(func(): void { htmx.location(null, 3); });
+    }
+
+    @test
+    func remainingHeaderHelpers(): void {
+        let r = htmx.refresh(http.response("x", 200)) as http.Response;
+        r = htmx.reselect(r, "#content") as http.Response;
+        r = htmx.replaceUrl(r, "/books?page=2") as http.Response;
+        r = htmx.pushUrl(r, false) as http.Response;
+        this.assertEquals("true", r.header("HX-Refresh"));
+        this.assertEquals("#content", r.header("HX-Reselect"));
+        this.assertEquals("/books?page=2", r.header("HX-Replace-Url"));
+        this.assertEquals("false", r.header("HX-Push-Url"));
+        this.assertEquals("x", r.text());
+        this.assertThrows(func(): void { htmx.pushUrl(null, true); });
+        this.assertThrows(func(): void { htmx.replaceUrl(null, 5); });
+        this.assertThrows(func(): void { htmx.refresh("not a response"); });
+    }
+
+    @test
+    func varyKeepsExistingEntries(): void {
+        let r = htmx.vary(http.response("", 200).withHeader("Vary", "Accept-Encoding"), ["HX-Request", "accept-encoding"]) as http.Response;
+        this.assertEquals("Accept-Encoding, HX-Request", r.header("Vary"));
+        let star = htmx.vary(http.response("", 200).withHeader("Vary", "*"), ["HX-Request"]) as http.Response;
+        this.assertEquals("*", star.header("Vary"));
+    }
+}

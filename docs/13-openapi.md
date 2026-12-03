@@ -184,6 +184,9 @@ wire. Use an `HttpException` or a controller's error helpers to emit the actual
 response; do not serialize a bare Problem instance as an error body. See
 [Errors](04-responses.md#errors) and `examples/response_schemas.gb`.
 
+To verify that responses match these declarations, use
+[contract tests](14-testing.md#contract-tests-against-openapi).
+
 ## Security schemes
 
 Schemes describe credentials to API clients; declaring a scheme does not

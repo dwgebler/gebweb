@@ -116,6 +116,7 @@ export func schema(gebweb.Database database): void {
 | `@Column(updatable: false)` | field | Written by the insert only. |
 | `@Column(length: N)`, `@Column(precision: P, scale: S)`, `@Column(sqlType: "...")` | field | The column type `gebweb migrate diff` writes; see [Database migrations](17-migrations.md#column-types). Reads and writes ignore them. |
 | `@Transient` | field | Not a column. Give it a default or a nullable type, since rows do not fill it. |
+| `@Searchable("field", ...)` | class | Indexes string fields for `search`; see [Full-text search](06f-full-text-search.md). |
 
 Writes use the `@Column` name or the field name in snake_case. Reads use the
 row mapper, so the class also maps rows from your own SQL. Write `@Column`
@@ -488,4 +489,5 @@ rewritten to match. Placeholders are always `?`. Generated ids use
 To create the tables from the entities, see `gebweb migrate diff` in
 [Database migrations](17-migrations.md#generating-a-migration-from-entities).
 To fill them with test or demo rows, see
-[Factories and seeders](06e-factories-and-seeders.md).
+[Factories and seeders](06e-factories-and-seeders.md). To rank rows by a
+search text, see [Full-text search](06f-full-text-search.md).

@@ -1,0 +1,74 @@
+module features_donor;
+
+import gebweb;
+
+@Feature("reports")
+export class ReportsBase extends gebweb.Controller {
+    @Get("/reports")
+    func index(): dict<string, any> {
+        return {"reports": []};
+    }
+}
+
+export class ReportsChild extends ReportsBase {
+    @Get("/reports/export")
+    @Feature("exports")
+    func export(): dict<string, any> {
+        return {"export": true};
+    }
+}
+
+/** Counts reads so tests can see the cache. */
+export class CountingFlagStore implements gebweb.FlagStore {
+    dict<string, any> flags;
+    int reads;
+
+    func CountingFlagStore(dict<string, any> flags) {
+        this.flags = flags;
+        this.reads = 0;
+    }
+
+    func get(string name): any {
+        this.reads += 1;
+        return this.flags[name] ?? null;
+    }
+
+    func set(string name, any definition): void {
+        this.flags[name] = definition;
+    }
+
+    func delete(string name): void {
+        this.flags.remove(name);
+    }
+
+    func names(): list<string> {
+        list<string> out = [];
+        for (name in this.flags.keys()) {
+            out.push(name as string);
+        }
+        return out;
+    }
+}
+
+export class FailingFlagStore implements gebweb.FlagStore {
+    bool failing;
+
+    func FailingFlagStore() {
+        this.failing = false;
+    }
+
+    func get(string name): any {
+        if (this.failing) {
+            throw RuntimeError("store down");
+        }
+        return true;
+    }
+
+    func set(string name, any definition): void {}
+
+    func delete(string name): void {}
+
+    func names(): list<string> {
+        return [];
+    }
+}

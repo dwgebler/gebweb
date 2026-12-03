@@ -1,11 +1,11 @@
 module gebweb.oidc;
 
-import http;
 import crypt;
 import bytes;
 import datetime;
 import secrets as secstdlib;
 import store;
+import gebweb.httpclient as httpclientmod;
 import gebweb.jwt as jwtmod;
 
 /**
@@ -25,6 +25,8 @@ export class OidcProvider {
     list<string> scopes;
     string issuer;
     string jwksUri;
+    /* Outbound calls to the provider; `httpClient` in opts, else a default named "oidc.<name>". */
+    httpclientmod.HttpClient client;
 
     func OidcProvider(dict<string, any> opts) {
         this.name = opts["name"] as string;
@@ -37,6 +39,11 @@ export class OidcProvider {
         this.scopes = opts.contains("scopes") ? opts["scopes"] as list<string> : ["openid", "profile", "email"];
         this.issuer = opts.contains("issuer") ? opts["issuer"] as string : "";
         this.jwksUri = opts.contains("jwksUri") ? opts["jwksUri"] as string : "";
+        let client = opts["httpClient"] ?? null;
+        if (client != null && !(client instanceof httpclientmod.HttpClient)) {
+            throw ValueError("oidc: httpClient must be a gebweb HttpClient");
+        }
+        this.client = client != null ? client as httpclientmod.HttpClient : httpclientmod.HttpClient("oidc." + this.name);
     }
 }
 
@@ -54,7 +61,8 @@ export func google(string clientId, string clientSecret, dict<string, any> opts 
         "jwksUri": "https://www.googleapis.com/oauth2/v3/certs",
         "clientId": clientId,
         "clientSecret": clientSecret,
-        "scopes": opts.contains("scopes") ? opts["scopes"] : ["openid", "profile", "email"]
+        "scopes": opts.contains("scopes") ? opts["scopes"] : ["openid", "profile", "email"],
+        "httpClient": opts["httpClient"] ?? null
     };
     return OidcProvider(cfg);
 }
@@ -68,7 +76,8 @@ export func github(string clientId, string clientSecret, dict<string, any> opts 
         "userinfoEndpoint": "https://api.github.com/user",
         "clientId": clientId,
         "clientSecret": clientSecret,
-        "scopes": opts.contains("scopes") ? opts["scopes"] : ["read:user", "user:email"]
+        "scopes": opts.contains("scopes") ? opts["scopes"] : ["read:user", "user:email"],
+        "httpClient": opts["httpClient"] ?? null
     };
     return OidcProvider(cfg);
 }
@@ -198,12 +207,10 @@ export func exchangeCode(OidcProvider provider, string code, string redirectUri,
         + "&client_id=" + urlEncode(provider.clientId)
         + "&client_secret=" + urlEncode(provider.clientSecret)
         + "&code_verifier=" + urlEncode(verifier);
-    let response = http.request(provider.tokenEndpoint)
-        .withMethod("POST")
-        .withHeader("Content-Type", "application/x-www-form-urlencoded")
-        .withHeader("Accept", "application/json")
-        .withBody(body)
-        .send();
+    let response = provider.client.post(provider.tokenEndpoint, null, {
+        "headers": {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        "body": body,
+    });
     if (response.status() >= 400) {
         throw RuntimeError("oidc: token exchange failed (" + (response.status() as string) + "): " + response.text());
     }
@@ -252,7 +259,7 @@ func verifyIdTokenSignature(OidcProvider provider, string idToken): dict<string,
         }
     }
     /* A miss on cached keys may be a rotation, so refetch once before rejecting. */
-    let keys = fetchJwks(provider.jwksUri);
+    let keys = fetchJwks(provider);
     jwksCache.set(provider.jwksUri, keys);
     let claims = crypt.jwtVerify(idToken, keys);
     if (claims == null) {
@@ -261,8 +268,8 @@ func verifyIdTokenSignature(OidcProvider provider, string idToken): dict<string,
     return claims as dict<string, any>;
 }
 
-func fetchJwks(string uri): dict<string, any> {
-    let response = http.request(uri).withHeader("Accept", "application/json").send();
+func fetchJwks(OidcProvider provider): dict<string, any> {
+    let response = provider.client.get(provider.jwksUri, {"headers": {"Accept": "application/json"}});
     if (response.status() >= 400) {
         throw RuntimeError("oidc: fetching provider keys failed (" + (response.status() as string) + ")");
     }
@@ -323,10 +330,10 @@ func requiredStringClaim(dict<string, any> claims, string name): string {
 }
 
 func fetchGithubProfile(OidcProvider provider, string accessToken): dict<string, any> {
-    let response = http.request(provider.userinfoEndpoint)
-        .withHeader("Authorization", "token " + accessToken)
-        .withHeader("Accept", "application/vnd.github+json")
-        .send();
+    let response = provider.client.get(provider.userinfoEndpoint, {"headers": {
+        "Authorization": "token " + accessToken,
+        "Accept": "application/vnd.github+json",
+    }});
     if (response.status() >= 400) {
         throw RuntimeError("oidc: github userinfo failed (" + (response.status() as string) + ")");
     }

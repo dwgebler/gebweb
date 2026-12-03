@@ -47,6 +47,8 @@ func main() {
 		os.Exit(runMigrate(args))
 	case "db":
 		os.Exit(runDB(args))
+	case "search":
+		os.Exit(runSearch(args))
 	case "worker":
 		os.Exit(runWorker(args))
 	case "secrets":
@@ -105,6 +107,8 @@ func runHelp(w io.Writer, args []string) int {
 		printMigrateHelp(w)
 	case "db":
 		printDBHelp(w)
+	case "search":
+		printSearchHelp(w)
 	case "worker":
 		printWorkerHelp(w)
 	case "secrets":
@@ -130,9 +134,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Scaffold a project:")
 	fmt.Fprintln(w, "  new <name>                  Create a new Gebweb project at ./<name>/.")
-	fmt.Fprintln(w, "  generate <kind> <Name>      Scaffold a controller, DTO, repository,")
-	fmt.Fprintln(w, "                              resource bundle, or HTTP client (from an")
-	fmt.Fprintln(w, "                              OpenAPI 3.x spec).")
+	fmt.Fprintln(w, "  generate <kind> <Name>      Scaffold a controller, entity, job, mail,")
+	fmt.Fprintln(w, "                              migration or other boilerplate, or an HTTP")
+	fmt.Fprintln(w, "                              client from an OpenAPI 3.x spec.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Run during development:")
 	fmt.Fprintln(w, "  dev                         Start the app with hot-reload on src/ changes.")
@@ -144,6 +148,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "                              Apply / roll back / inspect SQL migrations,")
 	fmt.Fprintln(w, "                              or write one from @Entity changes.")
 	fmt.Fprintln(w, "  db seed                     Run the app's seeders.")
+	fmt.Fprintln(w, "  search reindex [Entity]     Rebuild @Searchable full-text indexes.")
 	fmt.Fprintln(w, "  secrets <init|edit|set|get|list>")
 	fmt.Fprintln(w, "                              Manage the encrypted secrets vault that")
 	io.WriteString(w, "                              `%secret(...)%` markers in config/services.yaml\n")
@@ -280,31 +285,76 @@ func printGenerateHelp(w io.Writer) {
 	fmt.Fprintln(w, "usage: gebweb generate <kind> <Name>")
 	fmt.Fprintln(w, "       gebweb generate client <spec-path> <Name>")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Scaffold a boilerplate file (or set of files) under src/. <Name>")
-	fmt.Fprintln(w, "must be PascalCase; the output filename is derived from it.")
+	fmt.Fprintln(w, "Scaffold boilerplate under src/ (plus templates/ or migrations/ where")
+	fmt.Fprintln(w, "noted). <Name> must be PascalCase; file and module names use its")
+	fmt.Fprintln(w, "snake_case form, so OrderLine writes src/order_line_<kind>.gb. Existing")
+	fmt.Fprintln(w, "files are never overwritten: the command writes nothing if any target")
+	fmt.Fprintln(w, "exists.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Kinds:")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  controller <Name>")
-	fmt.Fprintln(w, "      Writes src/<name>_controller.gb: a class with @Get(\"/<name>\")")
-	fmt.Fprintln(w, "      list and @Get(\"/<name>/{id}\") show handler stubs returning")
-	fmt.Fprintln(w, "      dict<string, any>.")
+	fmt.Fprintln(w, "      src/<name>_controller.gb: an exported <Name>Controller with")
+	fmt.Fprintln(w, "      @Get(\"/<names>\") list and @Get(\"/<names>/{id}\") get stubs.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  test <Name>")
+	fmt.Fprintln(w, "      src/<name>_controller_test.gb: a TestClient test for the")
+	fmt.Fprintln(w, "      <Name>Controller that `generate controller <Name>` writes.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  dto <Name>")
-	fmt.Fprintln(w, "      Writes src/<name>_dto.gb: a class with two example typed")
-	fmt.Fprintln(w, "      fields (`string name`, `int age`) you replace.")
+	fmt.Fprintln(w, "      src/<name>_dto.gb: a class with example typed fields you replace.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  entity <Name>")
+	fmt.Fprintln(w, "      src/<name>.gb: an @Entity(\"<names>\") class with an @Id and a")
+	fmt.Fprintln(w, "      name field, and the CREATE TABLE statement it expects in a comment.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  repository <Name>")
-	fmt.Fprintln(w, "      Writes src/<name>_repository.gb: an @Entity(\"<names>\") class")
-	fmt.Fprintln(w, "      and a <Name>Repository extending gebweb.SqlRepository, with")
-	fmt.Fprintln(w, "      the CREATE TABLE statement it expects in a comment.")
+	fmt.Fprintln(w, "      src/<name>_repository.gb: an @Entity class and a <Name>Repository")
+	fmt.Fprintln(w, "      extending gebweb.SqlRepository.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  factory <Name>")
+	fmt.Fprintln(w, "      src/<name>_factory.gb: a <Name>Factory extending gebweb.Factory")
+	fmt.Fprintln(w, "      for the entity that `generate entity <Name>` writes.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  seeder <Name>")
+	fmt.Fprintln(w, "      src/<name>_seeder.gb: a <Name>Seeder extending gebweb.Seeder,")
+	fmt.Fprintln(w, "      run by `gebweb db seed`.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  migration <Name>")
+	fmt.Fprintln(w, "      migrations/<timestamp>_<name>.sql: the same up/down file as")
+	fmt.Fprintln(w, "      `gebweb migrate create <name>`.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  resource <Name>")
-	fmt.Fprintln(w, "      Writes the full bundle: controller + DTO + repository plus")
-	fmt.Fprintln(w, "      a test file that drives the routes through TestClient. The")
-	fmt.Fprintln(w, "      controller is decorated with @ApiResource so the framework")
-	fmt.Fprintln(w, "      auto-generates LIST / GET / POST / PUT / PATCH / DELETE")
-	fmt.Fprintln(w, "      handlers from the repository.")
+	fmt.Fprintln(w, "      src/<name>.gb and src/<name>_test.gb: an @ApiResource class with")
+	fmt.Fprintln(w, "      an in-memory repository, plus a TestClient test. The framework")
+	fmt.Fprintln(w, "      generates LIST / GET / POST / PUT / PATCH / DELETE handlers.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  job <Name>")
+	fmt.Fprintln(w, "      src/<name>_job.gb: a @Tag(\"job.handler\") <Name>Job with a")
+	fmt.Fprintln(w, "      @Job(\"<name>\") handler.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  listener <Name>")
+	fmt.Fprintln(w, "      src/<name>_listener.gb: a @Tag(\"event.subscriber\") <Name>Listener")
+	fmt.Fprintln(w, "      with an @On handler; InvoicePaid listens for \"invoice.paid\".")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  scheduled <Name>")
+	fmt.Fprintln(w, "      src/<name>_task.gb: a @Tag(\"scheduled\") <Name>Task with an hourly")
+	fmt.Fprintln(w, "      @Scheduled method whose id is \"<name>\".")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  message <Name>")
+	fmt.Fprintln(w, "      src/<name>_message_handler.gb: a @Tag(\"message.handler\")")
+	fmt.Fprintln(w, "      <Name>MessageHandler with an @OnMessage(\"<name>\") handler.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  middleware <Name>")
+	fmt.Fprintln(w, "      src/<name>_middleware.gb: request and response middleware")
+	fmt.Fprintln(w, "      functions and an install(app) that registers both.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  plugin <Name>")
+	fmt.Fprintln(w, "      src/<name>_plugin.gb: a <Name>Plugin extending gebweb.Plugin.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  mail <Name>")
+	fmt.Fprintln(w, "      src/<name>_mail.gb and templates/emails/<name>.html: a <Name>Mail")
+	fmt.Fprintln(w, "      extending gebweb.Mailable and the template it renders.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  client <spec-path> <Name>")
 	fmt.Fprintln(w, "      Generate a Geblang HTTP client from an OpenAPI 3.x spec.")
@@ -312,8 +362,10 @@ func printGenerateHelp(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Examples:")
 	fmt.Fprintln(w, "  gebweb generate controller User")
-	fmt.Fprintln(w, "  gebweb generate dto User")
-	fmt.Fprintln(w, "  gebweb generate resource Product")
+	fmt.Fprintln(w, "  gebweb generate test User")
+	fmt.Fprintln(w, "  gebweb generate entity OrderLine")
+	fmt.Fprintln(w, "  gebweb generate job SendInvoice")
+	fmt.Fprintln(w, "  gebweb generate mail Welcome")
 	fmt.Fprintln(w, "  gebweb generate client ./openapi.yaml Stripe")
 }
 
@@ -410,6 +462,9 @@ func printMigrateHelp(w io.Writer) {
 	fmt.Fprintln(w, "  create <name>             Scaffold a new timestamped migration")
 	fmt.Fprintln(w, "                            file under ./migrations/. The file name")
 	fmt.Fprintln(w, "                            is `<timestamp>_<name>.sql`.")
+	fmt.Fprintln(w, "  create <name> --auth-flows")
+	fmt.Fprintln(w, "                            Write the tables gebweb.authFlows uses")
+	fmt.Fprintln(w, "                            instead of an empty template.")
 	fmt.Fprintln(w, "  up [--target <version>]   Apply every pending migration in order.")
 	fmt.Fprintln(w, "                            With --target, stops after the named")
 	fmt.Fprintln(w, "                            version (inclusive).")
@@ -887,263 +942,6 @@ func runWorker(args []string) int {
 	cmd.Stderr = os.Stderr
 	// Forward termination signals so the worker drains in-flight jobs before exit.
 	return runChildWithGracefulSignals(cmd, 30*time.Second)
-}
-
-// runGenerate emits boilerplate files. Supported kinds:
-//
-//	controller <Name>
-//	dto <Name>
-//	repository <Name>
-//	resource <Name>      // emits controller + dto + repository + test
-func runGenerate(args []string) int {
-	if hasHelpFlag(args) {
-		printGenerateHelp(os.Stdout)
-		return 0
-	}
-	// The `client` subcommand takes (spec, Name) rather than just Name.
-	if len(args) >= 1 && args[0] == "client" {
-		return runGenerateClient(args[1:])
-	}
-	if len(args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: gebweb generate <controller|dto|repository|resource> <Name>")
-		fmt.Fprintln(os.Stderr, "       gebweb generate client <spec.yaml|spec.json> <Name>")
-		return 2
-	}
-	kind, name := args[0], args[1]
-	if kind == "resource" {
-		return runGenerateResource(name)
-	}
-	var content, path string
-	switch kind {
-	case "controller":
-		path = filepath.Join("src", lcfirst(name)+"_controller.gb")
-		content = scaffoldController(name)
-	case "dto":
-		path = filepath.Join("src", lcfirst(name)+"_dto.gb")
-		content = scaffoldDTO(name)
-	case "repository":
-		path = filepath.Join("src", snakeCase(name)+"_repository.gb")
-		content = scaffoldRepository(name)
-	default:
-		fmt.Fprintf(os.Stderr, "gebweb generate: unknown kind %q (controller, dto, repository, resource)\n", kind)
-		return 2
-	}
-	if _, err := os.Stat(path); err == nil {
-		fmt.Fprintf(os.Stderr, "gebweb generate: %s already exists\n", path)
-		return 1
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb generate: %v\n", err)
-		return 1
-	}
-	fmt.Printf("wrote %s\n", path)
-	return 0
-}
-
-func scaffoldController(name string) string {
-	plural := strings.ToLower(name) + "s"
-	return fmt.Sprintf(`import gebweb;
-
-class %sController {
-    @Get("/%s")
-    func list(): list<any> {
-        return [];
-    }
-
-    @Get("/%s/{id}")
-    func get(int id): dict<string, any> {
-        return {"id": id};
-    }
-}
-`, name, plural, plural)
-}
-
-func scaffoldDTO(name string) string {
-	return fmt.Sprintf(`class %sDTO {
-    string name;
-    ?string description;
-
-    func %sDTO(string name) {
-        this.name = name;
-        this.description = null;
-    }
-}
-`, name, name)
-}
-
-// scaffoldRepository emits an @Entity class and its SqlRepository subclass.
-func scaffoldRepository(name string) string {
-	tmpl := `module REPO_MODULE;
-import gebweb;
-
-/* Table: CREATE TABLE REPO_TABLE (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL) */
-@Entity("REPO_TABLE")
-export class REPO_NAME {
-    @Id
-    ?int id = null;
-
-    string name = "";
-}
-
-export class REPO_NAMERepository extends gebweb.SqlRepository<REPO_NAME> {
-    func REPO_NAMERepository(gebweb.Database database) {
-        parent(database, REPO_NAME);
-    }
-
-    func findByName(string name): ?REPO_NAME {
-        return this.findOneBy({"name": name});
-    }
-}
-`
-	tmpl = strings.ReplaceAll(tmpl, "REPO_MODULE", snakeCase(name)+"_repository")
-	tmpl = strings.ReplaceAll(tmpl, "REPO_TABLE", snakeCase(name)+"s")
-	tmpl = strings.ReplaceAll(tmpl, "REPO_NAME", name)
-	return tmpl
-}
-
-// snakeCase lower-cases a PascalCase name with underscores between words.
-func snakeCase(name string) string {
-	var b strings.Builder
-	prev := rune(0)
-	for _, r := range name {
-		if r >= 'A' && r <= 'Z' && ((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')) {
-			b.WriteByte('_')
-		}
-		b.WriteRune(r)
-		prev = r
-	}
-	return strings.ToLower(b.String())
-}
-
-// runGenerateResource emits a controller + DTO + repository + test
-// scaffold in one go. Pairs nicely with @ApiResource auto-CRUD.
-func runGenerateResource(name string) int {
-	lc := lcfirst(name)
-	files := []struct {
-		path    string
-		content string
-	}{
-		{filepath.Join("src", lc+".gb"), scaffoldResource(name)},
-		{filepath.Join("src", lc+"_test.gb"), scaffoldResourceTest(name)},
-	}
-	for _, f := range files {
-		if _, err := os.Stat(f.path); err == nil {
-			fmt.Fprintf(os.Stderr, "gebweb generate resource: %s already exists\n", f.path)
-			return 1
-		}
-	}
-	if err := os.MkdirAll("src", 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb generate resource: %v\n", err)
-		return 1
-	}
-	for _, f := range files {
-		if err := os.WriteFile(f.path, []byte(f.content), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "gebweb generate resource: %v\n", err)
-			return 1
-		}
-		fmt.Printf("wrote %s\n", f.path)
-	}
-	return 0
-}
-
-// scaffoldResource emits the @ApiResource entity plus its Repository<T>.
-func scaffoldResource(name string) string {
-	tmpl := `module RES_LC;
-
-import gebweb.repository as repository;
-
-@ApiResource("/RES_PLURAL")
-export class RES_NAME {
-    string id;
-
-    @Assert.notBlank
-    string name;
-
-    ?string description;
-
-    static func repositoryClass(): any {
-        return RES_NAMERepository;
-    }
-}
-
-export class RES_NAMERepository implements repository.Repository<RES_NAME> {
-    dict<string, RES_NAME> store;
-
-    func RES_NAMERepository() {
-        this.store = {};
-    }
-
-    func find(string id): ?RES_NAME {
-        if (this.store.contains(id)) {
-            return this.store[id];
-        }
-        return null;
-    }
-
-    func list(repository.Page page): list<RES_NAME> {
-        list<RES_NAME> out = [];
-        for (key in this.store.keys()) {
-            out.push(this.store[key]);
-        }
-        return out;
-    }
-
-    func save(RES_NAME entity): RES_NAME {
-        if (entity.id == null || entity.id == "") {
-            entity.id = "RES_LC-" + ((this.store.keys().length() + 1) as string);
-        }
-        this.store[entity.id] = entity;
-        return entity;
-    }
-
-    func delete(string id): void {
-        if (this.store.contains(id)) {
-            this.store.delete(id);
-        }
-    }
-}
-`
-	tmpl = strings.ReplaceAll(tmpl, "RES_PLURAL", strings.ToLower(name)+"s")
-	tmpl = strings.ReplaceAll(tmpl, "RES_LC", strings.ToLower(name))
-	tmpl = strings.ReplaceAll(tmpl, "RES_NAME", name)
-	return tmpl
-}
-
-func scaffoldResourceTest(name string) string {
-	tmpl := `module RES_LC;
-
-import test;
-import gebweb;
-
-class RES_NAMEResourceTest extends test.Test {
-    gebweb.TestClient client;
-
-    func setup(): void {
-        let app = gebweb.app([RES_NAME]);
-        gebweb.registerInstance(app, RES_NAMERepository, RES_NAMERepository());
-        this.client = gebweb.TestClient(app);
-    }
-
-    @test
-    func listReturnsEmptyInitially(): void {
-        let r = this.client.get("/RES_PLURAL");
-        r.assertStatus(200);
-    }
-
-    @test
-    func createsAndReadsBack(): void {
-        let created = this.client.post("/RES_PLURAL", {"name": "example"});
-        created.assertStatus(201);
-        let id = created.json()["id"];
-        let fetched = this.client.get("/RES_PLURAL/${id}");
-        fetched.assertStatus(200);
-    }
-}
-`
-	tmpl = strings.ReplaceAll(tmpl, "RES_PLURAL", strings.ToLower(name)+"s")
-	tmpl = strings.ReplaceAll(tmpl, "RES_LC", strings.ToLower(name))
-	tmpl = strings.ReplaceAll(tmpl, "RES_NAME", name)
-	return tmpl
 }
 
 func lcfirst(s string) string {

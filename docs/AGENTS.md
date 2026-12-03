@@ -234,6 +234,12 @@ Expiring links for emails and downloads come from `gebweb.signedUrl(app, path,
 params, ttlSeconds)` and are checked by `@ValidSignature`; see
 [signed URLs](27b-signed-urls.md).
 
+For email verification, password reset, remember-me, TOTP and lockout, implement
+`gebweb.UserProvider` over your accounts and call `gebweb.authFlows(app,
+provider, {"connection": conn, ...})`; pass `flows.authenticator()` to `useAuth`
+and mount routes with `useAuthFlows`. `@RequiresVerified` gates on a verified
+address. See [account flows](40a-account-flows.md).
+
 ## Middleware
 
 `before` runs request hooks and can short-circuit. `use`/`after` register
@@ -288,6 +294,9 @@ class `@Entity("table")` with an `@Id` field and use `gebweb.SqlRepository<T>`
 inject it); load relations with `loadMany` / `loadOne` instead of a query per
 row. A resource whose `repositoryClass()` returns `gebweb.SqlRepository` needs
 no repository class. See [entities and repositories](06d-entities.md).
+For text search, mark the entity `@Searchable("field", ...)` and call
+`repository.search(text, opts)`; pass user text in the default plain mode,
+never `{"mode": "raw"}`. See [full-text search](06f-full-text-search.md).
 
 For one transaction per request, call `useTransactions(app, conn)` before
 adding controllers, mark routes `@Transactional` and inject `gebweb.Database`

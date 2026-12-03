@@ -1,0 +1,217 @@
+module gebweb.htmx;
+
+/**
+ * HTMX response headers. Every helper takes a response (an
+ * `http.Response`, a gebweb response dict, or null for an empty 200
+ * response) and returns the same kind with the header set.
+ *
+ *   let r = this.partial(request, "books/row.html", {"book": book});
+ *   r = htmx.trigger(r, "bookSaved", {"id": book.id});
+ *   return htmx.pushUrl(r, "/books/${book.id}");
+ */
+
+import json;
+import http;
+
+const REQUEST_VARY_KEY = "_htmxVary";
+
+/** Adds `event` to HX-Trigger; `detail` (any JSON value) is merged with events already set. */
+export func trigger(any response, string event, any detail = null): any {
+    return addTrigger(response, "HX-Trigger", event, detail);
+}
+
+/** Adds `event` to HX-Trigger-After-Settle. */
+export func triggerAfterSettle(any response, string event, any detail = null): any {
+    return addTrigger(response, "HX-Trigger-After-Settle", event, detail);
+}
+
+/** Adds `event` to HX-Trigger-After-Swap. */
+export func triggerAfterSwap(any response, string event, any detail = null): any {
+    return addTrigger(response, "HX-Trigger-After-Swap", event, detail);
+}
+
+/** HX-Redirect: a full-page client-side redirect to `url`. */
+export func redirect(any response, string url): any {
+    return setHeader(response, "HX-Redirect", url);
+}
+
+/** HX-Location: an AJAX navigation; `target` is a path or a dict with `path` and htmx context keys. */
+export func location(any response, any target): any {
+    if (target instanceof string) {
+        return setHeader(response, "HX-Location", target as string);
+    }
+    if (!(target instanceof dict) || !(target as dict<string, any>).contains("path")) {
+        throw ValueError("htmx location needs a path string or a dict with a \"path\" key");
+    }
+    return setHeader(response, "HX-Location", json.stringify(target));
+}
+
+/** HX-Refresh: the client reloads the whole page. */
+export func refresh(any response): any {
+    return setHeader(response, "HX-Refresh", "true");
+}
+
+/** HX-Retarget: a CSS selector replacing the request's target. */
+export func retarget(any response, string selector): any {
+    return setHeader(response, "HX-Retarget", selector);
+}
+
+/** HX-Reswap: a swap specification such as `outerHTML` or `beforeend scroll:bottom`. */
+export func reswap(any response, string spec): any {
+    return setHeader(response, "HX-Reswap", spec);
+}
+
+/** HX-Reselect: a CSS selector choosing which part of the response is swapped. */
+export func reselect(any response, string selector): any {
+    return setHeader(response, "HX-Reselect", selector);
+}
+
+/** HX-Push-Url: a URL pushed onto history, or false to prevent a push. */
+export func pushUrl(any response, any url): any {
+    return setHeader(response, "HX-Push-Url", urlValue(url, "pushUrl"));
+}
+
+/** HX-Replace-Url: a URL replacing the current history entry, or false to prevent it. */
+export func replaceUrl(any response, any url): any {
+    return setHeader(response, "HX-Replace-Url", urlValue(url, "replaceUrl"));
+}
+
+/** Adds each name in `names` to the response's Vary header, keeping existing entries. */
+export func vary(any response, list<string> names): any {
+    let current = headerValue(response, "Vary") ?? "";
+    list<string> entries = [];
+    for (part in (current as string).split(",")) {
+        string p = (part as string).trim();
+        if (!p.isEmpty()) {
+            entries.push(p);
+        }
+    }
+    bool changed = false;
+    for (name in names) {
+        bool present = false;
+        for (e in entries) {
+            if ((e as string).lower() == name.lower() || e == "*") {
+                present = true;
+            }
+        }
+        if (!present) {
+            entries.push(name);
+            changed = true;
+        }
+    }
+    if (!changed) {
+        return response;
+    }
+    return setHeader(response, "Vary", entries.join(", "));
+}
+
+/** Records that a handler read the request header `name`, so the response varies on it. */
+export func noteRequestHeader(dict<string, any> request, string name): void {
+    list<string> seen = (request[REQUEST_VARY_KEY] ?? []) as list<string>;
+    for (s in seen) {
+        if (s == name) {
+            return;
+        }
+    }
+    seen.push(name);
+    request[REQUEST_VARY_KEY] = seen;
+}
+
+/** Adds the HTMX request headers the handler read to the response's Vary header. */
+export func applyRequestVary(dict<string, any> request, dict<string, any> response): dict<string, any> {
+    if (!request.contains(REQUEST_VARY_KEY)) {
+        return response;
+    }
+    return vary(response, request[REQUEST_VARY_KEY] as list<string>) as dict<string, any>;
+}
+
+func urlValue(any url, string caller): string {
+    if (url instanceof string) {
+        return url as string;
+    }
+    if (url instanceof bool && !(url as bool)) {
+        return "false";
+    }
+    throw ValueError("htmx ${caller} needs a URL string or false");
+}
+
+func addTrigger(any response, string header, string event, any detail): any {
+    if (event.trim().isEmpty()) {
+        throw ValueError("htmx trigger needs an event name");
+    }
+    dict<string, any> events = parseTriggers(headerValue(response, header));
+    events[event] = detail;
+    bool plain = true;
+    for (k in events.keys()) {
+        if (events[k as string] != null || (k as string).contains(",") || (k as string).contains("{")) {
+            plain = false;
+        }
+    }
+    string value = plain ? (events.keys() as list<string>).join(", ") : json.stringify(events);
+    return setHeader(response, header, value);
+}
+
+/* An existing trigger header is either a JSON object or a comma-separated list of event names. */
+func parseTriggers(?string raw): dict<string, any> {
+    dict<string, any> events = {};
+    if (raw == null || (raw as string).trim().isEmpty()) {
+        return events;
+    }
+    string text = (raw as string).trim();
+    if (text.startsWith("{")) {
+        let parsed = json.parse(text);
+        if (parsed instanceof dict) {
+            for (k in (parsed as dict<string, any>).keys()) {
+                events[k as string] = (parsed as dict<string, any>)[k as string];
+            }
+            return events;
+        }
+    }
+    for (part in text.split(",")) {
+        string name = (part as string).trim();
+        if (!name.isEmpty()) {
+            events[name] = null;
+        }
+    }
+    return events;
+}
+
+func headerValue(any response, string name): ?string {
+    if (response == null) {
+        return null;
+    }
+    if (response instanceof http.Response) {
+        let v = (response as http.Response).header(name);
+        return v == null ? null : v as string;
+    }
+    let headers = ((response as dict<string, any>)["headers"] ?? {}) as dict<string, any>;
+    for (k in headers.keys()) {
+        if ((k as string).lower() == name.lower()) {
+            let v = headers[k as string];
+            return v == null ? null : v as string;
+        }
+    }
+    return null;
+}
+
+func setHeader(any response, string name, string value): any {
+    if (response == null) {
+        return http.response("", 200).withHeader(name, value);
+    }
+    if (response instanceof http.Response) {
+        return (response as http.Response).withHeader(name, value);
+    }
+    if (!(response instanceof dict)) {
+        throw TypeError("htmx helpers need an http.Response, a response dict or null");
+    }
+    dict<string, any> d = (response as dict<string, any>).copy();
+    dict<string, any> headers = {};
+    for (k, v in ((d["headers"] ?? {}) as dict<string, any>).items()) {
+        if ((k as string).lower() != name.lower()) {
+            headers[k as string] = v;
+        }
+    }
+    headers[name] = value;
+    d["headers"] = headers;
+    return d;
+}

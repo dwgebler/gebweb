@@ -186,7 +186,7 @@ rules still apply; do not assume every driver can undo schema changes.
 
 | Command / option | Default | Effect |
 |------------------|---------|--------|
-| `gebweb migrate create NAME` | No default name | Create a timestamped file with `up` and `down` markers; no database needed. |
+| `gebweb migrate create NAME` | No default name | Create a timestamped file with `up` and `down` markers; no database needed. With `--auth-flows`, the file creates the [account flow](40a-account-flows.md#storage) tables instead of an empty template. |
 | `gebweb migrate up` | All pending files | Apply unrecorded versions in ascending version order. |
 | `up --target VERSION` | No upper bound | Apply pending versions up to and including this version string. |
 | `gebweb migrate down` | One applied file | Roll back applied files in descending version order. |
@@ -304,7 +304,8 @@ once you have checked the data. SQLite cannot alter a column in place, so its
 type and nullability items describe the table rebuild instead of giving SQL.
 
 Indexes and unique constraints are not compared, because entities do not
-declare them; add them with `gebweb migrate create`. Column order follows the
+declare them; add them with `gebweb migrate create`. The full-text index of a
+`@Searchable` entity is the exception, below. Column order follows the
 id and then the field names in alphabetical order, which is how reflection
 reports them.
 
@@ -347,6 +348,25 @@ mapper reads for that field rather than the exact name above. An `int` field
 accepts any integer column, a `bool` field a boolean or integer column, a
 `string` field any character type, a `datetime.Instant` field a date, time,
 text or integer column, and a JSON field a JSON or text column.
+
+### Full-text search indexes
+
+For an entity marked `@Searchable` (see
+[Full-text search](06f-full-text-search.md)), the diff also writes its search
+index after the table, with the reverse in `down`:
+
+| Database | `up` | `down` |
+|----------|------|--------|
+| SQLite | The `<table>_fts` FTS5 table, its `_ai`, `_ad` and `_au` triggers, and a `rebuild` that indexes the existing rows. | Drops the triggers and the FTS5 table. |
+| PostgreSQL | The generated `search_vector` column, the `<table>_search_idx` GIN index, and a column comment that records the definition. | Drops the index and the column. |
+| MySQL | Nothing; the command prints a warning that full-text search is not supported. | |
+
+When the index already matches the entity there is no change. When the fields,
+weights, language or tokenizer differ, or when the entity is no longer
+`@Searchable`, the rebuild or drop is a review item, with the old definition
+recreated in `down`. SQLite virtual tables and their shadow tables are never
+proposed for `DROP TABLE`, and the `search_vector` column is never proposed for
+`DROP COLUMN`.
 
 ## Database configuration
 

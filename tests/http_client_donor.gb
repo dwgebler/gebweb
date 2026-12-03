@@ -1,0 +1,35 @@
+module http_client_donor;
+
+import gebweb;
+
+/* A typed API client in another module built on the resilient client. */
+export class CatalogClient extends gebweb.HttpClient {
+    func CatalogClient(string baseUrl) {
+        parent("catalog", {
+            "baseUrl": baseUrl,
+            "retry": {"maxAttempts": 3, "baseDelayMs": 1, "jitter": false},
+            "circuitBreaker": {"failureThreshold": 2, "cooldownMs": 60000},
+        });
+    }
+
+    func item(string id): dict<string, any> {
+        let response = this.get("/items/" + id);
+        if (!response.ok()) {
+            throw RuntimeError("catalog returned " + (response.status() as string));
+        }
+        return response.json() as dict<string, any>;
+    }
+}
+
+/* Receives a named client through a services.yaml `args` reference. */
+export class InventoryService {
+    gebweb.HttpClient api;
+
+    func InventoryService(gebweb.HttpClient api) {
+        this.api = api;
+    }
+
+    func ping(): int {
+        return this.api.get("/ping").status();
+    }
+}

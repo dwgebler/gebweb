@@ -1,0 +1,389 @@
+/**
+ * @title Auth flows: TOTP two-factor sign-in and remember-me
+ * @summary RFC 6238 codes, enrolment with a confirming code, the pending
+ * second-factor session, skew window, replay rejection, hashed single-use
+ * recovery codes, second-factor lockout, and rotating remember-me tokens
+ * with theft detection.
+ */
+import test;
+import encoding;
+import gebweb;
+import authflows_donor as donor;
+
+let RFC_OPTS = {"algorithm": "SHA256", "digits": 8};
+
+class TotpCodeTest extends test.Test {
+    @test
+    func matchesTheRfc6238Sha256Vectors(): void {
+        string secret = encoding.base32Encode(bytes.fromString("12345678901234567890123456789012"));
+        this.assertEquals("46119246", gebweb.totpCode(secret, 59, RFC_OPTS));
+        this.assertEquals("68084774", gebweb.totpCode(secret, 1111111109, RFC_OPTS));
+        this.assertEquals("67062674", gebweb.totpCode(secret, 1111111111, RFC_OPTS));
+        this.assertEquals("91819424", gebweb.totpCode(secret, 1234567890, RFC_OPTS));
+        this.assertEquals("90698825", gebweb.totpCode(secret, 2000000000, RFC_OPTS));
+        this.assertEquals("77737706", gebweb.totpCode(secret, 20000000000, RFC_OPTS));
+    }
+
+    @test
+    func matchesTheRfc6238Sha1Vectors(): void {
+        string secret = encoding.base32Encode(bytes.fromString("12345678901234567890"));
+        let opts = {"digits": 8};
+        this.assertEquals("94287082", gebweb.totpCode(secret, 59, opts));
+        this.assertEquals("07081804", gebweb.totpCode(secret, 1111111109, opts));
+        this.assertEquals("14050471", gebweb.totpCode(secret, 1111111111, opts));
+        this.assertEquals("89005924", gebweb.totpCode(secret, 1234567890, opts));
+        this.assertEquals("69279037", gebweb.totpCode(secret, 2000000000, opts));
+        this.assertEquals("65353130", gebweb.totpCode(secret, 20000000000, opts));
+        this.assertEquals("287082", gebweb.totpCode(secret, 59));
+    }
+
+    @test
+    func matchesTheRfc6238Sha512Vectors(): void {
+        string secret = encoding.base32Encode(bytes.fromString("1234567890123456789012345678901234567890123456789012345678901234"));
+        let opts = {"algorithm": "SHA512", "digits": 8};
+        this.assertEquals("90693936", gebweb.totpCode(secret, 59, opts));
+        this.assertEquals("25091201", gebweb.totpCode(secret, 1111111109, opts));
+        this.assertEquals("99943326", gebweb.totpCode(secret, 1111111111, opts));
+        this.assertEquals("93441116", gebweb.totpCode(secret, 1234567890, opts));
+        this.assertEquals("38618901", gebweb.totpCode(secret, 2000000000, opts));
+        this.assertEquals("47863826", gebweb.totpCode(secret, 20000000000, opts));
+    }
+
+    @test
+    func rejectsAnUnsupportedAlgorithm(): void {
+        try {
+            gebweb.totpCode("JBSWY3DPEHPK3PXP", 59, {"algorithm": "MD5"});
+            this.assertTrue(false);
+        } catch (ValueError e) {
+            this.assertEquals("gebweb TOTP: algorithm must be SHA1, SHA256 or SHA512", e.getMessage());
+        }
+    }
+
+    @test
+    func sixDigitCodesKeepLeadingZeros(): void {
+        string secret = encoding.base32Encode(bytes.fromString("12345678901234567890123456789012"));
+        let code = gebweb.totpCode(secret, 59, {"algorithm": "SHA256"});
+        this.assertEquals(6, code.length());
+        this.assertEquals("119246", code);
+    }
+
+    @test
+    func uriCarriesIssuerAccountAndParameters(): void {
+        let uri = gebweb.totpUri("JBSWY3DPEHPK3PXP", "Example App", "ada@example.test");
+        this.assertEquals(
+            "otpauth://totp/Example%20App:ada%40example.test?secret=JBSWY3DPEHPK3PXP&issuer=Example%20App&algorithm=SHA1&digits=6&period=30",
+            uri
+        );
+    }
+
+    @test
+    func rejectsUnsupportedSettings(): void {
+        this.assertThrows(func(): void { gebweb.totpCode("JBSWY3DPEHPK3PXP", 0, {"algorithm": "MD5"}); });
+        this.assertThrows(func(): void { gebweb.totpCode("JBSWY3DPEHPK3PXP", 0, {"digits": 4}); });
+    }
+}
+
+class TwoFactorTest extends test.Test {
+    ?donor.Harness h = null;
+
+    func setUp(): void {
+        this.h = donor.Harness();
+        this.harness().addAccount("ada@example.test", "correct horse");
+    }
+
+    func tearDown(): void {
+        (this.h as donor.Harness).close();
+    }
+
+    func harness(): donor.Harness {
+        return this.h as donor.Harness;
+    }
+
+    func session(): string {
+        let r = this.harness().client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"});
+        return donor.cookieHeader(donor.setCookies(r));
+    }
+
+    func post(string path, dict<string, any> body, string cookie): any {
+        return this.harness().client.request("POST", path, body, {"Cookie": cookie});
+    }
+
+    func code(string secret, int offset = 0): string {
+        return gebweb.totpCode(secret, this.harness().clock.now + offset);
+    }
+
+    /* Enrols the account and returns [secret, recovery codes...]. */
+    func enrol(): list<string> {
+        string cookie = this.session();
+        let started = this.post("/auth/two-factor/enroll", {}, cookie);
+        this.assertEquals(200, started.status);
+        string secret = started.json()["secret"] as string;
+        this.assertEquals(32, secret.length());
+        this.assertTrue((started.json()["uri"] as string).startsWith("otpauth://totp/Example%20App:ada%40example.test?secret=" + secret));
+        this.assertEquals(422, this.post("/auth/two-factor/confirm", {"code": "000000"}, cookie).status);
+        let confirmed = this.post("/auth/two-factor/confirm", {"code": this.code(secret)}, cookie);
+        this.assertEquals(200, confirmed.status);
+        list<string> out = [secret];
+        for (c in confirmed.json()["recoveryCodes"] as list<any>) {
+            out.push(c as string);
+        }
+        this.harness().clock.advance(30);
+        return out;
+    }
+
+    @test
+    func enrolmentNeedsASignedInUser(): void {
+        this.assertEquals(401, this.harness().client.post("/auth/two-factor/enroll", {}).status);
+    }
+
+    @test
+    func enrolmentGivesTenDistinctRecoveryCodesStoredHashed(): void {
+        let enrolled = this.enrol();
+        this.assertEquals(11, enrolled.length());
+        let codes = enrolled.slice(1);
+        this.assertEquals(10, (codes as set<string>).length());
+        for (c in codes) {
+            this.assertTrue((c as string).length() == 11 && (c as string).substring(5, 6) == "-");
+        }
+        let stored = this.harness().conn.query("SELECT code_hash FROM gebweb_auth_recovery_codes").all();
+        this.assertEquals(10, stored.length());
+        for (row in stored) {
+            this.assertFalse(codes.contains(row["code_hash"]));
+        }
+        let secretRow = this.harness().conn.query("SELECT secret FROM gebweb_auth_totp").all()[0];
+        this.assertFalse((secretRow["secret"] as string).contains(enrolled[0]));
+    }
+
+    @test
+    func enrollingTwiceIsAConflict(): void {
+        string cookie = this.secondFactorLogin(this.enrol()[0]);
+        this.assertEquals(409, this.post("/auth/two-factor/enroll", {}, cookie).status);
+    }
+
+    func secondFactorLogin(string secret): string {
+        let h = this.harness();
+        let r = h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"});
+        let done = this.post("/auth/two-factor", {"code": this.code(secret)}, donor.cookieHeader(donor.setCookies(r)));
+        this.assertEquals(200, done.status);
+        h.clock.advance(30);
+        return donor.cookieHeader(donor.setCookies(done));
+    }
+
+    @test
+    func passwordLoginWaitsForTheSecondFactor(): void {
+        let h = this.harness();
+        string secret = this.enrol()[0];
+        let r = h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"});
+        this.assertEquals(200, r.status);
+        this.assertEquals("two_factor_required", r.json()["status"]);
+        string pending = donor.cookieHeader(donor.setCookies(r));
+        this.assertEquals(401, h.client.request("GET", "/me", null, {"Cookie": pending}).status);
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": "123456"}, pending).status);
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": "abc"}, pending).status);
+        let done = this.post("/auth/two-factor", {"code": this.code(secret)}, pending);
+        this.assertEquals(200, done.status);
+        string full = donor.cookieHeader(donor.setCookies(done));
+        this.assertEquals(200, h.client.request("GET", "/me", null, {"Cookie": full}).status);
+        this.assertEquals(401, h.client.request("GET", "/me", null, {"Cookie": pending}).status);
+    }
+
+    @test
+    func secondFactorWithoutAPendingLoginIsRejected(): void {
+        this.assertEquals(401, this.harness().client.post("/auth/two-factor", {"code": "123456"}).status);
+    }
+
+    @test
+    func pendingLoginExpires(): void {
+        let h = this.harness();
+        string secret = this.enrol()[0];
+        let r = h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"});
+        string pending = donor.cookieHeader(donor.setCookies(r));
+        h.clock.advance(301);
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": this.code(secret)}, pending).status);
+    }
+
+    @test
+    func acceptsOneStepOfClockSkewButNotTwo(): void {
+        let h = this.harness();
+        string secret = this.enrol()[0];
+        string pending = donor.cookieHeader(donor.setCookies(h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"})));
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": this.code(secret, -60)}, pending).status);
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": this.code(secret, 60)}, pending).status);
+        this.assertEquals(200, this.post("/auth/two-factor", {"code": this.code(secret, 30)}, pending).status);
+    }
+
+    @test
+    func aCodeCannotBeReplayed(): void {
+        let h = this.harness();
+        string secret = this.enrol()[0];
+        string code = this.code(secret);
+        string first = donor.cookieHeader(donor.setCookies(h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"})));
+        this.assertEquals(200, this.post("/auth/two-factor", {"code": code}, first).status);
+        string second = donor.cookieHeader(donor.setCookies(h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"})));
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": code}, second).status);
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": this.code(secret, -30)}, second).status);
+        h.clock.advance(30);
+        this.assertEquals(200, this.post("/auth/two-factor", {"code": this.code(secret)}, second).status);
+    }
+
+    @test
+    func recoveryCodesWorkOnceInAnyCase(): void {
+        let h = this.harness();
+        let enrolled = this.enrol();
+        string recovery = enrolled[3];
+        string pending = donor.cookieHeader(donor.setCookies(h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"})));
+        this.assertEquals(200, this.post("/auth/two-factor", {"code": recovery.upper()}, pending).status);
+        string again = donor.cookieHeader(donor.setCookies(h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"})));
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": recovery}, again).status);
+        this.assertEquals(200, this.post("/auth/two-factor", {"code": enrolled[4].replace("-", "")}, again).status);
+        let account = h.flows.provider.findById("1");
+        this.assertEquals(8, h.flows.recoveryCodesRemaining(account));
+    }
+
+    @test
+    func regeneratingRecoveryCodesRetiresTheOldOnes(): void {
+        let h = this.harness();
+        let enrolled = this.enrol();
+        string cookie = this.secondFactorLogin(enrolled[0]);
+        this.assertEquals(422, this.post("/auth/two-factor/recovery-codes", {"code": enrolled[1]}, cookie).status);
+        let fresh = this.post("/auth/two-factor/recovery-codes", {"code": this.code(enrolled[0])}, cookie);
+        this.assertEquals(200, fresh.status);
+        let codes = fresh.json()["recoveryCodes"] as list<any>;
+        this.assertEquals(10, codes.length());
+        h.clock.advance(30);
+        string pending = donor.cookieHeader(donor.setCookies(h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"})));
+        this.assertEquals(401, this.post("/auth/two-factor", {"code": enrolled[2]}, pending).status);
+        this.assertEquals(200, this.post("/auth/two-factor", {"code": codes[0]}, pending).status);
+    }
+
+    @test
+    func secondFactorLocksAfterRepeatedFailures(): void {
+        let h = this.harness();
+        string secret = this.enrol()[0];
+        string pending = donor.cookieHeader(donor.setCookies(h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"})));
+        for (i in zrange(5)) {
+            this.assertEquals(401, this.post("/auth/two-factor", {"code": "000000"}, pending).status);
+        }
+        let locked = this.post("/auth/two-factor", {"code": this.code(secret)}, pending);
+        this.assertEquals(429, locked.status);
+        this.assertEquals("900", locked.headers["Retry-After"]);
+    }
+
+    @test
+    func disableNeedsACurrentCode(): void {
+        let h = this.harness();
+        let enrolled = this.enrol();
+        string cookie = this.secondFactorLogin(enrolled[0]);
+        this.assertEquals(422, this.post("/auth/two-factor/disable", {"code": "000000"}, cookie).status);
+        this.assertEquals(200, this.post("/auth/two-factor/disable", {"code": this.code(enrolled[0])}, cookie).status);
+        let r = h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"});
+        this.assertEquals("ok", r.json()["status"]);
+        this.assertEquals(0, h.conn.query("SELECT code_hash FROM gebweb_auth_recovery_codes").all().length());
+    }
+}
+
+class RememberMeTest extends test.Test {
+    ?donor.Harness h = null;
+
+    func setUp(): void {
+        this.h = donor.Harness();
+        this.harness().addAccount("ada@example.test", "correct horse");
+    }
+
+    func tearDown(): void {
+        (this.h as donor.Harness).close();
+    }
+
+    func harness(): donor.Harness {
+        return this.h as donor.Harness;
+    }
+
+    func remembered(): string {
+        let r = this.harness().client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse", "remember": true});
+        let cookies = donor.setCookies(r);
+        this.assertTrue(cookies.contains("geb_remember"));
+        return cookies["geb_remember"];
+    }
+
+    func me(string cookie): any {
+        return this.harness().client.request("GET", "/me", null, {"Cookie": cookie});
+    }
+
+    @test
+    func rememberCookieSignsInAndRotates(): void {
+        string token = this.remembered();
+        this.assertEquals(2, token.split(".").length());
+        let r = this.me("geb_remember=" + token);
+        this.assertEquals(200, r.status);
+        let issued = donor.setCookies(r);
+        this.assertTrue(issued.contains("geb_sid"));
+        string rotated = issued["geb_remember"];
+        this.assertTrue(rotated != token);
+        this.assertEquals(token.split(".")[0], rotated.split(".")[0]);
+        this.assertEquals(200, this.me("geb_sid=" + issued["geb_sid"]).status);
+        this.assertEquals(200, this.me("geb_remember=" + rotated).status);
+        let stored = this.harness().conn.query("SELECT validator_hash FROM gebweb_auth_tokens WHERE purpose = 'remember'").all();
+        this.assertEquals(1, stored.length());
+        this.assertFalse(rotated.contains(stored[0]["validator_hash"] as string));
+    }
+
+    @test
+    func reusingAnOldTokenRevokesEverything(): void {
+        string token = this.remembered();
+        let first = donor.setCookies(this.me("geb_remember=" + token));
+        let stolen = this.me("geb_remember=" + token);
+        this.assertEquals(401, stolen.status);
+        this.assertEquals("", donor.setCookies(stolen)["geb_remember"]);
+        this.assertEquals(401, this.me("geb_remember=" + first["geb_remember"]).status);
+        this.assertEquals(401, this.me("geb_sid=" + first["geb_sid"]).status);
+    }
+
+    @test
+    func unknownAndMalformedTokensAreRejected(): void {
+        this.remembered();
+        for (bad in ["nope", "abc.def", ".", "x."]) {
+            this.assertEquals(401, this.me("geb_remember=" + bad).status);
+        }
+    }
+
+    @test
+    func rememberTokensExpire(): void {
+        string token = this.remembered();
+        this.harness().clock.advance(2592000);
+        this.assertEquals(401, this.me("geb_remember=" + token).status);
+        this.assertEquals(0, this.harness().conn.query("SELECT selector FROM gebweb_auth_tokens").all().length());
+    }
+
+    @test
+    func logoutRevokesTheToken(): void {
+        string token = this.remembered();
+        let out = this.harness().client.request("POST", "/auth/logout", {}, {"Cookie": "geb_remember=" + token});
+        this.assertEquals(200, out.status);
+        this.assertEquals(401, this.me("geb_remember=" + token).status);
+    }
+
+    @test
+    func passwordChangeRevokesEveryToken(): void {
+        let h = this.harness();
+        string token = this.remembered();
+        let account = h.flows.provider.findById("1");
+        this.assertTrue(h.flows.changePassword(account, "correct horse", "a brand new secret"));
+        this.assertEquals(401, this.me("geb_remember=" + token).status);
+    }
+
+    @test
+    func twoFactorLoginCanRemember(): void {
+        let h = this.harness();
+        let account = h.flows.provider.findById("1");
+        let started = h.flows.beginTotpEnrollment(account);
+        let codes = h.flows.confirmTotpEnrollment(account, gebweb.totpCode(started["secret"] as string, h.clock.now));
+        this.assertEquals(10, (codes as list<string>).length());
+        h.clock.advance(30);
+        let r = h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse", "remember": true});
+        let pending = donor.setCookies(r);
+        this.assertFalse(pending.contains("geb_remember"));
+        let done = h.client.request("POST", "/auth/two-factor", {"code": gebweb.totpCode(started["secret"] as string, h.clock.now)}, {"Cookie": donor.cookieHeader(pending)});
+        this.assertEquals(200, done.status);
+        this.assertEquals(200, this.me("geb_remember=" + donor.setCookies(done)["geb_remember"]).status);
+    }
+}

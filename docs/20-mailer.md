@@ -93,7 +93,8 @@ every message; an empty recipient is rejected before delivery. A non-empty
 | `to: string` | `""` | One recipient passed to the transport. |
 | `fromOverride: string` | `""` | Per-message sender; empty means use the transport default. |
 | `subject(): string` | `""` | Subject line. |
-| `template(): string` | `""` | View template name; empty produces an empty body. |
+| `template(): string` | `""` | View template name; empty uses `html()`. |
+| `html(): string` | `""` | Body used when `template()` is empty; escape any interpolated values yourself. |
 | `context(): dict<string, any>` | `{}` | Values passed to that template. |
 
 Templates use the configured view engine and its HTML escaping. Do not build

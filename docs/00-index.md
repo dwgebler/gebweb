@@ -26,7 +26,9 @@ imported by an application are separate installations.
 from an empty project through HTML forms, CSRF, sessions, JSON routes, tests
 and an embedded standalone binary. [Building authentication](40-authentication.md)
 adds a complete password-login and JWT verification flow. Both have checked-out
-source under `examples/`.
+source under `examples/`. [Account flows](40a-account-flows.md) adds email
+verification, password reset, remember-me, two-factor sign-in and lockout over
+your own user store.
 
 Use [Application best practices](39-best-practices.md) when deciding service
 lifetimes, shared-state ownership, typed boundaries and resource cleanup.
@@ -52,7 +54,7 @@ topic without renumbering existing links.
 | [Routing and decorators](02-routing.md) | HTTP methods, prefixes, path parameters and route metadata. |
 | [Parameter binding](03-parameter-binding.md) | Typed path, query, body and header inputs. |
 | [Responses](04-responses.md) | Typed JSON output, response builders, HTML, files and streams. |
-| [Views and templates](04a-views.md) | Templates, inheritance, filters, escaping and context injection. |
+| [Views and templates](04a-views.md) | Templates, inheritance, filters, escaping, context injection and HTMX. |
 | [Validation](05-validation.md) | Field assertions, custom validators and failure responses. |
 | [Repositories and `@ApiResource`](06-repositories.md) | Repository contracts, generated CRUD routes and pagination. |
 | [Dependency injection](06a-dependency-injection.md) | Constructor wiring, lifetimes, interfaces, parameters and test dependencies. |
@@ -60,6 +62,7 @@ topic without renumbering existing links.
 | [Request transactions](06c-transactions.md) | `@Transactional`, commit and rollback rules, joining repositories and jobs, test rollback. |
 | [Entities and repositories](06d-entities.md) | Raw SQL mapped to classes, `@Entity`, `SqlRepository<T>`, criteria, paging, relations, transactions and `@ApiResource`. |
 | [Factories and seeders](06e-factories-and-seeders.md) | `Factory<T>` definitions, states, sequences and related rows, seeders, `gebweb db seed` and test rollback. |
+| [Full-text search](06f-full-text-search.md) | `@Searchable` entities, ranked `search`, SQLite FTS5 and PostgreSQL indexes, `gebweb search reindex`. |
 | [Serialization groups](07-serialization-groups.md) | Read/write field filtering and resource defaults. |
 | [Authentication, JWTs and authorization](08-auth.md) | Authenticators, user injection, signed tokens, roles and policies. |
 | [Middleware](09-middleware.md) | Request/response hooks, ordering, compression, rate limits and timing. |
@@ -67,11 +70,12 @@ topic without renumbering existing links.
 | [WebSockets and SSE](11-websockets-and-sse.md) | Upgrades, broadcasts, streaming and connection ownership. |
 | [File uploads](12-file-uploads.md) | Multipart inputs, typed uploads and storage boundaries. |
 | [OpenAPI and SwaggerUI](13-openapi.md) | Generated schemas, metadata, protected docs and interactive requests. |
-| [Testing](14-testing.md) | TestClient, cookies, multipart bodies, client identity and both runtimes. |
+| [Testing](14-testing.md) | TestClient, OpenAPI contract tests, cookies, multipart bodies, client identity and both runtimes. |
 | [The `gebweb` CLI](15-cli.md) | Project creation, dev, build, routes, generators, migrations, seeding, workers and secrets. |
 | [Plugins](16-plugins.md) | Typed plugins, setup order and application extension points. |
 | [Database migrations](17-migrations.md) | Versioned SQL with SQLite, PostgreSQL and MySQL, and migrations generated from entities. |
 | [Background jobs](18-background-jobs.md) | Durable jobs, retry policy, workers, schedules and ownership. |
+| [Distributed locks](18a-distributed-locks.md) | Owner-token leases, `withLock`, database, Redis and memory stores, and non-overlapping scheduled tasks. |
 | [Events](19-events.md) | Synchronous subscribers, lifecycle hooks and error handling. |
 | [Mailer](20-mailer.md) | Typed mail, test transports, provider setup and queued delivery. |
 | [File storage](21-storage.md) | Memory, disk and S3 backends, uploads and streaming reads. |
@@ -88,15 +92,18 @@ topic without renumbering existing links.
 | [services.yaml: parameters, services, bindings, secrets](29-services-yaml.md) | Configuration markers, environment overlays, DI and the secrets vault. |
 | [Internationalisation](30-i18n.md) | Locale negotiation, catalogs, translation helpers, formatting and caching. |
 | [Multi-tenancy](31-multi-tenancy.md) | Trusted tenant resolution, injection and repository scoping. |
+| [Feature flags](31a-feature-flags.md) | `@Feature` gating, rollout percentages, allow-lists, environment overrides, stores and the view helper. |
 | [Health checks](32-health-checks.md) | Liveness/readiness, the ops bundle, metrics and graceful drain. |
 | [OIDC and OAuth2 sign-in](33-oidc.md) | Provider configuration, PKCE callbacks, claim resolution and sessions. |
 | [Outbound webhooks](34-webhooks.md) | Subscriptions, signed jobs, retry thresholds and receiver verification. |
+| [Outbound HTTP clients](34a-http-client.md) | Named clients, retry and backoff, circuit breaker, bulkhead, events and metrics. |
 | [Concurrency and shared state](35-concurrency.md) | Shared lifetimes, Store operations, snapshots and transaction limits. |
 | [Dev profiler bar](36-profiler-bar.md) | Environment gating, timing entries, process measurements and CSP nonces. |
 | [Deployment: the standard server entrypoint](37-deployment.md) | CLI options, HTTPS, trusted proxies, logging and shutdown. |
 | [Build a bookmarks app](38-building-bookmarks.md) | Complete HTML/JSON application, CSRF-on tests and standalone builds. |
 | [Application best practices](39-best-practices.md) | Typed boundaries, dependency lifetimes, ownership and verification. |
 | [Building authentication](40-authentication.md) | Password login, JWT verification, account lookup and key management boundaries. |
+| [Account flows](40a-account-flows.md) | Email verification, password reset, remember-me, TOTP two-factor sign-in, lockout and `@RequiresVerified`. |
 
 ## Conventions
 
