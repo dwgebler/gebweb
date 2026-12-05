@@ -140,11 +140,21 @@ func TestSplitDSN(t *testing.T) {
 		in, driver, conn string
 		wantErr          bool
 	}{
-		{"sqlite:///tmp/x.db", "sqlite", "/tmp/x.db", false},
-		{"sqlite:./local.db", "sqlite", "./local.db", false},
+		{"sqlite:///tmp/x.db", "sqlite", "file:/tmp/x.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", false},
+		{"sqlite:./local.db", "sqlite", "file:./local.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", false},
+		{"sqlite::memory:", "sqlite", ":memory:", false},
+		{"sqlite:app.db?wal=false&busyTimeoutMs=50&txLock=immediate", "sqlite", "file:app.db?_pragma=busy_timeout(50)&_pragma=synchronous(NORMAL)&_txlock=immediate", false},
+		{"sqlite:app.db?synchronous=sometimes", "", "", true},
+		{"mysql://u@host/db?maxIdleConns=-1", "", "", true},
 		{"postgres://u:p@host:5432/db", "pgx", "postgres://u:p@host:5432/db", false},
 		{"postgresql://u:p@host:5432/db", "pgx", "postgresql://u:p@host:5432/db", false},
-		{"mysql://u:p@host:3306/db", "mysql", "u:p@tcp(host:3306)/db", false},
+		{"mysql://u:p@host:3306/db", "mysql", "u:p@tcp(host:3306)/db?parseTime=true", false},
+		{"mysql://u:p%40ss%3Aw%2Frd@host/db?charset=utf8mb4", "mysql", "u:p@ss:w/rd@tcp(host)/db?charset=utf8mb4&parseTime=true", false},
+		{"postgres://u@host/db?sslmode=disable&maxOpenConns=4", "pgx", "postgres://u@host/db?sslmode=disable", false},
+		{"sqlite:////tmp/x.db?foreignKeys=1", "sqlite", "file:/tmp/x.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", false},
+		{"sqlite:./local.db?_pragma=foreign_keys(1)", "", "", true},
+		{"sqlite:./local.db?maxOpenConns=many", "", "", true},
+		{"postgres:db", "", "", true},
 		{"oracle://u:p@host/db", "", "", true},
 	}
 	for _, c := range cases {
@@ -162,6 +172,47 @@ func TestSplitDSN(t *testing.T) {
 		if d != c.driver || conn != c.conn {
 			t.Errorf("splitDSN(%q) = (%q, %q), want (%q, %q)", c.in, d, conn, c.driver, c.conn)
 		}
+	}
+}
+
+func TestSplitDSNErrorsMaskThePassword(t *testing.T) {
+	for _, dsn := range []string{"mysql://u:hunter2@host:port/db", "postgres://u:hunter%zz2@host/db", "ftp://u:hunter2@host/db"} {
+		_, _, err := splitDSN(dsn)
+		if err == nil || strings.Contains(err.Error(), "hunter") {
+			t.Fatalf("splitDSN(%q) error = %v, want an error without the password", dsn, err)
+		}
+	}
+}
+
+func TestMigrateAppliesSQLiteURLOptions(t *testing.T) {
+	const up = "CREATE TABLE parent (id INTEGER PRIMARY KEY);\nCREATE TABLE child (parent_id INTEGER REFERENCES parent(id));\nINSERT INTO child VALUES (7);"
+	run := func(query string) (int, string) {
+		dir := t.TempDir()
+		writeMigration(t, dir, "20260101_000000", "orphan", up, "DROP TABLE child; DROP TABLE parent;")
+		chdir(t, dir)
+		file := filepath.Join(dir, "app.db")
+		t.Setenv("DATABASE_URL", "sqlite:"+file+query)
+		code := runMigrate([]string{"up"})
+		db, err := sql.Open("sqlite", file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var mode string
+		if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+			t.Fatal(err)
+		}
+		return code, mode
+	}
+	if code, mode := run("?foreignKeys=true&maxOpenConns=2"); code == 0 || mode != "wal" {
+		t.Fatalf("foreignKeys=true: exit %d journal %q, want a failed orphan insert under wal", code, mode)
+	}
+	if code, mode := run("?wal=false"); code != 0 || mode != "delete" {
+		t.Fatalf("wal=false: exit %d journal %q, want success under delete", code, mode)
+	}
+	t.Setenv("DATABASE_URL", "sqlite:"+filepath.Join(t.TempDir(), "x.db")+"?maxOpenConns=lots")
+	if code := runMigrate([]string{"status"}); code == 0 {
+		t.Fatal("status with an invalid URL option should fail")
 	}
 }
 

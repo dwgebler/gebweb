@@ -9,7 +9,6 @@ package main
 import (
 	"database/sql"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -298,36 +297,16 @@ func openMigrationDB() (*sql.DB, error) {
 	return db, nil
 }
 
-// splitDSN translates a friendly DATABASE_URL into (driverName,
-// driverConnString). For sqlite the connection string is the file
-// path; for postgres / mysql the URL is passed through to the
-// driver.
+// splitDSN translates a scheme-prefixed DATABASE_URL into a Go SQL driver name and connection string.
 func splitDSN(dsn string) (string, string, error) {
-	switch {
-	case strings.HasPrefix(dsn, "sqlite://"):
-		return "sqlite", strings.TrimPrefix(dsn, "sqlite://"), nil
-	case strings.HasPrefix(dsn, "sqlite:"):
-		return "sqlite", strings.TrimPrefix(dsn, "sqlite:"), nil
-	case strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://"):
-		return "pgx", dsn, nil
-	case strings.HasPrefix(dsn, "mysql://"):
-		// go-sql-driver/mysql doesn't accept the mysql:// scheme; convert.
-		u, err := url.Parse(dsn)
-		if err != nil {
-			return "", "", err
-		}
-		userInfo := ""
-		if u.User != nil {
-			userInfo = u.User.String() + "@"
-		}
-		conn := fmt.Sprintf("%stcp(%s)%s", userInfo, u.Host, u.Path)
-		if u.RawQuery != "" {
-			conn += "?" + u.RawQuery
-		}
-		return "mysql", conn, nil
-	default:
-		return "", "", fmt.Errorf("unsupported DATABASE_URL scheme; expected sqlite://, postgres://, or mysql://")
+	spec, err := parseDatabaseURL(dsn)
+	if err == nil {
+		dsn, err = spec.ConnectionString()
 	}
+	if err != nil {
+		return "", "", fmt.Errorf("DATABASE_URL: %w", err)
+	}
+	return sqlDriverName(spec.Driver), dsn, nil
 }
 
 func ensureSchemaTable(db *sql.DB) error {

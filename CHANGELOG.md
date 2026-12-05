@@ -22,6 +22,13 @@ Requires Geblang 1.49.0 or later.
 
 ### Changed
 
+- `gebweb migrate` reads `DATABASE_URL` with the same URL rules as Geblang's
+  `db.connect(url)`: `mysql://` URLs get `parseTime=true` unless they set it,
+  SQLite options in a `sqlite:` URL (`foreignKeys`, `wal`, `busyTimeoutMs`,
+  `synchronous`, ...) are validated and applied, a SQLite file gets the app's
+  WAL and busy-timeout defaults, a `sqlite:` path names the file literally
+  (`sqlite:////abs/app.db` is absolute), pool options are validated, unknown
+  `sqlite:` parameters are rejected, and errors mask the password.
 - A request body that leaves out a field that is neither nullable nor
   defaulted is a 422 validation failure with code `required` and the field's
   wire path, reported together with the body's `@Assert` failures, for JSON
@@ -58,6 +65,8 @@ Requires Geblang 1.49.0 or later.
 
 ### Fixed
 
+- `gebweb migrate` decodes percent-encoded user names and passwords in
+  `mysql://` URLs.
 - A request cancelled while it holds a pooled Redis connection returns the
   connection to the pool instead of losing it; a cancelled request waiting
   for a connection still takes none.

@@ -382,15 +382,30 @@ not run `services.yaml` or the app factory to obtain its connection.
 | `sqlite::memory:` | Private SQLite database for this process only. |
 | `postgres://user:pass@host:5432/dbname` | PostgreSQL through pgx. |
 | `postgresql://user:pass@host:5432/dbname` | Same PostgreSQL driver. |
-| `mysql://user:pass@host:3306/dbname` | MySQL URL translated into the driver's connection string. |
+| `mysql://user:pass@host:3306/dbname` | MySQL URL translated into the driver's connection string; percent-encoded user names and passwords are decoded and `parseTime=true` is added unless set. |
+
+The URL rules are the same as Geblang's `db.connect(url)`. A path after
+`sqlite:` names the file literally, and `sqlite:////var/db/app.db` is the same
+absolute path. Query parameters are checked the same way: the pool options
+(`maxOpenConns`, `maxIdleConns`, `connMaxLifetimeMs`, `connMaxIdleTimeMs`) and
+the SQLite tuning options (`busyTimeoutMs`, `wal`, `synchronous`,
+`foreignKeys`, `cacheSizeKb`, `mmapSizeMb`, `tempStoreMemory`, `txLock`) must
+have valid values, and any other parameter on a `sqlite:` URL is an error. The
+CLI applies the SQLite options to its own connection the same way the app does,
+so `foreignKeys=true` is enforced while migrations run, and a file database
+gets WAL, `synchronous(NORMAL)` and a five-second busy timeout unless the URL
+changes them. Pool options are validated but not applied, since the CLI makes a
+short-lived connection; one `DATABASE_URL` serves both the app and its
+migrations. PostgreSQL and other MySQL parameters reach the driver unchanged.
+Error messages mask the URL password.
 
 For the generated app, keep the driver's normal connection string in
 `DATABASE_URL` and its driver in `DB_DRIVER`: for example `DB_DRIVER=sqlite`
 with `DATABASE_URL=./app.db`, or a MySQL driver DSN with `DB_DRIVER=mysql`.
 The migration CLI accepts that pair directly. Existing scheme-prefixed URLs
 above remain supported and choose their own driver. Handwritten applications
-can share the same environment-file loading convention; `db.connect` itself
-still takes a driver and DSN separately.
+can share the same environment-file loading convention; `db.connect` takes
+either a driver and DSN or one of the scheme-prefixed URLs above.
 
 Use SQL for the chosen database. The runner does not translate SQLite
 `AUTOINCREMENT`, PostgreSQL types, MySQL DDL or SQL dialect differences.
