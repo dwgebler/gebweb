@@ -119,6 +119,15 @@ translated messages. A body that is not valid JSON, or has a field of the
 wrong type, is a 400 before validation runs; see
 [Parameter binding](03-parameter-binding.md#request-bodies).
 
+A body that leaves out a field that is neither nullable nor given a default
+fails validation too (1.12.1). Each missing field is listed with code
+`required` and message `is required`, under its wire name and full path
+(`shipTo.postcode`, `items[1].sku`, or `[0].name` for an element of a
+`list<Class>` body), in the same `errors` list as the `@Assert` failures of
+the fields that were sent. A missing field is not also reported for its own
+`@Assert` rules. Declare a field `?T` or give it a default when clients may
+leave it out.
+
 ## Built-in rules
 
 ### Presence
@@ -368,4 +377,5 @@ Each failure is a `ValidationError` with `field`, `code`, `message` and
 - `UnknownAssertionError` is thrown at the first request for an unknown rule
   name or a `range`/`length`/`count` rule without a bound.
 - Failures: 422 with `type`, `title`, `status`, `detail` and `errors`
-  (`field`, `code`, `message`).
+  (`field`, `code`, `message`); a missing required body field has code
+  `required`.

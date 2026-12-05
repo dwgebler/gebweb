@@ -1,0 +1,117 @@
+/**
+ * @title Redis pool keeps its slots when a request is cancelled
+ * @summary A task cancelled while it holds a pooled connection returns the
+ * slot, and a cancelled task waiting for a slot takes none. No live Redis is
+ * needed: the pool connects through an overridden connectOne.
+ */
+import test;
+import async;
+import async.sync as sync;
+import async.atomic as atomic;
+import store;
+import gebweb.redisbackend as redisbk;
+
+class FakeClient {
+    func close(): void {
+    }
+}
+
+class FakePool extends redisbk.RedisPool {
+    func FakePool(int size) {
+        parent({"address": "127.0.0.1:1", "poolSize": size});
+    }
+
+    func connectOne(): any {
+        return FakeClient();
+    }
+}
+
+/* Slots currently checked out: the free channel's spare room, measured by filling it and draining the fill back. */
+func checkedOut(FakePool pool): int {
+    int room = 0;
+    while (pool.free.trySend(null)) {
+        room += 1;
+    }
+    for (i in zrange(0, room)) {
+        pool.free.tryRecv();
+    }
+    return room;
+}
+
+/* Runs body in a task through withClient and cancels the task while body holds the slot. */
+func cancelHolding(FakePool pool, callable body): string {
+    let holding = sync.WaitGroup();
+    let exited = sync.WaitGroup();
+    holding.add(1);
+    exited.add(1);
+    let release = atomic.AtomicBool(false);
+    let outcome = store.Store();
+    let job = async.run(func(): void {
+        defer exited.done();
+        try {
+            pool.withClient(func(any client): any {
+                holding.done();
+                return body(release);
+            });
+            outcome.set("r", "returned");
+        } catch (CancelledError e) {
+            outcome.set("r", "cancelled");
+        }
+    });
+    holding.wait();
+    job.cancel();
+    release.store(true);
+    exited.wait();
+    return outcome.get("r") as string;
+}
+
+class RedisPoolCancelTest extends test.Test {
+    @test
+    func cancelledWhileAwaitingKeepsTheSlot(): void {
+        let pool = FakePool(2);
+        this.assertEquals("cancelled", cancelHolding(pool, func(any release): any {
+            await async.sleep(10000);
+            return null;
+        }));
+        this.assertEquals(0, checkedOut(pool));
+    }
+
+    @test
+    func cancelledBeforeReturningTheSlotKeepsIt(): void {
+        let pool = FakePool(2);
+        this.assertEquals("returned", cancelHolding(pool, func(any release): any {
+            while (!(release as atomic.AtomicBool).load()) {
+            }
+            return 1;
+        }));
+        this.assertEquals(0, checkedOut(pool));
+    }
+
+    @test
+    func cancelledWaiterTakesNoSlot(): void {
+        let pool = FakePool(1);
+        let started = sync.WaitGroup();
+        let exited = sync.WaitGroup();
+        started.add(1);
+        exited.add(1);
+        let outcome = store.Store();
+        pool.withClient(func(any client): any {
+            let waiter = async.run(func(): void {
+                defer exited.done();
+                started.done();
+                try {
+                    pool.withClient(func(any c): any { return null; });
+                    outcome.set("r", "ran");
+                } catch (CancelledError e) {
+                    outcome.set("r", "cancelled");
+                }
+            });
+            started.wait();
+            waiter.cancel();
+            exited.wait();
+            return null;
+        });
+        this.assertEquals("cancelled", outcome.get("r"));
+        this.assertEquals(0, checkedOut(pool));
+    }
+}

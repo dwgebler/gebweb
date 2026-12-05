@@ -145,11 +145,18 @@ decoder from the `Content-Type`:
   fields to class fields by name and converts each to the field's type.
 
 Fields the client sends that the class does not declare are ignored, so a
-client cannot set a field you did not put on the input class. After binding,
+client cannot set a field you did not put on the input class. A field that is
+neither nullable nor given a default is required: leaving it out, in JSON or
+in a form post, is a 422 validation failure with code `required`, reported
+together with any `@Assert` failures (1.12.1). A body field that the handler
+fills from somewhere else, such as a path parameter or the signed-in user,
+must therefore be declared `?T` or given a default. After binding,
 the instance is validated against its `@Assert` rules; see
-[Validation](05-validation.md). `@Groups` on the class can further limit which
-fields a client may write; see
-[Serialization groups](07-serialization-groups.md).
+[Validation](05-validation.md). Select an explicit `@WriteGroups` context on
+the handler, controller or input class to allow only matching tagged fields.
+Filtering happens before conversion and validation; untagged and protected
+fields are discarded. `@SerializedName` and `@NamingStrategy` select public
+input names. See [Serialization groups](07-serialization-groups.md).
 
 A `list<Class>` parameter binds a JSON array body, element by element:
 
@@ -263,4 +270,5 @@ class's schema. See [OpenAPI and SwaggerUI](13-openapi.md).
 - Request: a `gebweb.Request` parameter, or `dict<string, any>` / `dict` /
   `any` for the raw request dictionary.
 - Errors: 400 for a missing required value, a value that does not convert or
-  a malformed body; 422 for a body that fails validation.
+  a malformed body; 422 for a body that fails validation or leaves out a
+  required field.

@@ -16,8 +16,9 @@ import gebweb.request as reqmod;
 export class SignedUrlConfig {
     list<string> keys;
     string publicBaseUrl;
+    callable clock;
 
-    func SignedUrlConfig(list<string> keys, string publicBaseUrl) {
+    func SignedUrlConfig(list<string> keys, string publicBaseUrl, callable clock) {
         if (keys.isEmpty()) {
             throw ValueError("gebweb.useSignedUrls: at least one key is required");
         }
@@ -28,7 +29,16 @@ export class SignedUrlConfig {
         }
         this.keys = keys;
         this.publicBaseUrl = normalizeBaseUrl(publicBaseUrl);
+        this.clock = clock;
     }
+
+    func nowMillis(): int {
+        return (this.clock)() as int;
+    }
+}
+
+func systemClock(): int {
+    return time.unixMilli();
 }
 
 export func normalizeBaseUrl(string raw): string {
@@ -44,9 +54,13 @@ export func normalizeBaseUrl(string raw): string {
 
 export func newConfig(dict<string, any> opts, ?string fallbackSecret, string fallbackBaseUrl): SignedUrlConfig {
     for (key in opts.keys()) {
-        if (!["keys", "publicBaseUrl"].contains(key)) {
-            throw ValueError("gebweb.useSignedUrls: unknown option '" + (key as string) + "' (allowed: keys, publicBaseUrl)");
+        if (!["keys", "publicBaseUrl", "clock"].contains(key)) {
+            throw ValueError("gebweb.useSignedUrls: unknown option '" + (key as string) + "' (allowed: keys, publicBaseUrl, clock)");
         }
+    }
+    let clock = opts["clock"] ?? null;
+    if (clock != null && !(clock instanceof callable)) {
+        throw ValueError("gebweb.useSignedUrls: clock must be a callable returning Unix milliseconds");
     }
     list<string> keys = [];
     let given = opts["keys"] ?? null;
@@ -64,7 +78,7 @@ export func newConfig(dict<string, any> opts, ?string fallbackSecret, string fal
     } else if (fallbackSecret != null) {
         keys.push(derivedKey(fallbackSecret as string));
     }
-    return SignedUrlConfig(keys, (opts["publicBaseUrl"] ?? fallbackBaseUrl) as string);
+    return SignedUrlConfig(keys, (opts["publicBaseUrl"] ?? fallbackBaseUrl) as string, clock == null ? systemClock : clock as callable);
 }
 
 /* A separate key per purpose, so a signed URL can never double as a CSRF token. */
@@ -154,7 +168,7 @@ export func sign(SignedUrlConfig cfg, string template, dict<string, any> params,
         }
     }
     # Rounded up so a link is valid for at least ttlSeconds, never cut short by second truncation.
-    int expiresAt = (time.unixMilli() + ttlSeconds * 1000 + 999) // 1000;
+    int expiresAt = (cfg.nowMillis() + ttlSeconds * 1000 + 999) // 1000;
     pairs.push(["expires", expiresAt as string]);
     string signature = crypt.hmacSha256(cfg.keys[0], canonical(path, pairs));
     list<string> query = [];
@@ -225,7 +239,7 @@ export func verify(SignedUrlConfig cfg, dict<string, any> request): string {
     } catch (ValueError e) {
         return "invalid";
     }
-    return time.unixMilli() < at * 1000 ? "valid" : "expired";
+    return cfg.nowMillis() < at * 1000 ? "valid" : "expired";
 }
 
 export func forbiddenResponse(string reason): dict<string, any> {

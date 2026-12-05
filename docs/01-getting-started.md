@@ -22,7 +22,7 @@ Every example in it runs as shown.
 ## Install Gebweb
 
 Install the [Geblang toolchain](https://github.com/dwgebler/geblang), version
-1.48.0 or later, first.
+1.49.0 or later, first.
 Gebweb has two parts: the framework package that your program imports and an
 optional CLI for creating, developing, and building projects.
 
@@ -32,7 +32,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.12.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.12.1
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -42,24 +42,71 @@ its dependencies:
 gebweb new myapp
 cd myapp
 geblang install
+gebweb migrate up
 gebweb dev
 ```
 
 The wizard writes a runnable project and a `geblang.yaml` that declares the
 framework package at the CLI's version; `geblang install` fetches it so
-`import gebweb;` resolves. Run `geblang test src/` for the generated tests.
+`import gebweb;` resolves. Run `geblang test src/` and `geblang test --runtime evaluator src/` for the
+generated tests. Apply the generated migration before starting the app.
 
 In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.12.0
+geblang install github.com/dwgebler/gebweb@v1.12.1
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is
 optional when you run applications directly with Geblang.
 
-## A first API
+## A first route
+
+Before adding a database, a controller and an app are enough. In a project with
+Gebweb installed, save this as `src/hello.gb`:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+@Controller("/hello")
+class HelloController extends gebweb.Controller {
+    @Get("")
+    func hello(@QueryParam string name = "world"): dict<string, string> {
+        return {"message": "Hello, ${name}!"};
+    }
+}
+
+let app = gebweb.app();
+let response = gebweb.TestClient(app).get("/hello?name=Ada");
+io.println(response.json()["message"]);
+```
+
+```text
+Hello, Ada!
+```
+
+`@Controller` and `@Get` describe the route. `@QueryParam` binds `name` from the
+query string; the default applies when it is absent. Returning a dictionary
+produces JSON. `TestClient` prepares the app and sends an in-process request,
+so this example needs no running server.
+
+For a live server, replace the last two lines with `gebweb.cli(app)` and run
+`geblang run src/hello.gb`. Open `/hello?name=Ada` on the reported address.
+Use `geblang run src/hello.gb -- --help` for application flags: the `--`
+separator passes the remaining arguments to the program. The
+[deployment chapter](37-deployment.md) explains serving and shutdown ownership.
+
+Discovery sees loaded classes. A controller in another module must be imported
+by the app's import graph; merely creating a source file does not load it.
+The scaffold's `src/app.gb` is the place to import generated controllers.
+
+<a id="a-first-api"></a>
+
+## Build a database-backed API
+
 
 The notes API stores notes in SQLite and serves three routes: list notes,
 fetch one, and create one. It is split into one module per part:
@@ -307,7 +354,9 @@ import db;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(app.build(db.connect("sqlite", ":memory:")));
+let conn = db.connect("sqlite", ":memory:");
+defer conn.close();
+let client = gebweb.TestClient(app.build(conn));
 
 let created = client.post("/notes", {"text": "buy milk"});
 io.println("${created.status} ${created.headers["Location"]} ${created.text()}");
@@ -351,11 +400,11 @@ A request passes through these steps:
 2. **Request middleware.** Functions registered with `gebweb.before` run. One
    that returns a response ends the request there. See
    [Middleware](09-middleware.md).
-3. **Cache lookup.** A handler marked `@Cache` can be answered from the
-   response cache. See [Caching](10-caching.md).
-4. **Authentication and authorization.** `@Auth`, `@RequiresRole` and policy
+3. **Authentication and authorization.** `@Auth`, `@RequiresRole` and policy
    gates run, and failures become 401 or 403. See
    [Authentication](08-auth.md).
+4. **Cache lookup.** An authorized request to a handler marked `@Cache` can
+   be answered from the response cache. See [Caching](10-caching.md).
 5. **Binding.** Path, query, header and body values are converted to the
    handler's parameter types. A value that cannot be converted is a 400. See
    [Parameter binding](03-parameter-binding.md).

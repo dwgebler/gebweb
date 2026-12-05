@@ -9,7 +9,8 @@ confirmation email job either all exist after the request or none do.
 Transactions are opt-in. Mark a controller method or a whole controller with
 `@Transactional`, or turn them on for every request with
 `gebweb.useTransactions(app, conn, {"all": true})`. Code that should join the
-transaction reaches the database through `gebweb.Database`.
+transaction reaches the database through `gebweb.Database`. Registering a
+`db.Connection` with the app is the only setup a `@Transactional` route needs.
 
 ## A complete example
 
@@ -76,7 +77,7 @@ class OrderController extends gebweb.Controller {
 export func build(db.Connection conn): gebweb.GebwebApp {
     conn.exec("create table if not exists orders (item text not null, quantity integer not null)");
     let app = gebweb.app([], {"docs": false});
-    gebweb.useTransactions(app, conn);
+    gebweb.registerInstance(app, db.Connection, conn);
     gebweb.addControllers(app, [OrderController]);
     return app;
 }
@@ -104,8 +105,9 @@ io.println(client.get("/orders/count").json()["orders"]);
 1
 ```
 
-Call `gebweb.useTransactions` before `gebweb.addControllers` or discovery, so
-that controllers and repositories asking for `gebweb.Database` can be built.
+Register the connection before `gebweb.addControllers` or discovery, so that
+controllers and repositories asking for `gebweb.Database` can be built. A
+connection registered in `config/services.yaml` is ready before then.
 
 ## Commit and rollback
 
@@ -121,10 +123,12 @@ passed, the request fails with the commit error and nothing is written.
 
 ## Choosing the connection
 
-`gebweb.useTransactions(app, conn, opts)` names the connection. When `conn` is
-omitted, the `db.Connection` registered with
-`gebweb.registerInstance(app, db.Connection, conn)` is used; with neither,
-`useTransactions` raises an error.
+Transactions use the `db.Connection` registered with
+`gebweb.registerInstance(app, db.Connection, conn)` or in
+`config/services.yaml`, set up the first time they are needed. Call
+`gebweb.useTransactions(app, conn, opts)` to use a different connection or any
+of the options below. When `conn` is omitted, the registered connection is
+used; with neither, `useTransactions` raises an error.
 
 | Option | Default | Effect |
 |--------|---------|--------|
@@ -133,13 +137,14 @@ omitted, the `db.Connection` registered with
 | `timeoutMs` | none | A deadline for the whole transaction, passed to `conn.begin`. |
 | `isolation` | driver default | `readCommitted`, `repeatableRead` or `serializable`, passed to `conn.begin`. |
 
-A route marked `@Transactional` on an app that never called
-`useTransactions` fails with an error naming the route.
+A route marked `@Transactional` on an app with no registered connection and no
+`useTransactions` call fails with an error naming the route.
 
 ## Joining the transaction
 
-`useTransactions` registers a `gebweb.Database` in the DI container. Inject it
-into repositories and services, or get it with `gebweb.database(app)`.
+Inject `gebweb.Database` into repositories and services, or get it with
+`gebweb.database(app)`. It is the app's one transaction-aware database; a
+`gebweb.Database(conn)` you build yourself never joins a request transaction.
 
 | Method | Effect |
 |--------|--------|

@@ -139,10 +139,14 @@ Welcome, Ada
 1
 ```
 
-A successful enqueue commits independently of surrounding application writes.
-Do not treat writing an application row and calling `gebweb.enqueue` as a single
-transaction. If they must commit together, design an outbox or use a queue
-transaction API deliberately rather than assuming the facade joins an open one.
+Inside a Gebweb request transaction on the queue's connection,
+`gebweb.enqueue` joins that transaction: application rows and the queued job
+commit or roll back together. Register the connection and use `@Transactional`
+with transaction-aware `gebweb.Database` repositories. Outside that request
+transaction, enqueue commits independently. A different queue connection or an
+external broker cannot join it; use an outbox for those boundaries, or
+`enqueueIn` with an explicit transaction on the queue's connection. See
+[Request transactions](06c-transactions.md).
 
 ## Queue configuration
 

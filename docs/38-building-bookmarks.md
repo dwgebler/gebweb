@@ -7,7 +7,7 @@ and exposes the same data through a JSON API. You will wire typed controllers
 to one repository, validate input, carry CSRF tokens and session cookies, and
 produce a standalone binary with its templates embedded.
 
-This chapter targets Geblang 1.48.0 or later and Gebweb 1.12.0. Install both
+This chapter targets Geblang 1.49.0 or later and Gebweb 1.12.1. Install both
 command-line tools as described in [Getting started](01-getting-started.md#install-gebweb).
 The completed project lives under `examples/bookmarks` in the framework checkout
 and in the manual's [example source browser](examples/bookmarks/index.html).

@@ -1,0 +1,157 @@
+import test;
+import gebweb;
+
+class BrowserPages {
+    @Get("/cookies/set")
+    func set(): dict<string, any> {
+        return {
+            "status": 200,
+            "headers": {
+                "Set-Cookie": [
+                    "sid=first; Path=/; Secure; HttpOnly",
+                    "scoped=yes; Path=/account; Secure",
+                ],
+            },
+            "body": "set",
+        };
+    }
+
+    @Get("/cookies/rotate")
+    func rotate(): dict<string, any> {
+        return {
+            "status": 200,
+            "headers": {"Set-Cookie": "sid=second; Path=/; Secure"},
+            "body": "rotated",
+        };
+    }
+
+    @Get("/cookies/delete")
+    func remove(): dict<string, any> {
+        return {
+            "status": 200,
+            "headers": {"Set-Cookie": "sid=; Max-Age=0; Path=/; Secure"},
+            "body": "deleted",
+        };
+    }
+
+    @Get("/account/echo")
+    @Get("/echo")
+    @Post("/echo")
+    func echo(gebweb.Request request): dict<string, any> {
+        return {
+            "method": request.method(),
+            "body": request.text(),
+            "sid": request.cookie("sid"),
+            "scoped": request.cookie("scoped"),
+            "x": request.query("x"),
+            "scheme": request.scheme(),
+        };
+    }
+
+    @Post("/redirect/{status}")
+    func redirect(int status): dict<string, any> {
+        return {"status": status, "headers": {"Location": "/echo?x=1"}, "body": ""};
+    }
+
+    @Get("/loop")
+    func loop(): dict<string, any> {
+        return {"status": 302, "headers": {"Location": "/loop"}, "body": ""};
+    }
+
+    @Get("/external")
+    func external(): dict<string, any> {
+        return {"status": 302, "headers": {"Location": "https://other.test/echo"}, "body": ""};
+    }
+
+    @Get("/form")
+    func form(gebweb.Request request): string {
+        return request.csrfToken() ?? "";
+    }
+
+    @Post("/submit")
+    func submit(): string {
+        return "saved";
+    }
+}
+
+class BrowserClientTest extends test.Test {
+    @test
+    func cookieJarHandlesScopeRotationAndDeletion(): void {
+        let client = gebweb.TestClient(gebweb.app([BrowserPages()]), {
+            "cookieJar": true,
+            "baseUrl": "https://example.test/",
+        });
+
+        client.get("/cookies/set");
+        let outside = client.get("/echo").json();
+        let inside = client.get("/account/echo").json();
+        client.get("/cookies/rotate");
+        let rotated = client.cookie("sid");
+        client.get("/cookies/delete");
+
+        this.assertEquals("first", outside["sid"]);
+        this.assertEquals(null, outside["scoped"]);
+        this.assertEquals("yes", inside["scoped"]);
+        this.assertEquals("second", rotated);
+        this.assertEquals(null, client.cookie("sid"));
+    }
+
+    @test
+    func redirect303ChangesToGetAnd307PreservesMethodAndBody(): void {
+        let client = gebweb.TestClient(gebweb.app([BrowserPages()]), {"followRedirects": true});
+
+        let changed = client.form("/redirect/303", {"name": "Ada Lovelace"}).json();
+        let preserved = client.form("/redirect/307", {"name": "Ada Lovelace"}).json();
+
+        this.assertEquals("GET", changed["method"]);
+        this.assertEquals("", changed["body"]);
+        this.assertEquals("1", changed["x"]);
+        this.assertEquals("POST", preserved["method"]);
+        this.assertEquals("name=Ada+Lovelace", preserved["body"]);
+    }
+
+    @test
+    func externalRedirectsAreReturnedAndLoopsAreBounded(): void {
+        let client = gebweb.TestClient(gebweb.app([BrowserPages()]), {
+            "followRedirects": true,
+            "maxRedirects": 2,
+        });
+
+        let external = client.get("/external");
+
+        external.assertStatus(302);
+        this.assertThrows(func(): void {
+            client.get("/loop");
+        });
+        this.assertThrows(func(): void {
+            client.get("https://other.test/echo");
+        });
+    }
+
+    @test
+    func browserOptionsAreOptIn(): void {
+        let client = gebweb.TestClient(gebweb.app([BrowserPages()]));
+
+        client.get("/cookies/set");
+        let read = client.get("/echo");
+        let redirect = client.post("/redirect/303", {});
+
+        this.assertEquals(null, read.json()["sid"]);
+        redirect.assertStatus(303);
+    }
+
+    @test
+    func browserFormUsesRealCsrfCookiesWithoutBypassingValidation(): void {
+        let app = gebweb.app([BrowserPages()]);
+        gebweb.useCsrf(app, {"secret": "browser-client-test-secret"});
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        client.get("/form");
+
+        let rejected = client.form("/submit", {});
+        let accepted = client.form("/submit", {"_csrf": client.cookie("geb_csrf") as string});
+
+        rejected.assertStatus(403);
+        accepted.assertStatus(200);
+        this.assertEquals("saved", accepted.json());
+    }
+}

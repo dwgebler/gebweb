@@ -8,16 +8,16 @@ surface: port and bind-address flags with environment fallbacks,
 HTTPS via LetsEncrypt or a generated local certificate, a startup
 banner, `--help`, `--version`, and a graceful drain on SIGINT / SIGTERM.
 
-A deployable app calls it from `main`, after building the app and
-registering what must be released at shutdown:
+## Start with a server
+
+Put this complete entry point in `src/main.gb`. It has one route and no
+external resources to open or close:
 
 <!-- doctest:run file=main.gb -->
 ```gb
 module main;
-import db;
 import gebweb;
 import gebweb.cli as cli;
-import sys;
 
 @Controller("/")
 class HomeController {
@@ -27,34 +27,56 @@ class HomeController {
     }
 }
 
-export func build(db.Connection conn): gebweb.GebwebApp {
+export func main(list<string> args): int {
+    let defaults = {"name": "myapp", "port": 8080};
+    cli.checkArgs(args, defaults);
     let app = gebweb.app();
     gebweb.useOps(app);
-    return app;
-}
-
-export func main(list<string> args): int {
-    cli.checkArgs(args, {"name": "myapp"});
-    let conn = db.connect("sqlite", sys.getenv("DATABASE_URL") ?? "myapp.db");
-    let app = build(conn);
-    gebweb.onShutdown(app, "database", func(): void {
-        conn.close();
-    });
-    gebweb.cli(app, {"name": "myapp", "port": 8080});
+    gebweb.cli(app, defaults);
     return 0;
 }
 ```
 
-`gebweb routes` runs `main` with route printing on, so `gebweb.cli` lists
-the application's routes instead of serving:
+`gebweb routes` runs this entry point with route printing enabled. At
+`gebweb.cli` it discovers the routes, prints them and returns without
+starting a server:
 
 ```text
 METHOD  PATH                          HANDLER
 GET     /                             HomeController.index
 ```
 
-Built with `gebweb build`, the same program is a binary that takes these
-flags:
+For normal execution, `gebweb.cli` discovers imported controllers and
+services, opens the configured listeners and waits until the server stops.
+It installs SIGINT and SIGTERM handlers for graceful shutdown.
+`useOps` adds health and readiness endpoints; see [health checks](32-health-checks.md).
+
+## Running the app and passing arguments
+
+Run the source entry point as a module, or build a standalone executable:
+
+```sh
+geblang run -m main --port 9000
+gebweb build
+./myapp --port 9000
+```
+
+Use the executable name produced by your project's build configuration.
+In both commands, `--port` and `9000` are application arguments: the runtime
+passes them to `main(list<string> args)` as `["--port", "9000"]`.
+`args` does not contain the executable name. `opts` is different: it is the
+dictionary of defaults written in your code, such as `defaults` above.
+
+`cli.checkArgs(args, defaults)` validates the arguments before app setup.
+It prints help or version information and exits 0 for `--help` or
+`--version`; invalid options or missing values print an error and exit 2.
+Otherwise it returns the resolved configuration and execution continues.
+Call it before reading required secrets, opening connections or creating
+files. It also applies `--dev` before setup-time environment decisions.
+
+`gebweb.cli(app, defaults)` reads the process arguments itself and resolves
+them again when serving. Pass the same defaults to both calls so they agree.
+You do not need to pass `args` to it. Checking early does not start the server.
 
 ```text
 ./myapp                       # http://localhost:8080
@@ -66,32 +88,103 @@ flags:
 ./myapp --version             # app, Geblang and package versions
 ```
 
-Because `main(list<string> args)` takes arguments, a built binary passes
-`--help` and `--version` straight to the app. The runtime's own flags are
-`--geblang-help`, `--geblang-version` and `--geblang-notices` (third-party
-licence notices), recognised as the first argument.
+Pass `--help` directly, without an extra `--` separator. A built binary with
+`main(args)` forwards `--help` and `--version` to the app. The runtime's own
+flags are `--geblang-help`, `--geblang-version` and `--geblang-notices`
+(third-party licence notices), recognised as the first argument.
 
-## Checking arguments before setup
+## Setup and resource ownership
 
-`gebweb.cli` checks its arguments when it starts serving, which is after the
-rest of `main` has run. When setup needs secrets, opens databases or creates
-files, call `cli.checkArgs` first so `--help`, `--version` and mistyped options
-are answered before any of that. This is the body of `main`:
+Ordinary setup is code that runs before `gebweb.cli`: register dependencies,
+configure features and add lifecycle listeners there. You do not need a
+startup hook for each service. Imported `@Controller` classes are discovered
+automatically. Discovery does not open database connections for your app.
 
-<!-- doctest:fragment context=entrypoint -->
+Here is a replacement `src/main.gb` that uses a database. The entry point
+opens the connection, registers it for constructor injection and owns its
+cleanup. The controller borrows it. Framework logs go to stderr so stdout
+remains available for command output:
+
+<!-- doctest:run file=main.gb -->
 ```gb
-cli.checkArgs(args, {"name": "myapp"});
-let secret = sys.getenv("APP_SECRET") ?? "";
-let conn = db.connect("sqlite", sys.getenv("DATABASE_URL") ?? "myapp.db");
-let app = build(secret);
-gebweb.onShutdown(app, "database", func(): void {
-    conn.close();
-});
-gebweb.cli(app, {"name": "myapp"});
+module main;
+import db;
+import gebweb;
+import gebweb.cli as cli;
+import log;
+import sys;
+
+@Controller("/")
+class HomeController {
+    db.Connection conn;
+
+    func HomeController(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    @Get("")
+    func index(): dict<string, any> {
+        return this.conn.query("SELECT 1 AS alive").all()[0] as dict<string, any>;
+    }
+}
+
+export func main(list<string> args): int {
+    let defaults = {"name": "myapp", "port": 8080};
+    cli.checkArgs(args, defaults);
+    let app = gebweb.app();
+    gebweb.useLogger(app, log.stderr());
+    let conn = db.connect("sqlite", sys.getenv("DATABASE_URL") ?? "myapp.db");
+    gebweb.onShutdown(app, "database", func(): void {
+        conn.close();
+    });
+    try {
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.useOps(app);
+        gebweb.cli(app, defaults);
+    } finally {
+        gebweb.shutdown(app);
+    }
+    return 0;
+}
 ```
 
-Pass `checkArgs` the same `name` and defaults you pass `gebweb.cli`, so the
-help text and version block match.
+```text
+METHOD  PATH                          HANDLER
+GET     /                             HomeController.index
+```
+
+Register cleanup as soon as a resource has been acquired, before later setup
+can fail. The `finally` also calls shutdown if configuration or serving throws,
+or if a command such as `gebweb routes` returns without serving. Shutdown hooks
+run once, so a completed shutdown does not close the connection again.
+The CLI's signal path performs shutdown before exiting the process itself.
+The CLI also shuts down if discovery or listener startup fails, including when
+an HTTP sidecar has started but TLS cannot bind. It rethrows the original
+failure after cleanup. Setup before the CLI call still needs the `finally`.
+A failed CLI startup ends that app's lifecycle; create a new app to retry.
+
+| Responsibility | Who handles it? |
+|----------------|-----------------|
+| Validate application arguments before acquiring resources | Your entry point calls `cli.checkArgs`. |
+| Register dependencies and configure features | Your setup code, before discovery or serving. |
+| Discover imported controllers and tagged services | Gebweb, when preparing the app. |
+| Start HTTP/TLS listeners and install signal handlers | `gebweb.cli`. |
+| Stop tracked listeners and drain requests | `gebweb.shutdown`, called by the CLI on a termination signal. |
+| Start and drain an enabled in-process job worker | Gebweb, when configured with `useJobs(..., {"inProcessWorker": true})`. |
+| Close a database, cache client or other resource you supplied | Your named `onShutdown` hook. DI registration does not transfer ownership. |
+| Stop your own background tasks | Your task's shutdown contract; observe `isDraining` and join the task before closing resources it uses. |
+
+Use `gebweb.on(app, "app.start", listener)` only for work that must run just
+before the first application listener binds. Register it during setup. It runs
+normally once per app; if it throws, binding is prevented and a retry may run
+it again. It is not an after-listen notification. `app.stopping` and
+`app.stopped` observe shutdown; use `onShutdown` for resource cleanup. See
+[lifecycle events](19-events.md#framework-lifecycle-events).
+
+A reusable `build(conn)` factory is useful when tests and production share
+configuration. It should register or use the supplied connection and leave
+ownership with the caller, as in the [bookmarks application](38-building-bookmarks.md).
+The minimal server above needs no factory or connection.
 
 ## Development mode
 
@@ -105,7 +198,7 @@ load, and 500 responses carry error details (see
 building the app so those setup-time decisions see it. Beyond that, the app
 decides what dev mode relaxes. A typical use is accepting a built-in development secret so a built
 binary can run locally, while production (no flag, `GEBWEB_ENV` unset or any
-other value) keeps refusing it:
+other value) keeps refusing it. The returned configuration lets setup make the same decision:
 
 <!-- doctest:fragment context=entrypoint -->
 ```gb
@@ -118,14 +211,13 @@ if (secret.isEmpty()) {
     }
     secret = "development-only-secret";
 }
-gebweb.cli(build(secret), {"name": "myapp"});
+let app = gebweb.app();
+gebweb.parameter(app, "app.secret", secret);
+gebweb.cli(app, {"name": "myapp"});
 ```
 
-`checkArgs(args, opts)` prints the option table and exits 0 for `--help`,
-prints the version block and exits 0 for `--version`, and prints each problem
-plus the option table to stderr and exits 2 for an unknown option or a missing
-value. Otherwise it returns the resolved configuration. `opts` takes the same
-defaults as `gebweb.cli`.
+Set the parameter your authentication or session configuration actually uses;
+this example only demonstrates choosing a value before configuring the app.
 
 ## Options and precedence
 
@@ -288,11 +380,12 @@ gebweb.onShutdown(app, "audit", func(): void {
 The `audit` hook was registered last, so it runs first and can still use the
 connection that the `database` hook then closes.
 
-Each hook runs once, after the listeners and the job worker have stopped,
+Hooks run at most once, after the listener and job-worker drain phases,
 latest registered first (like `defer`), so something registered later can
-still use what was registered earlier. `timeoutMs` caps one hook; without it
+still use what was registered earlier. A hook is skipped and reported as a
+shutdown problem if the overall deadline has already expired. `timeoutMs` caps one hook; without it
 a hook may use whatever is left of the overall budget. A hook that throws or
-runs out of time is logged and the remaining hooks still run. Registering a
+runs out of time is logged; later hooks run if there is still time. Registering a
 hook after the app starts serving throws a `RuntimeError`.
 
 `gebweb.shutdown(app, opts)` returns `true` for a clean shutdown and `false`

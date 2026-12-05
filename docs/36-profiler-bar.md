@@ -186,7 +186,7 @@ true
 
 ## Requirements
 
-Use the framework's current supported Geblang version, 1.48.0 or later. The bar
+Use the framework's current supported Geblang version, 1.49.0 or later. The bar
 uses the runtime's monotonic clock and profiler module.
 
 Keep it disabled on public production routes. The environment gate is not

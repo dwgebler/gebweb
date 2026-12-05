@@ -1,0 +1,69 @@
+/**
+ * @title Injected repository errors
+ * @summary An injected `SqlRepository<Name>` that matches no `@Entity` class,
+ * or more than one, fails with a message naming the problem.
+ */
+import test;
+import gebweb;
+import auto_transactions_donor as donor;
+
+@Entity("tags")
+class Tag {
+    @Id
+    ?int id = null;
+
+    string label = "";
+}
+
+class NotAnEntity {
+}
+
+@Controller("/tags")
+class TagController extends gebweb.Controller {
+    func TagController(gebweb.SqlRepository<Tag> tags) {
+    }
+
+    @Get("/")
+    func index(): string {
+        return "tags";
+    }
+}
+
+@Controller("/bogus")
+class BogusController extends gebweb.Controller {
+    func BogusController(gebweb.SqlRepository<NotAnEntity> things) {
+    }
+
+    @Get("/")
+    func index(): string {
+        return "bogus";
+    }
+}
+
+func failure(callable fn): string {
+    try {
+        fn();
+    } catch (Error e) {
+        return e.message;
+    }
+    return "";
+}
+
+class AutoRepositoryErrorsTest extends test.Test {
+    @test
+    func ambiguousEntityNamesAreRefused(): void {
+        this.assertEquals("", donor.Tag().label);
+        this.assertContains(
+            failure(func(): void { gebweb.app([TagController], {"docs": false}); }),
+            "cannot inject SqlRepository<Tag>: more than one @Entity class is named Tag"
+        );
+    }
+
+    @test
+    func nonEntityTypesAreRefused(): void {
+        this.assertContains(
+            failure(func(): void { gebweb.app([BogusController], {"docs": false}); }),
+            "cannot inject SqlRepository<NotAnEntity>: no @Entity class named NotAnEntity"
+        );
+    }
+}

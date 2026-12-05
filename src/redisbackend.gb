@@ -37,20 +37,20 @@ export class RedisPool {
         return c;
     }
 
-    /* On error: close bad client, return empty slot (preserves count), rethrow. */
+    /* On error: close bad client, return empty slot (preserves count), rethrow. trySend returns slots even from a cancelled task. */
     func withClient(callable fn): any {
         let slot = (this.free as ch.Channel<any>).recv();
         bool returned = false;
         try {
             if (slot == null) { slot = this.connectOne(); }
             let result = fn(slot);
-            (this.free as ch.Channel<any>).send(slot);
+            (this.free as ch.Channel<any>).trySend(slot);
             returned = true;
             return result;
         } catch (Error e) {
             if (!returned) {
                 if (slot != null) { try { slot.close(); } catch (Error e2) { } }
-                (this.free as ch.Channel<any>).send(null);
+                (this.free as ch.Channel<any>).trySend(null);
             }
             throw e;
         }

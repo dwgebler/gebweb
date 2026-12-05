@@ -86,38 +86,13 @@ Use an application-owned persistent session location, a dedicated configured
 CSRF secret and a consistent cookie policy in deployment. The temporary store
 and literal secret are for these tests. See [Flash messages](24-flash.md) for a
 store wrapper applying cookie policy on every save, and [CSRF](23-csrf.md) for
-production token configuration. Put application setup in `build(conn)` and serve
+production token configuration. Put application setup in the app factory and serve
 through the [standard entry point](01-getting-started.md).
 
-`TestClient` has no cookie jar. This helper carries both CSRF and session
-cookies through redirects without putting their random values in test output.
-Put it in `src/form_cookies.gb`:
-
-<!-- doctest:file form_cookies.gb -->
-```gb
-export func apply(dict<string, string> cookies, dict<string, any> headers): void {
-    if (!headers.contains("Set-Cookie")) {
-        return;
-    }
-    let raw = headers["Set-Cookie"];
-    let entries = raw instanceof list ? raw as list<any> : [raw];
-    for (entry in entries) {
-        string pair = (entry as string).split(";")[0];
-        int equal = pair.indexOf("=");
-        if (equal > 0) {
-            cookies[pair.substring(0, equal)] = pair.substring(equal + 1);
-        }
-    }
-}
-
-export func header(dict<string, string> cookies): string {
-    list<string> pairs = [];
-    for (name, value in cookies) {
-        pairs.push(name + "=" + value);
-    }
-    return pairs.join("; ");
-}
-```
+Enable `TestClient`'s browser cookie jar for form tests. It carries CSRF and
+session cookies, including updates and deletion, across requests. Redirects
+stay explicit here so each response can be inspected; set `followRedirects`
+when a test only needs the final page. See [Testing](14-testing.md).
 
 Submitted values are kept only for a visitor who already has a session (with
 data in it), such as a signed-in user, so an anonymous request cannot make the
@@ -129,40 +104,32 @@ cookie, submits invalid data and follows the redirect with the updated cookies:
 ```gb
 import contact_app;
 import encoding;
-import form_cookies;
 import gebweb;
 import io;
 import web.session as session;
 
 string directory = io.tempDir("contact-form-");
-let client = gebweb.TestClient(contact_app.build(directory));
-dict<string, string> cookies = {};
+let client = gebweb.TestClient(contact_app.build(directory), {"cookieJar": true});
 let signedIn = session.fileSessionStore(directory, 3600).save({}, {"user": "mara"}, {});
-form_cookies.apply(cookies, signedIn["headers"] as dict<string, any>);
-form_cookies.apply(
-    cookies,
-    client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)}).headers
-);
+client.cookieJar().receiveCookies("http://localhost/", signedIn["headers"] as dict<string, any>);
+client.get("/contact");
 let failed = client.request(
     "POST",
     "/contact",
-    "name=Mara+Smith&email=invalid-email&_csrf=" + encoding.urlEncode(cookies["geb_csrf"]),
+    "name=Mara+Smith&email=invalid-email&_csrf=" + encoding.urlEncode((client.cookie("geb_csrf") as string)),
     {
         "Accept": "text/html",
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": "/contact",
-        "Cookie": form_cookies.header(cookies),
     }
 );
-form_cookies.apply(cookies, failed.headers);
 io.println(failed.status);
 io.println(failed.headers["Location"]);
-let first = client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)});
+let first = client.get("/contact");
 io.println(first.text().contains('value="Mara Smith"'));
 io.println(first.text().contains('value="invalid-email"'));
 io.println(first.text().contains("must be a valid email"));
-form_cookies.apply(cookies, first.headers);
-let second = client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)});
+let second = client.get("/contact");
 io.println(second.text().contains("Mara Smith"));
 io.println(second.text().contains("must be a valid email"));
 ```
@@ -189,25 +156,23 @@ but not the typed values:
 ```gb
 import contact_app;
 import encoding;
-import form_cookies;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-anonymous-")));
-dict<string, string> cookies = {};
-form_cookies.apply(cookies, client.get("/contact").headers);
+let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-anonymous-")), {
+    "cookieJar": true,
+});
+client.get("/contact");
 let failed = client.request(
     "POST",
     "/contact",
-    "name=Mara+Smith&email=invalid-email&_csrf=" + encoding.urlEncode(cookies["geb_csrf"]),
+    "name=Mara+Smith&email=invalid-email&_csrf=" + encoding.urlEncode((client.cookie("geb_csrf") as string)),
     {
         "Accept": "text/html",
         "Content-Type": "application/x-www-form-urlencoded",
-        "Cookie": form_cookies.header(cookies),
     }
 );
-form_cookies.apply(cookies, failed.headers);
-let page = client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)});
+let page = client.get("/contact");
 io.println(failed.status);
 io.println(page.text().contains('value="Mara Smith"'));
 io.println(page.text().contains("must be a valid email"));
@@ -263,17 +228,14 @@ because this app enabled CSRF:
 <!-- doctest:run -->
 ```gb
 import contact_app;
-import form_cookies;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-json-")));
-dict<string, string> cookies = {};
-form_cookies.apply(cookies, client.get("/contact").headers);
+let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-json-")), {"cookieJar": true});
+client.get("/contact");
 let response = client.request("POST", "/contact", {"name": "", "email": "invalid-email"}, {
     "Accept": "application/json",
-    "Cookie": form_cookies.header(cookies),
-    "X-CSRF-Token": cookies["geb_csrf"],
+    "X-CSRF-Token": (client.cookie("geb_csrf") as string),
 });
 io.println(response.status);
 io.println(response.json().contains("errors"));
@@ -333,31 +295,28 @@ Those helpers compose through the latest session snapshot in the response.
 <!-- doctest:run -->
 ```gb
 import contact_app;
-import form_cookies;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-business-")));
-dict<string, string> cookies = {};
-form_cookies.apply(cookies, client.get("/contact").headers);
+let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-business-")), {
+    "cookieJar": true,
+});
+client.get("/contact");
 let redirect = client.request(
     "POST",
     "/contact",
     {"name": "Mara", "email": "reserved@example.test"},
     {
         "Accept": "text/html",
-        "Cookie": form_cookies.header(cookies),
-        "X-CSRF-Token": cookies["geb_csrf"],
+        "X-CSRF-Token": (client.cookie("geb_csrf") as string),
     }
 );
-form_cookies.apply(cookies, redirect.headers);
-let page = client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)});
+let page = client.get("/contact");
 io.println(redirect.status);
 io.println(page.text().contains('value="Mara"'));
 io.println(page.text().contains("This address is reserved."));
 io.println(page.text().contains("Please choose another address."));
-form_cookies.apply(cookies, page.headers);
-let again = client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)});
+let again = client.get("/contact");
 io.println(again.text().contains("This address is reserved."));
 io.println(again.text().contains("Please choose another address."));
 ```
@@ -390,32 +349,26 @@ visitor, including a file that should never be stored in its form-state snapshot
 ```gb
 import bytes;
 import contact_app;
-import form_cookies;
 import gebweb;
 import io;
 import web.session as session;
 
 string directory = io.tempDir("contact-multipart-");
-let client = gebweb.TestClient(contact_app.build(directory));
-dict<string, string> cookies = {};
+let client = gebweb.TestClient(contact_app.build(directory), {"cookieJar": true});
 let signedIn = session.fileSessionStore(directory, 3600).save({}, {"user": "upload"}, {});
-form_cookies.apply(cookies, signedIn["headers"] as dict<string, any>);
-form_cookies.apply(
-    cookies,
-    client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)}).headers
-);
+client.cookieJar().receiveCookies("http://localhost/", signedIn["headers"] as dict<string, any>);
+client.get("/contact");
 let redirect = client.multipart(
     "/contact",
     {
         "name": "Upload User",
         "email": "invalid-email",
-        "_csrf": cookies["geb_csrf"],
+        "_csrf": (client.cookie("geb_csrf") as string),
         "document": {"filename": "sample.bin", "content": bytes.fromHex("00ff01")},
     },
-    {"Accept": "text/html", "Referer": "/contact", "Cookie": form_cookies.header(cookies)}
+    {"Accept": "text/html", "Referer": "/contact"}
 );
-form_cookies.apply(cookies, redirect.headers);
-let page = client.request("GET", "/contact", null, {"Cookie": form_cookies.header(cookies)});
+let page = client.get("/contact");
 io.println(redirect.status);
 io.println(page.text().contains('value="Upload User"'));
 io.println(page.text().contains("must be a valid email"));

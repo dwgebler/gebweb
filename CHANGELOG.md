@@ -1,5 +1,83 @@
 # Gebweb changelog
 
+## 1.12.1
+
+Requires Geblang 1.49.0 or later.
+
+### Added
+
+- `gebweb.useSignedUrls` accepts a `clock` option, a callable returning Unix
+  milliseconds, so tests can check link expiry at exact times.
+- `@SerializedName` and inherited `@NamingStrategy("snake_case")` apply public
+  field names to JSON input, output, validation errors and OpenAPI schemas.
+- `@WriteGroups` on controllers and handlers restricts typed input before
+  conversion and validation. Explicit write policies block untagged fields;
+  resource write groups and partial updates share the same contract. Nested
+  objects and `dict<string, T>` values are filtered too, and updates merge
+  nested objects so fields outside the write context keep their values.
+- TestClient supports opt-in native cookie jars, form submission and bounded
+  same-origin redirect following.
+- `gebweb doctor` checks project configuration and startup routes, with
+  `--static` for checks that do not execute application setup.
+
+### Changed
+
+- A request body that leaves out a field that is neither nullable nor
+  defaulted is a 422 validation failure with code `required` and the field's
+  wire path, reported together with the body's `@Assert` failures, for JSON
+  and form bodies. Body fields filled from the path or the signed-in user must
+  be declared `?T` or given a default.
+- New apps use a shared app factory, discovered controllers, typed SQL
+  repositories, validated create input and a reversible initial migration.
+  Generated components explain how to import them into the app.
+- Migration commands load `.env.local` and `.env` consistently with generated
+  apps, preserving process environment values and supporting driver DSNs.
+- Development mode watches new directories, configuration, templates and
+  assets, rebuilding assets before restarting the application. The configured
+  `assets.outDir` is not watched.
+- A class-level `@Groups` on a request body class now selects its write
+  context: untagged fields of that class are no longer bound from input. Use
+  `@WriteGroups` to make the intent explicit, or tag the fields.
+- Unknown YAML configuration sections fail with an actionable error.
+
+- With a `db.Connection` registered (`gebweb.registerInstance` or
+  `config/services.yaml`), transactions are set up on first use:
+  `@Transactional` routes and resources, injected `gebweb.Database`,
+  `TestClient(app, {"transaction": true})`, seeders and search reindexing
+  work without `gebweb.useTransactions`. Call `useTransactions` to choose
+  another connection or for `all`, `methods`, `timeoutMs` and `isolation`.
+- A constructor parameter typed `gebweb.SqlRepository<Entity>` resolves to the
+  app's shared repository for that `@Entity` class without
+  `gebweb.useRepository`. A name matching no entity, or entities in two
+  modules, fails with an error naming the problem.
+- Injected `gebweb.Database` and `SqlRepository<Entity>` always join the
+  request transaction; without `useTransactions` they used to run on the bare
+  connection and commit each statement.
+- Seeders and search reindexing run in one transaction whenever a connection
+  is registered, not only after `useTransactions`.
+
+### Fixed
+
+- A request cancelled while it holds a pooled Redis connection returns the
+  connection to the pool instead of losing it; a cancelled request waiting
+  for a connection still takes none.
+
+- Generated in-memory resources use shared Store storage and reserved
+  monotonic identities, preserving existing records after deletion and creation.
+
+- Failed CLI startup drains listeners already opened and runs registered
+  shutdown hooks before rethrowing the startup error, including discovery
+  failures and TLS bind failures after an HTTP sidecar starts.
+
+### Documentation
+
+- Deployment now explains application arguments, startup registration and
+  resource ownership with complete entry points.
+- The manual follows an application learning path: first route, typed input,
+  shared construction, persistence, browser/API workflows, tests and deployment.
+  Serialization documents read/write contexts, aliases and partial updates;
+  forms use browser helpers and messaging introduces the production flow first.
+
 ## 1.12.0
 
 Requires Geblang 1.48.0 or later.

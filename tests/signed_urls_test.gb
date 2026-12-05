@@ -126,14 +126,42 @@ class SignedUrlTest extends test.Test {
 
     @test
     func expiredLinksAreRejected(): void {
-        let app = signedApp({"keys": keyA});
+        list<int> now = [1700000000500];
+        let app = signedApp({"keys": keyA, "clock": func(): int { return now[0]; }});
         string url = gebweb.signedUrl(app, "/account/verify", {"user": "42"}, 1);
+        this.assertEquals("1700000002", paramValue(url, "expires"));
         let client = gebweb.TestClient(app);
         client.get(url).assertStatus(200);
-        time.sleep(2100);
+        now[0] = 1700000001999;
+        client.get(url).assertStatus(200);
+        now[0] = 1700000002000;
         let r = client.get(url);
         r.assertStatus(403);
         this.assertContains(r.text(), "expired");
+        now[0] = 1700000002001;
+        client.get(url).assertStatus(403);
+    }
+
+    @test
+    func expiryOnAWholeSecondLastsExactlyTheTtl(): void {
+        list<int> now = [1700000000000];
+        let app = signedApp({"keys": keyA, "clock": func(): int { return now[0]; }});
+        string url = gebweb.signedUrl(app, "/account/verify", {"user": "42"}, 1);
+        this.assertEquals("1700000001", paramValue(url, "expires"));
+        let client = gebweb.TestClient(app);
+        now[0] = 1700000000999;
+        client.get(url).assertStatus(200);
+        this.assertEquals("valid", gebweb.verifySignedUrl(app, {"path": "/account/verify", "query": url.substring(url.indexOf("?") + 1)}));
+        now[0] = 1700000001000;
+        client.get(url).assertStatus(403);
+        this.assertEquals("expired", gebweb.verifySignedUrl(app, {"path": "/account/verify", "query": url.substring(url.indexOf("?") + 1)}));
+    }
+
+    @test
+    func clockMustBeCallable(): void {
+        this.assertThrows(func(): void {
+            signedApp({"keys": keyA, "clock": 5});
+        }, "clock must be a callable returning Unix milliseconds");
     }
 
     @test

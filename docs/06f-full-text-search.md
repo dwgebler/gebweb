@@ -243,7 +243,7 @@ class ArticleController extends gebweb.Controller {
 
 export func build(db.Connection conn): gebweb.GebwebApp {
     let app = gebweb.app([], {"docs": false});
-    gebweb.useTransactions(app, conn);
+    gebweb.registerInstance(app, db.Connection, conn);
     blog.schema(gebweb.database(app));
     let articles = blog.ArticleRepository(gebweb.database(app));
     blog.add(articles, "Geblang notes", "first");

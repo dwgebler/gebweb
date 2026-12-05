@@ -97,6 +97,7 @@ parameter names.
 |--------|--------|
 | `keys` | One key or a list of keys, each at least 32 characters. The first key signs; every key is accepted when verifying. |
 | `publicBaseUrl` | The scheme and host for absolute links, such as `https://app.example.com`. Defaults to the `publicBaseUrl` given to `useOidc`. |
+| `clock` | A callable returning the current time in Unix milliseconds, used to set and check `expires`. Defaults to the system clock; tests pass a controllable one to check expiry without waiting. |
 
 Without `keys`, and on an app that never called `useSignedUrls`, Gebweb derives
 a signing key from the [CSRF](23-csrf.md) secret, so an app with `useCsrf` can

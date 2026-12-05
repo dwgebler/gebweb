@@ -49,9 +49,9 @@ io.println(pinned.body);
 first
 ```
 
-In an application, inject `gebweb.Database` (registered by
-`gebweb.useTransactions`) rather than building one, so the queries join the
-request's transaction; see [Request transactions](06c-transactions.md).
+In an application, inject `gebweb.Database` rather than building one, so the
+queries join the request's transaction; see
+[Request transactions](06c-transactions.md).
 
 ## Declaring an entity
 
@@ -285,14 +285,17 @@ few queries rather than one.
 
 ## In an application
 
-`gebweb.useRepository(app, Entity)` registers `SqlRepository<Entity>` in the
-DI container, so a constructor can ask for `gebweb.SqlRepository<Author>`.
-A subclass such as `BookRepository` needs no registration: it is built like
-any other class and gets `gebweb.Database` injected.
-`gebweb.repositoryFor(app, Entity)` returns the registered repository,
-registering it on first use. Both use the `gebweb.Database` from
-`gebweb.useTransactions`, or else a `db.Connection` registered with
-`gebweb.registerInstance`.
+A constructor can ask for `gebweb.SqlRepository<Author>` for any `@Entity`
+class, with no registration: the app builds the repository the first time it
+is needed and shares it after that. It fails with a clear error when no
+`@Entity` class has that name, or when entities in two modules share it; call
+`gebweb.useRepository(app, Entity)` to register the one you mean. A subclass
+such as `BookRepository` also needs no registration: it is built like any
+other class and gets `gebweb.Database` injected.
+`gebweb.repositoryFor(app, Entity)` returns the app's repository for an
+entity. Repositories use the app's `gebweb.Database`, so register a
+`db.Connection` (with `gebweb.registerInstance` or in `config/services.yaml`)
+before adding controllers that ask for one.
 
 Repositories run every statement through `gebweb.Database`, so their writes
 join a `@Transactional` request and roll back with it:
@@ -305,7 +308,7 @@ import gebweb;
 import library;
 
 class NewBook {
-    int authorId;
+    ?int authorId;
 
     @Assert.notBlank
     string title;
@@ -346,14 +349,17 @@ class AuthorController extends gebweb.Controller {
 
 export func build(db.Connection conn): gebweb.GebwebApp {
     let app = gebweb.app([], {"docs": false});
-    gebweb.useTransactions(app, conn);
-    gebweb.useRepository(app, library.Author);
+    gebweb.registerInstance(app, db.Connection, conn);
     library.schema(gebweb.database(app));
     gebweb.database(app).exec("insert into authors (name) values ('Ada')");
     gebweb.addControllers(app, [AuthorController]);
     return app;
 }
 ```
+
+`NewBook.authorId` is nullable because the handler takes the author from the
+path; a body field filled from elsewhere must be nullable or defaulted, or a
+body that leaves it out fails validation.
 
 The book for a missing author is written and then rolled back with the 404:
 
@@ -414,7 +420,7 @@ conn.exec(
     "create table products (id integer primary key autoincrement, name text not null, price_cents integer not null)"
 );
 let app = gebweb.app([Product], {"docs": false});
-gebweb.useTransactions(app, conn);
+gebweb.registerInstance(app, db.Connection, conn);
 let client = gebweb.TestClient(app);
 client.post("/products", {"name": "Kettle", "priceCents": 2999});
 client.post("/products", {"name": "Teapot", "priceCents": 1500});
@@ -477,7 +483,8 @@ rewritten to match. Placeholders are always `?`. Generated ids use
 - `@Entity("table")`, `@Id`, `@Column("name", insertable: bool, updatable: bool, length: int, precision: int, scale: int, sqlType: string)`, `@Transient`.
 - `gebweb.SqlRepository<T>(database, EntityClass)` and the methods above;
   `entityClass()`, `table()`.
-- `gebweb.useRepository(app, Entity)`, `gebweb.repositoryFor(app, Entity)`.
+- `gebweb.repositoryFor(app, Entity)`; `gebweb.useRepository(app, Entity)`
+  (optional, to choose between same-named entities).
 - `gebweb.entityInfo(Entity)`: `table`, `id`, `fields` (each with `name`,
   `column`, `fieldType`, `insertable`, `updatable`) and `field(name)`.
 - `gebweb.Database(conn)` for a database outside an application; it joins no

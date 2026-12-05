@@ -112,8 +112,10 @@ The wrapper is application code, not an extra Gebweb configuration option.
 For cookie-authenticated forms, also configure [CSRF protection](23-csrf.md);
 the test here isolates flash behavior.
 
-A browser carries session cookies automatically. `TestClient` does not, so the
-test must keep each updated `name=value` pair. This helper belongs in
+For routine browser flows, enable `TestClient(app, {"cookieJar": true})`
+so updated session cookies are carried automatically; see [Testing](14-testing.md).
+The explicit protocol tests here use the default `cookieJar: false` and keep
+each updated `name=value` pair themselves. This helper belongs in
 `src/flash_cookies.gb`:
 
 <!-- doctest:file flash_cookies.gb -->

@@ -7,6 +7,27 @@ exists. The file can populate parameters, register services, bind interfaces
 and import other configuration files. Classes must already be loaded through
 the import graph; YAML names do not import source modules or scan directories.
 
+## A recommended configuration path
+
+Keep ownership clear before choosing a configuration mechanism:
+
+1. The entry point loads `.env.local`, then `.env`, checks CLI arguments and
+   opens application-owned resources. Process values take precedence over files.
+2. The app factory receives those resources and registers them with DI. Tests
+   call the same factory with isolated dependencies.
+3. Put application values and service bindings in `config/services.yaml` when
+   declarative wiring helps. It is optional; simple applications can configure
+   services directly. YAML names refer to imported classes and never load modules.
+4. Bind a typed configuration object once when multiple services need validated
+   settings; see [Typed configuration binding](#typed-configuration-binding).
+
+Framework CLI settings such as `GEBWEB_PORT` are separate from arbitrary YAML
+parameters: defining `app.port` does not configure the server automatically.
+Pass that value deliberately as a CLI default if you want it to. Use one owner
+for each setting rather than repeating defaults in several modules. Required
+production secrets should fail at startup; development fallback values must
+be explicitly gated. See [Deployment](37-deployment.md).
+
 ## The shape
 
 Each section is optional:
@@ -22,8 +43,9 @@ Each section is optional:
 | `httpClients` | Named outbound HTTP clients; see [Outbound HTTP clients](34a-http-client.md#configuring-clients-in-servicesyaml). |
 | `auth_flows` | Default options for `gebweb.authFlows`; see [Account flows](40a-account-flows.md#configuration). |
 
-Unknown top-level sections are ignored. Check spelling: they do not produce a
-configuration validation error.
+Unknown top-level sections fail during configuration loading and name the
+file and permitted sections. Put application-specific keys under `parameters`;
+a misspelled feature section must not silently disable its configuration.
 
 Start with `config/services.yaml`:
 

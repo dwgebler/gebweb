@@ -381,18 +381,19 @@ class FeatureStoreTest extends test.Test {
     }
 }
 
-func writeConfig(string yaml): string {
+func loadYamlConfig(gebweb.GebwebApp app, string yaml): void {
     let dir = io.tempDir("gebweb-features-");
+    defer io.remove(dir);
     string path = dir + "/services.yaml";
     io.writeText(path, yaml);
-    return path;
+    gebweb.loadConfig(app, path);
 }
 
 class FeatureConfigTest extends test.Test {
     @test
     func featuresSectionIsTheDefaultStore(): void {
         let app = gebweb.app([], {"docs": false});
-        gebweb.loadConfig(app, writeConfig("features:\n  cacheTtl: 0\n  flags:\n    beta: true\n    rollout:\n      percentage: 100\n      roles: [staff]\n"));
+        loadYamlConfig(app, "features:\n  cacheTtl: 0\n  flags:\n    beta: true\n    rollout:\n      percentage: 100\n      roles: [staff]\n");
         gebweb.useFeatures(app);
         let flags = gebweb.flags(app);
         this.assertTrue(flags.enabled("beta"));
@@ -413,7 +414,7 @@ class FeatureConfigTest extends test.Test {
         let app = gebweb.app([], {"docs": false});
         let conn = db.connect("sqlite", ":memory:");
         gebweb.registerInstance(app, db.Connection, conn);
-        gebweb.loadConfig(app, writeConfig("features:\n  driver: database\n  table: app_flags\n"));
+        loadYamlConfig(app, "features:\n  driver: database\n  table: app_flags\n");
         gebweb.useFeatures(app);
         gebweb.flags(app).set("db-flag", true);
         this.assertEquals(1, conn.query("SELECT COUNT(*) AS n FROM app_flags").all()[0]["n"]);

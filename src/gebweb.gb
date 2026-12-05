@@ -393,8 +393,17 @@ export func cli(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     }
     /* CLI exits must happen before discovered services are constructed. */
     climod.checkArgs(sys.args(), opts);
-    logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
-    climod.serve(app, opts);
+    try {
+        logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
+        climod.serve(app, opts);
+    } catch (Error error) {
+        try {
+            appmod.shutdown(app, {"reason": "startup failed"});
+        } catch (Error cleanupError) {
+            io.stderrPrintln("shutdown after startup failure failed: " + cleanupError.message);
+        }
+        throw error;
+    }
 }
 
 /**
@@ -1092,13 +1101,14 @@ export type Database = txmod.Database;
  * routes, or every request with `{"all": true}` (optionally limited to
  * `methods`). Commits below status 400; rolls back on 4xx, 5xx or an
  * exception. Inject `gebweb.Database` to run statements in the request's
- * transaction.
+ * transaction. Optional with a registered `db.Connection`, which is used
+ * on first need; call it for another connection or for options.
  */
 export func useTransactions(appmod.GebwebApp app, ?db.Connection conn = null, dict<string, any> opts = {}): appmod.GebwebApp {
     return appmod.useTransactions(app, conn, opts);
 }
 
-/** The transaction-aware connection registered by useTransactions. */
+/** The app's transaction-aware database, on the registered `db.Connection` unless useTransactions chose another. */
 export func database(appmod.GebwebApp app): txmod.Database {
     return appmod.database(app);
 }
@@ -1120,7 +1130,7 @@ export func entityInfo(any entityClass): entitiesmod.EntityInfo {
     return entitiesmod.entityInfo(entityClass);
 }
 
-/** Registers `SqlRepository<Entity>` so constructors can ask for it. */
+/** Registers `SqlRepository<Entity>`; optional, since a constructor parameter of that type registers it on first use. */
 export func useRepository(appmod.GebwebApp app, any entityClass): appmod.GebwebApp {
     return appmod.useRepository(app, entityClass);
 }

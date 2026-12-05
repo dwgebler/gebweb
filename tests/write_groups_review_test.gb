@@ -1,0 +1,211 @@
+import test;
+import json;
+import gebweb;
+import gebweb.errors as errors;
+import gebweb.serialization as serialization;
+import fixtures.write_groups_review as dto;
+import fixtures.auth_extension as ext;
+
+class LocalAddress {
+    @Groups("create")
+    string street = "";
+
+    @Groups("admin")
+    string internalCode = "default";
+}
+
+class LocalHolder {
+    @Groups("create")
+    dict<string, LocalAddress> addresses = {};
+}
+
+class Visible {
+    @Groups("read")
+    string name = "n";
+
+    @Groups("admin")
+    string secret = "s";
+}
+
+@Controller("/holders")
+@WriteGroups("create")
+class HolderController extends gebweb.Controller {
+    @Post("")
+    func create(@Body dto.Holder input): dict<string, any> {
+        return {"dict": input.addresses["home"].internalCode, "street": input.addresses["home"].street, "list": input.items[0].internalCode};
+    }
+
+    @Post("/local")
+    func local(@Body LocalHolder input): dict<string, any> {
+        return {"dict": input.addresses["home"].internalCode};
+    }
+}
+
+@Controller("/deep")
+@WriteGroups("create")
+class DeepController extends gebweb.Controller {
+    @Post("")
+    func create(@Body dto.Deep input): dict<string, any> {
+        return {};
+    }
+}
+
+@Controller("/visible")
+@Groups("admin")
+class VisibleController extends gebweb.Controller {
+    @Get("")
+    func plain(): Visible {
+        return Visible();
+    }
+
+    @Get("/read")
+    @Groups("read")
+    @ApiResponse(404, "missing", schema: errors.Problem)
+    @ApiResponse(202, "accepted", schema: Visible)
+    func read(): Visible {
+        return Visible();
+    }
+}
+
+@Controller("/deep-auth")
+@WriteGroups("create")
+class DeepAuthController extends gebweb.Controller {
+    @Post("")
+    @Auth
+    func create(dto.Deep input, ext.ExtensionUser user): dict<string, any> {
+        return {"user": user.id};
+    }
+}
+
+class Pet {
+    string name = "p";
+}
+
+class Dog extends Pet {
+    @SerializedName("dog_name")
+    string breed = "b";
+}
+
+class Kennel {
+    Pet resident = Pet();
+}
+
+class Private {
+    string name = "x";
+    string _token = "t";
+}
+
+class WriteGroupsReviewTest extends test.Test {
+    @test
+    func dictValuesAreFilteredLikeListItems(): void {
+        let client = gebweb.TestClient(gebweb.app([HolderController()]));
+        let response = client.post("/holders", {
+            "addresses": {"home": {"street": "a", "internalCode": "HACK"}},
+            "items": [{"street": "b", "internalCode": "HACK"}],
+        });
+        response.assertStatus(200);
+        let data = response.json();
+        this.assertEquals("default", data["dict"]);
+        this.assertEquals("a", data["street"]);
+        this.assertEquals("default", data["list"]);
+        let local = client.post("/holders/local", {"addresses": {"home": {"street": "a", "internalCode": "HACK"}}});
+        local.assertStatus(200);
+        this.assertEquals("default", local.json()["dict"]);
+    }
+
+    @test
+    func unfilterableNestingFailsAtRegistration(): void {
+        this.assertThrowsOf(func(): void {
+            gebweb.app([DeepController()]);
+        }, "ValueError", "write groups cannot filter Deep.grouped of type dict<string, list<Address>>; hold nested values in a class field");
+    }
+
+    @test
+    func unfilterableNestingFailsWhenTheBodyIsOnlyKnownAtRequestTime(): void {
+        let app = gebweb.app([DeepAuthController()]);
+        gebweb.useAuth(app, ext.ExtensionUser, [ext.HeaderAuthenticator()]);
+        let response = gebweb.TestClient(app).request("POST", "/deep-auth", {"grouped": {}}, {"X-Identity": "trusted"});
+        response.assertStatus(500);
+    }
+
+    @test
+    func strictUpdatesMergeNestedObjects(): void {
+        let account = dto.Account();
+        let home = dto.Address();
+        home.street = "Old";
+        home.internalCode = "SECRET";
+        account.address = home;
+        let branch = dto.Address();
+        branch.street = "Branch";
+        branch.internalCode = "B-SECRET";
+        account.branches = {"north": branch, "south": dto.Address()};
+        account.history = [branch];
+
+        serialization.applyInput(account, {
+            "name": "Ada",
+            "address": {"street": "New", "internalCode": "HACK"},
+            "branches": {"north": {"street": "Moved"}, "south": null, "east": {"street": "East", "internalCode": "HACK"}},
+            "history": [{"street": "Replaced"}],
+        }, ["update"], {"strict": true});
+
+        this.assertEquals("Ada", account.name);
+        this.assertEquals("New", account.address.street);
+        this.assertEquals("SECRET", account.address.internalCode);
+        this.assertEquals("Moved", account.branches["north"].street);
+        this.assertEquals("B-SECRET", account.branches["north"].internalCode);
+        this.assertFalse(account.branches.contains("south"));
+        this.assertEquals("East", account.branches["east"].street);
+        this.assertEquals("default", account.branches["east"].internalCode);
+        this.assertEquals(1, account.history.length());
+        this.assertEquals("Replaced", account.history[0].street);
+        this.assertEquals("default", account.history[0].internalCode);
+        this.assertEquals("Branch", branch.street);
+    }
+
+    @test
+    func controllerGroupsDoNotSelectOutput(): void {
+        let client = gebweb.TestClient(gebweb.app([VisibleController()]));
+        let plain = client.get("/visible");
+        plain.assertStatus(200);
+        this.assertEquals("s", plain.json()["secret"]);
+        let read = client.get("/visible/read");
+        read.assertStatus(200);
+        this.assertFalse((read.json() as dict<string, any>).contains("secret"));
+    }
+
+    @test
+    func groupedOpenApiKeepsProblemSchemasUngrouped(): void {
+        let client = gebweb.TestClient(gebweb.app([VisibleController()], {"docs": true}));
+        let spec = client.get("/openapi.json").json();
+        let responses = spec["paths"]["/visible/read"]["get"]["responses"];
+        string problemRef = responses["404"]["content"]["application/problem+json"]["schema"]["$ref"] as string;
+        this.assertEquals("#/components/schemas/Problem", problemRef);
+        this.assertTrue((spec["components"]["schemas"]["Problem"]["properties"] as dict<string, any>).contains("type"));
+        string acceptedRef = responses["202"]["content"]["application/json"]["schema"]["$ref"] as string;
+        let accepted = spec["components"]["schemas"][acceptedRef.split("/").last()]["properties"] as dict<string, any>;
+        this.assertTrue(accepted.contains("name"));
+        this.assertFalse(accepted.contains("secret"));
+    }
+
+    @test
+    func normalizeMatchesForPlainAndCustomizedClasses(): void {
+        let plain = dto.Plain();
+        plain.next = dto.Plain();
+        plain.scores = [1, 2];
+        this.assertEquals({"id": 0, "name": "plain", "next": {"id": 0, "name": "plain", "next": null, "scores": []}, "scores": [1, 2]},
+            json.parse(json.stringify(serialization.normalize([plain])))[0]);
+        this.assertEquals({"inner": {"display_name": "n"}, "label": "h"}, serialization.normalize(dto.Holds()));
+        let kennel = Kennel();
+        kennel.resident = Dog();
+        this.assertEquals({"resident": {"dog_name": "b", "name": "p"}}, serialization.normalize(kennel));
+        this.assertEquals([{"name": "x"}], serialization.normalize([Private()]));
+    }
+
+    @test
+    func readingACookieDoesNotStartBrowserMode(): void {
+        let client = gebweb.TestClient(gebweb.app([VisibleController()]));
+        this.assertNull(client.cookie("session"));
+        this.assertFalse(client.browserMode);
+        this.assertNull(client.cookies);
+    }
+}

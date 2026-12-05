@@ -335,14 +335,20 @@ func parameterClass(dict<string, any> param, string key, string typeName): any {
  * Supports a user-class body or a `list<UserClass>` collection body.
  */
 func bindBody(dict<string, any> request, string declaredType, dict<string, any> param): any {
+    request["_missingFields"] = [];
     let ctype = lookupHeader(request, "Content-Type");
     if (ctype != null && (ctype as string).lower().contains("application/x-www-form-urlencoded")) {
         let raw = request["body"] ?? "";
-        return formFieldsToBody(parseFormUrlEncoded(raw instanceof string ? raw as string : ""), declaredType, param);
+        return formFieldsToBody(
+            parseFormUrlEncoded(raw instanceof string ? raw as string : ""),
+            declaredType,
+            param,
+            request
+        );
     }
     if (ctype != null && (ctype as string).lower().contains("multipart/form-data")) {
         let fields = parsedMultipart(request)["fields"] as dict<string, any>;
-        return formFieldsToBody(fields, declaredType, param);
+        return formFieldsToBody(fields, declaredType, param, request);
     }
     string body = readJsonBody(request);
     string base = types.baseTypeName(declaredType);
@@ -356,7 +362,7 @@ func bindBody(dict<string, any> request, string declaredType, dict<string, any> 
             let cls = parameterClass(param, "elementClass", inner);
             list<any> out = [];
             for (item in parsed as list<any>) {
-                out = out.push(json.parseAs(json.stringify(item), cls));
+                out = out.push(parseBodyValue(request, item, cls, "[${out.length()}]."));
             }
             return out;
         } catch (errors.HttpException httpErr) {
@@ -367,29 +373,78 @@ func bindBody(dict<string, any> request, string declaredType, dict<string, any> 
     }
     try {
         let cls = parameterClass(param, "class", base);
-        return json.parseAs(body, cls);
+        return parseBodyValue(request, json.parse(body), cls);
+    } catch (errors.HttpException httpErr) {
+        throw httpErr;
     } catch (Error e) {
         throw errors.BadRequestError("invalid JSON body: " + e.message);
     }
 }
 
+/* An unfilterable body is a server configuration error, not a bad request. */
+func requireWritable(any cls): void {
+    try {
+        ser.checkWritable(cls);
+    } catch (ValueError error) {
+        throw errors.InternalServerError(error.message);
+    }
+}
+
+func parseBodyValue(dict<string, any> request, any value, any cls, string prefix = ""): any {
+    let groups = (request["_writeGroups"] ?? ser.writeGroups(null, null, cls)) as ?list<string>;
+    request["_inputGroups"] = groups;
+    if (groups != null) {
+        requireWritable(cls);
+    }
+    try {
+        return parseDto(request, json.stringify(ser.inputData(value, cls, groups)), cls, prefix);
+    } catch (Error error) {
+        throw ValueError(ser.inputError(cls, error.message));
+    }
+}
+
+/* Missing required fields are recorded for the 422 response so @Assert validation still runs on the rest. */
+func parseDto(dict<string, any> request, string text, any cls, string prefix): any {
+    try {
+        return json.parseAs(text, cls);
+    } catch (MissingFieldError missing) {
+        let recorded = request["_missingFields"] as list<string>;
+        for (path in missing.fields as list<any>) {
+            recorded.push(prefix + ser.wirePath(cls, path as string));
+        }
+        return json.parseAs(text, cls, {"allowMissingFields": true});
+    }
+}
+
 /* Bind submitted form fields (urlencoded or multipart) to a DTO, coercing each to its declared type. */
-func formFieldsToBody(dict<string, any> form, string declaredType, dict<string, any> param): any {
+func formFieldsToBody(dict<string, any> form, string declaredType, dict<string, any> param, dict<string, any> request): any {
     string base = types.baseTypeName(declaredType);
     if (base.startsWith("list<") || base.startsWith("set<")) {
         throw errors.BadRequestError("a form-encoded body cannot bind to a collection type");
     }
     let cls = parameterClass(param, "class", base);
+    let groups = ser.writeGroups(null, null, cls);
+    let selected = (request["_writeGroups"] ?? groups) as ?list<string>;
+    request["_inputGroups"] = selected;
+    if (selected != null) {
+        requireWritable(cls);
+    }
+    let canonical = ser.inputData(form, cls, selected) as dict<string, any>;
     dict<string, any> coerced = {};
     for (field in reflect.fields(cls, inherited: true)) {
         let f = field as dict<string, any>;
         string fname = f["name"] as string;
-        if (form.hasKey(fname)) {
-            coerced[fname] = coerceParameter(form[fname] as string, f["type"] as string, "form field '${fname}'");
+        if (canonical.hasKey(fname)) {
+            string wire = ser.fieldName(f, cls);
+            coerced[fname] = coerceParameter(
+                canonical[fname] as string,
+                f["type"] as string,
+                "form field '${wire}'"
+            );
         }
     }
     try {
-        return json.parseAs(json.stringify(coerced), cls);
+        return parseDto(request, json.stringify(coerced), cls, "");
     } catch (errors.HttpException httpErr) {
         throw httpErr;
     } catch (Error e) {
@@ -593,7 +648,9 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
             string key = step["actionKey"] as string;
             if (pathParams.contains(key)) {
                 let raw = pathParams[key];
-                args.push(raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${key}'") : raw);
+                args.push(
+                    raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${key}'") : raw
+                );
             } else if (step["nullable"] as bool) {
                 args.push(null);
             } else {
@@ -621,7 +678,9 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
             string key = step["actionKey"] as string;
             let hv = lookupHeader(request, key);
             if (hv != null) {
-                args.push(hv instanceof string ? coerceParameter(hv as string, t, "header '${key}'") : hv);
+                args.push(
+                    hv instanceof string ? coerceParameter(hv as string, t, "header '${key}'") : hv
+                );
             } else {
                 args.push(missingArgument(step, "header '" + key + "'"));
             }
@@ -630,7 +689,9 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
 
         if ((step["inPath"] as bool) && pathParams.contains(name)) {
             let raw = pathParams[name];
-            args.push(raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${name}'") : raw);
+            args.push(
+                raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${name}'") : raw
+            );
             continue;
         }
         if (step["isUser"] as bool) {
@@ -830,6 +891,15 @@ export func makeRouteAdapterWithAuth(any handler, ?any controllerClass, list<str
  * auth config is wired lazily, after app construction).
  */
 export func routeMeta(any handler, ?any controllerClass): dict<string, any> {
+    list<any> bodyClasses = [];
+    for (parameter in handlerParameters(handler)) {
+        bodyClasses.push(parameter["class"]);
+        bodyClasses.push(parameter["elementClass"]);
+    }
+    let returned = reflect.returnClass(handler) as dict<string, any>;
+    bodyClasses.push(returned["class"]);
+    bodyClasses.push(returned["elementClass"]);
+    ser.checkClasses(bodyClasses);
     let cacheDecorator = cachemod.findCacheDecorator(controllerClass, handler);
     let idemDecorator = idemmod.findIdempotentDecorator(handler);
     let producesDec = negmod.findProducesDecorator(handler);
@@ -952,6 +1022,28 @@ export func wrapRouteAuth(callable adapter, any target, callable authLookup, cal
     };
 }
 
+/* Write groups must be able to filter every class the body can construct. */
+func checkWritableBody(any handler, ?any controllerClass, list<dict<string, any>> params, list<string> pathParamNames): void {
+    if (isRawHandler(params)) {
+        return;
+    }
+    int bodyIdx = -1;
+    try {
+        bodyIdx = bodyParameterIndex(params, pathParamNames, "");
+    } catch (RuntimeError ambiguous) {
+        /* The auth user parameter is only known later; binding re-checks the real body. */
+        return;
+    }
+    if (bodyIdx < 0) {
+        return;
+    }
+    let param = params[bodyIdx];
+    let cls = param["class"] ?? param["elementClass"] ?? param["valueClass"];
+    if (cls != null && !reflect.isBuiltin(cls) && ser.writeGroups(handler, controllerClass, cls) != null) {
+        ser.checkWritable(cls);
+    }
+}
+
 /**
  * Full-fat adapter that also threads the app's optional CacheConfig.
  * Pure handler-level inputs (auth, validation, binding) are unchanged
@@ -965,7 +1057,9 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
     bool hasCache = meta["hasCacheDecorator"] as bool;
     bool hasIdem = meta["hasIdemDecorator"] as bool;
     bool hasProduces = meta["hasProducesDecorator"] as bool;
-    list<string> routeGroups = ser.handlerGroups(handler);
+    list<string> routeGroups = ser.outputGroups(handler);
+    let inputGroups = ser.writeGroups(handler, controllerClass);
+    checkWritableBody(handler, controllerClass, meta["params"] as list<dict<string, any>>, pathParamNames);
     bool isWs = meta["isWebSocket"] as bool;
     bool isSse = meta["isSse"] as bool;
     bool needsAuth = meta["requiresAuth"] as bool;
@@ -977,6 +1071,9 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
     let params = meta["params"] as list<dict<string, any>>;
     return func(dict<string, any> request): dict<string, any> {
         try {
+            if (inputGroups != null) {
+                request["_writeGroups"] = inputGroups;
+            }
             /* Resolve the auth config lazily so callers can wire
              * `useAuthenticator(...)` AFTER `app([...])`. Otherwise the
              * adapter would have captured a null config at registration
@@ -1073,10 +1170,14 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
                             capturedMeta["producesDecorator"] as dict<string, any>,
                             capturedRequest,
                             iResult,
-                            capturedHandler
+                            capturedHandler,
+                            capturedRouteGroups
                         );
                     }
-                    return htmxmod.applyRequestVary(capturedRequest, toResponse(groupFiltered(iResult, capturedRouteGroups)));
+                    return htmxmod.applyRequestVary(
+                        capturedRequest,
+                        toResponse(groupFiltered(iResult, capturedRouteGroups))
+                    );
                 };
                 string idemScope = "";
                 if (needsUser) {
@@ -1107,7 +1208,8 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
                     meta["producesDecorator"] as dict<string, any>,
                     request,
                     result,
-                    handler
+                    handler,
+                    routeGroups
                 );
             } else {
                 response = toResponse(groupFiltered(result, routeGroups));
@@ -1180,21 +1282,49 @@ func validateBodyArgAt(validation.AssertionRegistry assertions, list<any> args, 
     if (body == null || body instanceof OmittedDefault) {
         return;
     }
+    list<validation.ValidationError> missing = [];
+    for (path in (request["_missingFields"] ?? []) as list<any>) {
+        missing.push(validation.ValidationError(path as string, "required", "is required"));
+    }
     /* `list<UserDTO>` body: validate each element. */
     if (body instanceof list) {
+        int index = 0;
         for (item in body as list<any>) {
-            throwIfInvalid(assertions, item, request);
+            throwIfInvalid(assertions, item, request, missing, "[${index}].");
+            index += 1;
         }
-        return;
+    } else {
+        throwIfInvalid(assertions, body, request, missing);
     }
-    throwIfInvalid(assertions, body, request);
+    if (missing.length() > 0) {
+        throwFailures(missing, request);
+    }
 }
 
-func throwIfInvalid(validation.AssertionRegistry assertions, any value, dict<string, any> request): void {
-    let failures = validation.validate(assertions, value);
-    if (failures.length() == 0) {
-        return;
+func throwIfInvalid(validation.AssertionRegistry assertions, any value, dict<string, any> request, list<validation.ValidationError> missing = [], string prefix = ""): void {
+    let failures = missing.copy();
+    for (failure in validation.validate(assertions, value, {
+        "groups": request["_inputGroups"] ?? null,
+    })) {
+        if (!missingPathCovers(missing, prefix + failure.field)) {
+            failures.push(failure);
+        }
     }
+    if (failures.length() > missing.length()) {
+        throwFailures(failures, request);
+    }
+}
+
+func missingPathCovers(list<validation.ValidationError> missing, string field): bool {
+    for (m in missing) {
+        if (m.field == field) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func throwFailures(list<validation.ValidationError> failures, dict<string, any> request): void {
     if (request.contains("_translator")) {
         let translator = request["_translator"];
         let locale = request.contains("_locale") ? (request["_locale"] as i18nmod.Locale).tag : "en";

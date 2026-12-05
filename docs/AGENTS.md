@@ -3,7 +3,7 @@
 <!-- doctest:strict -->
 
 This is a framework cheatsheet for editing Gebweb applications. Use Geblang
-1.48.0 or later with Gebweb 1.12.0. Consult the language manual for syntax and
+1.49.0 or later with Gebweb 1.12.1. Consult the language manual for syntax and
 runtime primitives, and the linked chapters for complete framework contracts.
 Ground APIs in the installed version rather than borrowing conventions from
 another language or framework.
@@ -290,17 +290,18 @@ at the repository/data boundary too. See [repositories](06-repositories.md),
 Map rows with `conn.query(...).mapTo(Class)` or `conn.queryOne(Class, ...)`
 rather than reading row dicts by hand. For a table-backed entity, mark the
 class `@Entity("table")` with an `@Id` field and use `gebweb.SqlRepository<T>`
-(subclass it for custom queries, or `gebweb.useRepository(app, Entity)` to
-inject it); load relations with `loadMany` / `loadOne` instead of a query per
+(subclass it for custom queries, or inject `gebweb.SqlRepository<Entity>`
+directly); load relations with `loadMany` / `loadOne` instead of a query per
 row. A resource whose `repositoryClass()` returns `gebweb.SqlRepository` needs
 no repository class. See [entities and repositories](06d-entities.md).
 For text search, mark the entity `@Searchable("field", ...)` and call
 `repository.search(text, opts)`; pass user text in the default plain mode,
 never `{"mode": "raw"}`. See [full-text search](06f-full-text-search.md).
 
-For one transaction per request, call `useTransactions(app, conn)` before
-adding controllers, mark routes `@Transactional` and inject `gebweb.Database`
-into repositories instead of `db.Connection`; `gebweb.enqueue` joins the same
+For one transaction per request, register the `db.Connection` before adding
+controllers, mark routes `@Transactional` and inject `gebweb.Database` into
+repositories instead of `db.Connection` (`useTransactions(app, conn, opts)` is
+only for another connection or options); `gebweb.enqueue` joins the same
 transaction. See [request transactions](06c-transactions.md).
 
 ## Templates
@@ -346,8 +347,9 @@ ada@example.test
 1
 ```
 
-TestClient does not maintain a browser cookie jar; explicitly carry cookies
-for sessions and CSRF. Use multipart helpers for upload bodies. Register test
+TestClient keeps explicit response handling by default. Opt into
+`{"cookieJar": true, "followRedirects": true}` for browser flows, use `form`
+for encoded fields and deliberately include the CSRF token. Use multipart helpers for upload bodies. Register test
 dependencies before constructing the client. Imported classes referenced by
 name from a test module must be exported. See [testing](14-testing.md).
 
@@ -365,8 +367,9 @@ gebweb build --no-swagger
 ```
 
 Use `--no-swagger` when the app does not need bundled SwaggerUI assets.
-`gebweb dev` restarts for its documented watched inputs; it is not a general
-HTML/template watcher. Worker, migration, client-generator and secrets commands
+`gebweb dev` watches source, environment/config, templates and assets,
+including new directories, and rebuilds assets before restarting. `gebweb doctor`
+checks source resolution, setup, DI and registered routes; `--static` skips setup. Worker, migration, client-generator and secrets commands
 are described in the [CLI chapter](15-cli.md). The CLI executable and the
 framework package dependency are installed separately.
 

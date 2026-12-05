@@ -62,6 +62,23 @@ func runGenerate(args []string) int {
 		}
 		fmt.Printf("wrote %s\n", f.path)
 	}
+	if kind == "controller" || kind == "resource" || kind == "job" || kind == "listener" || kind == "scheduled" || kind == "message" {
+		module := snakeCase(name)
+		switch kind {
+		case "controller":
+			module += "_controller"
+		case "job":
+			module += "_job"
+		case "listener":
+			module += "_listener"
+		case "scheduled":
+			module += "_task"
+		case "message":
+			module += "_message_handler"
+		}
+		fmt.Printf("Next: add `import %s;` to src/app.gb so discovery can load it.\n", module)
+		fmt.Println("Then run `gebweb routes` to check the registered routes.")
+	}
 	return 0
 }
 
@@ -74,7 +91,7 @@ func generatedFiles(kind, name string, now time.Time) ([]generatedFile, bool) {
 	case "controller":
 		return []generatedFile{src(snake+"_controller.gb", controllerTemplate)}, true
 	case "dto":
-		return []generatedFile{{filepath.Join("src", lcfirst(name)+"_dto.gb"), scaffoldDTO(name)}}, true
+		return []generatedFile{{filepath.Join("src", snake+"_dto.gb"), scaffoldDTO(name)}}, true
 	case "repository":
 		return []generatedFile{src(snake+"_repository.gb", repositoryTemplate)}, true
 	case "resource":
@@ -140,20 +157,19 @@ func snakeCase(name string) string {
 }
 
 func scaffoldDTO(name string) string {
-	return fmt.Sprintf(`class %sDTO {
+	return fmt.Sprintf(`module %s_dto;
+
+export class %sDTO {
+    @Assert.notBlank
     string name;
     ?string description;
-
-    func %sDTO(string name) {
-        this.name = name;
-        this.description = null;
-    }
 }
-`, name, name)
+`, snakeCase(name), name)
 }
 
 const controllerTemplate = `module __SNAKE___controller;
 
+@Controller("")
 export class __NAME__Controller {
     @Get("/__ROUTE__")
     func list(): list<any> {
@@ -227,14 +243,18 @@ export class __NAME__Repository extends gebweb.SqlRepository<__NAME__> {
 // resourceTemplate is the @ApiResource entity plus its Repository<T>.
 const resourceTemplate = `module __SNAKE__;
 import gebweb.repository as repository;
+import store;
 
 @ApiResource("/__ROUTE__")
 export class __NAME__ {
+    @Groups("read")
     string id;
 
+    @Groups("read", "write")
     @Assert.notBlank
     string name;
 
+    @Groups("read", "write")
     ?string description;
 
     static func repositoryClass(): any {
@@ -243,39 +263,37 @@ export class __NAME__ {
 }
 
 export class __NAME__Repository implements repository.Repository<__NAME__> {
-    dict<string, __NAME__> store;
-
-    func __NAME__Repository() {
-        this.store = {};
-    }
+    store.Store rows = store.Store();
+    store.Store sequence = store.Store();
 
     func find(string id): ?__NAME__ {
-        if (this.store.contains(id)) {
-            return this.store[id];
-        }
-        return null;
+        return this.rows.get(id) as ?__NAME__;
     }
 
     func list(repository.Page page): list<__NAME__> {
         list<__NAME__> out = [];
-        for (key in this.store.keys()) {
-            out.push(this.store[key]);
+        for (value in this.rows.values()) {
+            out.push(value as __NAME__);
         }
         return out;
     }
 
     func save(__NAME__ entity): __NAME__ {
         if (entity.id == null || entity.id == "") {
-            entity.id = "__LOWER__-" + ((this.store.keys().length() + 1) as string);
+            while (true) {
+                entity.id = "__LOWER__-" + (this.sequence.incr("id") as string);
+                if (this.rows.compareAndSet(entity.id, null, entity)) {
+                    break;
+                }
+            }
+        } else {
+            this.rows.set(entity.id, entity);
         }
-        this.store[entity.id] = entity;
         return entity;
     }
 
     func delete(string id): void {
-        if (this.store.contains(id)) {
-            this.store.delete(id);
-        }
+        this.rows.delete(id);
     }
 }
 `
@@ -297,6 +315,18 @@ class __NAME__ResourceTest extends test.Test {
     func listReturnsEmptyInitially(): void {
         let r = this.client.get("/__ROUTE__");
         r.assertStatus(200);
+    }
+
+    @test
+    func deletingAnEarlierRecordDoesNotReuseAnExistingId(): void {
+        let first = this.client.post("/__ROUTE__", {"name": "first"}).json()["id"] as string;
+        let second = this.client.post("/__ROUTE__", {"name": "second"}).json()["id"] as string;
+        this.client.delete("/__ROUTE__/" + first);
+
+        let third = this.client.post("/__ROUTE__", {"name": "third"}).json()["id"] as string;
+
+        this.assertTrue(second != third);
+        this.assertEquals("second", this.client.get("/__ROUTE__/" + second).json()["name"]);
     }
 
     @test

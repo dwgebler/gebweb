@@ -113,21 +113,21 @@ HTTP flags and graceful shutdown; see [Deployment](37-deployment.md).
 
 ## Install
 
-Gebweb 1.12.0 requires Geblang 1.48.0 or later. Install the Geblang toolchain
+Gebweb 1.12.1 requires Geblang 1.49.0 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.12.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.12.1
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.12.0`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.12.1`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
@@ -164,16 +164,42 @@ pipeline; with `--docker` it adds a `Dockerfile` and `compose.yaml` (with the
 matching DB service). Run `geblang install` inside the new project before
 running `gebweb dev` or `gebweb build`.
 
-The scaffold passes constructed controller instances explicitly. The factory
-example above shows how to grow it into an application using discovery and
-registered repositories.
+The scaffold's `src/app.gb` factory registers the shared connection and lets
+DI discover imported controllers. Tests call that same factory with an isolated
+SQLite database and close it in teardown. Repositories return typed entities;
+create input has validation and no writable ID. A reversible initial migration
+lives in `migrations/001_create_widgets.sql`; run `gebweb migrate up` before
+starting the app. Schema changes belong in migrations, not constructors.
+
+## `gebweb doctor`
+
+Run `gebweb doctor` from the project root before investigating a missing route
+or a failed startup. It checks the manifest, toolchain and strict source
+resolution, then runs the application's entry point in route-printing mode.
+That exercises configuration, required settings, dependency injection and
+controller discovery without opening a listener. Fix the reported stage before
+retrying; the route table shows what was actually loaded.
+
+```sh
+gebweb doctor
+gebweb doctor --entry src/main.gb
+gebweb doctor --static
+```
+
+Application setup still runs during the bootstrap check, just as for
+`gebweb routes`. `--static` checks sources and dependencies without running
+setup; use it when startup requires unavailable infrastructure or has side
+effects. The default entry is `src/main.gb`; `GEBLANG_BIN` can select the
+compiler executable. Missing dependencies point to `geblang install`. If no
+routes are registered but controller files exist, the report explains the
+required import from `src/app.gb`. Discovery does not scan source directories.
 
 ## `gebweb dev`
 
-Runs the project with hot-reload. The CLI watches `src/`
-recursively via fsnotify; when a `.gb` or `.yaml` file changes, it
-sends `SIGTERM` to the running child, waits up to 2 s for it to
-exit cleanly, and starts a new one. Burst saves are coalesced via
+Runs the project with hot-reload. The CLI watches the project
+recursively, including new directories. Source, configuration, environment,
+template and asset changes trigger a restart. It sends `SIGTERM` to the child,
+allows its normal graceful-shutdown budget, and starts a new one. Burst saves are coalesced via
 a 200 ms debounce.
 
     cd myapp
@@ -182,17 +208,19 @@ a 200 ms debounce.
 
 By default, the entry point is `src/main.gb`. Override with
 `--entry`. When the project has an `assets:` block, `gebweb dev`
-compiles the asset entry points once (unminified) before starting
-so the dev server serves them from disk.
+compiles the asset entry points unminified before each start so changed
+assets are ready when the child starts. A failed asset build reports the error
+and waits for a correction; it does not start a child using stale output.
 
 | Option | Default | Effect |
 |--------|---------|--------|
 | `--entry PATH` | `src/main.gb` | Entry file to restart. |
 
-The watcher restarts on `.gb` and `.yaml` changes under the directories it
-watches in `src/`. It does not watch project-root configuration or compile
-assets again on each save. View-template reload is a separate framework policy;
-see [Templates](04a-views.md).
+The watcher includes root `.env` files, `geblang.yaml`, `config/`, `src/`,
+templates, assets and public files, including directories created after launch.
+Generated `build/`, dependency and VCS directories are excluded. Arguments such
+as `gebweb dev --port 9000` are forwarded to the app. View-template reload
+outside the dev process remains a separate policy; see [Templates](04a-views.md).
 
 `gebweb dev` runs the app with `GEBWEB_ENV=dev` unless `GEBWEB_ENV` is already
 set to a non-blank value, and prints the value it uses in its start line. So
@@ -330,6 +358,16 @@ module is imported; see [Background jobs](18-background-jobs.md),
 [Events](19-events.md) and [Message brokers](22-messaging.md). Replace the
 placeholder fields, payload checks and routes before relying on them.
 
+Generated resources use a process-local `store.Store` and an atomic ID
+sequence. Deleting a record does not recycle its ID. This starter repository
+loses its data on restart; use `generate repository` and a database for durable
+application data. The generated resource tests include deletion followed by
+creation to protect existing records.
+
+For a generated controller or handler, add the import printed by the generator
+to `src/app.gb`. Discovery sees imported modules, not every source file. Use
+`gebweb routes` to verify controller registration before sending requests.
+
 ### Generated code
 
 `gebweb generate controller Invoice` writes:
@@ -338,6 +376,7 @@ placeholder fields, payload checks and routes before relying on them.
 ```gb
 module invoice_controller;
 
+@Controller("")
 export class InvoiceController {
     @Get("/invoices")
     func list(): list<any> {

@@ -1,0 +1,54 @@
+module auto_transactions_donor;
+import gebweb;
+
+@Entity("notes")
+export class Note {
+    @Id
+    ?int id = null;
+
+    string body = "";
+}
+
+@Entity("tags")
+export class Tag {
+    @Id
+    ?int id = null;
+
+    string label = "";
+}
+
+export class NoteRepository extends gebweb.SqlRepository<Note> {
+    func NoteRepository(gebweb.Database database) {
+        parent(database, Note);
+    }
+
+    func add(string body): void {
+        let note = Note();
+        note.body = body;
+        this.save(note);
+    }
+}
+
+export class NoteBase extends gebweb.Controller {
+    gebweb.SqlRepository<Note> notes;
+
+    func NoteBase(gebweb.SqlRepository<Note> notes) {
+        this.notes = notes;
+    }
+
+    @Post("/{body}")
+    @Transactional
+    func add(string body): gebweb.Response {
+        let note = Note();
+        note.body = body;
+        this.notes.save(note);
+        return this.json({}, body == "bad" ? 422 : 201);
+    }
+}
+
+@Controller("/donor-notes")
+export class DonorNoteController extends NoteBase {
+    func DonorNoteController(gebweb.SqlRepository<Note> notes) {
+        parent(notes);
+    }
+}

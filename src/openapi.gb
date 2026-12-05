@@ -11,6 +11,9 @@ module gebweb.openapi;
  */
 
 import reflect;
+import crypt;
+import json;
+import gebweb.serialization as serialization;
 import gebweb.auth as authmod;
 import gebweb.binding as binding;
 import gebweb.types as types;
@@ -217,9 +220,9 @@ func isProblemSchema(any cls): bool {
 func classSchema(any cls, SchemaNames names): dict<string, any> {
     list<string> required = [];
     dict<string, any> properties = {};
-    for (field in reflect.fields(cls, inherited: true)) {
+    for (field in serialization.fields(cls)) {
         let f = field as dict<string, any>;
-        string fname = f["name"] as string;
+        string fname = serialization.fieldName(f, cls);
         /* `type` is a keyword, so the Problem schema projects its typeUri field. */
         if (fname == "typeUri" && f["declaringClass"] == errors.Problem) {
             fname = "type";
@@ -237,6 +240,61 @@ func classSchema(any cls, SchemaNames names): dict<string, any> {
     return result;
 }
 
+class ContextSchemas {
+    SchemaNames names;
+    dict<string, any> schemas = {};
+
+    func ContextSchemas(SchemaNames names) {
+        this.names = names;
+    }
+
+    func schema(string t, any declaredCls, any declaredElement, ?list<string> groups, bool writing, bool legacy = false, bool partial = false): dict<string, any> {
+        let cls = schemaClass(declaredCls);
+        let element = schemaClass(declaredElement);
+        if (groups == null || (cls == null && element == null)) {
+            return typedSchema(t, cls, element, this.names);
+        }
+        if (element != null) {
+            let result = {"type": "array", "items": this.schema("", element, null, groups, writing, legacy, partial)};
+            if (t.startsWith("?")) {
+                result["type"] = ["array", "null"];
+            }
+            return result;
+        }
+        string key = this.names.nameOf(cls) + (writing ? (legacy ? "__legacy_write_" : "__write_") : "__read_") + (partial ? "partial_" : "")
+            + crypt.sha256(json.stringify(groups)).substring(0, 12);
+        if (!this.schemas.contains(key)) {
+            this.schemas[key] = {};
+            dict<string, any> properties = {};
+            list<string> required = [];
+            for (field in serialization.fields(cls)) {
+                bool visible = writing && !legacy
+                    ? serialization.fieldWritable(field, groups)
+                    : serialization.fieldVisible(field, groups as list<string>);
+                if (!visible) {
+                    continue;
+                }
+                string name = serialization.fieldName(field, cls);
+                if (name == "typeUri" && field["declaringClass"] == errors.Problem) {
+                    name = "type";
+                }
+                string typ = field["type"] as string;
+                properties[name] = this.schema(typ, field["class"], field["elementClass"], groups, writing, legacy);
+                if (!partial && !typ.startsWith("?")) {
+                    required.push(name);
+                }
+            }
+            let result = {"type": "object", "properties": properties};
+            if (!required.isEmpty()) {
+                result["required"] = required;
+            }
+            this.schemas[key] = result;
+        }
+        dict<string, any> reference = {"$ref": "#/components/schemas/" + key};
+        return t.startsWith("?") ? {"oneOf": [reference, {"type": "null"}]} : reference;
+    }
+}
+
 /**
  * Build the OpenAPI operation object for a single route. Pure: only
  * reads the route's metadata and the handler's reflection. The caller
@@ -246,13 +304,16 @@ func classSchema(any cls, SchemaNames names): dict<string, any> {
  * query / body parameter. `securityScheme` is the scheme name to
  * attach to gated operations (or "" when the app has no auth).
  */
-func operationFromMetadata(dict<string, any> route, string userClassName, string securityScheme, SchemaNames names): dict<string, any> {
+func operationFromMetadata(dict<string, any> route, string userClassName, string securityScheme, SchemaNames names, ContextSchemas contexts): dict<string, any> {
     any handler = route["handlerValue"];
     list<string> pathParamNames = route["pathParamNames"] as list<string>;
     list<dict<string, any>> params = binding.handlerParameters(handler);
 
     list<dict<string, any>> parameters = [];
     int bodyIdx = binding.bodyParameterIndex(params, pathParamNames, userClassName);
+    any bodyClass = bodyIdx < 0 ? null : (params[bodyIdx]["class"] ?? params[bodyIdx]["elementClass"]);
+    let inputGroups = serialization.writeGroups(handler, route["controllerClass"] ?? null, bodyClass);
+    let outputGroups = serialization.outputGroups(handler);
     dict<string, any> requestBody = {};
     bool hasBody = false;
 
@@ -282,7 +343,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                     "required": !t.startsWith("?"),
                     "content": {
                         "application/json": {
-                            "schema": typedSchema(t, p["class"], p["elementClass"], names),
+                            "schema": contexts.schema(t, p["class"], p["elementClass"], inputGroups, true),
                         },
                     },
                 };
@@ -338,7 +399,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                 "required": !t.startsWith("?"),
                 "content": {
                     "application/json": {
-                        "schema": typedSchema(t, p["class"], p["elementClass"], names),
+                        "schema": contexts.schema(t, p["class"], p["elementClass"], inputGroups, true),
                     },
                 },
             };
@@ -372,11 +433,12 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
             "description": "OK",
             "content": {
                 "application/json": {
-                    "schema": typedSchema(
+                    "schema": contexts.schema(
                         returnType,
                         returned["class"],
                         returned["elementClass"],
-                        names
+                        outputGroups.isEmpty() ? null : outputGroups,
+                        false
                     ),
                 },
             },
@@ -391,7 +453,8 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
         let cls = responseSchemaClass(apiResp);
         if (cls != null) {
             string mediaType = isProblemSchema(cls) ? "application/problem+json" : "application/json";
-            response["content"] = {mediaType: {"schema": typedSchema("", cls, null, names)}};
+            bool grouped = status >= 200 && status < 300 && !outputGroups.isEmpty();
+            response["content"] = {mediaType: {"schema": contexts.schema("", cls, null, grouped ? outputGroups : null, false)}};
         }
         responses[code] = response;
     }
@@ -433,6 +496,33 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
             op["x-sunset"] = sunset;
         }
     }
+    if (route.contains("resourceReads")) {
+        let cls = route["entityClass"];
+        string method = route["method"] as string;
+        let reads = route["resourceReads"] as list<string>;
+        let writes = route["resourceWrites"] as list<string>;
+        if (method == "POST" || method == "PUT" || method == "PATCH") {
+            op["requestBody"] = {
+                "required": true,
+                "content": {"application/json": {"schema": contexts.schema("", cls, null, writes, true,
+                    !(route["resourceStrictWrites"] as bool), method == "PATCH")}},
+            };
+        }
+        if (method == "DELETE") {
+            op["responses"] = {"204": {"description": "No Content"}};
+        } else {
+            any result = contexts.schema("", cls, null, reads, false);
+            if (method == "GET" && !pathParamNames.contains("id")) {
+                result = {"type": "object", "properties": {
+                    "items": {"type": "array", "items": result},
+                }, "required": ["items"]};
+            }
+            op["responses"] = {(method == "POST" ? "201" : "200"): {
+                "description": method == "POST" ? "Created" : "OK",
+                "content": {"application/json": {"schema": result}},
+            }};
+        }
+    }
     /* Attach a security requirement when the handler (or its
      * enclosing class) carries `@Auth` / `@RequiresRole`. The
      * required scopes / roles aren't expressed here - OpenAPI's
@@ -463,6 +553,7 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
     SchemaNames names = SchemaNames();
     for (routeAny in routes) {
         let route = routeAny as dict<string, any>;
+        names.add(route["entityClass"] ?? null);
         list<dict<string, any>> params = binding.handlerParameters(route["handlerValue"]);
         int bodyIdx = binding.bodyParameterIndex(
             params,
@@ -492,12 +583,13 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
     }
     names.assignNames();
 
+    let contexts = ContextSchemas(names);
     dict<string, any> paths = {};
     for (routeAny in routes) {
         let route = routeAny as dict<string, any>;
         string path = route["path"] as string;
         string method = (route["method"] as string).lower();
-        dict<string, any> op = operationFromMetadata(route, userClassName, defaultScheme, names);
+        dict<string, any> op = operationFromMetadata(route, userClassName, defaultScheme, names, contexts);
         let target = route["controllerClass"] ?? route["entityClass"];
         if (auth != null
             && (auth as authmod.AuthConfig).composed
@@ -526,6 +618,9 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
         schemas[names.nameOf(cls)] = classSchema(cls, names);
     }
 
+    for (key, value in contexts.schemas) {
+        schemas[key] = value;
+    }
     dict<string, any> components = {};
     if (schemas.keys().length() > 0) {
         components["schemas"] = schemas;

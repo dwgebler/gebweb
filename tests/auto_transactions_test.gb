@@ -1,0 +1,162 @@
+/**
+ * @title Transactions and repositories without explicit setup
+ * @summary With only a `db.Connection` registered, `@Transactional` routes,
+ * injected `gebweb.Database` and `SqlRepository<Entity>` parameters, and
+ * `TestClient` transactions work without `useTransactions` or `useRepository`.
+ */
+import test;
+import db;
+import gebweb;
+import auto_transactions_donor as donor;
+
+@Entity("labels")
+class Label {
+    @Id
+    ?int id = null;
+
+    string label = "";
+}
+
+func newConn(): db.Connection {
+    let conn = db.Connection("sqlite", ":memory:");
+    conn.exec("create table notes (id integer primary key, body text not null)");
+    conn.exec("create table labels (id integer primary key, label text not null)");
+    return conn;
+}
+
+func column(db.Connection conn, string sql): list<any> {
+    list<any> out = [];
+    for (row in conn.query(sql)) {
+        out.push(row["v"]);
+    }
+    return out;
+}
+
+func notes(db.Connection conn): list<any> {
+    return column(conn, "select body as v from notes order by id");
+}
+
+func labels(db.Connection conn): list<any> {
+    return column(conn, "select label as v from labels order by id");
+}
+
+@Controller("/notes")
+class NoteController extends gebweb.Controller {
+    gebweb.SqlRepository<donor.Note> notes;
+    gebweb.SqlRepository<Label> labels;
+    donor.NoteRepository custom;
+    gebweb.Database database;
+
+    func NoteController(
+        gebweb.SqlRepository<donor.Note> notes,
+        gebweb.SqlRepository<Label> labels,
+        donor.NoteRepository custom,
+        gebweb.Database database
+    ) {
+        this.notes = notes;
+        this.labels = labels;
+        this.custom = custom;
+        this.database = database;
+    }
+
+    @Post("/{body}")
+    @Transactional
+    func add(string body): gebweb.Response {
+        let note = donor.Note();
+        note.body = body;
+        this.notes.save(note);
+        let label = Label();
+        label.label = body;
+        this.labels.save(label);
+        this.custom.add(body + "*");
+        return this.json({"inTx": this.database.inTransaction()}, body == "bad" ? 422 : 201);
+    }
+
+    @Post("/crash/{body}")
+    @Transactional
+    func crash(string body): gebweb.Response {
+        this.custom.add(body);
+        throw RuntimeError("boom");
+    }
+}
+
+func appWith(db.Connection conn, list<any> controllers): gebweb.GebwebApp {
+    let app = gebweb.app([], {"docs": false});
+    gebweb.registerInstance(app, db.Connection, conn);
+    gebweb.addControllers(app, controllers);
+    return app;
+}
+
+func failure(callable fn): string {
+    try {
+        fn();
+    } catch (Error e) {
+        return e.message;
+    }
+    return "";
+}
+
+class AutoTransactionsTest extends test.Test {
+    @test
+    func aRegisteredConnectionIsEnoughForTransactionalRoutes(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(appWith(conn, [NoteController]));
+        let ok = client.post("/notes/good", {});
+        ok.assertStatus(201);
+        this.assertEquals(true, ok.json()["inTx"]);
+        client.post("/notes/bad", {}).assertStatus(422);
+        this.assertThrows(func(): void { client.post("/notes/crash/lost", {}); });
+        this.assertEquals(["good", "good*"], notes(conn));
+        this.assertEquals(["good"], labels(conn));
+    }
+
+    @test
+    func inheritedCrossModuleRoutesInjectAndJoinWithoutSetup(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(appWith(conn, [donor.DonorNoteController]));
+        client.post("/donor-notes/kept", {}).assertStatus(201);
+        client.post("/donor-notes/bad", {}).assertStatus(422);
+        this.assertEquals(["kept"], notes(conn));
+    }
+
+    @test
+    func injectedRepositoriesAreTheAppsSharedOnes(): void {
+        let conn = newConn();
+        let app = appWith(conn, [NoteController]);
+        let controller = gebweb.resolve(app, NoteController) as NoteController;
+        this.assertTrue(controller.notes == gebweb.repositoryFor(app, donor.Note));
+        this.assertTrue(controller.database == gebweb.database(app));
+        this.assertFalse(controller.database.inTransaction());
+    }
+
+    @test
+    func testClientTransactionsNeedOnlyAConnection(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(appWith(conn, [NoteController]), {"transaction": true});
+        client.post("/notes/temp", {}).assertStatus(201);
+        client.rollback();
+        this.assertEquals([], notes(conn));
+    }
+
+    @test
+    func explicitUseTransactionsStillChoosesTheConnection(): void {
+        let registered = newConn();
+        let chosen = newConn();
+        let app = gebweb.app([], {"docs": false});
+        gebweb.registerInstance(app, db.Connection, registered);
+        gebweb.useTransactions(app, chosen);
+        gebweb.addControllers(app, [NoteController]);
+        gebweb.TestClient(app).post("/notes/here", {}).assertStatus(201);
+        this.assertEquals([], notes(registered));
+        this.assertEquals(["here", "here*"], notes(chosen));
+    }
+
+    @test
+    func withoutAConnectionTheDatabaseFailsClearly(): void {
+        let app = gebweb.app([], {"docs": false});
+        this.assertContains(
+            failure(func(): void { gebweb.database(app); }),
+            "gebweb.database: register a db.Connection with gebweb.registerInstance"
+        );
+    }
+}

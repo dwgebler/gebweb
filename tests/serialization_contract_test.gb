@@ -1,0 +1,375 @@
+import test;
+import store;
+import gebweb.repository as repository;
+import gebweb;
+import gebweb.serialization as serialization;
+import fixtures.serialization_contract as dto;
+
+@Controller("/profile-contract")
+@WriteGroups("create")
+class ProfileContractController extends gebweb.Controller {
+    @Post("")
+    @Groups("read")
+    func create(@Body dto.Profile input): dto.Profile {
+        return input;
+    }
+
+    @Post("/helper")
+    @ApiResponse(201, "created", schema: dto.Profile)
+    func helper(@Body dto.Profile input): gebweb.Response {
+        return this.created(input, "/profile-contract/1", ["read"]);
+    }
+
+    @Patch("")
+    @WriteGroups("update")
+    @Groups("read")
+    func update(@Body dto.Profile input): dto.Profile {
+        return input;
+    }
+
+    @Post("/bulk")
+    @Groups("read")
+    func bulk(list<dto.Profile> input): list<dto.Profile> {
+        return input;
+    }
+}
+
+class SerializationContractTest extends test.Test {
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.client = gebweb.TestClient(gebweb.app([ProfileContractController()], {"docs": true}));
+    }
+
+    @test
+    func writeGroupsBlockProtectedAndUntaggedFieldsBeforeConversion(): void {
+        let response = this.client.post("/profile-contract", {
+            "display_name": "Ada",
+            "role": [],
+            "untagged": 17,
+            "contact_email": "ada@example.test",
+            "address": {"street_name": "High Street", "internal_code": 17},
+        });
+
+        response.assertStatus(200);
+        let data = response.json();
+        this.assertEquals("Ada", data["display_name"]);
+        this.assertEquals("member", data["role"]);
+        this.assertEquals("kept", data["untagged"]);
+        this.assertEquals("ada@example.test", data["contact_email"]);
+        this.assertEquals("High Street", data["address"]["street_name"]);
+        this.assertFalse(data["address"].contains("internal_code"));
+        this.assertFalse(data.contains("displayName"));
+    }
+
+    @test
+    func nestedValidationErrorsUsePublicNames(): void {
+        let response = this.client.post("/profile-contract", {
+            "display_name": "Ada",
+            "address": {"street_name": ""},
+        });
+
+        response.assertStatus(422);
+        this.assertEquals("address.street_name", response.json()["errors"][0]["field"]);
+    }
+
+    @test
+    func methodWriteGroupsOverrideControllerGroups(): void {
+        let response = this.client.patch("/profile-contract", {
+            "display_name": "Grace",
+            "contact_email": [],
+        });
+
+        response.assertStatus(200);
+        this.assertEquals("Grace", response.json()["display_name"]);
+        this.assertEquals(null, response.json()["contact_email"]);
+    }
+
+    @test
+    func formsAndListsUseTheSameWriteContract(): void {
+        let form = this.client.request(
+            "POST",
+            "/profile-contract",
+            "display_name=Lin&role=admin&untagged=changed",
+            {"Content-Type": "application/x-www-form-urlencoded"}
+        );
+        let bulk = this.client.post("/profile-contract/bulk", [{"display_name": "Lin", "role": []}]);
+
+        form.assertStatus(200);
+        bulk.assertStatus(200);
+        this.assertEquals("Lin", form.json()["display_name"]);
+        this.assertEquals("member", form.json()["role"]);
+        this.assertEquals("kept", form.json()["untagged"]);
+        this.assertEquals("member", bulk.json()[0]["role"]);
+    }
+
+    @test
+    func explicitResponseHelpersSupportAliasesAndGroups(): void {
+        let response = this.client.post("/profile-contract/helper", {"display_name": "Ada"});
+
+        response.assertStatus(201);
+        this.assertEquals("Ada", response.json()["display_name"]);
+        this.assertFalse(response.json().contains("emailAddress"));
+    }
+
+    @test
+    func inputAndOutputSchemasFollowTheirContexts(): void {
+        let spec = this.client.get("/openapi.json").json();
+        let operation = spec["paths"]["/profile-contract"]["post"];
+        string inputRef = operation["requestBody"]["content"]["application/json"]["schema"]["$ref"] as string;
+        let input = spec["components"]["schemas"][inputRef.split("/").last()];
+        string outputRef = operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"] as string;
+        let output = spec["components"]["schemas"][outputRef.split("/").last()];
+
+        this.assertTrue(input["properties"].contains("display_name"));
+        this.assertTrue(input["properties"].contains("contact_email"));
+        this.assertFalse(input["properties"].contains("role"));
+        this.assertFalse(input["properties"].contains("untagged"));
+        this.assertTrue(output["properties"].contains("role"));
+        this.assertFalse(output["properties"].contains("displayName"));
+    }
+
+    @test
+    func partialInputPreservesMissingValuesAndAcceptsExplicitNull(): void {
+        let subject = dto.Profile();
+        subject.emailAddress = "ada@example.test";
+
+        serialization.applyInput(subject, {}, ["create"], {"strict": true});
+        this.assertEquals("ada@example.test", subject.emailAddress);
+        serialization.applyInput(subject, {"contact_email": null}, ["create"], {"strict": true});
+
+        this.assertEquals(null, subject.emailAddress);
+    }
+}
+
+class AmbiguousNames {
+    @SerializedName("same")
+    string first;
+    @SerializedName("same")
+    string second;
+}
+
+class AmbiguousController {
+    @Post("/ambiguous")
+    func create(AmbiguousNames input): AmbiguousNames {
+        return input;
+    }
+}
+
+class CustomPayload {
+    string internalName = "custom";
+
+    func __serialize(): dict<string, any> {
+        return {"public_name": this.internalName};
+    }
+}
+
+class SerializationEdgeTest extends test.Test {
+    @test
+    func ambiguousAliasesAreRejectedBeforeRequests(): void {
+        this.assertThrows(func(): void {
+            gebweb.TestClient(gebweb.app([AmbiguousController()]));
+        });
+    }
+
+    @test
+    func unfilteredCustomOutputKeepsItsOwnShape(): void {
+        let value = serialization.normalize(CustomPayload()) as dict<string, any>;
+
+        this.assertEquals("custom", value["public_name"]);
+        this.assertFalse(value.contains("internalName"));
+    }
+
+    @test
+    func typeErrorsUsePublicFieldNames(): void {
+        let client = gebweb.TestClient(gebweb.app([ProfileContractController()]));
+
+        let response = client.post("/profile-contract", {"display_name": []});
+
+        response.assertStatus(400);
+        this.assertTrue((response.json()["detail"] as string).contains("display_name"));
+    }
+}
+
+@Controller("/profile-contract-child")
+class DerivedContractController extends ProfileContractController {}
+
+class InheritedSerializationContractTest extends test.Test {
+    @test
+    func inheritedHandlersKeepTheControllerWritePolicy(): void {
+        let client = gebweb.TestClient(gebweb.app([DerivedContractController()]));
+
+        let response = client.post("/profile-contract-child", {"display_name": "Ada", "role": []});
+
+        response.assertStatus(200);
+        this.assertEquals("member", response.json()["role"]);
+        this.assertEquals("Ada", response.json()["display_name"]);
+    }
+}
+
+@NamingStrategy("snake_case")
+@ApiResource("/resource-contract", {"readGroups": ["read"], "writeGroups": ["write"]})
+class ContractResource {
+    @Groups("read")
+    string id;
+    @Groups("read", "write")
+    @Assert.notBlank
+    string displayName;
+    @Groups("read", "write")
+    ?string optionalNote;
+    @Groups("read")
+    string role = "member";
+    string untagged = "kept";
+
+    static func repositoryClass(): any {
+        return ContractRepository;
+    }
+}
+
+class ContractRepository implements repository.Repository<ContractResource> {
+    store.Store rows = store.Store();
+
+    func find(string id): ?ContractResource {
+        return this.rows.get(id) as ?ContractResource;
+    }
+    func list(repository.Page page): list<ContractResource> {
+        return [];
+    }
+    func save(ContractResource entity): ContractResource {
+        entity.id = "one";
+        this.rows.set(entity.id, entity);
+        return entity;
+    }
+    func delete(string id): void {
+        this.rows.delete(id);
+    }
+}
+
+class ResourceSerializationContractTest extends test.Test {
+    @test
+    func explicitResourceGroupsAndPartialUpdatesUsePublicNames(): void {
+        let client = gebweb.TestClient(gebweb.app([ContractResource], {"docs": true}));
+        let created = client.post("/resource-contract", {
+            "display_name": "Ada",
+            "optional_note": "before",
+            "role": [],
+            "untagged": [],
+        });
+        created.assertStatus(201);
+
+        let patched = client.patch("/resource-contract/one", {"optional_note": null});
+        let invalid = client.patch("/resource-contract/one", {"display_name": []});
+
+        patched.assertStatus(200);
+        this.assertEquals("Ada", patched.json()["display_name"]);
+        this.assertEquals(null, patched.json()["optional_note"]);
+        this.assertEquals("member", patched.json()["role"]);
+        this.assertEquals("kept", patched.json()["untagged"]);
+        invalid.assertStatus(400);
+        let spec = client.get("/openapi.json").json();
+        string reference = spec["paths"]["/resource-contract/{id}"]["patch"]["requestBody"]["content"]["application/json"]["schema"]["$ref"] as string;
+        let contractSchema = spec["components"]["schemas"][reference.split("/").last()];
+        this.assertFalse(contractSchema.contains("required"));
+        this.assertFalse(contractSchema["properties"].contains("role"));
+    }
+}
+
+@Controller("/negotiated-contract")
+class NegotiatedContractController {
+    @Get("")
+    @Groups("read")
+    @Produces("json", "xml")
+    func show(): dto.Profile {
+        let entry = dto.Profile();
+        entry.displayName = "Ada";
+        entry.address = dto.Address();
+        return entry;
+    }
+}
+
+class NegotiatedSerializationContractTest extends test.Test {
+    @test
+    func negotiatedOutputHonorsHandlerGroupsAndPublicNames(): void {
+        let client = gebweb.TestClient(gebweb.app([NegotiatedContractController()]));
+
+        let response = client.request("GET", "/negotiated-contract", null, {
+            "Accept": "application/json",
+        });
+
+        response.assertStatus(200);
+        this.assertEquals("Ada", response.json()["display_name"]);
+        this.assertFalse(response.json()["address"].contains("internal_code"));
+    }
+}
+
+class UpdateTarget {
+    @Groups("write", "create")
+    string name;
+    @Groups("write", "create")
+    decimal amount;
+    @Groups("write", "create")
+    list<dto.Address> addresses;
+
+    func UpdateTarget() {
+        this.name = "before";
+        this.amount = 1.0;
+        this.addresses = [];
+    }
+}
+
+class ExistingInstanceInputTest extends test.Test {
+    @test
+    func updatesCheckTypesBeforeChangingTheExistingInstance(): void {
+        let target = UpdateTarget();
+        bool rejected = false;
+
+        try {
+            serialization.applyInput(target, {"name": "after", "amount": []}, ["write"]);
+        } catch (Error error) {
+            rejected = true;
+        }
+
+        this.assertTrue(rejected);
+        this.assertEquals("before", target.name);
+        this.assertEquals(1.0, target.amount);
+    }
+
+    @test
+    func existingInstanceUsesSuppliedValuesAndHydratesNestedFields(): void {
+        let target = UpdateTarget();
+
+        serialization.applyInput(
+            target,
+            {
+                "name": "after",
+                "amount": 2,
+                "addresses": [{"street_name": "Main Street"}],
+            },
+            ["create"],
+            {"strict": true}
+        );
+
+        this.assertEquals("after", target.name);
+        this.assertEquals(2.0, target.amount);
+        this.assertEquals("Main Street", target.addresses[0].streetName);
+    }
+}
+
+@ApiResource("/no-writes-contract", {"writeGroups": []})
+class NoWritesResource extends ContractResource {}
+
+class EmptyWritePolicyTest extends test.Test {
+    @test
+    func explicitEmptyResourcePolicyBlocksAllFieldsAndSchemas(): void {
+        let client = gebweb.TestClient(gebweb.app([NoWritesResource], {"docs": true}));
+
+        let response = client.post("/no-writes-contract", {"display_name": [], "role": "admin"});
+
+        response.assertStatus(201);
+        this.assertEquals("member", response.json()["role"]);
+        let spec = client.get("/openapi.json").json();
+        string reference = spec["paths"]["/no-writes-contract"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"] as string;
+        let contractSchema = spec["components"]["schemas"][reference.split("/").last()];
+        this.assertTrue(contractSchema["properties"].isEmpty());
+    }
+}

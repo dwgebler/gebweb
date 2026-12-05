@@ -137,6 +137,7 @@ class GebwebApp {
     /* The `broadcast:` section of the loaded configuration, read by useBroadcast. */
     ?dict<string, any> broadcastConfig;
     ?txmod.TransactionConfig transactionConfig;
+    syncmod.Mutex transactionLock;
     ?signedmod.SignedUrlConfig signedUrlConfig;
     /* The AuthFlows service from gebweb.authFlows; typed any because that module imports this one. */
     ?any authFlows;
@@ -191,6 +192,7 @@ class GebwebApp {
         this.container = di.newContainer();
         /* Without this, a GebwebApp constructor parameter autowires a new, empty app. */
         di.registerInstance(this.container, GebwebApp, this);
+        wireDatabaseDefaults(this);
         this.assertions = validation.newRegistry();
         this.auth = null;
         this.cache = null;
@@ -215,6 +217,7 @@ class GebwebApp {
         this.lockService = null;
         this.broadcastConfig = null;
         this.transactionConfig = null;
+        this.transactionLock = syncmod.Mutex();
         this.signedUrlConfig = null;
         this.authFlows = null;
         this.verifiedCheck = null;
@@ -466,7 +469,7 @@ func makeSessionLookup(GebwebApp app): callable {
 }
 
 func makeTransactionLookup(GebwebApp app): callable {
-    return func(): ?txmod.TransactionConfig { return app.transactionConfig; };
+    return func(): ?txmod.TransactionConfig { return transactionConfigFor(app); };
 }
 
 func makeSignedUrlLookup(GebwebApp app): callable {
@@ -2771,23 +2774,80 @@ export func useTransactions(GebwebApp app, ?db.Connection conn = null, dict<stri
     if (target == null) {
         throw ValueError("gebweb.useTransactions: pass a db.Connection or register one with gebweb.registerInstance(app, db.Connection, conn)");
     }
-    let cfg = txmod.TransactionConfig(target as db.Connection, opts);
-    app.transactionConfig = cfg;
-    di.registerInstance(app.container, txmod.Database, cfg.database);
+    app.transactionLock.lock();
+    try {
+        configureTransactions(app, target as db.Connection, opts);
+    } finally {
+        app.transactionLock.unlock();
+    }
     return app;
 }
 
-export func database(GebwebApp app): txmod.Database {
-    if (app.transactionConfig == null) {
-        throw RuntimeError("gebweb.database: call gebweb.useTransactions(app, conn) first");
+func configureTransactions(GebwebApp app, db.Connection conn, dict<string, any> opts): void {
+    let cfg = txmod.TransactionConfig(conn, opts);
+    app.transactionConfig = cfg;
+    di.registerInstance(app.container, txmod.Database, cfg.database);
+}
+
+/** The app's transaction settings; without useTransactions, set up on first use from the registered `db.Connection`. */
+export func transactionConfigFor(GebwebApp app): ?txmod.TransactionConfig {
+    if (app.transactionConfig != null) {
+        return app.transactionConfig;
     }
-    return (app.transactionConfig as txmod.TransactionConfig).database;
+    let conn = registeredConnection(app);
+    if (conn == null) {
+        return null;
+    }
+    app.transactionLock.lock();
+    try {
+        if (app.transactionConfig == null) {
+            configureTransactions(app, conn as db.Connection, {});
+        }
+    } finally {
+        app.transactionLock.unlock();
+    }
+    return app.transactionConfig;
+}
+
+export func database(GebwebApp app): txmod.Database {
+    let cfg = transactionConfigFor(app);
+    if (cfg == null) {
+        throw RuntimeError("gebweb.database: register a db.Connection with gebweb.registerInstance or call gebweb.useTransactions(app, conn)");
+    }
+    return (cfg as txmod.TransactionConfig).database;
+}
+
+func wireDatabaseDefaults(GebwebApp app): void {
+    di.register(app.container, txmod.Database, func(): any { return database(app); });
+    app.container.genericFallback = func(string key): any { return autoRepository(app, key); };
+}
+
+/* Resolves an unregistered `SqlRepository<Name>` parameter to the repository of the @Entity class called Name. */
+func autoRepository(GebwebApp app, string key): any {
+    if (!key.startsWith("SqlRepository<") || !key.endsWith(">")) {
+        return null;
+    }
+    string name = key.substring(14, key.length() - 1);
+    list<any> matches = [];
+    for (cls in entitiesmod.entityClasses()) {
+        string className = reflect.className(cls) as string;
+        if (className == name || className.endsWith("." + name)) {
+            matches.push(cls);
+        }
+    }
+    if (matches.isEmpty()) {
+        throw RuntimeError("cannot inject SqlRepository<${name}>: no @Entity class named ${name}");
+    }
+    if (matches.length() > 1) {
+        throw RuntimeError("cannot inject SqlRepository<${name}>: more than one @Entity class is named ${name}; register one with gebweb.useRepository");
+    }
+    return repositoryFor(app, matches[0]);
 }
 
 /**
- * Registers `SqlRepository<Entity>` for constructor injection. It runs on
- * the `gebweb.Database` of useTransactions, or else on the registered
- * `db.Connection` without joining transactions.
+ * Registers `SqlRepository<Entity>` for constructor injection, on the app's
+ * `gebweb.Database`. Optional: an unregistered `SqlRepository<Entity>`
+ * parameter is registered on first use.
  */
 export func useRepository(GebwebApp app, any entityClass): GebwebApp {
     entitiesmod.entityInfo(entityClass);
@@ -2830,23 +2890,21 @@ export func reindexSearch(GebwebApp app, any target = null): list<dict<string, a
             done.push({"entity": reflect.className(cls) as string, "table": repo.table(), "rows": rows});
         }
     };
-    if (app.transactionConfig == null) {
+    let cfg = transactionConfigFor(app);
+    if (cfg == null) {
         work();
     } else {
-        txmod.runWork(app.transactionConfig as txmod.TransactionConfig, work);
+        txmod.runWork(cfg as txmod.TransactionConfig, work);
     }
     return done;
 }
 
 export func repositoryDatabase(GebwebApp app): txmod.Database {
-    if (app.transactionConfig != null) {
-        return database(app);
+    let cfg = transactionConfigFor(app);
+    if (cfg == null) {
+        throw RuntimeError("gebweb: a SqlRepository needs a db.Connection registered with gebweb.registerInstance, or gebweb.useTransactions(app, conn)");
     }
-    let conn = registeredConnection(app);
-    if (conn == null) {
-        throw RuntimeError("gebweb: a SqlRepository needs gebweb.useTransactions(app, conn) or a db.Connection registered with gebweb.registerInstance");
-    }
-    return txmod.Database(conn as db.Connection);
+    return (cfg as txmod.TransactionConfig).database;
 }
 
 export func currentTransaction(GebwebApp app): ?db.Transaction {

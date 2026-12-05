@@ -18,8 +18,8 @@ func TestDevHelpDescribesSourceWatchScope(t *testing.T) {
 	if !strings.Contains(help, ".gb or .yaml") || !strings.Contains(help, "src/") {
 		t.Errorf("help must describe watched source files:\n%s", help)
 	}
-	if strings.Contains(help, ".html") || strings.Contains(help, "template-file change") {
-		t.Errorf("help advertises unsupported template watching:\n%s", help)
+	if !strings.Contains(help, ".html") || !strings.Contains(help, "Assets are rebuilt") {
+		t.Errorf("help must describe template watching and asset rebuilds:\n%s", help)
 	}
 }
 

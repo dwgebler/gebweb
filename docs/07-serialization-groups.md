@@ -196,8 +196,8 @@ Output:
 
 The client's `role` and `id` were ignored on create and on update, because
 only `name` is in the `write` group. Without options, resources read through
-`["read"]` and write through `["write"]`; untagged fields are read and written
-in every group. See [Repositories](06-repositories.md).
+`["read"]` and write through `["write"]`; untagged fields retain legacy default behavior unless explicit write groups
+select a tagged-fields-only contract. See [Repositories](06-repositories.md).
 
 ## Groups outside a request
 
@@ -207,8 +207,151 @@ payloads itself, such as a job writing to a queue:
 | Function | Effect |
 |----------|--------|
 | `serialization.serialize(instance, groups)` | A dict of the fields visible in `groups`; an empty list means every field. |
-| `serialization.applyInput(instance, data, groups)` | Sets fields from `data`, skipping those outside `groups`; returns the instance. |
+| `serialization.applyInput(instance, data, groups, opts = {})` | Sets fields from `data`, skipping those outside `groups`; returns the instance. |
 | `serialization.handlerGroups(handler)` | The groups declared on a handler. |
+
+## Restricting writes on controller routes
+
+Output groups and input groups are separate decisions. A route can return an
+admin view while accepting only profile-edit fields. Use `@WriteGroups` on a
+handler, on its controller as a default, or on its input class. The most
+specific declaration wins: handler, controller, then input class.
+
+Field-level `@Groups` declares membership; it does not by itself select an
+operation's input or output context. A legacy class-level `@Groups` also works
+as the input class's default write context; prefer `@WriteGroups` so the purpose
+is explicit. `@Groups` on a handler continues to choose output only;
+`@Groups` on a controller class does not select output.
+
+With explicit write groups, only matching tagged fields are writable.
+Untagged fields and fields in other groups are discarded before type conversion
+and validation. They retain their initial values on a new DTO and their existing
+values when `applyInput` updates an object. Unknown JSON keys are ignored.
+An empty `@WriteGroups([])` permits no fields; no write policy preserves normal
+typed-body binding. Groups control field exposure, not who may call the route;
+use authentication and authorization for that decision.
+
+## JSON names and a complete read/write contract
+
+`@SerializedName("public_name")` changes one field's name on the wire.
+`@NamingStrategy("snake_case")` on a class converts its field names, including
+inherited fields. An explicit field name wins over the strategy. These names
+apply to JSON and form input, JSON output, validation paths and OpenAPI.
+`@Column` still controls database columns independently.
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+@NamingStrategy("snake_case")
+class Profile {
+    @Groups("read", "profile:write")
+    @Assert.notBlank
+    string displayName;
+
+    @SerializedName("contact_email")
+    @Groups("read", "profile:write")
+    @Assert.email
+    ?string emailAddress;
+
+    @Groups("read")
+    string role = "member";
+
+    @Groups("admin")
+    string internalNote = "private";
+}
+
+@Controller("/profiles")
+@WriteGroups("profile:write")
+class ProfileController {
+    @Post("")
+    @Groups("read")
+    func create(@Body Profile input): Profile {
+        return input;
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app());
+let response = client.post("/profiles", {
+    "display_name": "Ada",
+    "contact_email": "ada@example.test",
+    "role": "admin",
+    "internal_note": "overwrite",
+});
+io.println(response.status);
+io.println(response.text());
+```
+
+```text
+200
+{"display_name":"Ada","contact_email":"ada@example.test","role":"member"}
+```
+
+The attempted role change was discarded; the read view still includes the
+server's role. OpenAPI describes writable fields in the request schema and
+readable fields in the response schema. Different contexts get separate schema
+components, including nested DTOs. Duplicate public names are configuration
+errors; they fail during app preparation, rather than choosing a field silently.
+Use public names exclusively when a field is renamed.
+
+This behavior also applies to nested typed objects, lists, sets, `dict<string, T>`
+values and inherited fields, and to form-encoded bodies. A class nested more
+deeply than one container, as in `dict<string, list<Address>>`, cannot be
+filtered: a route or resource whose write context reaches such a field fails
+during app preparation. Hold the inner list in a class field instead. Validation skips fields excluded by the
+write context. A failed rule on `displayName` is reported as `display_name`.
+Class naming strategies are inherited; a subclass can declare its own strategy.
+
+### Resources and partial updates
+
+`@ApiResource` already has `readGroups` and `writeGroups` options. Explicit
+`writeGroups` uses the same tagged-fields-only policy as `@WriteGroups`. An
+explicit `writeGroups: []` blocks every input field.
+The implicit resource defaults preserve legacy behavior: untagged fields remain
+included. Declare write groups and tag writable fields for new resources.
+
+`PATCH` updates supplied fields; an absent field keeps its value. Explicit null
+sets a nullable field to null. A nested object updates only the fields it
+supplies, so fields outside the write context keep their stored values. Entries
+of a `dict<string, T>` field merge by key, and a null entry removes its key.
+Lists are replaced. This is an in-memory merge, not a recursive database update. `PUT` builds a fresh
+entity before applying input. Request schemas for resource PATCH operations do
+not require omitted fields.
+
+For code updating an existing instance, use
+`serialization.applyInput(instance, data, groups, {"strict": true})` to select
+the same explicit write policy. Without `strict`, the helper preserves its
+legacy rule allowing untagged fields. Rename and conversion rules still apply.
+
+### Choosing status and headers
+
+Returning a DTO lets the handler's output `@Groups` apply. A response built by
+you is already encoded, so select groups in that builder instead:
+
+<!-- doctest:fragment context=controller -->
+```gb
+@Post("/widgets")
+func create(@Body WidgetInput input): gebweb.Response {
+    return this.created(input, "/widgets/1", ["read"]);
+}
+```
+
+`this.json(data, status, groups)` and `this.created(data, location, groups)`
+use the shared serializer for names and nested groups. Describe the response
+class with `@ApiResponse` when the return type is a response builder; see
+[OpenAPI](13-openapi.md). `serialization.normalize(value, groups = [])` exposes
+the same conversion for payloads outside a request, including lists and dicts.
+
+### Custom output with `__serialize`
+
+Without output groups, the JSON serializer honors an instance's `__serialize()`
+method. The returned dictionary defines its own public names. Explicit output
+groups use reflected fields instead, so a custom hook cannot bypass filtering.
+Aliases and naming strategies work with group-filtered fields; use those for
+ordinary API field naming. A custom output hook does not define typed input or
+the class's generated schema. Prefer declared DTO contracts when input, output
+and documentation must agree.
 
 ## Reference
 
@@ -219,3 +362,9 @@ payloads itself, such as a job writing to a queue:
   `["read"]` and `["write"]`.
 - `import gebweb.serialization as serialization` for `serialize`,
   `applyInput` and `handlerGroups`.
+
+- `@WriteGroups(...)`: explicit writable-field context on a handler, controller
+  or input class. Untagged fields are blocked.
+- `@SerializedName("name")`: one field's public input/output name.
+- `@NamingStrategy("snake_case")`: class-wide public naming strategy.
+- `serialization.normalize(value, groups = [])`: recursively build public data.

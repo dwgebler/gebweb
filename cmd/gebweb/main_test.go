@@ -38,8 +38,8 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 	if !strings.Contains(main, "module main;") || !strings.Contains(main, "export func main(") {
 		t.Errorf("main.gb is not a buildable entry module:\n%s", main)
 	}
-	if !strings.Contains(main, "gebweb.useViews") {
-		t.Errorf("app scaffold should wire views")
+	if !strings.Contains(readFile(t, filepath.Join(dir, "myapp/src/app.gb")), "gebweb.useViews") {
+		t.Errorf("app factory should wire views")
 	}
 	manifest := readFile(t, filepath.Join(dir, "myapp/geblang.yaml"))
 	if !strings.Contains(manifest, "assets:") {
@@ -49,9 +49,14 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 		t.Errorf("manifest should depend on this gebweb version:\n%s", manifest)
 	}
 	repository := readFile(t, filepath.Join(dir, "myapp/src/widget_repository.gb"))
-	if !strings.Contains(repository, "CREATE TABLE IF NOT EXISTS widgets") || strings.Contains(repository, "dict<string, dict<string, any>> store") {
-		t.Errorf("repository should persist through the connection, not a shared dict:\n%s", repository)
+	if !strings.Contains(repository, "extends gebweb.SqlRepository<model.Widget>") || strings.Contains(repository, "CREATE TABLE") {
+		t.Errorf("repository should use typed SQL storage without owning schema creation:\n%s", repository)
 	}
+	migration := readFile(t, filepath.Join(dir, "myapp/migrations/001_create_widgets.sql"))
+	if !strings.Contains(migration, "CREATE TABLE widgets") || !strings.Contains(migration, "-- +gebweb down") {
+		t.Errorf("scaffold must provide reversible schema setup:\n%s", migration)
+	}
+
 	if !strings.Contains(readFile(t, filepath.Join(dir, "myapp/README.md")), "    geblang install\n") {
 		t.Errorf("README should tell the user to run geblang install")
 	}

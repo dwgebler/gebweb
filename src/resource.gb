@@ -66,6 +66,7 @@ export class ResourceInfo {
      * when the resource decorator doesn't specify them. */
     list<string> readGroupsConfig;
     list<string> writeGroupsConfig;
+    bool explicitWriteGroups = false;
 }
 
 /**
@@ -87,6 +88,7 @@ export func scan(any classRef): ?ResourceInfo {
     list<string> operations = [];
     list<string> readGroups = [];
     list<string> writeGroups = [];
+    bool explicitWriteGroups = false;
     string path = "";
     for (decoratorValue in deco.decoratorsOf(classRef)) {
         let decorator = decoratorValue as dict<string, any>;
@@ -121,6 +123,7 @@ export func scan(any classRef): ?ResourceInfo {
             readGroups = stringListFromAny(options["readGroups"]);
         }
         if (options.contains("writeGroups")) {
+            explicitWriteGroups = true;
             writeGroups = stringListFromAny(options["writeGroups"]);
         }
     }
@@ -142,6 +145,10 @@ export func scan(any classRef): ?ResourceInfo {
     info.operations = operations;
     info.readGroupsConfig = readGroups;
     info.writeGroupsConfig = writeGroups;
+    info.explicitWriteGroups = explicitWriteGroups;
+    if (explicitWriteGroups) {
+        serialization.checkWritable(classRef);
+    }
     return info;
 }
 
@@ -266,7 +273,7 @@ func resourceReadGroups(ResourceInfo info): list<string> {
 }
 
 func resourceWriteGroups(ResourceInfo info): list<string> {
-    if (info.writeGroupsConfig.length() > 0) {
+    if (info.explicitWriteGroups) {
         return info.writeGroupsConfig;
     }
     return defaultWriteGroups;
@@ -376,8 +383,8 @@ func createRoute(ResourceInfo info, callable repoLookup, validation.AssertionReg
          * that don't include "write" are silently dropped. */
         let entity = entityClass();
         dict<string, any> body = readJsonBodyAsDict(request);
-        serialization.applyInput(entity, body, writes);
-        validateEntity(assertions, entity);
+        serialization.applyInput(entity, body, writes, {"strict": info.explicitWriteGroups});
+        validateEntity(assertions, entity, info.explicitWriteGroups ? writes : null);
         let saved = repo.save(entity);
         return jsonResponse(201, serialization.serialize(saved, reads));
     };
@@ -429,11 +436,11 @@ func replaceRoute(any app, ResourceInfo info, callable repoLookup, validation.As
         }
         let entity = entityClass();
         dict<string, any> body = readJsonBodyAsDict(request);
-        serialization.applyInput(entity, body, writes);
+        serialization.applyInput(entity, body, writes, {"strict": info.explicitWriteGroups});
         /* Force the URL id onto the entity even when the client
          * omitted it or the id field isn't in writeGroups. */
         reflect.setField(entity, "id", typedId(entity, id));
-        validateEntity(assertions, entity);
+        validateEntity(assertions, entity, info.explicitWriteGroups ? writes : null);
         let saved = repo.save(entity);
         return jsonResponse(200, serialization.serialize(saved, reads));
     };
@@ -472,9 +479,9 @@ func patchRoute(any app, ResourceInfo info, callable repoLookup, validation.Asse
         authz.authorizeIfPolicy(app, request, "update", existing);
         dict<string, any> body = readJsonBodyAsDict(request);
         let existingId = reflect.getField(existing, "id");
-        serialization.applyInput(existing, body, writes);
+        serialization.applyInput(existing, body, writes, {"strict": info.explicitWriteGroups});
         reflect.setField(existing, "id", existingId);
-        validateEntity(assertions, existing);
+        validateEntity(assertions, existing, info.explicitWriteGroups ? writes : null);
         let saved = repo.save(existing);
         return jsonResponse(200, serialization.serialize(saved, reads));
     };
@@ -544,6 +551,9 @@ func synthRoute(string method, string path, callable inner, ResourceInfo info, s
             "deprecated": false,
             "apiResponses": [],
             "syntheticResource": info,
+            "resourceReads": resourceReadGroups(info),
+            "resourceWrites": resourceWriteGroups(info),
+            "resourceStrictWrites": info.explicitWriteGroups,
         },
     };
 }
@@ -606,8 +616,8 @@ func readJsonBodyAsDict(dict<string, any> request): dict<string, any> {
  * errors list (the same shape as binding.makeRouteAdapter uses for
  * typed controller body params).
  */
-func validateEntity(validation.AssertionRegistry assertions, any entity): void {
-    let failures = validation.validate(assertions, entity);
+func validateEntity(validation.AssertionRegistry assertions, any entity, ?list<string> groups = null): void {
+    let failures = validation.validate(assertions, entity, {"groups": groups});
     if (failures.length() == 0) {
         return;
     }

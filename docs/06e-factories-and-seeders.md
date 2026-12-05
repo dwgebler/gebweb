@@ -233,8 +233,7 @@ class TeamController extends gebweb.Controller {
 }
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useTransactions(app, db.Connection("sqlite", ":memory:"));
-gebweb.useRepository(app, club.Team);
+gebweb.registerInstance(app, db.Connection, db.Connection("sqlite", ":memory:"));
 club.schema(gebweb.database(app));
 gebweb.addControllers(app, [TeamController]);
 
@@ -307,8 +306,7 @@ import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useTransactions(app, db.Connection("sqlite", ":memory:"));
-gebweb.useRepository(app, club.Team);
+gebweb.registerInstance(app, db.Connection, db.Connection("sqlite", ":memory:"));
 club.schema(gebweb.database(app));
 
 io.println(gebweb.seed(app, [club_seeders.PlayerSeeder, club_seeders.TeamSeeder]));
@@ -324,12 +322,10 @@ io.println(gebweb.repositoryFor(app, club.Team).count());
 4
 ```
 
-With `gebweb.useTransactions`, the seeders of one call run in one transaction:
-if any seeder throws, every row of that call is rolled back and the error
-propagates. Inside an open request or test transaction they join it instead, so
-a `TestClient(app, {"transaction": true})` test can seed and then roll back.
-Without `useTransactions`, seeders use the `db.Connection` registered with
-`gebweb.registerInstance` and each statement commits on its own.
+The seeders of one call run in one transaction on the app's database: if any
+seeder throws, every row of that call is rolled back and the error propagates.
+Inside an open request or test transaction they join it instead, so a
+`TestClient(app, {"transaction": true})` test can seed and then roll back.
 
 ### `gebweb db seed`
 

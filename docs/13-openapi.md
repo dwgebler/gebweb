@@ -458,3 +458,15 @@ configured app you deploy, so auth schemes and discovered controllers agree.
 | `gebweb.requireAppAuth(app, requiredRoles = []): callable` | Reuse app authentication, optionally requiring any listed role. |
 | `gebweb.openapi.build(info, routes, auth): dict<string, any>` | Build the OpenAPI document from route metadata. |
 | `gebweb.openapi.schemaFor(typeName): dict<string, any>` | Map a declared type name to a schema. |
+
+## Serialization contracts
+
+Declared field aliases and class naming strategies appear in schema property
+names. An explicit `@WriteGroups` context produces a request schema containing
+only permitted tagged fields; a handler's output `@Groups` produces a separate
+response view for its success responses. `@ApiResponse` schemas for error
+statuses, such as `errors.Problem`, stay ungrouped because error bodies are not
+filtered. Method write contexts override controller defaults. Nested and inherited fields
+follow the same contract. Resource read/write contexts are also represented,
+and resource PATCH request fields are optional. See
+[Serialization groups](07-serialization-groups.md) for a complete example.

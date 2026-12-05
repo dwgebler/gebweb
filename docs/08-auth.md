@@ -152,6 +152,16 @@ a URL or query parameter.
 `gebweb.jwt.decode` reads a token without verifying it; never treat decoded
 claims as proof of anything.
 
+`gebweb.jwtVerify` does not say why it rejected a token. When the reason
+matters, for example to tell a client to refresh an expired token rather than
+sign in again, also call the Geblang `crypt.jwtVerifyDetailed(token, key, opts)`
+(note the argument order). It returns `{valid, payload, reason}` with codes such
+as `expired`, `bad_signature` and `algorithm_not_allowed`; the Geblang manual's
+security reference lists them under "Why verification failed". It checks only
+the signature, the algorithm and the time claims, not `issuer`, `audience`,
+`requiredClaims` or `maxAgeSeconds`, so keep `gebweb.jwtVerify` as the decision
+to accept a token.
+
 ### Publishing keys: JWKS
 
 `gebweb.useJwks(app, keys)` serves public keys as a JSON Web Key Set at

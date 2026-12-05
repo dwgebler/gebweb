@@ -87,7 +87,10 @@ secret from application configuration in production. Configure CSRF during
 `build(conn)` alongside views and other setup, before serving with `gebweb.cli`;
 see [Getting started](01-getting-started.md).
 
-For tests, extract only the CSRF cookie's `name=value` pair from `Set-Cookie`.
+For ordinary form tests, use `TestClient(app, {"cookieJar": true})` and
+`client.cookie("geb_csrf")`; see [Testing](14-testing.md). The examples here
+inspect the cookie explicitly to demonstrate the CSRF protocol. Extract only
+the CSRF cookie's `name=value` pair from `Set-Cookie`.
 This helper handles both string and list response headers; put it in
 `src/csrf_test_helpers.gb`:
 
@@ -105,8 +108,8 @@ export func cookiePair(any header, string name = "geb_csrf"): string {
 }
 ```
 
-`TestClient` does not keep a browser cookie jar. The test must send the cookie
-and the hidden-field value explicitly:
+These tests keep the default `cookieJar: false`, so they send the cookie
+and hidden-field value explicitly:
 
 <!-- doctest:run -->
 ```gb
@@ -273,8 +276,9 @@ document.querySelector("form").addEventListener("submit", async (event) => {
 Keep the token out of URLs and logs. The cookie and submitted value must both
 reach the same application; changing cookie domains, HTTPS settings or fetch
 credentials can prevent that round trip. A browser integration test is still
-needed for those deployment settings: `TestClient` sends the supplied headers
-and does not enforce browser cookie policy.
+needed for those deployment settings. TestClient's optional native jar applies
+cookie scope, expiry and Secure rules; it does not simulate browser JavaScript,
+fetch credentials or cross-site SameSite decisions.
 
 ## Multipart upload forms
 

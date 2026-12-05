@@ -93,7 +93,7 @@ func runNew(args []string) int {
 	}
 
 	fmt.Printf("scaffolded %s/ (%s, %s)\n", opts.name, opts.typ, opts.db)
-	fmt.Printf("\n  cd %s\n  geblang install\n  gebweb dev\n\n", opts.name)
+	fmt.Printf("\n  cd %s\n  geblang install\n  gebweb migrate up\n  gebweb dev\n\n", opts.name)
 	return 0
 }
 
@@ -173,7 +173,7 @@ func promptYesNo(r *bufio.Reader, label string, def bool) bool {
 }
 
 func scaffoldProject(opts newOptions) error {
-	dirs := []string{filepath.Join(opts.name, "src")}
+	dirs := []string{filepath.Join(opts.name, "src"), filepath.Join(opts.name, "migrations")}
 	if opts.typ == "app" {
 		dirs = append(dirs, filepath.Join(opts.name, "templates"), filepath.Join(opts.name, "assets"))
 	}
@@ -184,14 +184,16 @@ func scaffoldProject(opts newOptions) error {
 	}
 
 	files := map[string]string{
-		"geblang.yaml":             manifestContent(opts),
-		".env":                     envContent(opts),
-		".gitignore":               "/build/\n*.db\n.env\n",
-		"README.md":                readmeContent(opts),
-		"src/widget.gb":            modelContent(),
-		"src/widget_repository.gb": repositoryContent(),
-		"src/main.gb":              mainContent(opts),
-		"src/main_test.gb":         testContent(opts),
+		"geblang.yaml":                      manifestContent(opts),
+		".env":                              envContent(opts),
+		".gitignore":                        "/build/\n*.db\n.env\n",
+		"README.md":                         readmeContent(opts),
+		"src/widget.gb":                     modelContent(),
+		"src/widget_repository.gb":          repositoryContent(),
+		"src/main.gb":                       mainContent(opts),
+		"src/app.gb":                        appContent(opts),
+		"migrations/001_create_widgets.sql": widgetMigration(opts.db),
+		"src/main_test.gb":                  testContent(opts),
 	}
 	if opts.typ == "app" {
 		files["src/home_controller.gb"] = appControllerContent()
@@ -265,52 +267,35 @@ func envContent(opts newOptions) string {
 func modelContent() string {
 	return `module widget;
 
-/* Sample model. Replace its fields and add validation decorators as needed. */
+@Entity("widgets")
 export class Widget {
-    string id;
-    string name;
+    @Id
+    ?int id = null;
+    string name = "";
+}
 
-    func Widget(string id, string name) {
-        this.id = id;
-        this.name = name;
-    }
+export class NewWidget {
+    @Assert.notBlank
+    @Assert.maxLength(255)
+    string name;
 }
 `
 }
 
 func repositoryContent() string {
 	return `module widget_repository;
-import db;
+import gebweb;
+import widget as model;
 
-/* Widgets live in the database: requests run concurrently, so shared in-memory state is unsafe. */
-export class WidgetRepository {
-    db.Connection conn;
-
-    func WidgetRepository(db.Connection conn) {
-        this.conn = conn;
-        this.conn.exec(
-            "CREATE TABLE IF NOT EXISTS widgets (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255) NOT NULL)"
-        );
+export class WidgetRepository extends gebweb.SqlRepository<model.Widget> {
+    func WidgetRepository(gebweb.Database database) {
+        parent(database, model.Widget);
     }
 
-    func findAll(): list<dict<string, any>> {
-        return this.conn.query("SELECT id, name FROM widgets ORDER BY id").all();
-    }
-
-    func findById(string id): ?dict<string, any> {
-        return this.conn.queryOne("SELECT id, name FROM widgets WHERE id = ?", id);
-    }
-
-    func save(dict<string, any> widget): void {
-        if (this.findById(widget["id"] as string) == null) {
-            this.conn.exec(
-                "INSERT INTO widgets (id, name) VALUES (?, ?)",
-                widget["id"],
-                widget["name"]
-            );
-        } else {
-            this.conn.exec("UPDATE widgets SET name = ? WHERE id = ?", widget["name"], widget["id"]);
-        }
+    func create(model.NewWidget input): model.Widget {
+        let entity = model.Widget();
+        entity.name = input.name;
+        return this.insert(entity);
     }
 }
 `
@@ -321,8 +306,7 @@ func appControllerContent() string {
 import gebweb;
 import widget_repository as repo;
 
-/* Server-rendered controller. Renders templates/page.html via the base
- * Controller's this.view, which threads the framework view context. */
+@Controller("")
 export class HomeController extends gebweb.Controller {
     repo.WidgetRepository repository;
 
@@ -349,8 +333,7 @@ import gebweb;
 import widget as model;
 import widget_repository as repo;
 
-/* JSON controller. Handlers return gebweb.Response via the base Controller's
- * response builders (this.json / this.notFound / this.created). */
+@Controller("/widgets")
 export class WidgetController extends gebweb.Controller {
     repo.WidgetRepository repository;
 
@@ -359,31 +342,63 @@ export class WidgetController extends gebweb.Controller {
         this.repository = repository;
     }
 
-    @Get("/widgets")
+    @Get("")
     @Summary("List widgets")
-    func list(): gebweb.Response {
-        return this.json(this.repository.findAll());
+    func list(): list<model.Widget> {
+        return this.repository.findAll();
     }
 
-    @Get("/widgets/{id}")
+    @Get("/{id}")
     @Summary("Get one widget")
-    func get(string id): gebweb.Response {
-        let found = this.repository.findById(id);
+    func get(int id): model.Widget {
+        let found = this.repository.find(id);
         if (found == null) {
-            this.notFound("no widget " + id);
+            this.notFound("widget not found");
         }
-        return this.json(found);
+        return found as model.Widget;
     }
 
-    @Post("/widgets")
+    @Post("")
     @Summary("Create a widget")
-    func create(model.Widget body): gebweb.Response {
-        let row = {"id": body.id, "name": body.name};
-        this.repository.save(row);
-        return this.created(row, "/widgets/" + body.id);
+    @ApiResponse(201, "Created", schema: model.Widget)
+    func create(@Body model.NewWidget input): gebweb.Response {
+        let saved = this.repository.create(input);
+        return this.created(saved, "/widgets/${saved.id}");
     }
 }
 `
+}
+
+func widgetMigration(driver string) string {
+	id := "INTEGER PRIMARY KEY AUTOINCREMENT"
+	if driver == "postgres" || driver == "pgvector" {
+		id = "BIGSERIAL PRIMARY KEY"
+	} else if driver == "mysql" {
+		id = "BIGINT PRIMARY KEY AUTO_INCREMENT"
+	}
+	return "-- +gebweb up\nCREATE TABLE widgets (id " + id + ", name VARCHAR(255) NOT NULL);\n\n-- +gebweb down\nDROP TABLE widgets;\n"
+}
+
+func appContent(opts newOptions) string {
+	controller := "widget_controller"
+	features := ""
+	if opts.typ == "app" {
+		controller = "home_controller"
+		features = "    gebweb.useViews(app, \"templates\");\n    gebweb.useStaticAssets(app, \"build/assets\");\n"
+	}
+	return fmt.Sprintf(`/** @allowUnusedImports */
+module app;
+import db;
+import gebweb;
+import %s;
+
+export func build(db.Connection conn): gebweb.GebwebApp {
+    let app = gebweb.app();
+    gebweb.registerInstance(app, db.Connection, conn);
+    gebweb.useOps(app);
+%s    return app;
+}
+`, controller, features)
 }
 
 func templateContent(name string) string {
@@ -409,100 +424,106 @@ func templateContent(name string) string {
 }
 
 func mainContent(opts newOptions) string {
-	controllerCtor := "ctrl.WidgetController(repository)"
-	ctrlImport := "import widget_controller as ctrl;"
-	if opts.typ == "app" {
-		controllerCtor = "ctrl.HomeController(repository)"
-		ctrlImport = "import home_controller as ctrl;"
-	}
+	return fmt.Sprintf(`module main;
+import app as application;
+import db;
+import dotenv;
+import gebweb;
+import gebweb.cli as cli;
+import io;
+import sys;
 
-	var b strings.Builder
-	b.WriteString("module main;\n")
-	b.WriteString("import gebweb;\n")
-	b.WriteString("import gebweb.cli as cli;\n")
-	b.WriteString("import io;\n")
-	b.WriteString("import sys;\n")
-	b.WriteString("import dotenv;\n")
-	b.WriteString("import db;\n")
-	b.WriteString("import widget_repository as repo;\n")
-	b.WriteString(ctrlImport + "\n\n")
-	b.WriteString("func envOr(string key, string fallback): string {\n")
-	b.WriteString("    let v = sys.getenv(key);\n")
-	b.WriteString("    return v == null ? fallback : v as string;\n")
-	b.WriteString("}\n\n")
-	b.WriteString("/* Entry point. Run directly with `gebweb dev` or build with\n")
-	b.WriteString(" * `gebweb build`; both invoke main. */\n")
-	b.WriteString("export func main(list<string> args): int {\n")
-	b.WriteString("    if (io.exists(\".env\")) {\n")
-	b.WriteString("        dotenv.loadAndApply(\".env\");\n")
-	b.WriteString("    }\n")
-	b.WriteString("    # Answers --help, --version and bad flags before the database is opened.\n")
-	fmt.Fprintf(&b, "    cli.checkArgs(args, {\"name\": \"%s\", \"port\": %d});\n", opts.name, opts.port)
-	fmt.Fprintf(&b, "    let conn = db.connect(envOr(\"DB_DRIVER\", \"%s\"), envOr(\"DATABASE_URL\", \"%s\"));\n",
-		dbDriver(opts.db), dbDSN(opts.db))
-	b.WriteString("    let repository = repo.WidgetRepository(conn);\n")
-	fmt.Fprintf(&b, "    let app = gebweb.setInfo(gebweb.app([%s]), {\n", controllerCtor)
-	fmt.Fprintf(&b, "        \"title\": \"%s\",\n", opts.name)
-	b.WriteString("        \"version\": sys.appInfo()[\"version\"],\n")
-	b.WriteString("    });\n")
-	if opts.typ == "app" {
-		b.WriteString("    gebweb.useViews(app, \"templates\");\n")
-		b.WriteString("    gebweb.useStaticAssets(app, \"build/assets\");\n")
-	}
-	b.WriteString("    gebweb.onShutdown(app, \"database\", func(): void {\n")
-	b.WriteString("        conn.close();\n")
-	b.WriteString("    });\n")
-	b.WriteString("    # Port, TLS and --dev come from flags or GEBWEB_* variables; Ctrl+C drains and runs shutdown hooks.\n")
-	fmt.Fprintf(&b, "    gebweb.cli(app, {\"name\": \"%s\", \"port\": %d});\n", opts.name, opts.port)
-	b.WriteString("    return 0;\n")
-	b.WriteString("}\n")
-	return b.String()
+export func main(list<string> args): int {
+    for (path in [".env.local", ".env"]) {
+        if (io.exists(path)) {
+            dotenv.loadAndApply(path);
+        }
+    }
+    let defaults = {"name": "%s", "port": %d};
+    cli.checkArgs(args, defaults);
+    let conn = db.connect(
+        sys.getenv("DB_DRIVER") ?? "%s",
+        sys.getenv("DATABASE_URL") ?? "%s"
+    );
+    ?gebweb.GebwebApp app = null;
+    try {
+        app = application.build(conn);
+        gebweb.onShutdown(app as gebweb.GebwebApp, "database", func(): void {
+            conn.close();
+        });
+        gebweb.cli(app as gebweb.GebwebApp, defaults);
+    } finally {
+        if (app == null) {
+            conn.close();
+        } else {
+            gebweb.shutdown(app as gebweb.GebwebApp);
+        }
+    }
+    return 0;
+}
+`, opts.name, opts.port, dbDriver(opts.db), dbDSN(opts.db))
 }
 
 func testContent(opts newOptions) string {
-	controllerCtor := "ctrl.WidgetController(repository)"
-	ctrlImport := "import widget_controller as ctrl;"
 	path := "/widgets"
+	extra := ""
 	if opts.typ == "app" {
-		controllerCtor = "ctrl.HomeController(repository)"
-		ctrlImport = "import home_controller as ctrl;"
 		path = "/"
-	}
+	} else {
+		extra = `
+    @test
+    func createsDistinctValidatedRecords(): void {
+        let first = this.client.post("/widgets", {"name": "First", "id": 99});
+        let second = this.client.post("/widgets", {"name": "Second", "id": 99});
 
-	var b strings.Builder
-	b.WriteString("import test;\n")
-	b.WriteString("import gebweb;\n")
-	b.WriteString("import db;\n")
-	b.WriteString("import widget_repository as repo;\n")
-	b.WriteString(ctrlImport + "\n\n")
-	b.WriteString("class MainTest extends test.Test {\n")
-	b.WriteString("    func buildApp(): gebweb.GebwebApp {\n")
-	b.WriteString("        let conn = db.connect(\"sqlite\", \":memory:\");\n")
-	b.WriteString("        let repository = repo.WidgetRepository(conn);\n")
-	fmt.Fprintf(&b, "        let app = gebweb.app([%s]);\n", controllerCtor)
-	if opts.typ == "app" {
-		b.WriteString("        gebweb.useViews(app, \"templates\");\n")
-		b.WriteString("        gebweb.useStaticAssets(app, \"build/assets\");\n")
+        first.assertStatus(201);
+        second.assertStatus(201);
+        this.assertTrue(first.json()["id"] != second.json()["id"]);
+        this.assertEquals(
+            "First",
+            this.client.get(first.header("Location") as string).json()["name"]
+        );
+        this.assertEquals(2, (this.client.get("/widgets").json() as list<any>).length());
+    }
+
+    @test
+    func invalidInputDoesNotWrite(): void {
+        let response = this.client.post("/widgets", {"name": ""});
+
+        response.assertStatus(422);
+        this.assertEquals(0, (this.client.get("/widgets").json() as list<any>).length());
+    }
+`
 	}
-	b.WriteString("        return app;\n")
-	b.WriteString("    }\n\n")
-	b.WriteString("    @test\n")
-	b.WriteString("    func indexReturns200(): void {\n")
-	b.WriteString("        let client = gebweb.TestClient(this.buildApp());\n")
-	fmt.Fprintf(&b, "        let r = client.get(\"%s\");\n", path)
-	b.WriteString("        this.assertEquals(200, r.status);\n")
-	b.WriteString("    }\n")
-	if opts.typ != "app" {
-		b.WriteString("\n    @test\n")
-		b.WriteString("    func createReturns201(): void {\n")
-		b.WriteString("        let client = gebweb.TestClient(this.buildApp());\n")
-		b.WriteString("        let r = client.post(\"/widgets\", {\"id\": \"w1\", \"name\": \"First\"});\n")
-		b.WriteString("        this.assertEquals(201, r.status);\n")
-		b.WriteString("        this.assertEquals(200, client.get(\"/widgets/w1\").status);\n")
-		b.WriteString("    }\n")
-	}
-	b.WriteString("}\n")
-	return b.String()
+	return fmt.Sprintf(`import app as application;
+import db;
+import gebweb;
+import test;
+
+class MainTest extends test.Test {
+    db.Connection conn;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.conn = db.connect("sqlite", ":memory:");
+        this.conn.exec(
+            "CREATE TABLE widgets (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL)"
+        );
+        this.client = gebweb.TestClient(application.build(this.conn));
+    }
+
+    func tearDown(): void {
+        this.conn.close();
+    }
+
+    @test
+    func indexReturns200(): void {
+        let response = this.client.get("%s");
+
+        response.assertStatus(200);
+    }
+%s}
+`, path, extra)
 }
 
 func readmeContent(opts newOptions) string {
@@ -513,8 +534,9 @@ func readmeContent(opts newOptions) string {
 	}
 	fmt.Fprintf(&b, "# %s\n\nA Gebweb %s (database: %s).\n\n", opts.name, kind, opts.db)
 	b.WriteString("## Install dependencies\n\n    geblang install\n\n")
+	b.WriteString("## Prepare the database\n\n    gebweb migrate up\n\nThe app and migration CLI share DB_DRIVER and DATABASE_URL from the process, .env.local, then .env.\n\n")
 	b.WriteString("## Develop\n\n    gebweb dev\n\n")
-	b.WriteString("## Test\n\n    geblang test src/\n\n")
+	b.WriteString("## Test\n\n    geblang test src/\n    geblang test --runtime=evaluator src/\n\nTests build the same app with an isolated SQLite database and close it in tearDown.\n\n")
 	b.WriteString("## Build\n\n    gebweb build            # single binary at build/app\n")
 	if opts.docker {
 		b.WriteString("    gebweb build --docker   # also (re)generate Docker files\n\n")

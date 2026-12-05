@@ -278,14 +278,15 @@ func runMigrateStatus(_ []string) int {
 // openMigrationDB opens the database from $DATABASE_URL. The URL
 // scheme picks the driver: sqlite, postgres, mysql.
 func openMigrationDB() (*sql.DB, error) {
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		return nil, fmt.Errorf("DATABASE_URL is not set")
-	}
-	driver, connStr, err := splitDSN(dsn)
+	values, err := projectEnvironment(".", os.Environ())
 	if err != nil {
 		return nil, err
 	}
+	driver, connStr, err := migrationConnection(values)
+	if err != nil {
+		return nil, err
+	}
+
 	db, err := sql.Open(driver, connStr)
 	if err != nil {
 		return nil, err

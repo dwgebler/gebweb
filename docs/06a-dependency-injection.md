@@ -169,9 +169,11 @@ gebweb.registerInstance(app, NoteRepository, NoteRepository(conn));
 resolve and its result is shared from then on. Use it when building the object
 is expensive and not every run needs it. Register before the app handles its
 first request: controllers are built then, and an instance already injected
-into a controller is not replaced by a later registration. A native type such
-as `db.Connection` cannot be registered directly; register the class that
-holds it, as above.
+into a controller is not replaced by a later registration. Register a shared native connection directly with
+`gebweb.registerInstance(app, db.Connection, conn)`. Classes that take a
+`db.Connection`, `gebweb.Database` or typed SQL repository can then be built
+from their constructors. Use a repository factory only for additional values
+or custom construction. The caller still owns closing the connection.
 
 ### Configuration values
 

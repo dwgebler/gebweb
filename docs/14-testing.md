@@ -394,9 +394,78 @@ add `@ApiResponse` entries for every status the route can return, including
 validation (`422`) and authentication (`401`) failures you exercise in tests.
 The document is rebuilt when routes are added after the client was created.
 
-## Cookies and headers
+## Browser flows with cookies and redirects
 
-The client neither stores cookies nor follows redirects. Copy the cookie's
+For a browser flow, opt into a cookie jar and automatic redirects. Existing
+clients keep their explicit request/response behavior unless these options are
+selected. The jar uses native HTTP cookie parsing, including scope, expiry,
+rotation and deletion; it does not simulate a browser DOM or JavaScript.
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class PreferenceInput {
+    @Assert.notBlank
+    @Assert.regex("^(light|dark)$")
+    string theme;
+}
+
+class Preferences {
+    @Post("/preferences")
+    func save(@Body PreferenceInput input): dict<string, any> {
+        return {
+            "status": 303,
+            "headers": {
+                "Location": "/preferences",
+                "Set-Cookie": "theme=" + input.theme + "; Path=/; HttpOnly",
+            },
+            "body": "",
+        };
+    }
+
+    @Get("/preferences")
+    func show(gebweb.Request request): dict<string, any> {
+        return {"theme": request.cookie("theme") ?? "light"};
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app([Preferences()]), {
+    "cookieJar": true,
+    "followRedirects": true,
+});
+let response = client.form("/preferences", {"theme": "dark"});
+io.println(response.status);
+io.println(response.text());
+io.println(client.cookie("theme"));
+```
+
+```text
+200
+{"theme":"dark"}
+dark
+```
+
+`cookieJar` accepts `true` for a private jar or an existing
+`http.newCookieJar()` to share one. `baseUrl` defaults to
+`http://localhost/`; choose HTTPS when testing Secure cookies.
+`client.cookie(name, path = "/")` reads a cookie matching that URL.
+`client.cookieJar()` returns the native jar, creating one when needed.
+`client.form(path, fields, headers = {})` sends URL-encoded fields; supply
+CSRF tokens deliberately, rather than bypassing protection.
+
+`followRedirects` follows same-origin 301/302/303/307/308 responses, up to
+`maxRedirects` (default 10). A POST becomes GET for 301/302; 303 becomes GET
+except for HEAD. 307/308 preserve method and body. External redirects are
+returned without dispatching another application, and direct foreign-origin
+URLs are rejected. This in-process client never makes outbound network calls.
+Schema checking, when enabled, checks intermediate responses too.
+
+## Cookies and headers by hand
+
+Without browser options, the client neither stores cookies nor follows
+redirects. This is useful for asserting each response separately. Copy the cookie's
 `name=value` pair into a later `Cookie` header yourself; do not send attributes
 such as `Path` or `HttpOnly` back as request cookies:
 

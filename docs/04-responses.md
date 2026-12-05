@@ -91,8 +91,8 @@ Controllers that extend `gebweb.Controller` have helpers that return a
 
 | Helper | Response |
 |--------|----------|
-| `this.json(data, status = 200)` | `data` as JSON with the given status |
-| `this.created(data, location)` | 201, `data` as JSON, `Location: location` |
+| `this.json(data, status = 200, groups = [])` | `data` as JSON with the given status |
+| `this.created(data, location, groups = [])` | 201, `data` as JSON, `Location: location` |
 | `this.accepted(data = null)` | 202, with `data` as JSON if given |
 | `this.noContent()` | 204, empty body |
 | `this.text(body, status = 200)` | `text/plain` |

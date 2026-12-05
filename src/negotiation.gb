@@ -9,18 +9,22 @@ import csv;
 import xml;
 import gebweb.decorators as deco;
 import gebweb.serialization as ser;
-import gebweb.validation as validation;
 
 let FORMAT_MIME = {
-    "json": "application/json", "csv": "text/csv", "xml": "application/xml",
-    "application/json": "application/json", "text/csv": "text/csv",
+    "json": "application/json",
+    "csv": "text/csv",
+    "xml": "application/xml",
+    "application/json": "application/json",
+    "text/csv": "text/csv",
     "application/xml": "application/xml",
 };
 
 export func findProducesDecorator(any handler): ?dict<string, any> {
     for (d in deco.decoratorsOf(handler)) {
         let dec = d as dict<string, any>;
-        if ((dec["name"] as string) == "Produces") { return dec; }
+        if ((dec["name"] as string) == "Produces") {
+            return dec;
+        }
     }
     return null;
 }
@@ -34,7 +38,9 @@ export func declaredMimes(dict<string, any> decorator): list<string> {
             throw RuntimeError("gebweb @Produces: unknown format '${id}' (use json/csv/xml or a supported MIME type)");
         }
         string mime = FORMAT_MIME[id] as string;
-        if (!out.contains(mime)) { out.push(mime); }
+        if (!out.contains(mime)) {
+            out.push(mime);
+        }
     }
     return out;
 }
@@ -42,11 +48,15 @@ export func declaredMimes(dict<string, any> decorator): list<string> {
 /* Parse one Accept header into a list of {mime, q} dicts; malformed q defaults to 1.0. */
 export func parseAccept(string header): list<dict<string, any>> {
     list<dict<string, any>> out = [];
-    if (header.trim().isEmpty()) { return out; }
+    if (header.trim().isEmpty()) {
+        return out;
+    }
     for (part in header.split(",")) {
         let segs = part.split(";");
         string mime = segs[0].trim().lower();
-        if (mime.isEmpty()) { continue; }
+        if (mime.isEmpty()) {
+            continue;
+        }
         float q = 1.0f;
         for (i in zrange(1, segs.length())) {
             string s = segs[i].trim();
@@ -54,7 +64,7 @@ export func parseAccept(string header): list<dict<string, any>> {
                 try {
                     let parsed = s.substring(2, s.length()).toFloat() as float;
                     q = parsed;
-                } catch (Error _e) { }
+                } catch (Error _e) {}
             }
         }
         out.push({"mime": mime, "q": q});
@@ -69,57 +79,73 @@ func acceptScore(string mime, list<dict<string, any>> entries): float {
     for (e in entries) {
         string am = e["mime"] as string;
         float q = e["q"] as float;
-        if (q <= 0.0f) { continue; }
+        if (q <= 0.0f) {
+            continue;
+        }
         bool hit = am == mime || am == "*/*" || am == "${typ}/*";
-        if (hit && q > best) { best = q; }
+        if (hit && q > best) {
+            best = q;
+        }
     }
     return best;
 }
 
 export func negotiate(string accept, list<string> declared): ?string {
-    if (declared.isEmpty()) { return null; }
+    if (declared.isEmpty()) {
+        return null;
+    }
     let entries = parseAccept(accept);
     # no Accept or only wildcard: endpoint default (first declared)
-    if (entries.isEmpty()) { return declared[0]; }
+    if (entries.isEmpty()) {
+        return declared[0];
+    }
     bool onlyStar = true;
     bool anyPositiveStar = false;
     for (e in entries) {
-        if ((e["mime"] as string) != "*/*") { onlyStar = false; }
-        else if ((e["q"] as float) > 0.0f) { anyPositiveStar = true; }
+        if ((e["mime"] as string) != "*/*") {
+            onlyStar = false;
+        } else if ((e["q"] as float) > 0.0f) {
+            anyPositiveStar = true;
+        }
     }
-    if (onlyStar && anyPositiveStar) { return declared[0]; }
+    if (onlyStar && anyPositiveStar) {
+        return declared[0];
+    }
     string chosen = "";
     float bestQ = -1.0f;
     for (mime in declared) {
         float s = acceptScore(mime, entries);
-        if (s > bestQ) { bestQ = s; chosen = mime; }
+        if (s > bestQ) {
+            bestQ = s;
+            chosen = mime;
+        }
     }
-    if (bestQ < 0.0f) { return null; }
+    if (bestQ < 0.0f) {
+        return null;
+    }
     return chosen;
 }
 
 /* Pass plain data through; serialize class instances through @Groups when active. */
 export func filterGroups(any data, list<string> groups): any {
-    if (groups.isEmpty()) { return data; }
-    if (data instanceof list) {
-        list<any> out = [];
-        for (el in data as list<any>) {
-            out.push(validation.isClassInstance(el) ? ser.serialize(el, groups) : el);
-        }
-        return out;
-    }
-    return validation.isClassInstance(data) ? ser.serialize(data, groups) : data;
+    return ser.normalize(data, groups);
 }
 
 func renderScalar(any v): string {
-    if (v == null) { return ""; }
-    if (v instanceof string) { return v as string; }
+    if (v == null) {
+        return "";
+    }
+    if (v instanceof string) {
+        return v as string;
+    }
     return "${v}";
 }
 
 func childrenOf(dict<string, any> d): list<any> {
     list<any> out = [];
-    for (k in d.keys()) { out.push(elementFor(k, d[k])); }
+    for (k in d.keys()) {
+        out.push(elementFor(k, d[k]));
+    }
     return out;
 }
 
@@ -131,7 +157,9 @@ func elementFor(string name, any value): dict<string, any> {
     if (value instanceof list) {
         list<any> items = value as list<any>;
         list<any> ch = [];
-        for (item in items) { ch.push(elementFor("item", item)); }
+        for (item in items) {
+            ch.push(elementFor("item", item));
+        }
         return {"name": name, "children": ch};
     }
     return {"name": name, "text": renderScalar(value)};
@@ -145,7 +173,9 @@ export func dataToXmlElement(any data): dict<string, any> {
     if (data instanceof list) {
         list<any> items = data as list<any>;
         list<any> ch = [];
-        for (item in items) { ch.push(elementFor("item", item)); }
+        for (item in items) {
+            ch.push(elementFor("item", item));
+        }
         return {"name": "items", "children": ch};
     }
     return {"name": "response", "text": renderScalar(data)};
@@ -155,7 +185,12 @@ func problem(int status, string title, string detail): dict<string, any> {
     return {
         "status": status,
         "headers": {"Content-Type": "application/problem+json"},
-        "body": json.stringify({"type": "about:blank", "title": title, "status": status, "detail": detail}),
+        "body": json.stringify({
+            "type": "about:blank",
+            "title": title,
+            "status": status,
+            "detail": detail,
+        }),
     };
 }
 
@@ -163,12 +198,14 @@ func ok(string mime, string body): dict<string, any> {
     return {"status": 200, "headers": {"Content-Type": mime}, "body": body};
 }
 
-export func negotiateResponse(dict<string, any> decorator, dict<string, any> request, any data, any handler): dict<string, any> {
+export func negotiateResponse(dict<string, any> decorator, dict<string, any> request, any data, any handler, ?list<string> outputGroups = null): dict<string, any> {
     list<string> declared = declaredMimes(decorator);
     string accept = "";
     let h = request["headers"] ?? {};
     for (k in (h as dict<string, any>).keys()) {
-        if (k.lower() == "accept") { accept = (h as dict<string, any>)[k] as string; }
+        if (k.lower() == "accept") {
+            accept = (h as dict<string, any>)[k] as string;
+        }
     }
     let chosen = negotiate(accept, declared);
     if (chosen == null) {
@@ -176,11 +213,15 @@ export func negotiateResponse(dict<string, any> decorator, dict<string, any> req
         return problem(406, "Not Acceptable", "this endpoint produces: ${produced}");
     }
     string mime = chosen as string;
-    list<string> groups = handler == null ? [] : ser.handlerGroups(handler);
+    list<string> groups = outputGroups ?? (handler == null ? [] : ser.handlerGroups(handler));
     let payload = filterGroups(data, groups);
     try {
-        if (mime == "application/json") { return ok(mime, json.stringify(payload)); }
-        if (mime == "text/csv") { return ok(mime, csv.stringify(payload)); }
+        if (mime == "application/json") {
+            return ok(mime, json.stringify(payload));
+        }
+        if (mime == "text/csv") {
+            return ok(mime, csv.stringify(payload));
+        }
         return ok(mime, xml.stringify(dataToXmlElement(payload)));
     } catch (Error e) {
         return problem(500, "Internal Server Error", "cannot serialize response to ${mime}: ${e}");

@@ -1,0 +1,110 @@
+import test;
+import gebweb;
+import gebweb.cli as cli;
+import gebweb.events as events;
+import http;
+
+class StartupDependency {}
+
+@Controller("/startup")
+class StartupController {
+    func StartupController(StartupDependency dependency) {}
+
+    @Get("")
+    func index(): string {
+        return "ok";
+    }
+}
+
+class CliStartupTest extends test.Test {
+    @test
+    func failedTlsStartupDrainsListenersAndRunsHooksOnce(): void {
+        for (mode in ["off", "redirect", "serve"]) {
+            let app = gebweb.app([]);
+            list<string> cleanup = [];
+            gebweb.onShutdown(app, "resource", func(): void {
+                cleanup.push("closed");
+            });
+            gebweb.onShutdown(app, "failing", func(): void {
+                throw RuntimeError("cleanup failed");
+            });
+            let occupied = http.listen("127.0.0.1:0", func(dict<string, any> request): dict<string, any> {
+                return {"status": 200, "headers": {}, "body": "occupied"};
+            });
+            let tracked = gebweb.listen(app, "127.0.0.1:0");
+            string address = http.serverAddr(tracked);
+            string port = http.serverAddr(occupied).split(":")[1] as string;
+            string failure = "";
+
+            try {
+                cli.serve(app, {
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "tlsPort": port,
+                    "selfSigned": true,
+                    "http": mode,
+                });
+            } catch (Error error) {
+                failure = error.message;
+            } finally {
+                http.close(occupied);
+            }
+
+            this.assertTrue(failure.contains("address already in use"));
+            this.assertEquals("closed", cleanup.join(","));
+            this.assertTrue(gebweb.isDraining(app));
+            this.assertThrows(func(): void {
+                http.get("http://" + address);
+            });
+            this.assertFalse(gebweb.shutdown(app));
+            this.assertEquals("closed", cleanup.join(","));
+        }
+    }
+
+    @test
+    func failedStartCallbackCleansUpAndPreservesItsError(): void {
+        let app = gebweb.app([]);
+        list<string> cleanup = [];
+        gebweb.onShutdown(app, "resource", func(): void {
+            cleanup.push("closed");
+        });
+        gebweb.on(app, "app.start", func(events.Event event): void {
+            throw ValueError("startup rejected");
+        });
+        string failure = "";
+
+        try {
+            gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        } catch (RuntimeError error) {
+            failure = error.message;
+        }
+
+        this.assertTrue(failure.contains("startup rejected"));
+        this.assertEquals("closed", cleanup.join(","));
+        this.assertTrue(gebweb.shutdown(app));
+        this.assertEquals("closed", cleanup.join(","));
+    }
+
+    @test
+    func discoveryFailureCleansUpBeforeAnyListenerStarts(): void {
+        let app = gebweb.app();
+        list<string> cleanup = [];
+        gebweb.onShutdown(app, "resource", func(): void {
+            cleanup.push("closed");
+        });
+        gebweb.register(app, StartupDependency, func(): StartupDependency {
+            throw RuntimeError("discovery rejected");
+        });
+        string failure = "";
+
+        try {
+            gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        } catch (Error error) {
+            failure = error.message;
+        }
+
+        this.assertTrue(failure.contains("discovery rejected"));
+        this.assertEquals("closed", cleanup.join(","));
+        this.assertTrue(gebweb.isDraining(app));
+    }
+}

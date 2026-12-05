@@ -1,0 +1,47 @@
+module serialization_contract;
+import gebweb;
+import io;
+
+@NamingStrategy("snake_case")
+class Profile {
+    @Groups("read", "profile:write")
+    @Assert.notBlank
+    string displayName;
+
+    @SerializedName("contact_email")
+    @Groups("read", "profile:write")
+    @Assert.email
+    ?string emailAddress;
+
+    @Groups("read")
+    string role = "member";
+
+    @Groups("admin")
+    string internalNote = "private";
+}
+
+@Controller("/profiles")
+@WriteGroups("profile:write")
+class ProfileController {
+    @Post("")
+    @Groups("read")
+    func create(@Body Profile input): Profile {
+        return input;
+    }
+}
+
+export func main(list<string> args): int {
+    let client = gebweb.TestClient(gebweb.app());
+    let response = client.post("/profiles", {
+        "display_name": "Ada",
+        "contact_email": "ada@example.test",
+        "role": "admin",
+        "internal_note": "overwrite",
+    });
+    io.println(response.status);
+    io.println(response.text());
+    if (response.status != 200 || response.json()["role"] != "member" || response.json().contains("internal_note")) {
+        throw RuntimeError("serialization contract failed");
+    }
+    return 0;
+}

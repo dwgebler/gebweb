@@ -7,6 +7,55 @@ work arrives through RabbitMQ, STOMP, SQS, Kafka or another service's broker.
 The framework dispatches each delivery to its registered handlers and
 supervises the selected consumer tasks; the backend owns the broker protocol.
 
+## Connect a broker and declare a handler
+
+Start with the application's message handler, then register the broker handle
+under the name used by `@OnMessage`. Import the handler module from the app's
+factory so discovery can see it.
+
+This handler normalizes a string or binary body, validates its JSON input and
+passes a concrete string into application work. Put it in
+`src/order_handlers.gb`:
+
+<!-- doctest:file order_handlers.gb -->
+```gb
+import bytes;
+import io;
+import json;
+
+@Tag("message.handler")
+export class OrderProcessor {
+    @OnMessage("orders")
+    func handle(dict<string, any> message): void {
+        any raw = message["body"];
+        string body = raw instanceof bytes ? bytes.toString(raw as bytes) : raw as string;
+        let data = json.parse(body) as dict<string, any>;
+        any id = data["orderId"];
+        if (!(id instanceof string) || (id as string).isEmpty()) {
+            throw ValueError("orderId must be a non-empty string");
+        }
+        this.process(id as string);
+    }
+
+    func process(string orderId): void {
+        io.println("processed " + orderId);
+    }
+}
+```
+
+A RabbitMQ connection uses the language's `messaging.connect` factory; the
+[connection example below](#handles-queues-and-topics) shows its options. In the
+app factory, register it with `gebweb.useMessageQueue(app, "orders", queue)`.
+Then start a dedicated worker with `gebweb.runMessageWorker(app)`, or the
+[CLI worker command](15-cli.md). The worker prepares discovery, consumes
+messages, acknowledges successful handling and closes its selected handles
+when it stops. Keep business effects idempotent because deliveries may repeat.
+
+Use environment configuration for broker credentials. Configure a managed
+consumer and a shutdown deadline for a long-running deployment; the later
+sections explain these contracts. HTTP body binding does not run for messages:
+the handler above explicitly validates the external payload.
+
 ## A runnable consumer without a broker
 
 The finite queue below is a test fixture, not a production broker. It holds a
@@ -69,36 +118,6 @@ export class BatchQueue implements messaging.MessageQueue, messaging.ManagedMess
 
     func close(): void {
         this.state.set("closed", true);
-    }
-}
-```
-
-This handler normalizes a string or binary body, validates its JSON input and
-passes a concrete string into application work. Put it in
-`src/order_handlers.gb`:
-
-<!-- doctest:file order_handlers.gb -->
-```gb
-import bytes;
-import io;
-import json;
-
-@Tag("message.handler")
-export class OrderProcessor {
-    @OnMessage("orders")
-    func handle(dict<string, any> message): void {
-        any raw = message["body"];
-        string body = raw instanceof bytes ? bytes.toString(raw as bytes) : raw as string;
-        let data = json.parse(body) as dict<string, any>;
-        any id = data["orderId"];
-        if (!(id instanceof string) || (id as string).isEmpty()) {
-            throw ValueError("orderId must be a non-empty string");
-        }
-        this.process(id as string);
-    }
-
-    func process(string orderId): void {
-        io.println("processed " + orderId);
     }
 }
 ```

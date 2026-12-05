@@ -1,0 +1,132 @@
+/**
+ * @title Missing required body fields are validation failures
+ * @summary A request body that leaves out a non-nullable field without a
+ * default is a 422 listing each missing field with code `required` and its
+ * wire path, together with the body's `@Assert` failures, for JSON, form and
+ * list bodies.
+ */
+import test;
+import gebweb;
+
+class Street {
+    string line;
+    ?string unit;
+}
+
+class Signup {
+    @Assert.notBlank
+    string name;
+
+    @Assert.email
+    string email;
+
+    @SerializedName("zip_code")
+    string zipCode;
+
+    @Valid
+    Street street;
+
+    ?string referrer;
+    int seats = 1;
+}
+
+class Pet {
+    @Assert.notBlank
+    string kind;
+}
+
+class SignupController {
+    @Post("/signups")
+    func create(Signup body): dict<string, any> {
+        return {"name": body.name, "seats": body.seats, "referrer": body.referrer};
+    }
+
+    @Post("/pets")
+    func pets(list<Pet> body): dict<string, any> {
+        return {"count": body.length()};
+    }
+}
+
+func errorList(any r): list<string> {
+    list<string> out = [];
+    for (e in r.json()["errors"] as list<any>) {
+        let d = e as dict<string, any>;
+        out.push("${d["field"]}:${d["code"]}");
+    }
+    return out;
+}
+
+class RequiredBodyFieldsTest extends test.Test {
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.client = gebweb.TestClient(gebweb.app([SignupController()]));
+    }
+
+    @test
+    func completeBodyPasses(): void {
+        let r = this.client.post("/signups", {
+            "name": "Ada",
+            "email": "ada@example.com",
+            "zip_code": "EC1",
+            "street": {"line": "1 Main St"},
+        });
+        this.assertEquals(200, r.status);
+        this.assertEquals({"name": "Ada", "seats": 1, "referrer": null}, r.json());
+    }
+
+    @test
+    func missingTopLevelFieldIs422(): void {
+        let r = this.client.post("/signups", {
+            "name": "Ada",
+            "email": "ada@example.com",
+            "street": {"line": "x"},
+        });
+        this.assertEquals(422, r.status);
+        this.assertEquals(["zip_code:required"], errorList(r));
+        let first = (r.json()["errors"] as list<any>)[0] as dict<string, any>;
+        this.assertEquals("is required", first["message"]);
+    }
+
+    @test
+    func missingNestedFieldReportsItsPath(): void {
+        let r = this.client.post("/signups", {
+            "name": "Ada",
+            "email": "ada@example.com",
+            "zip_code": "EC1",
+            "street": {"unit": "2"},
+        });
+        this.assertEquals(422, r.status);
+        this.assertEquals(["street.line:required"], errorList(r));
+    }
+
+    @test
+    func missingFieldsAndAssertFailuresAreReportedTogether(): void {
+        let r = this.client.post("/signups", {"email": "not-an-email", "street": {}});
+        this.assertEquals(422, r.status);
+        this.assertEquals(
+            ["name:required", "zip_code:required", "street.line:required", "email:email"],
+            errorList(r)
+        );
+    }
+
+    @test
+    func formBodyReportsMissingFields(): void {
+        let r = this.client.request(
+            "POST",
+            "/signups",
+            "name=&email=ada%40example.com",
+            {"Content-Type": "application/x-www-form-urlencoded"}
+        );
+        this.assertEquals(422, r.status);
+        this.assertEquals(["zip_code:required", "street:required", "name:notBlank"], errorList(r));
+    }
+
+    @test
+    func listBodyElementsReportTheirIndex(): void {
+        let r = this.client.post("/pets", [{"kind": "cat"}, {}]);
+        this.assertEquals(422, r.status);
+        this.assertEquals(["[1].kind:required"], errorList(r));
+        this.assertEquals(200, this.client.post("/pets", [{"kind": "cat"}]).status);
+    }
+}

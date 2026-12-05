@@ -26,6 +26,8 @@ module gebweb.testclient;
  */
 
 import json;
+import http;
+import url;
 import bytes;
 import datetime;
 import io;
@@ -63,7 +65,14 @@ export class TestResponse {
             throw AssertionError("assertMatchesSchema needs a response returned by TestClient");
         }
         let contract = (this.contractSource as callable)() as contractmod.Contract;
-        let failure = contract.check(this.method, this.path, this.status, this.headers, this.body, true);
+        let failure = contract.check(
+            this.method,
+            this.path,
+            this.status,
+            this.headers,
+            this.body,
+            true
+        );
         if (failure != null) {
             throw AssertionError(failure as string);
         }
@@ -132,6 +141,11 @@ export class TestClient {
     bool validateSchemas;
     ?contractmod.Contract contract;
     int contractRoutes;
+    string baseUrl;
+    bool followRedirects;
+    int maxRedirects;
+    bool browserMode;
+    ?http.CookieJar cookies;
 
     /**
      * `opts.transaction: true` opens a transaction on the useTransactions
@@ -146,13 +160,34 @@ export class TestClient {
         this.clientIp = opts.contains("clientIp") ? opts["clientIp"] as string : "127.0.0.1";
         this.transactional = (opts["transaction"] ?? false) as bool;
         this.validateSchemas = (opts["validateSchemas"] ?? false) as bool;
+        this.baseUrl = (opts["baseUrl"] ?? "http://localhost/") as string;
+        let base = url.URL(this.baseUrl);
+        if ((base.scheme() != "http" && base.scheme() != "https") || base.host().isEmpty()) {
+            throw ValueError("TestClient baseUrl must be an absolute HTTP(S) URL");
+        }
+        this.followRedirects = (opts["followRedirects"] ?? false) as bool;
+        this.maxRedirects = (opts["maxRedirects"] ?? 10) as int;
+        if (this.maxRedirects < 0) {
+            throw ValueError("TestClient maxRedirects must not be negative");
+        }
+        this.cookies = null;
+        let cookieOption = opts["cookieJar"] ?? false;
+        if (cookieOption instanceof http.CookieJar) {
+            this.cookies = cookieOption as http.CookieJar;
+        } else if (cookieOption == true) {
+            this.cookies = http.newCookieJar();
+        } else if (cookieOption != false) {
+            throw ValueError("TestClient cookieJar must be true, false or an http.CookieJar");
+        }
+        this.browserMode = this.cookies != null || this.followRedirects || opts.contains("baseUrl");
         this.contract = null;
         this.contractRoutes = -1;
         if (this.transactional) {
-            if (app.transactionConfig == null) {
-                throw RuntimeError("TestClient transaction option needs gebweb.useTransactions(app, conn) first");
+            let cfg = appmod.transactionConfigFor(app);
+            if (cfg == null) {
+                throw RuntimeError("TestClient transaction option needs a db.Connection registered with gebweb.registerInstance, or gebweb.useTransactions(app, conn)");
             }
-            txmod.beginTest(app.transactionConfig as txmod.TransactionConfig);
+            txmod.beginTest(cfg as txmod.TransactionConfig);
         }
     }
 
@@ -160,7 +195,9 @@ export class TestClient {
     func contractFor(): contractmod.Contract {
         int routes = this.app.routeMetadata.length();
         if (this.contract == null || routes != this.contractRoutes) {
-            this.contract = contractmod.Contract(openapi.build(this.app.info, this.app.routeMetadata, this.app.auth));
+            this.contract = contractmod.Contract(
+                openapi.build(this.app.info, this.app.routeMetadata, this.app.auth)
+            );
             this.contractRoutes = routes;
         }
         return this.contract as contractmod.Contract;
@@ -223,7 +260,10 @@ export class TestClient {
                 content = p["content"];
             }
             body = bytes.concat(body, bytes.fromString(head));
-            body = bytes.concat(body, content instanceof bytes ? content as bytes : bytes.fromString(content as string));
+            body = bytes.concat(
+                body,
+                content instanceof bytes ? content as bytes : bytes.fromString(content as string)
+            );
             body = bytes.concat(body, bytes.fromString("\r\n"));
         }
         body = bytes.concat(body, bytes.fromString("--" + boundary + "--\r\n"));
@@ -234,7 +274,90 @@ export class TestClient {
         return this.send("POST", path, body, headers);
     }
 
+    func cookieJar(): http.CookieJar {
+        if (this.cookies == null) {
+            this.cookies = http.newCookieJar();
+            this.browserMode = true;
+        }
+        return this.cookies as http.CookieJar;
+    }
+
+    func cookie(string name, string path = "/"): ?string {
+        if (this.cookies == null) {
+            return null;
+        }
+        let target = url.URL(this.baseUrl).resolve(path).toString();
+        for (entry in (this.cookies as http.CookieJar).cookies(target)) {
+            if (entry["name"] == name) {
+                return entry["value"] as string;
+            }
+        }
+        return null;
+    }
+
+    func form(string path, dict<string, any> fields, dict<string, any> headers = {}): TestResponse {
+        list<string> pairs = [];
+        for (name, value in fields) {
+            pairs.push(url.encode(name) + "=" + url.encode(value as string));
+        }
+        let merged = headers.copy();
+        merged["Content-Type"] = "application/x-www-form-urlencoded";
+        return this.send("POST", path, pairs.join("&"), merged);
+    }
+
     func send(string method, string path, any body, dict<string, any> headers): TestResponse {
+        if (!this.browserMode) {
+            return this.sendOnce(method, path, body, headers.copy());
+        }
+        any target = url.URL(this.baseUrl).resolve(path);
+        string expectedOrigin = originFor(this.baseUrl);
+        dict<string, any> currentHeaders = headers.copy();
+        int redirects = 0;
+        while (true) {
+            string address = target.toString();
+            if (originFor(address) != expectedOrigin) {
+                throw ValueError("TestClient only dispatches URLs on its baseUrl origin");
+            }
+            let requestHeaders = currentHeaders.copy();
+            if (this.cookies != null && headerKey(requestHeaders, "cookie") == "") {
+                list<string> pairs = [];
+                for (entry in (this.cookies as http.CookieJar).cookies(address)) {
+                    pairs.push((entry["name"] as string) + "=" + (entry["value"] as string));
+                }
+                if (!pairs.isEmpty()) {
+                    requestHeaders["Cookie"] = pairs.join("; ");
+                }
+            }
+            let result = this.sendOnce(method, pathFor(address), body, requestHeaders, address);
+            if (this.cookies != null) {
+                (this.cookies as http.CookieJar).receiveCookies(address, result.headers);
+            }
+            let location = result.header("Location");
+            if (!this.followRedirects || location == null || ![301, 302, 303, 307, 308].contains(result.status)) {
+                return result;
+            }
+            let destination = target.resolve(location as string);
+            if (originFor(destination.toString()) != expectedOrigin) {
+                return result;
+            }
+            if (redirects >= this.maxRedirects) {
+                throw RuntimeError("TestClient redirect limit exceeded");
+            }
+            redirects += 1;
+            if ((result.status == 303 && method.upper() != "HEAD") || ((result.status == 301 || result.status == 302) && method.upper() == "POST")) {
+                method = "GET";
+                body = null;
+                for (name in currentHeaders.keys()) {
+                    if ((name as string).lower() == "content-type" || (name as string).lower() == "content-length") {
+                        currentHeaders.delete(name);
+                    }
+                }
+            }
+            target = destination;
+        }
+    }
+
+    func sendOnce(string method, string path, any body, dict<string, any> headers, string address = ""): TestResponse {
         /* The path argument may include a query string (`/x?a=1`).
          * Split it once here and surface both components in the
          * request dict. The downstream binder consults `query` first
@@ -268,6 +391,21 @@ export class TestClient {
             "clientIp": this.clientIp,
             "remoteAddr": this.clientIp.contains(":") ? "[${this.clientIp}]:0" : "${this.clientIp}:0",
         };
+        if (!address.isEmpty()) {
+            let target = url.URL(address);
+            string host = target.host();
+            if (host.contains(":")) {
+                host = "[" + host + "]";
+            }
+            if (!target.port().isEmpty()) {
+                host += ":" + target.port();
+            }
+            request["scheme"] = target.scheme();
+            request["host"] = host;
+            if (headerKey(headers, "host") == "") {
+                headers["Host"] = host;
+            }
+        }
         let response = (this.dispatch)(request) as dict<string, any>;
         int status = 200;
         if (response.contains("status")) {
@@ -298,15 +436,55 @@ export class TestClient {
             }
         }
         TestClient client = this;
-        let result = TestResponse(status, respHeaders, respBody, method, decodedPath, func(): contractmod.Contract {
-            return client.contractFor();
-        });
+        let result = TestResponse(
+            status,
+            respHeaders,
+            respBody,
+            method,
+            decodedPath,
+            func(): contractmod.Contract { return client.contractFor(); }
+        );
         if (this.validateSchemas) {
-            let failure = this.contractFor().check(method, decodedPath, status, respHeaders, respBody, false);
+            let failure = this.contractFor().check(
+                method,
+                decodedPath,
+                status,
+                respHeaders,
+                respBody,
+                false
+            );
             if (failure != null) {
                 throw AssertionError(failure as string);
             }
         }
         return result;
     }
+}
+
+func headerKey(dict<string, any> headers, string name): string {
+    for (key in headers.keys()) {
+        if ((key as string).lower() == name) {
+            return key as string;
+        }
+    }
+    return "";
+}
+
+func originFor(string address): string {
+    let target = url.URL(address);
+    string port = target.port();
+    if (port.isEmpty()) {
+        port = target.scheme() == "https" ? "443" : "80";
+    }
+    return target.scheme().lower() + "://" + target.host().lower() + ":" + port;
+}
+
+func pathFor(string address): string {
+    let target = url.URL(address).withFragment("");
+    if (target.path().isEmpty()) {
+        target = target.withPath("/");
+    }
+    string clean = target.toString();
+    string tail = clean.substring(clean.indexOf("://") + 3, clean.length());
+    return tail.substring(tail.indexOf("/"), tail.length());
 }

@@ -10,18 +10,16 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/fsnotify/fsnotify"
 )
 
 func main() {
@@ -33,6 +31,8 @@ func main() {
 	switch cmd {
 	case "new":
 		os.Exit(runNew(args))
+	case "doctor":
+		os.Exit(runDoctor(args))
 	case "dev":
 		os.Exit(runDev(args))
 	case "build":
@@ -91,6 +91,8 @@ func runHelp(w io.Writer, args []string) int {
 	switch args[0] {
 	case "new":
 		printNewHelp(w)
+	case "doctor":
+		printDoctorHelp(w)
 	case "dev":
 		printDevHelp(w)
 	case "build":
@@ -139,7 +141,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "                              client from an OpenAPI 3.x spec.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Run during development:")
-	fmt.Fprintln(w, "  dev                         Start the app with hot-reload on src/ changes.")
+	fmt.Fprintln(w, "  dev                         Rebuild and restart on source/config/asset changes.")
+	fmt.Fprintln(w, "  doctor                      Check dependencies, setup, DI and registered routes.")
 	fmt.Fprintln(w, "  routes                      List the registered routes (method + path +")
 	fmt.Fprintln(w, "                              handler).")
 	fmt.Fprintln(w, "")
@@ -169,6 +172,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Typical workflow:")
 	fmt.Fprintln(w, "  gebweb new myapp && cd myapp")
+	fmt.Fprintln(w, "  geblang install")
+	fmt.Fprintln(w, "  gebweb migrate up")
+	fmt.Fprintln(w, "  gebweb doctor")
 	fmt.Fprintln(w, "  gebweb dev")
 	fmt.Fprintln(w, "  gebweb generate controller User")
 	fmt.Fprintln(w, "  gebweb migrate create add_users")
@@ -206,8 +212,8 @@ func printDevHelp(w io.Writer) {
 	fmt.Fprintln(w, "usage: gebweb dev [--entry <path>]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Run the entry script under a file watcher. The watcher walks")
-	fmt.Fprintln(w, "src/ recursively (and any nested subpackages) and restarts the")
-	fmt.Fprintln(w, "process on .gb or .yaml changes in the watched directories.")
+	fmt.Fprintln(w, "the project, including new directories under src/, config/, templates/")
+	fmt.Fprintln(w, "and assets/. It restarts on .gb or .yaml, .env, .html and asset changes.")
 	fmt.Fprintln(w, "Repeated changes within a short window are coalesced into a")
 	fmt.Fprintln(w, "single restart.")
 	fmt.Fprintln(w, "")
@@ -221,7 +227,9 @@ func printDevHelp(w io.Writer) {
 	fmt.Fprintln(w, "  --entry <path>    Entry file. Default: src/main.gb.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Notes:")
-	fmt.Fprintln(w, "  - Project-root config, templates and assets are not watched.")
+	fmt.Fprintln(w, "  - Assets are rebuilt before each restart; failed builds wait for a fix.")
+	fmt.Fprintln(w, "  - Generated build/, dependency and VCS directories are excluded.")
+	fmt.Fprintln(w, "  - App arguments such as --port 9000 are forwarded to the entry point.")
 	fmt.Fprintln(w, "  - For production, prefer `gebweb build` over running `gebweb dev`")
 	fmt.Fprintln(w, "    behind a process manager; the dev loop is optimised for fast")
 	fmt.Fprintln(w, "    iteration, not durability.")
@@ -570,7 +578,14 @@ func printWorkerHelp(w io.Writer) {
 // every change. Coalesces rapid bursts (e.g. editor saves) via a
 // 200 ms debounce.
 func runDev(args []string) int {
-	if hasHelpFlag(args) {
+	helpArgs := args
+	for i, arg := range args {
+		if arg == "--" {
+			helpArgs = args[:i]
+			break
+		}
+	}
+	if hasHelpFlag(helpArgs) {
 		printDevHelp(os.Stdout)
 		return 0
 	}
@@ -579,110 +594,97 @@ func runDev(args []string) int {
 		return 1
 	}
 	entry := "src/main.gb"
-	for i, a := range args {
-		if a == "--entry" && i+1 < len(args) {
-			entry = args[i+1]
+	var applicationArgs []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--entry" {
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "gebweb dev: --entry needs a path")
+				return 2
+			}
+			i++
+			entry = args[i]
+		} else if args[i] == "--" {
+			applicationArgs = append(applicationArgs, args[i+1:]...)
+			break
+		} else {
+			applicationArgs = append(applicationArgs, args[i])
 		}
 	}
 	if !fileExists(entry) {
 		fmt.Fprintf(os.Stderr, "gebweb dev: entry file %q not found\n", entry)
 		return 1
 	}
-
-	// Compile assets once (unminified) so dev serves them from disk; the app
-	// reads the source tree directly since sys.bundleDir() is empty in dev.
-	if cfg, cfgErr := readAssetsConfig("geblang.yaml"); cfgErr != nil {
-		fmt.Fprintf(os.Stderr, "gebweb dev: %v\n", cfgErr)
-		return 1
-	} else if cfg != nil {
-		if err := compileEntryPoints(cfg, assetBuildOptions{minify: false}); err != nil {
-			fmt.Fprintf(os.Stderr, "gebweb dev: %v\n", err)
-			return 1
-		}
+	var assetOutput string
+	if cfg, err := readAssetsConfig("geblang.yaml"); err == nil && cfg != nil {
+		assetOutput = cfg.OutDir
 	}
-
-	watcher, err := fsnotify.NewWatcher()
+	watcher, changes, err := watchDevProject(".", assetOutput)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb dev: %v\n", err)
+		fmt.Fprintf(os.Stderr, "gebweb dev: watch: %v\n", err)
 		return 1
 	}
 	defer watcher.Close()
-	if err := filepath.Walk("src", func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() {
-			return watcher.Add(path)
-		}
-		return nil
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb dev: %v\n", err)
-		return 1
-	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
 	childEnv := devChildEnv(os.Environ())
-	fmt.Printf("gebweb dev: starting %s (watching src/, %s)\n", entry, envEntry(childEnv, "GEBWEB_ENV"))
-	restart := make(chan struct{}, 1)
-	go func() {
-		var debounce *time.Timer
-		for {
-			select {
-			case event, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				if !strings.HasSuffix(event.Name, ".gb") && !strings.HasSuffix(event.Name, ".yaml") {
-					continue
-				}
-				if debounce != nil {
-					debounce.Stop()
-				}
-				debounce = time.AfterFunc(200*time.Millisecond, func() {
-					select {
-					case restart <- struct{}{}:
-					default:
-					}
-				})
-			case err, ok := <-watcher.Errors:
-				if !ok {
-					return
-				}
-				fmt.Fprintf(os.Stderr, "gebweb dev: watcher error: %v\n", err)
-			}
+	fmt.Printf("gebweb dev: starting %s (watching source, configuration, templates and assets, %s)\n", entry, envEntry(childEnv, "GEBWEB_ENV"))
+	waitForChange := func() bool {
+		select {
+		case <-signals:
+			return false
+		case _, ok := <-changes:
+			return ok
 		}
-	}()
+	}
 	for {
-		cmd := exec.Command("geblang", entry)
-		cmd.Env = childEnv
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Stdin = os.Stdin
+		cfg, buildErr := readAssetsConfig("geblang.yaml")
+		if buildErr == nil && cfg != nil {
+			buildErr = compileEntryPoints(cfg, assetBuildOptions{minify: false})
+		}
+		if buildErr != nil {
+			fmt.Fprintf(os.Stderr, "gebweb dev: asset build failed: %v; fix the file to retry\n", buildErr)
+			if !waitForChange() {
+				return 0
+			}
+			continue
+		}
+		cmd := exec.Command("geblang", append([]string{entry}, applicationArgs...)...)
+		cmd.Env, cmd.Stdout, cmd.Stderr, cmd.Stdin = childEnv, os.Stdout, os.Stderr, os.Stdin
 		if err := cmd.Start(); err != nil {
 			fmt.Fprintf(os.Stderr, "gebweb dev: start: %v\n", err)
 			return 1
 		}
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
+		stop := func() {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-done:
+			case <-time.After(12 * time.Second):
+				_ = cmd.Process.Kill()
+				<-done
+			}
+		}
 		select {
-		case <-restart:
-			fmt.Fprintln(os.Stderr, "\ngebweb dev: change detected, restarting")
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-				select {
-				case <-done:
-				case <-time.After(2 * time.Second):
-					_ = cmd.Process.Kill()
-					<-done
-				}
+		case <-signals:
+			stop()
+			return 0
+		case _, ok := <-changes:
+			stop()
+			if !ok {
+				return 0
 			}
+			fmt.Fprintln(os.Stderr, "gebweb dev: change detected, rebuilding assets and restarting")
 		case err := <-done:
-			if err != nil && !errors.Is(err, &exec.ExitError{}) {
-				if _, ok := err.(*exec.ExitError); !ok {
-					fmt.Fprintf(os.Stderr, "gebweb dev: child error: %v\n", err)
-				}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "gebweb dev: child exited: %v; waiting for a file change\n", err)
+			} else {
+				fmt.Fprintln(os.Stderr, "gebweb dev: child exited; waiting for a file change")
 			}
-			fmt.Fprintln(os.Stderr, "gebweb dev: child exited; waiting for a file change to restart")
-			<-restart
-			fmt.Fprintln(os.Stderr, "gebweb dev: restarting")
+			if !waitForChange() {
+				return 0
+			}
 		}
 	}
 }

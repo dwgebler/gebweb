@@ -95,6 +95,8 @@ export class Container {
     dict<string, string> interfaceBindings;
     /* Factories for parameterised types such as `SqlRepository<User>`, keyed by genericKey. */
     dict<string, callable> genericFactories;
+    /* Called with the genericKey of an unregistered parameterised type; returns a value or null. */
+    ?callable genericFallback;
 
     func Container() {
         this.factories = {};
@@ -112,6 +114,7 @@ export class Container {
         this.aliases = {};
         this.interfaceBindings = {};
         this.genericFactories = {};
+        this.genericFallback = null;
     }
 }
 
@@ -397,15 +400,18 @@ export func hasGeneric(Container c, string typeName): bool {
     return found;
 }
 
-/** The shared value for a registerGeneric binding, or null when none is registered. */
+/** The shared value for a registerGeneric binding, else the container's fallback, else null. */
 export func resolveGeneric(Container c, string typeName): any {
     string key = genericKey(typeName);
     c._lock.lock();
     any cached = c.cache.contains(key) ? c.cache[key] : null;
     ?callable factory = c.genericFactories.contains(key) ? c.genericFactories[key] : null;
     c._lock.unlock();
-    if (cached != null || factory == null) {
+    if (cached != null) {
         return cached;
+    }
+    if (factory == null) {
+        return c.genericFallback == null ? null : (c.genericFallback as callable)(key);
     }
     return diCachePut(c, key, (factory as callable)());
 }

@@ -1,80 +1,18 @@
 module gebweb.serialization;
-
-/**
- * `@Groups` serialization filtering. A field decorated with
- * `@Groups("read", "admin")` participates in serialization /
- * deserialization for any operation tagged with `read` OR `admin`.
- * A field with NO `@Groups` decorator is always included (the
- * conservative default - users opt in to filtering by adding the
- * decorator).
- *
- *   class User {
- *       @Groups("read", "admin") string id;
- *       @Groups("read", "write", "admin") string email;
- *       @Groups("admin") string passwordHash;
- *       string updatedAt;                  // always included
- *   }
- *
- * The framework picks the active group from:
- *   - the `@Groups(...)` decorator on a typed controller handler,
- *   - the operation's slot in `@ApiResource(path, {groups: {...}})`,
- *   - the @ApiResource defaults (GET => "read", POST/PUT/PATCH => "write").
- *
- * Two operations:
- *
- *   serialize(instance, groups)
- *       Walk the instance's fields, drop the ones whose @Groups
- *       decorator doesn't include any of the active groups, return
- *       a dict that round-trips through `json.stringify` cleanly.
- *
- *   applyInput(instance, source, groups)
- *       Apply a source dict (typically a parsed request body) to
- *       an existing instance, but only for fields whose @Groups
- *       decorator allows the active group. Untagged fields are
- *       allowed in by default; fields with a @Groups decorator that
- *       excludes all active groups are dropped (silently - they
- *       can't be smuggled through the wire even if a client tries).
- */
-
+import json;
+import clone;
+import gebweb.errors as errors;
 import reflect;
 import gebweb.decorators as gwdec;
+import gebweb.types as types;
+import async.sync as syncmod;
 
-/**
- * The "no filter" sentinel - when the active groups list is empty,
- * every field is included (default behaviour for endpoints that
- * don't specify @Groups).
- */
-let noFilter = [];
+let planLock = syncmod.Mutex();
+dict<any, dict<string, any>> plans = {};
+dict<any, bool> plainClasses = {};
+dict<any, bool> writableClasses = {};
+let plainTypeNames = ["bool", "bytes", "decimal", "dict", "float", "int", "list", "null", "set", "string"];
 
-/** True when at least one of `active` is present in `fieldGroups`. */
-func anyOverlap(list<string> fieldGroups, list<string> active): bool {
-    for (a in active) {
-        for (g in fieldGroups) {
-            if (g == a) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-/** Returns the `@Groups(...)` arguments declared on a field, or
- *  null when the field has no @Groups decorator. */
-func fieldGroupsOf(dict<string, any> field): ?list<string> {
-    if (!field.contains("decorators")) {
-        return null;
-    }
-    for (decValue in field["decorators"] as list<any>) {
-        let dec = decValue as dict<string, any>;
-        if ((dec["name"] as string) != "Groups") {
-            continue;
-        }
-        return groupNames(dec["args"] as list<any>);
-    }
-    return null;
-}
-
-/* Accepts both @Groups("a", "b") and @Groups(["a", "b"]). */
 func groupNames(list<any> args): list<string> {
     list<string> out = [];
     for (arg in args) {
@@ -82,86 +20,590 @@ func groupNames(list<any> args): list<string> {
             out.push(arg as string);
         } else if (arg instanceof list) {
             for (item in arg as list<any>) {
-                if (item instanceof string) {
-                    out.push(item as string);
+                if (!(item instanceof string)) {
+                    throw ValueError("serialization groups must be strings");
                 }
+                out.push(item as string);
+            }
+        } else {
+            throw ValueError("serialization groups must be strings");
+        }
+    }
+    return out;
+}
+
+export func declaredGroups(any target, string name): ?list<string> {
+    if (target == null) {
+        return null;
+    }
+    any current = target;
+    while (current != null) {
+        for (dec in gwdec.decoratorsOf(current)) {
+            if (dec["name"] == name) {
+                return groupNames(dec["args"] as list<any>);
+            }
+        }
+        if (reflect.typeOf(current) != "class") {
+            break;
+        }
+        current = reflect.parentClass(current);
+    }
+    return null;
+}
+
+export func writeGroups(any handler, any controller = null, any bodyClass = null): ?list<string> {
+    for (target in [handler, controller, bodyClass]) {
+        let groups = declaredGroups(target, "WriteGroups");
+        if (groups != null) {
+            return groups;
+        }
+    }
+    return declaredGroups(bodyClass, "Groups");
+}
+
+export func outputGroups(any handler): list<string> {
+    return declaredGroups(handler, "Groups") ?? [];
+}
+
+export func handlerGroups(any target): list<string> {
+    return declaredGroups(target, "Groups") ?? [];
+}
+
+export func fieldVisible(dict<string, any> field, list<string> active): bool {
+    if (active.isEmpty()) {
+        return true;
+    }
+    let groups = fieldGroups(field);
+    if (groups == null) {
+        return true;
+    }
+    return overlaps(groups as list<string>, active);
+}
+
+export func fieldWritable(dict<string, any> field, ?list<string> active): bool {
+    if (active == null) {
+        return true;
+    }
+    let groups = fieldGroups(field);
+    return groups != null && overlaps(groups as list<string>, active as list<string>);
+}
+
+func fieldGroups(dict<string, any> field): ?list<string> {
+    for (dec in (field["decorators"] ?? []) as list<any>) {
+        if (gwdec.bareDecoratorName(dec["name"] as string) == "Groups") {
+            return groupNames(dec["args"] as list<any>);
+        }
+    }
+    return null;
+}
+
+func overlaps(list<string> groups, list<string> active): bool {
+    for (group in groups) {
+        if (active.contains(group)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func namingStrategy(any cls): string {
+    any current = cls;
+    while (current != null) {
+        for (dec in gwdec.decoratorsOf(current)) {
+            if (dec["name"] == "NamingStrategy") {
+                let args = dec["args"] as list<any>;
+                if (args.length() != 1 || args[0] != "snake_case") {
+                    throw ValueError("@NamingStrategy expects snake_case");
+                }
+                return "snake_case";
+            }
+        }
+        current = reflect.parentClass(current);
+    }
+    return "";
+}
+
+func snakeCase(string name): string {
+    string out = "";
+    for (int i = 0; i < name.length(); i += 1) {
+        string ch = name.substring(i, i + 1);
+        bool upper = ch != ch.lower();
+        if (upper && i > 0) {
+            string previous = name.substring(i - 1, i);
+            bool nextLower = i + 1 < name.length() && name.substring(i + 1, i + 2) != name.substring(i + 1, i + 2).upper();
+            if (previous != previous.upper() || previous.isInt() || nextLower) {
+                out += "_";
+            }
+        }
+        out += ch.lower();
+    }
+    return out;
+}
+
+export func fieldName(dict<string, any> field, any cls = null): string {
+    for (dec in (field["decorators"] ?? []) as list<any>) {
+        if (gwdec.bareDecoratorName(dec["name"] as string) == "SerializedName") {
+            let args = dec["args"] as list<any>;
+            if (args.length() != 1 || !(args[0] instanceof string) || (args[0] as string).isEmpty()) {
+                throw ValueError("@SerializedName expects a nonempty string");
+            }
+            return args[0] as string;
+        }
+    }
+    string name = field["name"] as string;
+    return namingStrategy(cls ?? field["declaringClass"]) == "snake_case" ? snakeCase(name) : name;
+}
+
+func plan(any cls): dict<string, any> {
+    planLock.lock();
+    try {
+        if (plans.contains(cls)) {
+            return plans[cls];
+        }
+    } finally {
+        planLock.unlock();
+    }
+    list<dict<string, any>> out = [];
+    list<string> wires = [];
+    dict<string, string> names = {};
+    for (entry in reflect.fields(cls, inherited: true)) {
+        let field = entry as dict<string, any>;
+        string wire = fieldName(field, cls);
+        if (names.contains(wire)) {
+            throw ValueError("ambiguous serialized name '" + wire + "' for " + names[wire] + " and " + (field["name"] as string));
+        }
+        names[wire] = field["name"] as string;
+        out.push(field);
+        wires.push(wire);
+    }
+    dict<string, any> built = {"fields": out, "wires": wires};
+    planLock.lock();
+    try {
+        plans[cls] = built;
+    } finally {
+        planLock.unlock();
+    }
+    return built;
+}
+
+export func fields(any cls): list<dict<string, any>> {
+    return plan(cls)["fields"] as list<dict<string, any>>;
+}
+
+/* A plain class serializes natively to the same JSON, so normalization can skip it. */
+func isPlain(any cls): bool {
+    planLock.lock();
+    try {
+        if (plainClasses.contains(cls)) {
+            return plainClasses[cls];
+        }
+    } finally {
+        planLock.unlock();
+    }
+    bool result = computePlain(cls, []);
+    planLock.lock();
+    try {
+        plainClasses[cls] = result;
+    } finally {
+        planLock.unlock();
+    }
+    return result;
+}
+
+func computePlain(any cls, list<any> visiting): bool {
+    if (visiting.contains(cls)) {
+        return true;
+    }
+    if (cls == null || reflect.isBuiltin(cls)) {
+        return false;
+    }
+    visiting.push(cls);
+    any current = cls;
+    while (current != null) {
+        for (method in reflect.methods(current)) {
+            if (method == "__serialize" || method == "__serialize__") {
+                return false;
+            }
+        }
+        current = reflect.parentClass(current);
+    }
+    let built = plan(cls);
+    let fieldList = built["fields"] as list<dict<string, any>>;
+    let wires = built["wires"] as list<string>;
+    for (int i = 0; i < fieldList.length(); i += 1) {
+        let field = fieldList[i];
+        string name = field["name"] as string;
+        string declared = field["type"] as string;
+        if (name.startsWith("_") || wires[i] != name) {
+            return false;
+        }
+        let child = childClass(field);
+        if (child == null) {
+            for (token in declared.replaceRegex("[^A-Za-z0-9_.]+", " ").trim().split(" ")) {
+                if (!token.isEmpty() && !plainTypeNames.contains(token)) {
+                    return false;
+                }
+            }
+        } else if (unfilterableType(declared) || hasSubclass(child) || !computePlain(child, visiting)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A subclass stored in a field could rename or hide fields, so its parent is not plain. */
+func hasSubclass(any cls): bool {
+    for (other in reflect.classes()) {
+        if (reflect.parentClass(other) == cls) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export func serialize(any instance, list<string> active): dict<string, any> {
+    dict<string, any> out = {};
+    let cls = reflect.class(instance);
+    for (field in fields(cls)) {
+        if (fieldVisible(field, active)) {
+            out[fieldName(field, cls)] = normalize(
+                reflect.getField(instance, field["name"] as string),
+                active
+            );
+        }
+    }
+    return out;
+}
+
+func plainItems(list<any> items): bool {
+    any known = null;
+    for (item in items) {
+        if (item == null || types.isPrimitiveType(typeof(item) as string)) {
+            continue;
+        }
+        if (item instanceof list || item instanceof dict || item instanceof set) {
+            return false;
+        }
+        let cls = reflect.class(item);
+        if (cls != known) {
+            if (cls == null || reflect.isBuiltin(cls) || !isPlain(cls)) {
+                return false;
+            }
+            known = cls;
+        }
+    }
+    return true;
+}
+
+export func normalize(any value, list<string> groups = [], int depth = 0): any {
+    if (depth > 64) {
+        throw ValueError("serialization nesting exceeds 64 levels (check for cycles)");
+    }
+    if (value == null || types.isPrimitiveType(typeof(value) as string)) {
+        return value;
+    }
+    if (value instanceof list) {
+        if (groups.isEmpty() && plainItems(value as list<any>)) {
+            return value;
+        }
+        list<any> out = [];
+        for (item in value as list<any>) {
+            out.push(normalize(item, groups, depth + 1));
+        }
+        return out;
+    }
+    if (value instanceof set) {
+        list<any> out = [];
+        for (item in value as set<any>) {
+            out.push(normalize(item, groups, depth + 1));
+        }
+        return out;
+    }
+    if (value instanceof dict) {
+        dict<string, any> out = {};
+        for (key, item in value as dict<string, any>) {
+            out[key] = normalize(item, groups, depth + 1);
+        }
+        return out;
+    }
+    any cls = null;
+    try {
+        cls = reflect.class(value);
+    } catch (Error error) {
+        return value;
+    }
+    if (cls == null || reflect.isBuiltin(cls) || (groups.isEmpty() && isPlain(cls))) {
+        return value;
+    }
+    if (groups.isEmpty()) {
+        for (method in gwdec.instanceMethodNames(value)) {
+            if (method == "__serialize" || method == "__serialize__") {
+                return normalize((reflect.method(value, method as string))(), groups, depth + 1);
+            }
+        }
+    }
+    let built = plan(cls);
+    let fieldList = built["fields"] as list<dict<string, any>>;
+    let wires = built["wires"] as list<string>;
+    dict<string, any> out = {};
+    for (int i = 0; i < fieldList.length(); i += 1) {
+        let field = fieldList[i];
+        string name = field["name"] as string;
+        if (name.startsWith("_") || !fieldVisible(field, groups)) {
+            continue;
+        }
+        out[wires[i]] = normalize(reflect.getField(value, name), groups, depth + 1);
+    }
+    return out;
+}
+
+func childClass(dict<string, any> field): any {
+    return field["class"] ?? field["elementClass"] ?? field["valueClass"];
+}
+
+let builtinTypeNames = ["any", "bool", "bytes", "callable", "decimal", "dict", "float", "int", "list", "null", "set", "string", "void"];
+
+/* Reflection resolves a class only one container level deep, so deeper class names cannot be filtered. */
+func unfilterableType(string declared): bool {
+    string t = declared.trim().removePrefix("?");
+    int open = t.indexOf("<");
+    string args = open < 0 ? "" : t.substring(open + 1, t.length() - 1);
+    if (!t.contains("|") && !t.contains("&") && !args.contains("<") && !args.contains("|") && !args.contains("&")) {
+        return false;
+    }
+    for (token in t.replaceRegex("[^A-Za-z0-9_.]+", " ").trim().split(" ")) {
+        if (!token.isEmpty() && !builtinTypeNames.contains(token)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export func checkWritable(any cls): void {
+    planLock.lock();
+    try {
+        if (writableClasses.contains(cls)) {
+            return;
+        }
+    } finally {
+        planLock.unlock();
+    }
+    checkWritableFrom(cls, []);
+    planLock.lock();
+    try {
+        writableClasses[cls] = true;
+    } finally {
+        planLock.unlock();
+    }
+}
+
+func checkWritableFrom(any cls, list<any> visited): void {
+    if (cls == null || visited.contains(cls) || reflect.isBuiltin(cls)) {
+        return;
+    }
+    visited.push(cls);
+    for (field in fields(cls)) {
+        let child = childClass(field);
+        if (child == null && unfilterableType(field["type"] as string)) {
+            throw ValueError("write groups cannot filter " + reflect.className(cls) + "." + (field["name"] as string)
+                + " of type " + (field["type"] as string) + "; hold nested values in a class field");
+        }
+        checkWritableFrom(child, visited);
+    }
+}
+
+export func inputData(any source, any cls, ?list<string> groups = null, int depth = 0): any {
+    if (depth > 64) {
+        throw ValueError("input nesting exceeds 64 levels");
+    }
+    if (source == null || cls == null) {
+        return source;
+    }
+    if (source instanceof list) {
+        list<any> out = [];
+        for (item in source as list<any>) {
+            out.push(inputData(item, cls, groups, depth + 1));
+        }
+        return out;
+    }
+    if (!(source instanceof dict)) {
+        return source;
+    }
+    let data = source as dict<string, any>;
+    dict<string, any> out = {};
+    for (field in fields(cls)) {
+        if (!fieldWritable(field, groups)) {
+            continue;
+        }
+        string wire = fieldName(field, cls);
+        if (data.contains(wire)) {
+            any child = data[wire];
+            if (field["valueClass"] != null && child instanceof dict) {
+                dict<string, any> mapped = {};
+                for (key, item in child as dict<string, any>) {
+                    mapped[key] = inputData(item, field["valueClass"], groups, depth + 1);
+                }
+                out[field["name"] as string] = mapped;
+            } else {
+                out[field["name"] as string] = inputData(child, field["class"] ?? field["elementClass"], groups, depth + 1);
             }
         }
     }
     return out;
 }
 
-/**
- * Returns true when a field belongs to the active group set. A
- * field with no `@Groups` decorator is always included; a field
- * with one is included iff at least one tag matches an active
- * group. Active = empty list means no filter (every field passes).
- */
-export func fieldVisible(dict<string, any> field, list<string> active): bool {
-    if (active.length() == 0) {
-        return true;
+func inputFieldValue(any value, dict<string, any> field): any {
+    if (value == null) {
+        return null;
     }
-    let groups = fieldGroupsOf(field);
-    if (groups == null) {
-        return true;
+    string declaredType = field["type"] as string;
+    if (declaredType.startsWith("?")) {
+        declaredType = declaredType.substring(1);
     }
-    return anyOverlap(groups as list<string>, active);
+    if (value instanceof int || value instanceof float || value instanceof decimal) {
+        if (declaredType == "float") {
+            return value as float;
+        }
+        if (declaredType == "decimal") {
+            return value as decimal;
+        }
+    }
+    if (field["valueClass"] != null && value instanceof dict) {
+        dict<string, any> out = {};
+        for (key, item in value as dict<string, any>) {
+            out[key] = item == null ? null : json.parseAs(json.stringify(item), field["valueClass"]);
+        }
+        return out;
+    }
+    any childClass = field["class"] ?? field["elementClass"];
+    if (childClass == null) {
+        return value;
+    }
+    if (value instanceof list) {
+        list<any> out = [];
+        for (item in value as list<any>) {
+            out.push(item == null ? null : json.parseAs(json.stringify(item), childClass));
+        }
+        return out;
+    }
+    return json.parseAs(json.stringify(value), childClass);
 }
 
-/**
- * Serialize an instance to a dict, including only fields whose
- * @Groups membership overlaps with at least one of `active`. An
- * empty `active` list means no filter (every field serialized).
- */
-export func serialize(any instance, list<string> active): dict<string, any> {
-    dict<string, any> out = {};
-    /* Walk the instance directly - reflect.fields(instance) carries
-     * the originating chunk's field decorators even when the call
-     * crosses a module boundary (the bytecode class lookup-by-index
-     * doesn't make it across; runtime.Class.Fields does). */
-    for (entry in reflect.fields(instance, inherited: true)) {
-        let field = entry as dict<string, any>;
-        if (!fieldVisible(field, active)) {
-            continue;
-        }
-        string name = field["name"] as string;
-        out[name] = reflect.getField(instance, name);
+/* Merge-patch semantics, so an update never resets fields the client cannot write. */
+func mergedFieldValue(any current, any incoming, dict<string, any> field, ?list<string> nestedGroups): any {
+    if (incoming instanceof dict && current != null && field["class"] != null && reflect.class(current) == field["class"]) {
+        return mergeInto(clone.deep(current), incoming as dict<string, any>, nestedGroups);
     }
-    return out;
+    if (incoming instanceof dict && current instanceof dict && field["valueClass"] != null) {
+        dict<string, any> merged = (current as dict<string, any>).copy();
+        for (key, item in incoming as dict<string, any>) {
+            if (item == null) {
+                merged.delete(key);
+            } else if (item instanceof dict && merged.contains(key) && merged[key] != null) {
+                merged[key] = mergeInto(clone.deep(merged[key]), item as dict<string, any>, nestedGroups);
+            } else {
+                merged[key] = json.parseAs(json.stringify(item), field["valueClass"]);
+            }
+        }
+        return merged;
+    }
+    return inputFieldValue(incoming, field);
 }
 
-/**
- * Apply a source dict to an instance, but only for fields that
- * are part of the active groups. Mutates the instance in place
- * and returns it for chaining. Fields with @Groups that exclude
- * all active groups are silently dropped from the input - this is
- * the security boundary against clients smuggling protected
- * fields through write endpoints (e.g. `passwordHash` tagged
- * `@Groups("admin")` won't update from a public-facing POST).
- */
-export func applyInput(any instance, dict<string, any> source, list<string> active): any {
-    for (entry in reflect.fields(instance, inherited: true)) {
-        let field = entry as dict<string, any>;
-        if (!fieldVisible(field, active)) {
-            continue;
-        }
+func mergeInto(any target, dict<string, any> canonical, ?list<string> groups): any {
+    for (field in fields(reflect.class(target))) {
         string name = field["name"] as string;
-        if (source.contains(name)) {
-            reflect.setField(instance, name, source[name]);
+        if (canonical.contains(name) && fieldWritable(field, groups)) {
+            reflect.setField(target, name, mergedFieldValue(reflect.getField(target, name), canonical[name], field, groups));
         }
+    }
+    return target;
+}
+
+export func applyInput(any instance, dict<string, any> source, list<string> active, dict<string, any> opts = {}): any {
+    let cls = reflect.class(instance);
+    bool strict = (opts["strict"] ?? false) as bool;
+    ?list<string> nestedGroups = strict ? active : null;
+    let canonical = inputData(source, cls, nestedGroups) as dict<string, any>;
+    let checked = clone.deep(instance);
+    dict<string, any> updates = {};
+    try {
+        for (field in fields(cls)) {
+            string name = field["name"] as string;
+            if ((strict ? fieldWritable(field, active) : fieldVisible(field, active)) && canonical.contains(name)) {
+                let value = mergedFieldValue(reflect.getField(checked, name), canonical[name], field, nestedGroups);
+                reflect.setField(checked, name, value);
+                updates[name] = value;
+            }
+        }
+    } catch (Error error) {
+        throw errors.BadRequestError("invalid input: " + inputError(cls, error.message));
+    }
+    for (name, value in updates) {
+        reflect.setField(instance, name, value);
     }
     return instance;
 }
 
-/** Returns the @Groups arguments on a function / class target, or
- *  the empty list when no @Groups decorator is present. */
-export func handlerGroups(any target): list<string> {
-    for (decValue in gwdec.decoratorsOf(target)) {
-        let dec = decValue as dict<string, any>;
-        if ((dec["name"] as string) != "Groups") {
+/** Rewrites a parseAs field path such as `home.city` or `items[1].sku` to wire names. */
+export func wirePath(any cls, string path): string {
+    list<string> out = [];
+    any current = cls;
+    for (segment in path.split(".")) {
+        string name = segment;
+        string index = "";
+        int bracket = segment.indexOf("[");
+        if (bracket > 0) {
+            name = segment.substring(0, bracket);
+            index = segment.substring(bracket);
+        }
+        ?dict<string, any> found = null;
+        if (current != null) {
+            for (field in fields(current)) {
+                if (field["name"] == name) {
+                    found = field;
+                    break;
+                }
+            }
+        }
+        if (found == null) {
+            out.push(segment);
             continue;
         }
-        return groupNames(dec["args"] as list<any>);
+        out.push(fieldName(found, current) + index);
+        current = childClass(found);
     }
-    return [];
+    return out.join(".");
+}
+
+export func inputError(any cls, string message, int depth = 0): string {
+    if (cls == null || depth > 16) {
+        return message;
+    }
+    for (field in fields(cls)) {
+        string name = field["name"] as string;
+        string wire = fieldName(field, cls);
+        message = message.replace("." + name, "." + wire);
+        message = inputError(childClass(field), message, depth + 1);
+    }
+    return message;
+}
+
+export func checkClasses(list<any> roots): void {
+    list<any> pending = roots.copy();
+    list<any> visited = [];
+    int next = 0;
+    while (next < pending.length()) {
+        let cls = pending[next];
+        next += 1;
+        if (cls == null || visited.contains(cls) || reflect.isBuiltin(cls)) {
+            continue;
+        }
+        visited.push(cls);
+        for (field in fields(cls)) {
+            pending.push(field["class"]);
+            pending.push(field["elementClass"]);
+            pending.push(field["valueClass"]);
+        }
+    }
 }

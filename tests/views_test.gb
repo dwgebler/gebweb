@@ -26,6 +26,7 @@ class ViewsTest extends test.Test {
     @test
     func devReloadsChangedTemplate(): void {
         let dir = io.tempDir("viewreload-");
+        defer io.remove(dir);
         let path = dir + "/t.html";
         writeText(path, "first");
         let e = views.ViewEngine(dir);
@@ -39,6 +40,7 @@ class ViewsTest extends test.Test {
     @test
     func devPreloadRemainsLazy(): void {
         let dir = io.tempDir("view-preload-dev-");
+        defer io.remove(dir);
         writeText(dir + "/broken.html", "{% if true %}");
         let e = views.ViewEngine(dir);
         e.preload(["broken.html"]);
@@ -51,6 +53,7 @@ class ViewsTest extends test.Test {
     @test
     func productionPreloadCompilesNamedTemplates(): void {
         let dir = io.tempDir("view-preload-prod-");
+        defer io.remove(dir);
         writeText(dir + "/one.html", "one");
         writeText(dir + "/two.html", "{{ value }}");
         let e = views.ViewEngine(dir);
@@ -107,6 +110,7 @@ class ViewsTest extends test.Test {
     @test
     func loopScopesShadowWithoutMutatingInput(): void {
         let dir = io.tempDir("view-loop-scope-");
+        defer io.remove(dir);
         writeText(
             dir + "/scope.html",
             "{% set before = name %}"
@@ -129,6 +133,7 @@ class ViewsTest extends test.Test {
     @test
     func nestedLoopScopesRetainOuterValues(): void {
         let dir = io.tempDir("view-nested-scope-");
+        defer io.remove(dir);
         writeText(
             dir + "/nested.html",
             "{% for outer in outers %}"
@@ -147,6 +152,7 @@ class ViewsTest extends test.Test {
     @test
     func includeAndBlockShareTheVisibleScope(): void {
         let dir = io.tempDir("view-shared-scope-");
+        defer io.remove(dir);
         writeText(
             dir + "/partial.html",
             "{{ label }}{% set fromInclude = \"included\" %}"
@@ -166,6 +172,7 @@ class ViewsTest extends test.Test {
     @test
     func failedRenderDoesNotLeakScopeState(): void {
         let dir = io.tempDir("view-scope-error-");
+        defer io.remove(dir);
         writeText(
             dir + "/fail.html",
             "{% for item in items %}{% set leaked = item %}{{ item|explode }}{% endfor %}"
@@ -223,6 +230,7 @@ class ViewsTest extends test.Test {
     @test
     func compiledRepresentationUsesStableOpcodes(): void {
         let dir = io.tempDir("view-opcodes-");
+        defer io.remove(dir);
         writeText(dir + "/partial.html", "partial");
         writeText(
             dir + "/ops.html",
@@ -247,6 +255,7 @@ class ViewsTest extends test.Test {
     @test
     func compilationMergesTextAndFoldsLiteralExpressions(): void {
         let dir = io.tempDir("view-fold-");
+        defer io.remove(dir);
         writeText(
             dir + "/fold.html",
             "A{# removed #}B{{ 1 + 2 * 3 }}{{ true ? \"yes\" : \"no\" }}"
@@ -262,6 +271,7 @@ class ViewsTest extends test.Test {
     @test
     func markerScanPreservesUnicodeAndLiteralBraces(): void {
         let dir = io.tempDir("view-marker-scan-");
+        defer io.remove(dir);
         writeText(
             dir + "/markers.html",
             "alpha \u{03B1} { literal {{ value }} omega { tail"
@@ -276,6 +286,7 @@ class ViewsTest extends test.Test {
     @test
     func largeStaticTemplateScanHasBoundedAllocations(): void {
         let dir = io.tempDir("view-static-scan-");
+        defer io.remove(dir);
         string source = "x".repeat(50 * 1024);
         writeText(dir + "/static.html", source);
         let e = views.ViewEngine(dir);
@@ -293,6 +304,7 @@ class ViewsTest extends test.Test {
     @test
     func compiledFilterIdsPreserveOverridesAndCustomFilters(): void {
         let dir = io.tempDir("view-filter-ops-");
+        defer io.remove(dir);
         writeText(dir + "/filters.html", "{{ name|upper }}|{{ name|doubled }}");
         let e = views.ViewEngine(dir);
         let view = e.load("filters.html");
@@ -310,6 +322,7 @@ class ViewsTest extends test.Test {
     @test
     func compiledTemplateErrorsRemainUseful(): void {
         let dir = io.tempDir("view-errors-");
+        defer io.remove(dir);
         writeText(dir + "/filter.html", "{{ name|missing }}");
         writeText(dir + "/if.html", "{% if true %}missing close");
         let e = views.ViewEngine(dir);
@@ -326,6 +339,7 @@ class ViewsTest extends test.Test {
     @test
     func concurrentFirstLoadAndRenderIsStable(): void {
         let dir = io.tempDir("view-concurrent-");
+        defer io.remove(dir);
         writeText(dir + "/page.html", "<h1>{{ title|upper }}</h1>");
         let e = views.ViewEngine(dir);
         let successes = atomic.AtomicInt(0);
@@ -407,6 +421,7 @@ class ViewsTest extends test.Test {
     @test
     func listLiteralsLoopSetAndFilter(): void {
         let dir = io.tempDir("view-lists-");
+        defer io.remove(dir);
         writeText(
             dir + "/lists.html",
             "{% for level in ['super', 'mega', 'ultra'] %}{{ level }};{% endfor %}"
@@ -427,6 +442,7 @@ class ViewsTest extends test.Test {
     @test
     func listLiteralsAreFreshOnEveryRender(): void {
         let dir = io.tempDir("view-list-fresh-");
+        defer io.remove(dir);
         writeText(dir + "/fresh.html", "{{ ['a'] | grow }}");
         let e = views.ViewEngine(dir);
         e.addFilter("grow", func(any v): any {
@@ -441,6 +457,7 @@ class ViewsTest extends test.Test {
     @test
     func unclosedListLiteralIsAnError(): void {
         let dir = io.tempDir("view-list-error-");
+        defer io.remove(dir);
         writeText(dir + "/open.html", "{{ ['a', 'b' }}");
         let e = views.ViewEngine(dir);
         this.assertThrows(
@@ -452,6 +469,7 @@ class ViewsTest extends test.Test {
     @test
     func titleFilterCapitalisesEachWord(): void {
         let dir = io.tempDir("view-title-");
+        defer io.remove(dir);
         writeText(dir + "/title.html", "{{ name | title }}|{{ 'super' | title }}|{{ '' | title }}");
         let e = views.ViewEngine(dir);
         this.assertEquals("Hello World  Again|Super|", e.render("title.html", {"name": "hELLO wORLD  again"}));
@@ -473,6 +491,7 @@ class ViewReliabilityTest extends test.Test {
     @test
     func missingCachedFileDoesNotLeaveReadLockHeld(): void {
         let dir = io.tempDir("view-lock-");
+        defer io.remove(dir);
         let file = dir + "/page.html";
         writeText(file, "first");
         let engine = ControlledMtimeViews(dir);
@@ -487,6 +506,7 @@ class ViewReliabilityTest extends test.Test {
     @test
     func rejectsInheritanceAndIncludeCyclesButAllowsSiblingIncludes(): void {
         let dir = io.tempDir("view-cycle-");
+        defer io.remove(dir);
         writeText(dir + "/a.html", "{% extends 'b.html' %}");
         writeText(dir + "/b.html", "{% extends './a.html' %}");
         let engine = views.ViewEngine(dir);
@@ -501,6 +521,7 @@ class ViewReliabilityTest extends test.Test {
     @test
     func parentCanIncludeUnexecutedChildBody(): void {
         let dir = io.tempDir("view-include-child-");
+        defer io.remove(dir);
         writeText(dir + "/parent.html", "{% include 'child.html' %}");
         writeText(dir + "/child.html", "{% extends 'parent.html' %}{% block body %}child{% endblock %}");
         this.assertEquals("child", views.ViewEngine(dir).render("child.html", {}));
@@ -517,6 +538,7 @@ class ViewReliabilityTest extends test.Test {
         this.assertEquals("", engine.applyFilter("join", [], [","]));
         this.assertEquals("scalar", engine.applyFilter("join", "scalar", [","]));
         let dir = io.tempDir("view-join-");
+        defer io.remove(dir);
         writeText(dir + "/join.html", "{{ items|join(',') }}");
         this.assertEquals("&lt;x&gt;,2", views.ViewEngine(dir).render("join.html", {"items": ["<x>", 2]}));
     }
@@ -531,6 +553,7 @@ class ViewReloadOptionsTest extends test.Test {
     @test
     func explicitPermanentCacheSkipsFileChecks(): void {
         let dir = io.tempDir("view-permanent-");
+        defer io.remove(dir);
         writeText(dir + "/page.html", "first");
         let engine = views.ViewEngine(dir, {"reload": false});
         engine.preload(["page.html"]);
@@ -546,6 +569,7 @@ class ViewReloadOptionsTest extends test.Test {
     @test
     func explicitReloadChecksChangesAndKeepsPreloadLazy(): void {
         let dir = io.tempDir("view-explicit-reload-");
+        defer io.remove(dir);
         writeText(dir + "/page.html", "first");
         let engine = ExplicitReloadViews(dir, {"reload": true});
         engine.preload(["missing.html"]);
