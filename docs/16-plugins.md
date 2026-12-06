@@ -209,9 +209,9 @@ see [Getting started](01-getting-started.md) for the full entry-point pattern.
 - With `gebweb.app()` discovery, install service-registering plugins before
   discovery runs. Creating a `TestClient`, explicitly calling `gebweb.discover`
   or asking for routes can trigger discovery and construct controllers.
-- An explicit `gebweb.app([ControllerClass])` list constructs its controllers
-  immediately. A plugin installed afterward cannot supply their constructor
-  dependencies retroactively. Prefer discovery and register dependencies first.
+- An explicit `gebweb.app([ControllerClass])` list registers its routes but
+  builds the controllers at startup, like discovery. A plugin installed before
+  the app starts can still supply their constructor dependencies.
 - When one plugin requires another, register the dependency first and validate
   it during setup. There is no dependency resolver or automatic install order.
 - A plugin that opens a pool or another long-lived resource should register a

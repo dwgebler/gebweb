@@ -38,6 +38,8 @@ import gebweb.authentication as authentication;
 import gebweb.binding as binding;
 import gebweb.broadcast as broadcastmod;
 import gebweb.cache as cachemod;
+import gebweb.idempotency as idemmod;
+import web.cache as webcache;
 import gebweb.config as configmod;
 import gebweb.csrf as csrfmod;
 import gebweb.features as featuresmod;
@@ -48,6 +50,7 @@ import store as storemod;
 import gebweb.i18n as i18nmod;
 import gebweb.tenancy as tenancymod;
 import gebweb.health as healthmod;
+import gebweb.hooks as hooks;
 import gebweb.httpclient as httpclientmod;
 import gebweb.oidc as oidcmod;
 import gebweb.webhooks as webhooksmod;
@@ -69,6 +72,7 @@ import gebweb.jobs as jobsmod;
 import gebweb.locks as locksmod;
 import gebweb.mailing as mailingmod;
 import gebweb.messaging as messagingmod;
+import messaging as brokers;
 import gebweb.scheduler as schedmod;
 import gebweb.secretstore as secretsmod;
 import gebweb.security as securitymod;
@@ -76,13 +80,29 @@ import gebweb.signedurl as signedmod;
 import gebweb.transactions as txmod;
 import gebweb.entities as entitiesmod;
 import web.session as sessmod;
+import gebweb.sessionstore as sessionstoremod;
+import gebweb.cachestore as cachestoremod;
 import gebweb.storage as storagemod;
 import gebweb.swaggerui as swaggerui;
 import gebweb.validation as validation;
 import llm as llmmod;
 import gebweb.views as viewsmod;
+import gebweb.profilerbar as profilerbarmod;
+import gebweb.redisbackend as redisbk;
 
 const DEFAULT_SESSION_IDENTITY_KEYS = ["user", "id", "userId", "user_id", "sub"];
+/* Before-middleware runs in this order and after-middleware in reverse, so request context wraps everything. */
+const FRAMEWORK_MIDDLEWARE = [
+    "requestContext",
+    "serverTiming",
+    "security",
+    "etag",
+    "session",
+    "i18n",
+    "tenant",
+    "profilerBar",
+];
+const ENDPOINT_SECTIONS = ["health", "ops", "metrics", "jwks"];
 
 class GebwebApp {
     /* `web.router.newRouter()` returns a {"app": ..., "prefix": ...}
@@ -126,32 +146,50 @@ class GebwebApp {
     dict<string, any> sessionCookieOptions;
     /* Session keys naming the signed-in identity; a change to them rotates the session id. */
     list<string> sessionIdentityKeys;
-    /* The `session:` section of the loaded configuration, used when useSession gets no store. */
-    ?dict<string, any> sessionConfig;
-    /* The `features:` section of the loaded configuration. */
-    ?dict<string, any> featuresConfig;
     ?featuresmod.FeatureFlags featureFlags;
-    /* The `locks:` section of the loaded configuration. */
-    ?dict<string, any> locksConfig;
     ?locksmod.Locks lockService;
-    /* The `broadcast:` section of the loaded configuration, read by useBroadcast. */
-    ?dict<string, any> broadcastConfig;
+    /* Feature sections of the loaded configuration, unresolved, by section name. */
+    dict<string, any> featureSections;
+    /* How each feature was configured: "code" (options or a backend given) or "section". */
+    dict<string, string> featureOwners;
+    /* The first code call that configured each code-owned feature. */
+    dict<string, string> featureCalls;
+    /* The configuration file each top-level section came from. */
+    dict<string, string> sectionSources;
+    /* Framework endpoints by "METHOD path"; a path a remount dropped answers 404. */
+    dict<string, callable> endpointHandlers;
+    dict<string, string> endpointFeatures;
+    set<string> endpointRoutes;
+    /* Middleware installed by sections, run ahead of app middleware in FRAMEWORK_MIDDLEWARE order. */
+    dict<string, list<callable>> sectionBefore;
+    dict<string, list<callable>> sectionAfter;
+    list<callable> frameworkBefore;
+    list<callable> frameworkAfter;
+    bool frameworkSlots;
+    string installingSection;
     ?txmod.TransactionConfig transactionConfig;
+    /* A useTransactions call whose connection resolves at startup or first use. */
+    ?dict<string, any> transactionRequest;
     syncmod.Mutex transactionLock;
     ?signedmod.SignedUrlConfig signedUrlConfig;
     /* The AuthFlows service from gebweb.authFlows; typed any because that module imports this one. */
     ?any authFlows;
     ?callable verifiedCheck;
-    ?dict<string, any> authFlowsConfig;
+    /* Permission, scope and role extractors by use* name, applied to whichever authenticator is set. */
+    dict<string, callable> authHooks;
+    /* Section steps supplied by the gebweb facade for modules that import this one. */
+    dict<string, callable> sectionHooks;
     /* Plugins registered via gebweb.plugin(app, ...). Order of
      * registration is preserved; findPlugin walks linearly. */
     list<pluginmod.PluginContract> plugins;
     /* View engine registered via gebweb.useViews(app, dir). */
     ?viewsmod.ViewEngine viewEngine;
-    /* Background-job config registered via gebweb.useJobs(app, conn). */
+    /* Background-job config registered via gebweb.useJobs(app). */
     ?jobsmod.JobConfig jobConfig;
     /* Scheduler config registered via gebweb.useScheduler(app, ...). */
     ?schedmod.ScheduleConfig schedulerConfig;
+    ?dict<string, any> schedulerRequest;
+    syncmod.Mutex schedulerLock;
     /* Event-bus config registered via gebweb.useEvents(app). */
     ?eventsmod.EventConfig eventConfig;
     /* Mailer transport registered via gebweb.useMailer(app, t). */
@@ -180,6 +218,25 @@ class GebwebApp {
      * Consulted when %secret(...)% markers resolve in YAML
      * parameters. Null = no provider, marker resolution throws. */
     ?secretsmod.SecretsProvider secretsProvider;
+    /* The `database:` section, or null. */
+    ?dict<string, any> databaseConfig;
+    /* Declared connections by name, default first; values are the raw section options. */
+    dict<string, dict<string, any>> connectionSpecs;
+    dict<string, string> connectionOverrides;
+    dict<string, any> namedConnections;
+    syncmod.Mutex connectionLock;
+    /* Declared redis clients by name, default first; values are the raw section options. */
+    dict<string, dict<string, any>> redisSpecs;
+    dict<string, any> redisClients;
+    /* The `messaging:` section's handles by name, raw. */
+    dict<string, any> messagingSpecs;
+    /* Resources built from configuration, closed after the shutdown hooks in reverse order. */
+    list<dict<string, any>> ownedResources;
+    syncmod.Mutex resourceLock;
+    /* Controllers listed by class; built, and their routes mounted, at startup. */
+    list<dict<string, any>> lazyControllers;
+    syncmod.Mutex controllerLock;
+    syncmod.Mutex sectionLock;
 
     func GebwebApp() {
         this.router = webrouter.newRouter();
@@ -210,23 +267,36 @@ class GebwebApp {
         this.sessionStore = null;
         this.sessionCookieOptions = {};
         this.sessionIdentityKeys = DEFAULT_SESSION_IDENTITY_KEYS.copy();
-        this.sessionConfig = null;
-        this.featuresConfig = null;
         this.featureFlags = null;
-        this.locksConfig = null;
         this.lockService = null;
-        this.broadcastConfig = null;
+        this.featureSections = {};
+        this.featureOwners = {};
+        this.featureCalls = {};
+        this.sectionSources = {};
+        this.endpointHandlers = {};
+        this.endpointFeatures = {};
+        this.endpointRoutes = [] as set<string>;
+        this.sectionBefore = {};
+        this.sectionAfter = {};
+        this.frameworkBefore = [];
+        this.frameworkAfter = [];
+        this.frameworkSlots = false;
+        this.installingSection = "";
         this.transactionConfig = null;
+        this.transactionRequest = null;
         this.transactionLock = syncmod.Mutex();
         this.signedUrlConfig = null;
         this.authFlows = null;
         this.verifiedCheck = null;
-        this.authFlowsConfig = null;
+        this.authHooks = {};
+        this.sectionHooks = {};
         this.docsGuard = null;
         this.plugins = [];
         this.viewEngine = null;
         this.jobConfig = null;
         this.schedulerConfig = null;
+        this.schedulerRequest = null;
+        this.schedulerLock = syncmod.Mutex();
         this.eventConfig = null;
         this.mailerTransport = null;
         this.llmClient = null;
@@ -235,6 +305,20 @@ class GebwebApp {
         this.viewContextInjectors = {};
         this.parameters = {};
         this.secretsProvider = null;
+        this.databaseConfig = null;
+        this.connectionSpecs = {};
+        this.connectionOverrides = {};
+        this.namedConnections = {};
+        this.connectionLock = syncmod.Mutex();
+        this.redisSpecs = {};
+        this.redisClients = {};
+        this.messagingSpecs = {};
+        this.ownedResources = [];
+        this.resourceLock = syncmod.Mutex();
+        this.lazyControllers = [];
+        this.controllerLock = syncmod.Mutex();
+        this.sectionLock = syncmod.Mutex();
+        wireConnectionResolver(this);
     }
 }
 
@@ -372,7 +456,7 @@ func substituteParamString(GebwebApp app, string s, set<string> resolving): any 
         }
         int rel = s.substring(absPct + 1, len).indexOf("%");
         if (rel < 0) {
-            throw RuntimeError("gebweb config: unterminated % in '" + s + "'");
+            throw RuntimeError("gebweb config: unterminated % in '" + configmod.maskDatabaseUrl(s) + "'");
         }
         int absClose = absPct + 1 + rel;
         string token = s.substring(absPct + 1, absClose);
@@ -386,17 +470,15 @@ func substituteParamString(GebwebApp app, string s, set<string> resolving): any 
 
 func resolveParamToken(GebwebApp app, string token, set<string> resolving): any {
     if (token.startsWith("env(") && token.endsWith(")")) {
-        string varName = token.substring(4, token.length() - 1);
-        let raw = sys.getenv(varName);
-        if (raw == null || (raw as string).isEmpty()) {
-            throw RuntimeError("gebweb config: env var '" + varName + "' is not set");
-        }
-        return raw as string;
+        return resolveEnvMarker(token.substring(4, token.length() - 1));
     }
     if (token.startsWith("secret(") && token.endsWith(")")) {
         string secretName = token.substring(7, token.length() - 1);
         if (app.secretsProvider == null) {
-            throw RuntimeError("gebweb config: %secret(" + secretName + ")% requires a secrets provider (call gebweb.useSecrets(app, ...) first)");
+            applySection(app, "secrets");
+        }
+        if (app.secretsProvider == null) {
+            throw RuntimeError("gebweb config: %secret(" + secretName + ")% requires a secrets provider (add a secrets section or call gebweb.useSecrets(app, provider))");
         }
         return app.secretsProvider.getSecret(secretName);
     }
@@ -409,13 +491,62 @@ func resolveParamToken(GebwebApp app, string token, set<string> resolving): any 
     return resolveParamValue(app, app.parameters[token], resolving.add(token));
 }
 
+/* `[TYPE:]NAME[:-default]`; the default replaces an unset or empty value before conversion. */
+func resolveEnvMarker(string spec): any {
+    string name = spec;
+    ?string fallback = null;
+    int dash = name.indexOf(":-");
+    if (dash >= 0) {
+        fallback = name.substring(dash + 2, name.length());
+        name = name.substring(0, dash);
+    }
+    string kind = "string";
+    int colon = name.indexOf(":");
+    if (colon >= 0) {
+        kind = name.substring(0, colon);
+        name = name.substring(colon + 1, name.length());
+        if (kind != "int" && kind != "bool" && kind != "decimal") {
+            throw RuntimeError("gebweb config: unknown %env() type '" + kind + "' for env var '" + name + "' (use int, bool or decimal)");
+        }
+    }
+    let raw = sys.getenv(name);
+    string text = raw == null ? "" : raw as string;
+    if (text.isEmpty()) {
+        if (fallback == null) {
+            throw RuntimeError("gebweb config: env var '" + name + "' is not set");
+        }
+        text = fallback as string;
+    }
+    if (kind == "string") {
+        return text;
+    }
+    if (kind == "bool") {
+        string word = text.lower();
+        if (word == "true" || word == "1") {
+            return true;
+        }
+        if (word == "false" || word == "0") {
+            return false;
+        }
+        throw RuntimeError("gebweb config: env var '" + name + "' must be a bool (true, false, 1 or 0)");
+    }
+    try {
+        if (kind == "int") {
+            return text.toInt();
+        }
+        return text as decimal;
+    } catch (Error e) {
+        throw RuntimeError("gebweb config: env var '" + name + "' must be " + (kind == "int" ? "an int" : "a decimal"));
+    }
+}
+
 func paramValueToString(any v): string {
     return "${v}";
 }
 
 /**
  * Register a view-context injector. The framework wires injectors
- * for csrf / flashes / errors / oldInput / cspNonce / asset map
+ * for csrf / flashes / errors / old / cspNonce / asset map
  * automatically when the relevant `use*` helpers are called; user
  * code can register additional injectors here.
  * Each call to gebweb.view(app, name, ctx, request) merges every
@@ -513,7 +644,8 @@ func makeCanEnforcer(GebwebApp app): callable {
  * `i18n.Locale`.
  */
 export func useI18n(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
-    let cfg = i18nmod.I18nConfig(opts);
+    dict<string, any> settings = claimFeature(app, "i18n", opts, !opts.isEmpty(), "useI18n");
+    let cfg = i18nmod.I18nConfig(settings);
     app.i18nConfig = cfg;
     before(app, i18nmod.i18nBefore(cfg));
     if (cfg.translator != null) {
@@ -537,7 +669,18 @@ export func useI18n(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
  * short-circuits the request with a 400 problem document; set
  * to false to let the request continue without a tenant.
  */
+export func useTenant(GebwebApp app, hooks.TenantResolver resolver, dict<string, any> opts = {}): GebwebApp {
+    return useTenant(
+        app,
+        func(any request): ?tenancymod.Tenant {
+            return resolver.resolve(request as reqmod.Request);
+        },
+        opts
+    );
+}
+
 export func useTenant(GebwebApp app, callable resolver, dict<string, any> opts = {}): GebwebApp {
+    markCodeOwned(app, "tenant", "useTenant");
     bool required = opts.contains("required") ? opts["required"] as bool : true;
     let cfg = tenancymod.TenantConfig(resolver, required);
     app.tenantConfig = cfg;
@@ -564,19 +707,33 @@ export func useTenant(GebwebApp app, callable resolver, dict<string, any> opts =
  * store, and redirects to `successRedirect`.
  */
 export func useOidc(GebwebApp app, dict<string, any> opts): GebwebApp {
-    let cfg = oidcmod.OidcConfig(opts);
-    app.oidcConfig = cfg;
-    let store = app.sessionStore;
+    markCodeOwned(app, "oidc", "useOidc");
+    let cfg = configureOidc(app, opts);
+    unmountEndpoints(app, "oidc");
     for (provider in cfg.providers) {
-        let p = provider as oidcmod.OidcProvider;
-        attachHttpClient(app, p.client);
-        string callbackPath = cfg.callbackPathPrefix + "/" + p.name + "/callback";
-        webrouter.route(app.router, "GET", callbackPath, makeOidcCallback(app, p, cfg, store));
+        mountOidcCallback(app, cfg.callbackPathPrefix, provider.name);
     }
     return app;
 }
 
-func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.OidcConfig cfg, any store): callable {
+func configureOidc(GebwebApp app, dict<string, any> opts): oidcmod.OidcConfig {
+    dict<string, any> settings = opts.copy();
+    let resolver = settings.get("userResolver");
+    if (resolver instanceof hooks.OidcUserResolver) {
+        let hook = resolver as hooks.OidcUserResolver;
+        settings["userResolver"] = func(dict<string, any> claims, oidcmod.OidcProvider provider): ?dict<string, any> {
+            return hook.resolve(claims, provider);
+        };
+    }
+    let cfg = oidcmod.OidcConfig(settings);
+    for (provider in cfg.providers) {
+        attachHttpClient(app, provider.client);
+    }
+    app.oidcConfig = cfg;
+    return cfg;
+}
+
+func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.OidcConfig cfg): callable {
     return func(dict<string, any> request): dict<string, any> {
         let query = parseQuery((request["query"] ?? "") as string);
         if (query.contains("error")) {
@@ -645,6 +802,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
             },
             "body": "",
         };
+        let store = app.sessionStore;
         if (store != null) {
             response = formsmod.regenerateSession(
                 store,
@@ -748,6 +906,7 @@ func buildSelfUrl(oidcmod.OidcConfig cfg, any request, string path): string {
  * `stateCookie` as the `geb_oidc` cookie.
  */
 export func oidcLoginUrl(GebwebApp app, string providerName, any request): dict<string, any> {
+    applySection(app, "oidc");
     if (app.oidcConfig == null) {
         throw RuntimeError("oidcLoginUrl: app has no OIDC config; call useOidc first");
     }
@@ -772,10 +931,10 @@ export func oidcLoginUrl(GebwebApp app, string providerName, any request): dict<
  * the same app so the call chains with other `use*` setup.
  */
 export func useWebhooks(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
-    dict<string, any> settings = opts;
-    if (opts["httpClient"] instanceof string) {
-        settings = opts.copy();
-        settings["httpClient"] = httpClient(app, opts["httpClient"] as string);
+    dict<string, any> settings = claimFeature(app, "webhooks", opts, !opts.isEmpty(), "useWebhooks");
+    if (settings["httpClient"] instanceof string) {
+        settings = settings.copy();
+        settings["httpClient"] = httpClient(app, settings["httpClient"] as string);
     }
     let cfg = webhooksmod.newConfig(settings);
     attachHttpClient(app, cfg.client);
@@ -793,6 +952,7 @@ export func useWebhooks(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
  * `useWebhooks` must have been called first.
  */
 export func subscribeWebhook(GebwebApp app, string event, string url, string secret = ""): webhooksmod.WebhookSubscription {
+    applySection(app, "webhooks");
     if (app.webhookConfig == null) {
         throw RuntimeError("subscribeWebhook: app has no webhook config; call useWebhooks first");
     }
@@ -800,6 +960,7 @@ export func subscribeWebhook(GebwebApp app, string event, string url, string sec
 }
 
 export func unsubscribeWebhook(GebwebApp app, string event, string url): bool {
+    applySection(app, "webhooks");
     if (app.webhookConfig == null) {
         return false;
     }
@@ -813,14 +974,16 @@ export func unsubscribeWebhook(GebwebApp app, string event, string url): bool {
  * callback fires after the final attempt.
  */
 export func dispatchWebhook(GebwebApp app, string event, dict<string, any> payload): int {
+    applySection(app, "webhooks");
     if (app.webhookConfig == null) {
         return 0;
     }
-    if (app.jobConfig == null) {
+    let queue = jobs(app);
+    if (queue == null) {
         throw RuntimeError("dispatchWebhook: app has no job queue; call useJobs first");
     }
     let cfg = app.webhookConfig as webhooksmod.WebhookConfig;
-    let jobCfg = app.jobConfig as jobsmod.JobConfig;
+    let jobCfg = queue as jobsmod.JobConfig;
     int count = 0;
     for (sub in webhooksmod.subscriptionsFor(cfg, event)) {
         jobsmod.enqueue(
@@ -847,7 +1010,22 @@ export func dispatchWebhook(GebwebApp app, string event, dict<string, any> paylo
  * Application code adds entries via `gebweb.recordTiming` /
  * `gebweb.measureTiming`.
  */
+/** Mount the dev profiler bar: on in the dev environment, or wherever `opts.enabled` (or the section's `enabled`) is true. */
+export func useProfilerBar(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    dict<string, any> settings = claimFeature(app, "profilerBar", opts, !opts.isEmpty(), "useProfilerBar");
+    if (opts.isEmpty() && sectionEnablesExplicitly(app, "profilerBar")) {
+        settings = {"enabled": true};
+    }
+    bool enabled = settings.contains("enabled") ? settings["enabled"] as bool : configmod.isDevEnv();
+    if (enabled) {
+        before(app, profilerbarmod.beforeMiddleware());
+        use(app, profilerbarmod.afterMiddleware());
+    }
+    return app;
+}
+
 export func useServerTiming(GebwebApp app): GebwebApp {
+    claimFeature(app, "serverTiming", {}, true, "useServerTiming");
     before(app, servertimingmod.beforeMiddleware());
     use(app, servertimingmod.afterMiddleware());
     return app;
@@ -867,19 +1045,33 @@ export func measureTiming(any request, string label, callable fn): any {
  * and respond 304 when the request's `If-None-Match` matches.
  */
 export func useEtag(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
-    let cfg = etagmod.newConfig(opts);
+    dict<string, any> settings = claimFeature(app, "etag", opts, !opts.isEmpty(), "useEtag");
+    let cfg = etagmod.newConfig(settings);
     use(app, etagmod.etagMiddleware(cfg));
     return app;
 }
 
 export func useHealth(GebwebApp app, list<any> instances, dict<string, any> opts = {}): GebwebApp {
+    return mountHealth(
+        app,
+        instances,
+        claimFeature(app, "health", opts, !instances.isEmpty() || !opts.isEmpty(), "useHealth")
+    );
+}
+
+func mountHealth(GebwebApp app, list<any> instances, dict<string, any> opts): GebwebApp {
     let cfg = healthmod.newConfig(opts);
     healthmod.registerProbes(cfg, instances);
     app.healthConfig = cfg;
-    webrouter.route(app.router, "GET", cfg.livenessPath, func(dict<string, any> request): dict<string, any> {
+    unmountEndpoints(app, "health");
+    list<dict<string, any>> probeResponses = [
+        {"status": 200, "description": "All probes pass"},
+        {"status": 503, "description": "A probe failed or the app is draining"},
+    ];
+    mountEndpoint(app, "health", cfg.livenessPath, "Liveness probe", probeResponses, func(dict<string, any> request): dict<string, any> {
         return healthmod.runProbes(cfg, "liveness");
     });
-    webrouter.route(app.router, "GET", cfg.readinessPath, func(dict<string, any> request): dict<string, any> {
+    mountEndpoint(app, "health", cfg.readinessPath, "Readiness probe", probeResponses, func(dict<string, any> request): dict<string, any> {
         if (isDraining(app)) {
             return {
                 "status": 503,
@@ -899,6 +1091,7 @@ export func useHealth(GebwebApp app, list<any> instances, dict<string, any> opts
  * the key itself when no translation is found.
  */
 export func t(GebwebApp app, any locale, string key, dict<string, any> args = {}): string {
+    applySection(app, "i18n");
     if (app.i18nConfig == null) {
         return key;
     }
@@ -911,10 +1104,11 @@ export func t(GebwebApp app, any locale, string key, dict<string, any> args = {}
 }
 
 export func useCsrf(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
-    if (!opts.contains("secret")) {
+    dict<string, any> settings = claimFeature(app, "csrf", opts, !opts.isEmpty(), "useCsrf");
+    if (!settings.contains("secret")) {
         throw errors.new("RuntimeError", "gebweb.useCsrf: opts.secret is required");
     }
-    let cfg = csrfmod.newConfig(opts["secret"] as string, opts);
+    let cfg = csrfmod.newConfig(settings["secret"] as string, settings);
     cfg.sessionCookie = func(): string {
         return app.sessionStore == null ? "" : authentication.sessionCookieName(app.sessionStore);
     };
@@ -947,7 +1141,8 @@ export func useCsrf(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
  *     `X-Content-Type-Options: nosniff`.
  */
 export func useSecurity(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
-    let cfg = securitymod.newConfig(opts);
+    dict<string, any> settings = claimFeature(app, "security", opts, !opts.isEmpty(), "useSecurity");
+    let cfg = securitymod.newConfig(settings);
     before(app, securitymod.nonceBefore(cfg));
     use(app, securitymod.headersAfter(cfg));
     registerViewContext(app, "cspNonce", func(reqmod.Request request): any {
@@ -961,9 +1156,10 @@ export func useSecurity(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
 
 /** Adds `controller`'s routes to `pending` (mounted by mountRoutes) and
  * records their metadata. */
-func registerControllerRoutes(GebwebApp app, any controller, list<any> pending): void {
-    let cls = reflect.class(controller);
-    string className = (reflect.typeOf(controller) as string);
+/* `controller` is an instance, or a class whose routes are recorded now and mounted once it is built. */
+func registerControllerRoutes(GebwebApp app, any controller, list<any> pending, bool record = true): void {
+    let cls = isControllerClass(controller) ? controller : reflect.class(controller);
+    string className = (reflect.className(cls) as string);
     string prefix = deco.controllerPrefix(cls);
 
     for (name in deco.instanceMethodNames(cls)) {
@@ -1075,7 +1271,9 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending):
                     "version": version,
                     "apiResponses": deco.apiResponses(handler),
                 };
-                app.routeMetadata = app.routeMetadata.push(entry);
+                if (record) {
+                    app.routeMetadata = app.routeMetadata.push(entry);
+                }
             }
         }
     }
@@ -1151,8 +1349,11 @@ func maybeProtect(GebwebApp app, callable handler): callable {
  * is true, GEBWEB_DOCS is on, or GEBWEB_ENV is dev or test. Returns the app value to pass into
  * `serve` or the TestClient.
  */
-export func app(list<any> controllers = [], ?dict<string, any> opts = null): GebwebApp {
+export func app(list<any> controllers = [], ?dict<string, any> opts = null, dict<string, callable> sectionHooks = {}): GebwebApp {
     let result = GebwebApp();
+    result.sectionHooks = sectionHooks;
+    loadAppEnvironment(opts, ".", sys.args());
+    setConnectionOverrides(result, opts);
     if (io.exists("config/services.yaml")) {
         loadConfig(result, "config/services.yaml");
     }
@@ -1168,6 +1369,14 @@ export func app(list<any> controllers = [], ?dict<string, any> opts = null): Geb
         mountSwaggerUiRoutes(result);
     }
     return result;
+}
+
+/** Loads the environment files `gebweb.app` reads from `dir`, unless `opts["env"]` is false. */
+export func loadAppEnvironment(?dict<string, any> opts, string dir, list<string> args): list<string> {
+    if (opts != null && (opts as dict<string, any>).get("env") == false) {
+        return [];
+    }
+    return configmod.loadEnvironment(dir, args);
 }
 
 /* opts[key] wins, then opts["docs"] shorthand, then the environment default. */
@@ -1216,7 +1425,11 @@ func uiEnabled(?dict<string, any> opts): bool {
  * runs during controller resolution (steps 5+ of the bundle).
  */
 export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"): GebwebApp {
-    let cfg = configmod.loadConfigDict(configPath);
+    dict<string, string> sources = {};
+    let cfg = configmod.loadConfigDict(configPath, sources);
+    for (name, file in sources) {
+        app.sectionSources[name as string] = file as string;
+    }
     if (cfg.contains("parameters")) {
         let params = cfg["parameters"] as dict<string, any>;
         for (key in params.keys()) {
@@ -1229,29 +1442,10 @@ export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"
     if (cfg.contains("bindings")) {
         applyBindingsSection(app, cfg["bindings"] as dict<string, any>);
     }
-    if (cfg.contains("session")) {
-        if (!(cfg["session"] instanceof dict)) {
-            throw RuntimeError("gebweb config: the session section must be a mapping with a driver key");
+    for (name in configmod.featureSectionSchemas().keys()) {
+        if (cfg.contains(name)) {
+            app.featureSections[name] = cfg[name] ?? {};
         }
-        app.sessionConfig = cfg["session"] as dict<string, any>;
-    }
-    if (cfg.contains("features")) {
-        if (!(cfg["features"] instanceof dict)) {
-            throw RuntimeError("gebweb config: the features section must be a mapping");
-        }
-        app.featuresConfig = cfg["features"] as dict<string, any>;
-    }
-    if (cfg.contains("locks")) {
-        if (!(cfg["locks"] instanceof dict)) {
-            throw RuntimeError("gebweb config: the locks section must be a mapping");
-        }
-        app.locksConfig = cfg["locks"] as dict<string, any>;
-    }
-    if (cfg.contains("broadcast")) {
-        if (!(cfg["broadcast"] instanceof dict)) {
-            throw RuntimeError("gebweb config: the broadcast section must be a mapping");
-        }
-        app.broadcastConfig = cfg["broadcast"] as dict<string, any>;
     }
     if (cfg.contains("httpClients")) {
         if (!(cfg["httpClients"] instanceof dict)) {
@@ -1267,16 +1461,37 @@ export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"
             });
         }
     }
-    if (cfg.contains("auth_flows")) {
-        if (!(cfg["auth_flows"] instanceof dict)) {
-            throw RuntimeError("gebweb config: the auth_flows section must be a mapping of options");
+    if (cfg.contains("securitySchemes")) {
+        app.featureSections["securitySchemes"] = cfg["securitySchemes"] ?? {};
+    }
+    validateHookSections(app, configPath);
+    if (cfg.contains("database")) {
+        if (app.opsStore.get("connectionByServices") == true) {
+            throw RuntimeError("gebweb config: db.Connection is registered in the services section and the database section also builds it; keep one of the two");
         }
-        app.authFlowsConfig = cfg["auth_flows"] as dict<string, any>;
+        app.databaseConfig = (cfg["database"] ?? {}) as dict<string, any>;
+        registerConnections(app);
+    }
+    if (cfg.contains("redis")) {
+        registerRedisClients(app, (cfg["redis"] ?? {}) as dict<string, any>);
+    }
+    if (cfg.contains("messaging")) {
+        app.messagingSpecs = (cfg["messaging"] ?? {}) as dict<string, any>;
     }
     /* Detection runs in discover() too; calling here covers apps
      * that wire only via YAML and never call discover. The check
      * is idempotent and only throws on multi-impl conflicts. */
     di.detectInterfaceConflicts(app.container);
+    for (section in FRAMEWORK_MIDDLEWARE) {
+        if (app.featureSections.contains(section)) {
+            installFrameworkSlots(app);
+        }
+    }
+    for (section in ENDPOINT_SECTIONS) {
+        applySection(app, section);
+    }
+    mountOidcSection(app);
+    mountAuthFlowsSection(app);
     return app;
 }
 
@@ -1321,6 +1536,10 @@ func applyServicesSection(GebwebApp app, dict<string, any> services): void {
 
 func applyServiceEntry(GebwebApp app, string id, dict<string, any> entry): void {
     any classRef = resolveServiceClass(id, entry);
+    if (classRef == db.Connection) {
+        app.opsStore.set("connectionByServices", true);
+        app.opsStore.set("connectionByCode", true);
+    }
     list<string> tags = stringListField(entry, "tags");
     bool shared = !entry.contains("shared") || (entry["shared"] as bool);
 
@@ -1417,8 +1636,17 @@ export func addControllers(GebwebApp app, list<any> controllers): GebwebApp {
             resources = resources.push(entry);
             continue;
         }
-        let controller = resolveController(app, entry);
-        registerControllerRoutes(app, controller, pending);
+        if (!isControllerClass(entry)) {
+            bindControllerApp(app, entry);
+            registerControllerRoutes(app, entry, pending);
+            continue;
+        }
+        registerControllerRoutes(app, entry, []);
+        dict<string, any> lazy = {"class": entry, "built": false};
+        app.lazyControllers.push(lazy);
+        if (app.opsStore.get("startup") == "done") {
+            buildController(app, lazy);
+        }
     }
     mountRoutes(app, pending);
     for (resourceEntry in resources) {
@@ -1500,13 +1728,31 @@ func isResourceEntry(any entry): bool {
  * refs are resolved through the DI container; anything else is
  * treated as an already-constructed instance and used directly.
  */
-func resolveController(GebwebApp app, any entry): any {
-    let instance = entry;
-    if (reflect.className(entry) != null && (reflect.typeOf(entry) as string) == "class") {
-        instance = di.resolveWith(app.container, entry, parameterResolverFor(app));
+func isControllerClass(any entry): bool {
+    return reflect.className(entry) != null && (reflect.typeOf(entry) as string) == "class";
+}
+
+func buildController(GebwebApp app, dict<string, any> lazy): void {
+    app.controllerLock.lock();
+    try {
+        if (lazy["built"] == true) {
+            return;
+        }
+        let instance = di.resolveWith(app.container, lazy["class"], parameterResolverFor(app));
+        bindControllerApp(app, instance);
+        list<any> pending = [];
+        registerControllerRoutes(app, instance, pending, false);
+        mountRoutes(app, pending);
+        lazy["built"] = true;
+    } finally {
+        app.controllerLock.unlock();
     }
-    bindControllerApp(app, instance);
-    return instance;
+}
+
+func startControllers(GebwebApp app): void {
+    for (lazy in app.lazyControllers) {
+        buildController(app, lazy as dict<string, any>);
+    }
 }
 
 /* try / catch instead of an `instanceof` check; importing
@@ -1578,13 +1824,25 @@ func registerResourceRoutes(GebwebApp app, any resourceClass): void {
  * that asks for the type.
  */
 export func registerPerRequest(GebwebApp app, any classRef, callable factory): GebwebApp {
+    noteCodeRegistration(app, classRef, "registerPerRequest");
     di.registerPerRequest(app.container, classRef, factory);
     return app;
 }
 
 export func register(GebwebApp app, any classRef, callable factory): GebwebApp {
+    noteCodeRegistration(app, classRef, "register");
     di.register(app.container, classRef, factory);
     return app;
+}
+
+/* A db.Connection registered by code replaces the configured default, which startup then leaves alone. */
+func noteCodeRegistration(GebwebApp app, any classRef, string call): void {
+    if (classRef == db.Connection) {
+        app.opsStore.set("connectionByCode", true);
+        if (!app.featureCalls.contains("database")) {
+            app.featureCalls["database"] = call;
+        }
+    }
 }
 
 /**
@@ -1592,6 +1850,7 @@ export func register(GebwebApp app, any classRef, callable factory): GebwebApp {
  * Useful for tests that want to stub out a dependency.
  */
 export func registerInstance(GebwebApp app, any classRef, any instance): GebwebApp {
+    noteCodeRegistration(app, classRef, "registerInstance");
     di.registerInstance(app.container, classRef, instance);
     return app;
 }
@@ -1628,6 +1887,7 @@ export func registerAssertion(GebwebApp app, string name, callable validator): G
  * replace the previous authenticator on the same app.
  */
 export func useAuthenticator(GebwebApp app, any userClass, callable authenticator): GebwebApp {
+    markCodeOwned(app, "auth", "useAuthenticator");
     app.auth = authmod.newConfig(userClass, authenticator);
     observeAuthentication(app, app.auth as authmod.AuthConfig);
     return app;
@@ -1650,7 +1910,12 @@ export func useAuthenticator(GebwebApp app, any userClass, callable authenticato
  *           return keys[key] as ServiceAccount;
  *       });
  */
+export func useApiKeyAuth(GebwebApp app, any userClass, hooks.ApiKeyResolver resolver): GebwebApp {
+    return useApiKeyAuth(app, userClass, func(string key): ?any { return resolver.findByKey(key); });
+}
+
 export func useApiKeyAuth(GebwebApp app, any userClass, callable resolveByKey): GebwebApp {
+    markCodeOwned(app, "auth", "useApiKeyAuth");
     callable authenticator = func(any request): any {
         let req = request instanceof reqmod.Request ? request as reqmod.Request : reqmod.Request(request as dict<string, any>);
         string key = (req.header("X-API-Key") ?? "") as string;
@@ -1687,12 +1952,38 @@ export func useApiKeyAuth(GebwebApp app, any userClass, callable resolveByKey): 
  * permissions live elsewhere (e.g. resolved from a database
  * lookup by user id).
  */
+export func usePermissions(GebwebApp app, hooks.PermissionExtractor extractor): GebwebApp {
+    return usePermissions(app, func(any user): list<string> { return extractor.permissions(user); });
+}
+
 export func usePermissions(GebwebApp app, callable extractor): GebwebApp {
-    if (app.auth != null) {
-        let cfg = app.auth as authmod.AuthConfig;
-        cfg.permissionExtractor = extractor;
-    }
+    markCodeOwned(app, "permissions", "usePermissions");
+    app.authHooks["usePermissions"] = extractor;
+    attachAuthHooks(app, false);
     return app;
+}
+
+/* Extractors may be registered before the authenticator, so they are reattached at startup. */
+func attachAuthHooks(GebwebApp app, bool required): void {
+    if (app.authHooks.isEmpty()) {
+        return;
+    }
+    if (app.auth == null) {
+        if (required) {
+            throw RuntimeError("gebweb: " + app.authHooks.keys().sorted().join(", ") + " need an authenticator; call useAuth, useAuthenticator, useApiKeyAuth or useSessionAuth");
+        }
+        return;
+    }
+    let cfg = app.auth as authmod.AuthConfig;
+    for (name, hook in app.authHooks) {
+        if (name == "usePermissions") {
+            cfg.permissionExtractor = hook;
+        } else if (name == "useUserScope") {
+            cfg.userScopeExtractor = hook;
+        } else {
+            cfg.roleExtractor = hook;
+        }
+    }
 }
 
 /**
@@ -1767,6 +2058,7 @@ export func usePermissions(GebwebApp app, callable extractor): GebwebApp {
  * can lower it further with `@MaxBody(bytes)`.
  */
 export func useMaxBodyBytes(GebwebApp app, int maxBytes): GebwebApp {
+    claimFeature(app, "maxBodyBytes", {}, true, "useMaxBodyBytes");
     app.maxBodyBytes = maxBytes;
     return app;
 }
@@ -1782,9 +2074,14 @@ func makeMetricsLookup(GebwebApp app): callable {
  * be public.
  */
 export func useMetrics(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    return mountMetrics(app, claimFeature(app, "metrics", opts, !opts.isEmpty(), "useMetrics"));
+}
+
+func mountMetrics(GebwebApp app, dict<string, any> opts): GebwebApp {
     let cfg = metricsmod.newConfig(opts);
     app.metricsConfig = cfg;
-    webrouter.route(app.router, "GET", cfg.path, func(dict<string, any> request): dict<string, any> {
+    unmountEndpoints(app, "metrics");
+    mountEndpoint(app, "metrics", cfg.path, "Prometheus metrics", [{"status": 200, "description": "Metrics in Prometheus text format"}], func(dict<string, any> request): dict<string, any> {
         return {
             "status": 200,
             "headers": {"Content-Type": "text/plain; version=0.0.4"},
@@ -1800,8 +2097,15 @@ export func useMetrics(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
  * (gebweb.useMetrics) in one call.
  */
 export func useOps(GebwebApp app, list<any> instances = [], dict<string, any> opts = {}): GebwebApp {
-    useHealth(app, instances, opts);
-    useMetrics(app, opts);
+    dict<string, any> settings = claimFeature(
+        app,
+        "ops",
+        opts,
+        !instances.isEmpty() || !opts.isEmpty(),
+        "useOps"
+    );
+    mountHealth(app, instances, settings);
+    mountMetrics(app, settings);
     return app;
 }
 
@@ -1834,6 +2138,7 @@ export func bindConfig(GebwebApp app, any configClass, dict<string, any> opts = 
  * `@Cache(tags: [...])`). Returns the number of entries removed.
  */
 export func cacheInvalidate(GebwebApp app, string tag): int {
+    applySection(app, "cache");
     if (app.cache == null) {
         return 0;
     }
@@ -1848,10 +2153,24 @@ export func cacheInvalidate(GebwebApp app, string tag): int {
  * mount time.
  */
 export func useJwks(GebwebApp app, any keys, dict<string, any> opts = {}): GebwebApp {
+    claimFeature(app, "jwks", {}, true, "useJwks");
+    return mountJwks(app, keys, opts);
+}
+
+func applyJwksSection(GebwebApp app): void {
+    let settings = sectionOptions(app, "jwks");
+    if (!settings.contains("keys")) {
+        throw ValueError("gebweb config: the jwks section needs keys");
+    }
+    mountJwks(app, settings["keys"], settings);
+}
+
+func mountJwks(GebwebApp app, any keys, dict<string, any> opts): GebwebApp {
     string path = (opts["path"] ?? "/.well-known/jwks.json") as string;
     let document = keys instanceof dict ? keys as dict<string, any> : crypt.jwks(keys as list<any>) as dict<string, any>;
     string body = json.stringify(document);
-    webrouter.route(app.router, "GET", path, func(dict<string, any> request): dict<string, any> {
+    unmountEndpoints(app, "jwks");
+    mountEndpoint(app, "jwks", path, "JSON Web Key Set", [{"status": 200, "description": "The public signing keys"}], func(dict<string, any> request): dict<string, any> {
         return {
             "status": 200,
             "headers": {"Content-Type": "application/json", "Cache-Control": "public, max-age=300"},
@@ -1862,56 +2181,172 @@ export func useJwks(GebwebApp app, any keys, dict<string, any> opts = {}): Gebwe
 }
 
 export func useRequestContext(GebwebApp app): GebwebApp {
+    claimFeature(app, "requestContext", {}, true, "useRequestContext");
     before(app, mwmod.requestContext());
     use(app, mwmod.requestContextHeader());
     return app;
 }
 
-export func useCacheStore(GebwebApp app, any store): GebwebApp {
-    app.cache = cachemod.CacheConfig(store);
+/** Registers the response cache store, or with none builds it from the `cache:` section. */
+export func useCacheStore(GebwebApp app, any store = null): GebwebApp {
+    dict<string, any> settings = claimFeature(app, "cache", {}, store != null, "useCacheStore");
+    if (store == null) {
+        store = cacheStoreFromSection(app, settings);
+    }
+    app.cache = cachemod.CacheConfig(joinStoreTransactions(app, store));
     return app;
 }
 
-export func useIdempotencyStore(GebwebApp app, any store): GebwebApp {
-    app.idempotencyStore = store;
+/** Registers the idempotency store, or with none builds it from the `idempotency:` section. */
+export func useIdempotencyStore(GebwebApp app, any store = null): GebwebApp {
+    dict<string, any> settings = claimFeature(app, "idempotency", {}, store != null, "useIdempotencyStore");
+    if (store == null) {
+        store = idempotencyStoreFromSection(app, settings);
+    }
+    app.idempotencyStore = joinStoreTransactions(app, store);
     return app;
+}
+
+func cacheStoreFromSection(GebwebApp app, dict<string, any> settings): any {
+    string driver = configmod.checkDriverKeys(
+        "gebweb config: section cache",
+        settings,
+        {"memory": ["capacity"], "redis": ["client"]},
+        "memory"
+    );
+    let ttl = settings["ttl"] ?? 300;
+    if (!(ttl instanceof int) || (ttl as int) < 1) {
+        throw ValueError("gebweb config: section cache: ttl must be a positive int number of seconds");
+    }
+    if (driver == "redis") {
+        return redisbk.redisCacheStore({
+            "pool": sectionRedisPool(app, settings, "cache"),
+            "ttl": ttl,
+            "logger": redisWarnings(app),
+        });
+    }
+    let capacity = settings["capacity"] ?? 0;
+    if (!(capacity instanceof int)) {
+        throw ValueError("gebweb config: section cache: capacity must be an int");
+    }
+    return webcache.memoryCacheStore(ttl as int, capacity as int);
+}
+
+func idempotencyStoreFromSection(GebwebApp app, dict<string, any> settings): any {
+    string driver = configmod.checkDriverKeys(
+        "gebweb config: section idempotency",
+        settings,
+        {"memory": [], "redis": ["client"], "database": ["connection", "table", "install"]},
+        "memory"
+    );
+    if (driver == "redis") {
+        return redisbk.redisCacheStore({
+            "pool": sectionRedisPool(app, settings, "idempotency"),
+            "logger": redisWarnings(app),
+        });
+    }
+    if (driver == "memory") {
+        return idemmod.memoryIdempotencyStore();
+    }
+    let named = settings.get("connection");
+    let conn = named instanceof string ? connectionOption(app, named as string, "gebweb config: section idempotency") : registeredConnection(app);
+    if (conn == null) {
+        throw ValueError("gebweb config: section idempotency: the database driver needs 'connection' or a default connection");
+    }
+    return idemmod.DatabaseIdempotencyStore(
+        conn as db.Connection,
+        (settings["table"] ?? "gebweb_idempotency") as string,
+        (settings["install"] ?? true) as bool
+    );
+}
+
+/* The `client` of a redis-backed backend section, else the default client. */
+func sectionRedisPool(GebwebApp app, dict<string, any> settings, string section): redisbk.RedisPool {
+    let named = settings.get("client");
+    if (named == null && !app.redisSpecs.contains("default")) {
+        throw ValueError("gebweb config: section " + section + ": the redis driver needs a redis section or 'client'");
+    }
+    let pool = named == null ? redisClient(app) : redisClientOption(app, named as string, "gebweb config: section " + section);
+    if (!(pool instanceof redisbk.RedisPool)) {
+        throw ValueError("gebweb config: section " + section + ": 'client' must name a redis client or a gebweb.redisPool service");
+    }
+    return pool as redisbk.RedisPool;
+}
+
+func redisWarnings(GebwebApp app): callable {
+    return func(string message): void {
+        logAt(app, "warn", message);
+    };
 }
 
 /**
  * Attach a view engine rooted at `dir`. Templates are loaded
  * relative to that directory via `gebweb.view(app, name, ctx)`.
  */
-export func useViews(GebwebApp app, string dir = "templates", dict<string, any> options = {}): GebwebApp {
-    app.viewEngine = viewsmod.ViewEngine(dir, options);
+export func useViews(GebwebApp app, string dir = "", dict<string, any> options = {}): GebwebApp {
+    dict<string, any> settings = claimFeature(
+        app,
+        "views",
+        options,
+        !dir.isEmpty() || !options.isEmpty(),
+        "useViews"
+    );
+    string root = dir.isEmpty() ? (settings["dir"] ?? "templates") as string : dir;
+    dict<string, any> engineOptions = {};
+    for (key, value in settings) {
+        if (key != "dir") {
+            engineOptions[key as string] = value;
+        }
+    }
+    let engine = viewsmod.ViewEngine(root, engineOptions);
+    app.viewEngine = engine;
+    if (app.assetConfig != null) {
+        installAssetFilter(engine, app.assetConfig as assetsmod.AssetConfig);
+    }
     return app;
 }
 
 /** Compile named templates now in production; development remains lazy. */
 export func preloadViews(GebwebApp app, list<string> names): GebwebApp {
-    if (app.viewEngine == null) {
+    let engine = views(app);
+    if (engine == null) {
         throw errors.new("RuntimeError", "gebweb.preloadViews: call gebweb.useViews(app) first");
     }
-    (app.viewEngine as viewsmod.ViewEngine).preload(names);
+    (engine as viewsmod.ViewEngine).preload(names);
     return app;
 }
 
-/** Returns the registered view engine or null. */
+/** Returns the registered view engine, applying the `views` section on first use, or null. */
 export func views(GebwebApp app): ?viewsmod.ViewEngine {
+    applySection(app, "staticAssets");
+    applySection(app, "views");
     return app.viewEngine;
 }
 
 /**
- * Attach a background-job queue to the app, backed by `conn`.
- * Auto-creates the `gebweb_jobs` table if missing. Options:
+ * Attach a background-job queue to the app on `conn`, `opts.connection`
+ * (a db.Connection or connection name) or the default connection. The
+ * connection resolves and the queue tables are created at startup or first
+ * use. Options:
  *   - pollIntervalMs (default 1000)
  *   - maxAttempts (default 5)
  *   - backoffMs (default [1s, 5s, 30s, 2m, 10m])
  */
-export func useJobs(GebwebApp app, db.Connection conn, dict<string, any> opts): GebwebApp {
-    app.jobConfig = jobsmod.newConfig(conn, opts);
+export func useJobs(GebwebApp app, ?db.Connection conn = null, dict<string, any> opts = {}): GebwebApp {
+    dict<string, any> settings = claimFeature(app, "jobs", opts, conn != null || !opts.isEmpty(), "useJobs");
+    if (conn != null && settings.contains("connection")) {
+        throw ValueError("gebweb.useJobs: pass the connection as conn or opts.connection, not both");
+    }
+    any source = conn ?? settings["connection"];
+    checkConnectionValue(source, "gebweb.useJobs");
+    app.jobConfig = jobsmod.newConfig(
+        func(): db.Connection { return featureConnection(app, source, "gebweb.useJobs"); },
+        settings
+    );
     (app.jobConfig as jobsmod.JobConfig).logSink = appLogSink(app);
-    if (opts.contains("inProcessWorker")) {
-        let v = opts["inProcessWorker"];
+    bindFrameworkJobHandlers(app);
+    if (settings.contains("inProcessWorker")) {
+        let v = settings["inProcessWorker"];
         if (v instanceof bool) {
             if (v as bool) {
                 app.opsStore.set("inProcessWorker", {});
@@ -1923,6 +2358,25 @@ export func useJobs(GebwebApp app, db.Connection conn, dict<string, any> opts): 
         }
     }
     return app;
+}
+
+/* Mail and webhook delivery handlers join the queue whichever of the calls came first. */
+func bindFrameworkJobHandlers(GebwebApp app): void {
+    if (app.jobConfig == null) {
+        return;
+    }
+    let queue = app.jobConfig as jobsmod.JobConfig;
+    if (queue._registered) {
+        return;
+    }
+    if (app.mailerTransport != null && !queue.handlers.contains("_gebweb_mailer_deliver")) {
+        jobsmod.registerHandlers(queue, [mailingmod.MailerJobHandler()]);
+    }
+    if (app.webhookConfig != null && !queue.handlers.contains("gebweb.webhook.send")) {
+        jobsmod.registerHandlers(queue, [
+            webhooksmod.WebhookJobHandler(app.webhookConfig as webhooksmod.WebhookConfig),
+        ]);
+    }
 }
 
 /* Starts the in-process job worker (useJobs inProcessWorker) the first time
@@ -1965,44 +2419,69 @@ func startInProcessWorker(GebwebApp app): void {
 
 /** Returns the registered job config or null. */
 export func jobs(GebwebApp app): ?jobsmod.JobConfig {
+    applySection(app, "jobs");
     return app.jobConfig;
 }
 
 /**
- * Attach a scheduler to the app. Uses the connection from the
- * already-registered job queue (or, when `conn` is provided
- * explicitly, that connection). Options: `tickIntervalMs`,
- * `leaseSec`, `workerId`.
+ * Attach a scheduler to the app. Its connection is `opts.connection` (a
+ * db.Connection or connection name), else the job queue's, else the
+ * default; it resolves at startup or first use. Options: `tickIntervalMs`,
+ * `leaseSec`, `workerId`, `execution`.
  */
 export func useScheduler(GebwebApp app, dict<string, any> opts): GebwebApp {
-    any conn = null;
-    if (opts.contains("conn")) {
-        conn = opts["conn"];
-    } else if (app.jobConfig != null) {
-        conn = (app.jobConfig as jobsmod.JobConfig).conn;
-    } else {
-        throw errors.new("RuntimeError", "useScheduler: pass conn in opts or call useJobs first");
+    dict<string, any> settings = claimFeature(app, "scheduler", opts, !opts.isEmpty(), "useScheduler");
+    if (settings.contains("conn")) {
+        throw ValueError("gebweb.useScheduler: the 'conn' option is now 'connection' (a db.Connection or a connection name)");
     }
-    let effective = opts.copy();
-    if ((opts["execution"] ?? "direct") == "queued") {
-        if (app.jobConfig == null) {
-            throw ValueError("gebweb: queued scheduler requires useJobs first");
-        }
-        effective["jobConfig"] = app.jobConfig;
-    }
-    app.schedulerConfig = schedmod.newConfig(conn, effective);
-    (app.schedulerConfig as schedmod.ScheduleConfig).logSink = appLogSink(app);
-    (app.schedulerConfig as schedmod.ScheduleConfig).lockLookup = func(): ?locksmod.Locks { return app.lockService; };
+    checkConnectionValue(settings["connection"], "gebweb.useScheduler");
+    schedmod.checkOptions(settings);
+    app.schedulerLock.lock();
+    app.schedulerRequest = settings.copy();
+    app.schedulerConfig = null;
+    app.schedulerLock.unlock();
     return app;
 }
 
-/** Returns the registered scheduler config or null. */
+func buildScheduler(GebwebApp app, dict<string, any> request): schedmod.ScheduleConfig {
+    let queue = app.jobConfig;
+    bool queued = (request["execution"] ?? "direct") == "queued";
+    if (queued && queue == null) {
+        throw ValueError("gebweb: queued scheduler requires useJobs");
+    }
+    if (queue != null && (queued || !request.contains("connection"))) {
+        jobsmod.open(queue as jobsmod.JobConfig);
+    }
+    any conn = null;
+    if (request.contains("connection") || queue == null) {
+        conn = featureConnection(app, request["connection"], "gebweb.useScheduler");
+    } else {
+        conn = (queue as jobsmod.JobConfig).conn;
+    }
+    let effective = request.copy();
+    if (queued) {
+        effective["jobConfig"] = queue;
+    }
+    let cfg = schedmod.newConfig(conn, effective);
+    cfg.logSink = appLogSink(app);
+    cfg.lockLookup = func(): ?locksmod.Locks { return app.lockService; };
+    return cfg;
+}
+
+/** Returns the scheduler config, built on first use, or null without useScheduler. */
 export func scheduler(GebwebApp app): ?schedmod.ScheduleConfig {
+    applySection(app, "scheduler");
+    app.schedulerLock.lock();
+    defer app.schedulerLock.unlock();
+    if (app.schedulerConfig == null && app.schedulerRequest != null) {
+        app.schedulerConfig = buildScheduler(app, app.schedulerRequest as dict<string, any>);
+    }
     return app.schedulerConfig;
 }
 
 /** Attach the in-process event bus to the app. */
 export func useEvents(GebwebApp app): GebwebApp {
+    claimFeature(app, "events", {}, false, "useEvents");
     if (app.eventConfig == null) {
         let config = eventsmod.newConfig();
         config.frozen = app.opsStore.get("serving") == true;
@@ -2013,6 +2492,7 @@ export func useEvents(GebwebApp app): GebwebApp {
 
 /** Returns the registered event bus or null. */
 export func events(GebwebApp app): ?eventsmod.EventConfig {
+    applySection(app, "events");
     return app.eventConfig;
 }
 
@@ -2027,20 +2507,14 @@ export func useMessaging(GebwebApp app): GebwebApp {
 }
 
 /**
- * Register the shared `Hub`, configured by the `broadcast:` configuration
- * section with `opts` taking precedence. `backplane` is "local" (default),
- * "memory", "messaging" (with `topic`), "redis" (with `redis`), a Backplane or "@service-id".
+ * Register the shared `Hub` from `opts`, or from the `broadcast:` configuration
+ * section when `opts` is empty. `backplane` is "local" (default), "memory",
+ * "messaging" (with `topic`), "redis" (with `redis`), a Backplane or "@service-id".
  */
 export func useBroadcast(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
-    dict<string, any> settings = {};
-    if (app.broadcastConfig != null) {
-        settings = resolveParamValue(app, app.broadcastConfig, [] as set<string>) as dict<string, any>;
-    }
-    for (key, value in opts) {
-        settings[key] = value;
-    }
+    dict<string, any> settings = claimFeature(app, "broadcast", opts, !opts.isEmpty(), "useBroadcast");
     for (key in settings.keys()) {
-        if (!["backplane", "topic", "redis", "channel", "instanceId", "queueSize", "restartDelayMs"].contains(key)) {
+        if (!["backplane", "topic", "redis", "client", "channel", "instanceId", "queueSize", "restartDelayMs"].contains(key)) {
             throw ValueError("gebweb.useBroadcast: unknown option '" + key + "'");
         }
     }
@@ -2072,6 +2546,7 @@ export func useBroadcast(GebwebApp app, dict<string, any> opts = {}): GebwebApp 
 
 /** The shared Hub: the one useBroadcast registered, or a local hub. */
 export func broadcastHub(GebwebApp app): broadcastmod.Hub {
+    applySection(app, "broadcast");
     return di.resolveWith(app.container, broadcastmod.Hub, parameterResolverFor(app)) as broadcastmod.Hub;
 }
 
@@ -2089,7 +2564,11 @@ func namedBackplane(GebwebApp app, string kind, dict<string, any> settings): any
         });
     }
     if (kind == "redis") {
-        dict<string, any> redisOpts = broadcastRedisOptions(app, settings["redis"] ?? null);
+        dict<string, any> redisOpts = broadcastRedisOptions(
+            app,
+            settings["redis"] ?? null,
+            settings["client"] ?? null
+        );
         if (!redisOpts.contains("restartDelayMs")) {
             redisOpts["restartDelayMs"] = settings["restartDelayMs"] ?? 1000;
         }
@@ -2102,10 +2581,20 @@ func namedBackplane(GebwebApp app, string kind, dict<string, any> settings): any
     throw ValueError("gebweb.useBroadcast: unknown backplane '" + kind + "' (use local, memory, messaging, redis or @service-id)");
 }
 
-/* `redis` is a host:port address, redisBackplane options, or "@service-id" of a gebweb.redisPool. */
-func broadcastRedisOptions(GebwebApp app, any spec): dict<string, any> {
+/* `redis` is a host:port address, redisBackplane options, or "@service-id" of a gebweb.redisPool; else `client` or the default redis client. */
+func broadcastRedisOptions(GebwebApp app, any spec, any client): dict<string, any> {
+    if (spec != null && client != null) {
+        throw ValueError("gebweb.useBroadcast: set 'redis' or 'client', not both");
+    }
+    if (spec == null && (client != null || app.redisSpecs.contains("default"))) {
+        let pool = client == null ? redisClient(app) : redisClientOption(app, client as string, "gebweb.useBroadcast");
+        if (!(pool instanceof redisbk.RedisPool)) {
+            throw ValueError("gebweb.useBroadcast: 'client' must name a redis client or a gebweb.redisPool service");
+        }
+        return {"pool": pool};
+    }
     if (spec == null) {
-        throw ValueError("gebweb.useBroadcast: the redis backplane needs 'redis' (an address, redisBackplane options or @service-id)");
+        throw ValueError("gebweb.useBroadcast: the redis backplane needs 'redis' (an address, redisBackplane options or @service-id), 'client' or a redis section");
     }
     if (spec instanceof string && (spec as string).startsWith("@")) {
         return {"pool": broadcastService(app, spec as string, "redis")};
@@ -2148,9 +2637,7 @@ func broadcastService(GebwebApp app, string ref, string key): any {
 /** Register a named outbound client as service `httpClient.<name>`, logging and recording metrics through the app. */
 export func registerHttpClient(GebwebApp app, string name, dict<string, any> opts = {}): httpclientmod.HttpClient {
     let client = attachHttpClient(app, httpclientmod.HttpClient(name, opts));
-    registerHttpClientFactory(app, name, func(): any {
-        return client;
-    });
+    registerHttpClientFactory(app, name, func(): any { return client; });
     return client;
 }
 
@@ -2177,9 +2664,9 @@ func registerHttpClientFactory(GebwebApp app, string name, callable source): voi
         try {
             if (holder.isEmpty()) {
                 let made = source();
-                holder.push(made instanceof httpclientmod.HttpClient
-                    ? made as httpclientmod.HttpClient
-                    : attachHttpClient(app, httpclientmod.HttpClient(name, made as dict<string, any>)));
+                holder.push(
+                    made instanceof httpclientmod.HttpClient ? made as httpclientmod.HttpClient : attachHttpClient(app, httpclientmod.HttpClient(name, made as dict<string, any>))
+                );
             }
             return holder[0];
         } finally {
@@ -2193,22 +2680,128 @@ func attachHttpClient(GebwebApp app, httpclientmod.HttpClient client): httpclien
         client.logSink = appLogSink(app);
     }
     if (client.metrics == null) {
-        client.metrics = func(): any {
-            return app.metricsConfig;
-        };
+        client.metrics = func(): any { return app.metricsConfig; };
     }
     return client;
 }
 
-/** Returns the registered messaging config or null. */
+/** Returns the registered messaging config or null; a `messaging:` section creates it, its handles open at startup. */
 export func messaging(GebwebApp app): ?messagingmod.MessagingConfig {
+    if (app.messagingConfig == null && !app.messagingSpecs.isEmpty() && app.featureOwners.get("messaging") != "code") {
+        useMessaging(app);
+    }
     return app.messagingConfig;
+}
+
+/** Registers a broker handle from code; the `messaging:` section is then ignored, unless startup already opened it. */
+export func useMessageHandle(GebwebApp app, string name, any handle, string kind): GebwebApp {
+    if (!app.featureOwners.contains("messaging")) {
+        markCodeOwned(app, "messaging", kind == "topic" ? "useMessageTopic" : "useMessageQueue");
+    }
+    useMessaging(app);
+    if (kind == "topic") {
+        messagingmod.useTopic(app.messagingConfig as messagingmod.MessagingConfig, name, handle);
+    } else {
+        messagingmod.useQueue(app.messagingConfig as messagingmod.MessagingConfig, name, handle);
+    }
+    return app;
+}
+
+/** The broker options of a `messaging:` handle: MESSAGING_<NAME>_URL, else its url or driver, plus `kind`. */
+export func messagingHandleOptions(GebwebApp app, string name): dict<string, any> {
+    if (!app.messagingSpecs.contains(name)) {
+        throw RuntimeError("gebweb: unknown messaging handle '" + name + "'");
+    }
+    string where = "gebweb config: section messaging." + name;
+    let spec = resolveParamValue(app, app.messagingSpecs[name], [] as set<string>) as dict<string, any>;
+    let options = configmod.backendOptions(
+        where,
+        spec,
+        envValue(configmod.urlEnvName("MESSAGING", name)),
+        "messaging",
+        ["kind"]
+    );
+    options["kind"] = configmod.messagingKind(where, options);
+    if (options["driver"] == "sqs" || options["driver"] == "sns") {
+        awsCredentials(options, where);
+    }
+    return options;
+}
+
+func startMessaging(GebwebApp app): void {
+    if (app.messagingSpecs.isEmpty() || app.featureOwners.contains("messaging")) {
+        return;
+    }
+    app.featureOwners["messaging"] = "section";
+    useMessaging(app);
+    for (name in app.messagingSpecs.keys()) {
+        openMessagingHandle(app, name as string);
+    }
+}
+
+func openMessagingHandle(GebwebApp app, string name): void {
+    let options = messagingHandleOptions(app, name);
+    string kind = options["kind"] as string;
+    options.remove("kind");
+    any handle = null;
+    try {
+        handle = kind == "topic" ? brokers.topic(options) : brokers.connect(options);
+    } catch (Error error) {
+        string target = options.contains("url") ? configmod.maskDatabaseUrl(options["url"] as string) : (options["driver"] as string) + " driver";
+        throw RuntimeError("gebweb: messaging handle '" + name + "' (" + target + ") failed to open: " + withoutSecrets(error.message, options));
+    }
+    let opened = handle;
+    trackOwnedResource(app, "messaging handle '" + name + "'", func(): void {
+        opened.close();
+    });
+    if (kind == "topic") {
+        messagingmod.useTopic(app.messagingConfig as messagingmod.MessagingConfig, name, opened);
+    } else {
+        messagingmod.useQueue(app.messagingConfig as messagingmod.MessagingConfig, name, opened);
+    }
+}
+
+/* Broker errors may quote what they were given, so every credential the options hold is masked. */
+func withoutSecrets(string message, dict<string, any> options): string {
+    list<string> hidden = [];
+    for (key in ["passcode", "secretKey", "sessionToken"]) {
+        if (options.get(key) instanceof string) {
+            hidden.push(options[key] as string);
+        }
+    }
+    if (options.get("url") instanceof string) {
+        string url = options["url"] as string;
+        string masked = configmod.maskDatabaseUrl(url);
+        message = message.replace(url, masked);
+        int at = url.lastIndexOf("@");
+        int sep = url.indexOf("://");
+        if (at > sep && sep >= 0) {
+            string userinfo = url.substring(sep + 3, at);
+            int colon = userinfo.indexOf(":");
+            if (colon >= 0) {
+                hidden.push(userinfo.substring(colon + 1, userinfo.length()));
+            }
+        }
+    }
+    for (secret in hidden) {
+        if (!(secret as string).isEmpty()) {
+            message = message.replace(secret as string, "xxxxx");
+        }
+    }
+    return message;
 }
 
 /** Attach a mailer transport. Also registers the
  *  _gebweb_mailer_deliver job handler when a job queue is
  *  available, so `gebweb.send` can defer delivery. */
-export func useMailer(GebwebApp app, mailingmod.MailerContract transport): GebwebApp {
+export func useMailer(GebwebApp app, ?mailingmod.MailerContract transport = null): GebwebApp {
+    if (transport == null && !app.featureSections.contains("mailer")) {
+        throw ValueError("gebweb.useMailer: no transport given and the configuration has no mailer section");
+    }
+    dict<string, any> settings = claimFeature(app, "mailer", {}, transport != null, "useMailer");
+    if (transport == null) {
+        transport = mailerFromSection(settings);
+    }
     app.mailerTransport = transport;
     if (app.jobConfig != null) {
         jobsmod.registerHandlers(
@@ -2221,13 +2814,80 @@ export func useMailer(GebwebApp app, mailingmod.MailerContract transport): Gebwe
 
 /** Returns the registered mailer transport or null. */
 export func mailer(GebwebApp app): ?mailingmod.MailerContract {
+    applySection(app, "mailer");
     return app.mailerTransport;
+}
+
+/* MAILER_URL, else the section's url or driver. */
+func mailerFromSection(dict<string, any> settings): mailingmod.MailerContract {
+    string where = "gebweb config: section mailer";
+    let options = configmod.backendOptions(where, settings, envValue("MAILER_URL"), "mailer", [
+        "from",
+    ]);
+    string driver = options["driver"] as string;
+    string from = (options["from"] ?? "") as string;
+    if (driver == "memory") {
+        return mailingmod.MemoryMailer(from);
+    }
+    if (driver == "log") {
+        return mailingmod.LogMailer(from);
+    }
+    if (driver == "ses") {
+        awsCredentials(options, where);
+        return mailingmod.sesMailer(options);
+    }
+    if (!(options.get("host") instanceof string)) {
+        throw ValueError(where + ": the smtp driver needs host");
+    }
+    for (key, fallback in {"port": 587, "username": "", "password": ""}) {
+        if (!options.contains(key as string)) {
+            options[key as string] = fallback;
+        }
+    }
+    return mailingmod.smtpMailer(options);
+}
+
+/* Explicit accessKey and secretKey win; else AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN. */
+func awsCredentials(dict<string, any> options, string where): void {
+    bool hasKey = options.contains("accessKey");
+    bool hasSecret = options.contains("secretKey");
+    if (hasKey != hasSecret) {
+        throw ValueError(where + ": set both accessKey and secretKey");
+    }
+    if (hasKey) {
+        return;
+    }
+    string id = envValue("AWS_ACCESS_KEY_ID");
+    string secret = envValue("AWS_SECRET_ACCESS_KEY");
+    if (id.isEmpty() || secret.isEmpty()) {
+        throw ValueError(where + ": no AWS credentials; set accessKey and secretKey, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
+    }
+    options["accessKey"] = id;
+    options["secretKey"] = secret;
+    string token = envValue("AWS_SESSION_TOKEN");
+    if (!token.isEmpty() && !options.contains("sessionToken")) {
+        options["sessionToken"] = token;
+    }
 }
 
 /** Attach an LLM client (any `llm.Client` implementation). The
  *  client is then resolvable through the DI container so handler
  *  constructors can ask for `llm.Client` directly. */
-export func useLlm(GebwebApp app, llmmod.Client client): GebwebApp {
+export func useLlm(GebwebApp app, ?llmmod.Client client = null): GebwebApp {
+    if (client == null && !app.featureSections.contains("llm")) {
+        throw ValueError("gebweb.useLlm: no client given and the configuration has no llm section");
+    }
+    dict<string, any> settings = claimFeature(app, "llm", {}, client != null, "useLlm");
+    if (client == null) {
+        if (!(settings.get("provider") instanceof string)) {
+            throw ValueError("gebweb config: section llm needs provider (openai, anthropic or bedrock)");
+        }
+        dict<string, any> options = settings.copy();
+        if (options["provider"] == "bedrock") {
+            awsCredentials(options, "gebweb config: section llm");
+        }
+        client = llmmod.client(options);
+    }
     app.llmClient = client;
     di.registerInterfaceInstance(app.container, "llm.Client", client);
     /* Reflection reports the alias target, so params typed llm.Client resolve under this name. */
@@ -2237,6 +2897,7 @@ export func useLlm(GebwebApp app, llmmod.Client client): GebwebApp {
 
 /** Returns the registered LLM client or null. */
 export func llm(GebwebApp app): ?llmmod.Client {
+    applySection(app, "llm");
     return app.llmClient;
 }
 
@@ -2289,7 +2950,16 @@ export func tagsForService(GebwebApp app, string id): list<string> {
 /** Attach a secrets provider so %secret(...)% markers in YAML
  *  parameters resolve. Built-in: gebweb.encryptedFileSecrets(path);
  *  custom providers implement SecretsProvider. */
-export func useSecrets(GebwebApp app, secretsmod.SecretsProvider provider): GebwebApp {
+export func useSecrets(GebwebApp app, ?secretsmod.SecretsProvider provider = null): GebwebApp {
+    dict<string, any> settings = claimFeature(app, "secrets", {}, provider != null, "useSecrets");
+    if (provider == null) {
+        let file = settings["file"] ?? "config/secrets.enc";
+        let keyFile = settings["keyFile"] ?? "";
+        provider = secretsmod.EncryptedFileSecretsProvider(
+            file as string,
+            secretsmod.loadKey(keyFile as string)
+        );
+    }
     app.secretsProvider = provider;
     return app;
 }
@@ -2299,15 +2969,48 @@ export func secrets(GebwebApp app): ?secretsmod.SecretsProvider {
     return app.secretsProvider;
 }
 
-/** Attach a storage backend (memory, local disk, custom). */
-export func useStorage(GebwebApp app, storagemod.StorageContract backend): GebwebApp {
+/** Attach a storage backend (memory, local disk, custom), or with none the `storage:` section's. */
+export func useStorage(GebwebApp app, ?storagemod.StorageContract backend = null): GebwebApp {
+    if (backend == null && !app.featureSections.contains("storage")) {
+        throw ValueError("gebweb.useStorage: no backend given and the configuration has no storage section");
+    }
+    dict<string, any> settings = claimFeature(app, "storage", {}, backend != null, "useStorage");
+    if (backend == null) {
+        backend = storageFromSection(settings);
+    }
     app.storage = backend;
     return app;
 }
 
 /** Returns the registered storage backend or null. */
 export func storage(GebwebApp app): ?storagemod.StorageContract {
+    applySection(app, "storage");
     return app.storage;
+}
+
+/* STORAGE_URL, else the section's url or driver. */
+func storageFromSection(dict<string, any> settings): storagemod.StorageContract {
+    string where = "gebweb config: section storage";
+    let options = configmod.backendOptions(where, settings, envValue("STORAGE_URL"), "storage", []);
+    string driver = options["driver"] as string;
+    if (driver == "memory") {
+        return storagemod.MemoryStorage();
+    }
+    if (driver == "s3") {
+        if (!options.contains("region")) {
+            throw ValueError(where + ": the s3 driver needs region");
+        }
+        awsCredentials(options, where);
+        return storagemod.s3Storage(options);
+    }
+    if (!(options.get("dir") instanceof string)) {
+        throw ValueError(where + ": the file driver needs dir");
+    }
+    let local = storagemod.LocalStorage(options["dir"] as string);
+    if (options.contains("urlPrefix")) {
+        local.withUrlPrefix(options["urlPrefix"] as string);
+    }
+    return local;
 }
 
 /**
@@ -2338,8 +3041,16 @@ export func storage(GebwebApp app): ?storagemod.StorageContract {
  * docs routes at app-build time.
  */
 export func useDocsAuth(GebwebApp app, callable guard): GebwebApp {
+    markCodeOwned(app, "docsAuth", "useDocsAuth");
     app.docsGuard = guard;
     return app;
+}
+
+export func useDocsAuth(GebwebApp app, hooks.DocsGuard guard): GebwebApp {
+    return useDocsAuth(
+        app,
+        func(reqmod.Request request): ?dict<string, any> { return guard.deny(request); }
+    );
 }
 
 /**
@@ -2475,22 +3186,16 @@ export func requireAppAuth(GebwebApp app, list<string> requiredRoles = []): call
 }
 
 export func useSession(GebwebApp app, ?any store = null, dict<string, any> opts = {}): GebwebApp {
-    dict<string, any> settings = opts;
+    bool fromCode = store != null || !opts.isEmpty();
+    if (!fromCode && !app.featureSections.contains("session")) {
+        throw ValueError("gebweb.useSession: no store given and the configuration has no session section");
+    }
+    dict<string, any> settings = claimFeature(app, "session", opts, fromCode, "useSession");
     if (store == null) {
-        if (app.sessionConfig == null) {
-            throw ValueError("gebweb.useSession: no store given and the configuration has no session section");
-        }
-        let configured = resolveParamValue(app, app.sessionConfig, [] as set<string>) as dict<string, any>;
-        store = sessionStoreFromConfig(app, configured);
-        for (key in ["cookie", "identityKeys"]) {
-            if (configured.contains(key) && !settings.contains(key)) {
-                settings = settings.copy();
-                settings[key] = configured[key];
-            }
-        }
+        store = sessionStoreFromConfig(app, settings);
     }
     validateSessionStore(store);
-    app.sessionStore = store;
+    app.sessionStore = joinableSessionStore(app, store);
     if (settings.contains("cookie")) {
         if (!(settings["cookie"] instanceof dict)) {
             throw ValueError("gebweb.useSession: cookie options must be a dictionary");
@@ -2582,6 +3287,20 @@ export func session(GebwebApp app): ?any {
     return app.sessionStore;
 }
 
+/** The store `useSession` set, else the one the session section builds on first use. */
+export func sessionStore(GebwebApp app): sessmod.SessionStore {
+    if (app.sessionStore == null) {
+        applySection(app, "session");
+    }
+    if (app.sessionStore == null) {
+        throw RuntimeError("gebweb.sessionStore: no session store; add a session section or call gebweb.useSession(app, store)");
+    }
+    if (!(app.sessionStore instanceof sessmod.SessionStore)) {
+        throw RuntimeError("gebweb.sessionStore: the app's session store does not implement web.session.SessionStore");
+    }
+    return app.sessionStore as sessmod.SessionStore;
+}
+
 /* Stores written before SessionStore existed only need load and save(response, data, options). */
 func validateSessionStore(any store): void {
     if (store instanceof sessmod.SessionStore) {
@@ -2591,7 +3310,7 @@ func validateSessionStore(any store): void {
     if (store instanceof dict || store instanceof list || store instanceof string || store instanceof int || store instanceof bool || store instanceof callable) {
         throw ValueError("gebweb.useSession: store must implement web.session.SessionStore, got " + kind);
     }
-    let methods = reflect.methods(store);
+    let methods = deco.instanceMethodNames(store);
     for (required in ["load", "save"]) {
         if (!methods.contains(required)) {
             throw ValueError("gebweb.useSession: " + kind + " must implement web.session.SessionStore; it has no " + required + " method");
@@ -2600,6 +3319,38 @@ func validateSessionStore(any store): void {
     if (reflect.parameters(reflect.method(store, "load")).length() != 1 || reflect.parameters(reflect.method(store, "save")).length() < 3) {
         throw ValueError("gebweb.useSession: " + kind + " must implement web.session.SessionStore; load takes (request) and save takes (response, data, options, request?)");
     }
+}
+
+/* Database-backed framework stores join request transactions on their connection instead of waiting for them. */
+func joinStoreTransactions(GebwebApp app, any store): any {
+    if (store instanceof idemmod.DatabaseIdempotencyStore) {
+        let s = store as idemmod.DatabaseIdempotencyStore;
+        s.sql = storeConnection(app, s.conn);
+    } else if (store instanceof featuresmod.DatabaseFlagStore) {
+        let s = store as featuresmod.DatabaseFlagStore;
+        s.sql = storeConnection(app, s.conn);
+    } else if (store instanceof locksmod.DatabaseLockStore) {
+        let s = store as locksmod.DatabaseLockStore;
+        s.sql = storeConnection(app, s.conn);
+    } else if (store instanceof webcache.DatabaseCacheStore && !(store instanceof cachestoremod.TransactionalCacheStore)) {
+        let s = store as webcache.DatabaseCacheStore;
+        if (s.conn instanceof db.Connection) {
+            return cachestoremod.TransactionalCacheStore(storeConnection(app, s.conn as db.Connection), s.table, s.ttl);
+        }
+    }
+    return store;
+}
+
+/* A web.session database store on a db.Connection joins request transactions on it instead of waiting for them. */
+func joinableSessionStore(GebwebApp app, any store): any {
+    if (!(store instanceof sessmod.DatabaseSessionStore) || store instanceof sessionstoremod.TransactionalSessionStore) {
+        return store;
+    }
+    let given = store as sessmod.DatabaseSessionStore;
+    if (!(given.conn instanceof db.Connection)) {
+        return store;
+    }
+    return sessionstoremod.TransactionalSessionStore(storeConnection(app, given.conn as db.Connection), given.table, given.ttl, given.cookieName);
 }
 
 /**
@@ -2614,16 +3365,13 @@ export func sessionStoreFromConfig(GebwebApp app, dict<string, any> config): ses
         if (key == "cookie" || key == "identityKeys") {
             continue;
         }
-        if ((key == "connection" || key == "client") && value instanceof string) {
-            string id = stripAtPrefix(value as string);
-            if (!di.hasService(app.container, id)) {
-                throw ValueError("gebweb session config: '" + key + "' references unknown service id '" + id + "'");
-            }
-            options[key] = di.resolveService(app.container, id, parameterResolverFor(app));
+        if (key == "connection" && value instanceof string) {
+            options[key] = connectionOption(app, value as string, "gebweb session config");
             continue;
         }
         options[key] = value;
     }
+    redisClientKey(app, options, "gebweb session config", false);
     if (options["driver"] == "database" && !options.contains("connection")) {
         let conn = registeredConnection(app);
         if (conn == null) {
@@ -2634,27 +3382,31 @@ export func sessionStoreFromConfig(GebwebApp app, dict<string, any> config): ses
     return sessmod.storeFromConfig(options);
 }
 
-/** Turn on feature flags from `store`, else the `features:` section; registers the `feature(name)` view helper. */
+/** Turn on feature flags from `store` and `opts`, else the `features:` section; registers the `feature(name)` view helper. */
 export func useFeatures(GebwebApp app, ?featuresmod.FlagStore store = null, dict<string, any> opts = {}): GebwebApp {
-    dict<string, any> configured = app.featuresConfig == null ? {} : resolveParamValue(app, app.featuresConfig, [] as set<string>) as dict<string, any>;
+    dict<string, any> settings = claimFeature(
+        app,
+        "features",
+        opts,
+        store != null || !opts.isEmpty(),
+        "useFeatures"
+    );
     ?featuresmod.FlagStore chosen = store;
     if (chosen == null) {
-        chosen = featureStoreFromConfig(app, configured);
+        chosen = featureStoreFromConfig(app, settings);
     }
-    let cacheTtl = opts["cacheTtl"] ?? configured["cacheTtl"] ?? 5;
+    let cacheTtl = settings["cacheTtl"] ?? 5;
     if (!(cacheTtl instanceof int)) {
         throw ValueError("gebweb.useFeatures: cacheTtl must be an int number of seconds");
     }
     app.featureFlags = featuresmod.FeatureFlags(
-        chosen as featuresmod.FlagStore,
+        joinStoreTransactions(app, chosen) as featuresmod.FlagStore,
         cacheTtl as int,
         makeAuthLookup(app),
         appLogSink(app)
     );
     registerViewContext(app, "feature", func(reqmod.Request request): callable {
-        return func(string name): bool {
-            return flags(app).enabledFor(request, name);
-        };
+        return func(string name): bool { return flags(app).enabledFor(request, name); };
     });
     return app;
 }
@@ -2663,16 +3415,13 @@ export func useFeatures(GebwebApp app, ?featuresmod.FlagStore store = null, dict
 export func featureStoreFromConfig(GebwebApp app, dict<string, any> config): featuresmod.FlagStore {
     dict<string, any> options = {};
     for (key, value in config) {
-        if ((key == "connection" || key == "client") && value instanceof string) {
-            string id = stripAtPrefix(value as string);
-            if (!di.hasService(app.container, id)) {
-                throw ValueError("gebweb features config: '" + key + "' references unknown service id '" + id + "'");
-            }
-            options[key] = di.resolveService(app.container, id, parameterResolverFor(app));
+        if (key == "connection" && value instanceof string) {
+            options[key] = connectionOption(app, value as string, "gebweb features config");
             continue;
         }
         options[key] = value;
     }
+    redisClientKey(app, options, "gebweb features config", true);
     if (options["driver"] == "database" && !options.contains("connection")) {
         let conn = registeredConnection(app);
         if (conn == null) {
@@ -2684,24 +3433,25 @@ export func featureStoreFromConfig(GebwebApp app, dict<string, any> config): fea
 }
 
 export func flags(GebwebApp app): featuresmod.FeatureFlags {
+    applySection(app, "features");
     if (app.featureFlags == null) {
         throw RuntimeError("gebweb.flags: call gebweb.useFeatures(app) first");
     }
     return app.featureFlags as featuresmod.FeatureFlags;
 }
 
-/** Turn on distributed locks from `store`, else the `locks:` section (database on the registered connection by default). */
+/** Turn on distributed locks from `store` and `opts`, else the `locks:` section (database on the registered connection by default). */
 export func useLocks(GebwebApp app, ?locksmod.LockStore store = null, dict<string, any> opts = {}): GebwebApp {
-    dict<string, any> configured = app.locksConfig == null ? {} : resolveParamValue(app, app.locksConfig, [] as set<string>) as dict<string, any>;
+    dict<string, any> settings = claimFeature(app, "locks", opts, store != null || !opts.isEmpty(), "useLocks");
     ?locksmod.LockStore chosen = store;
     if (chosen == null) {
-        chosen = lockStoreFromConfig(app, configured);
+        chosen = lockStoreFromConfig(app, settings);
     }
-    let pollMs = opts["pollMs"] ?? configured["pollMs"] ?? 100;
+    let pollMs = settings["pollMs"] ?? 100;
     if (!(pollMs instanceof int)) {
         throw ValueError("gebweb.useLocks: pollMs must be an int number of milliseconds");
     }
-    app.lockService = locksmod.Locks(chosen as locksmod.LockStore, pollMs as int);
+    app.lockService = locksmod.Locks(joinStoreTransactions(app, chosen) as locksmod.LockStore, pollMs as int);
     return app;
 }
 
@@ -2709,16 +3459,13 @@ export func useLocks(GebwebApp app, ?locksmod.LockStore store = null, dict<strin
 export func lockStoreFromConfig(GebwebApp app, dict<string, any> config): locksmod.LockStore {
     dict<string, any> options = {};
     for (key, value in config) {
-        if ((key == "connection" || key == "client") && value instanceof string) {
-            string id = stripAtPrefix(value as string);
-            if (!di.hasService(app.container, id)) {
-                throw ValueError("gebweb locks config: '" + key + "' references unknown service id '" + id + "'");
-            }
-            options[key] = di.resolveService(app.container, id, parameterResolverFor(app));
+        if (key == "connection" && value instanceof string) {
+            options[key] = connectionOption(app, value as string, "gebweb locks config");
             continue;
         }
         options[key] = value;
     }
+    redisClientKey(app, options, "gebweb locks config", true);
     if ((options["driver"] ?? "database") == "database" && !options.contains("connection")) {
         let conn = registeredConnection(app);
         if (conn == null) {
@@ -2730,6 +3477,7 @@ export func lockStoreFromConfig(GebwebApp app, dict<string, any> config): locksm
 }
 
 export func locks(GebwebApp app): locksmod.Locks {
+    applySection(app, "locks");
     if (app.lockService == null) {
         throw RuntimeError("gebweb.locks: call gebweb.useLocks(app) first");
     }
@@ -2743,7 +3491,9 @@ func wrapRouteFeatures(GebwebApp app, callable adapter, list<string> names): cal
     }
     return func(dict<string, any> request): dict<string, any> {
         if (app.featureFlags == null) {
-            return weberrors.problemResponse(weberrors.InternalServerError("@Feature routes need gebweb.useFeatures(app)"));
+            return weberrors.problemResponse(
+                weberrors.InternalServerError("@Feature routes need gebweb.useFeatures(app)")
+            );
         }
         let service = app.featureFlags as featuresmod.FeatureFlags;
         let wrapped = reqmod.Request(request);
@@ -2763,20 +3513,85 @@ func registeredConnection(GebwebApp app): ?db.Connection {
     return null;
 }
 
+/* `@id` names a DI service; a bare name is a declared connection, else a DI service id. */
+func connectionOption(GebwebApp app, string value, string label): any {
+    if (!value.startsWith("@") && (app.connectionSpecs.contains(value) || value == "default")) {
+        return connection(app, value);
+    }
+    string id = stripAtPrefix(value);
+    if (di.hasService(app.container, id)) {
+        return di.resolveService(app.container, id, parameterResolverFor(app));
+    }
+    if (value.startsWith("@")) {
+        throw ValueError(label + ": 'connection' references unknown service id '" + id + "'");
+    }
+    throw RuntimeError(label + ": unknown database connection '" + value + "' (declared: " + declaredConnections(app) + ")");
+}
+
+/** The connection a feature runs on: a db.Connection, a connection name, or null for the default. */
+export func featureConnection(GebwebApp app, any value, string label): db.Connection {
+    if (value instanceof db.Connection) {
+        return value as db.Connection;
+    }
+    if (value instanceof string) {
+        let resolved = connectionOption(app, value as string, label);
+        if (!(resolved instanceof db.Connection)) {
+            throw ValueError(label + ": connection '" + (value as string) + "' is not a db.Connection");
+        }
+        return resolved as db.Connection;
+    }
+    if (value != null) {
+        throw ValueError(label + ": connection must be a db.Connection or a connection name");
+    }
+    let conn = registeredConnection(app);
+    if (conn == null) {
+        throw RuntimeError(label + ": no default database connection; add a database section or register a db.Connection");
+    }
+    return conn as db.Connection;
+}
+
+func checkConnectionValue(any value, string label): void {
+    if (value != null && !(value instanceof string) && !(value instanceof db.Connection)) {
+        throw ValueError(label + ": connection must be a db.Connection or a connection name");
+    }
+}
+
 /**
- * Run requests in database transactions on `conn` (or the registered
- * `db.Connection` when null). `@Transactional` routes always do; with
- * `{"all": true}` every routed request does, optionally only for `methods`.
- * `timeoutMs` and `isolation` pass to `conn.begin`.
+ * Run requests in database transactions on `conn`, `opts.connection` (a
+ * db.Connection or connection name) or the registered `db.Connection`; a
+ * name or the default resolves at startup or first use. `@Transactional`
+ * routes always do; with `{"all": true}` every routed request does,
+ * optionally only for `methods`. `timeoutMs` and `isolation` pass to `conn.begin`.
  */
 export func useTransactions(GebwebApp app, ?db.Connection conn = null, dict<string, any> opts = {}): GebwebApp {
-    ?db.Connection target = conn ?? registeredConnection(app);
-    if (target == null) {
-        throw ValueError("gebweb.useTransactions: pass a db.Connection or register one with gebweb.registerInstance(app, db.Connection, conn)");
+    dict<string, any> given = claimFeature(
+        app,
+        "transactions",
+        opts,
+        conn != null || !opts.isEmpty(),
+        "useTransactions"
+    );
+    if (conn != null && given.contains("connection")) {
+        throw ValueError("gebweb.useTransactions: pass the connection as conn or opts.connection, not both");
     }
+    any source = conn ?? given["connection"];
+    checkConnectionValue(source, "gebweb.useTransactions");
+    dict<string, any> settings = {};
+    for (key, value in given) {
+        if (key != "connection") {
+            settings[key as string] = value;
+        }
+    }
+    txmod.checkOptions(settings);
     app.transactionLock.lock();
     try {
-        configureTransactions(app, target as db.Connection, opts);
+        if (source instanceof db.Connection) {
+            app.transactionRequest = null;
+            configureTransactions(app, source as db.Connection, settings);
+        } else {
+            app.transactionRequest = {"connection": source, "opts": settings};
+            app.transactionConfig = null;
+        }
     } finally {
         app.transactionLock.unlock();
     }
@@ -2791,22 +3606,39 @@ func configureTransactions(GebwebApp app, db.Connection conn, dict<string, any> 
 
 /** The app's transaction settings; without useTransactions, set up on first use from the registered `db.Connection`. */
 export func transactionConfigFor(GebwebApp app): ?txmod.TransactionConfig {
+    applySection(app, "transactions");
     if (app.transactionConfig != null) {
         return app.transactionConfig;
     }
-    let conn = registeredConnection(app);
+    let request = app.transactionRequest;
+    ?db.Connection conn = null;
+    dict<string, any> settings = {};
+    if (request == null) {
+        conn = registeredConnection(app);
+    } else {
+        conn = featureConnection(app, request["connection"], "gebweb.useTransactions");
+        settings = request["opts"] as dict<string, any>;
+    }
     if (conn == null) {
         return null;
     }
     app.transactionLock.lock();
     try {
         if (app.transactionConfig == null) {
-            configureTransactions(app, conn as db.Connection, {});
+            configureTransactions(app, conn as db.Connection, settings);
         }
     } finally {
         app.transactionLock.unlock();
     }
     return app.transactionConfig;
+}
+
+/** `conn` for a framework store, joining the app's request transactions on that connection. */
+export func storeConnection(GebwebApp app, db.Connection conn): txmod.StoreConnection {
+    return txmod.StoreConnection(conn, func(): ?txmod.TransactionContext {
+        let cfg = app.transactionConfig;
+        return cfg == null ? null : (cfg as txmod.TransactionConfig).context;
+    });
 }
 
 export func database(GebwebApp app): txmod.Database {
@@ -2817,8 +3649,1262 @@ export func database(GebwebApp app): txmod.Database {
     return (cfg as txmod.TransactionConfig).database;
 }
 
+func envValue(string name): string {
+    let raw = sys.getenv(name);
+    return raw == null ? "" : raw as string;
+}
+
+func setConnectionOverrides(GebwebApp app, ?dict<string, any> opts): void {
+    if (opts == null || !(opts as dict<string, any>).contains("connections")) {
+        return;
+    }
+    let raw = (opts as dict<string, any>)["connections"];
+    if (!(raw instanceof dict)) {
+        throw ValueError("gebweb.app: the connections option must map connection names to database URLs");
+    }
+    for (name, value in raw as dict<string, any>) {
+        if (!(value instanceof string) || (value as string).isEmpty()) {
+            throw ValueError("gebweb.app: the connections option for '" + (name as string) + "' must be a non-empty URL string");
+        }
+        app.connectionOverrides[name as string] = value as string;
+    }
+}
+
+/* Declares the configured connections; the default becomes a lazy db.Connection factory unless code registered one. */
+func registerConnections(GebwebApp app): void {
+    dict<string, any> section = app.databaseConfig == null ? {} : app.databaseConfig as dict<string, any>;
+    dict<string, dict<string, any>> specs = {};
+    dict<string, any> defaults = {};
+    for (key, value in section) {
+        if (key != "connections") {
+            defaults[key as string] = value;
+        }
+    }
+    specs["default"] = defaults;
+    let named = section.get("connections");
+    if (named != null) {
+        for (name, entry in named as dict<string, any>) {
+            specs[name as string] = (entry ?? {}) as dict<string, any>;
+        }
+    }
+    app.connectionLock.lock();
+    app.connectionSpecs = specs;
+    app.connectionLock.unlock();
+    if (app.opsStore.get("connectionByCode") != true) {
+        di.register(
+            app.container,
+            db.Connection,
+            func(): any { return openConnection(app, "default"); }
+        );
+    }
+}
+
+func connectionEnvName(string name): string {
+    return configmod.urlEnvName("DATABASE", name);
+}
+
+func connectionSetting(string name): string {
+    return name == "default" ? "database.url" : "database.connections." + name + ".url";
+}
+
+func hasDatabaseScheme(string url): bool {
+    return url.startsWith("sqlite:") || url.startsWith("postgres://") || url.startsWith("postgresql://") || url.startsWith("mysql://");
+}
+
+/* URL precedence: the connections option, then the environment variable, then the configured url. */
+func connectionOptions(GebwebApp app, string name): dict<string, any> {
+    let spec = app.connectionSpecs[name];
+    string envName = connectionEnvName(name);
+    dict<string, any> options = {};
+    for (key, value in spec) {
+        if (key != "url") {
+            options[key as string] = resolveParamValue(app, value, [] as set<string>);
+        }
+    }
+    string url = "";
+    if (app.connectionOverrides.contains(name)) {
+        url = app.connectionOverrides[name];
+    } else if (!envValue(envName).isEmpty()) {
+        url = envValue(envName);
+    } else if (spec.get("url") != null) {
+        url = "${resolveParamValue(app, spec["url"], [] as set<string>)}";
+    }
+    if (url.isEmpty()) {
+        throw RuntimeError("gebweb: database connection '" + name + "' has no URL; set " + envName + " or " + connectionSetting(name));
+    }
+    options["url"] = url;
+    string driver = envValue("DB_DRIVER");
+    if (!hasDatabaseScheme(url) && !driver.isEmpty()) {
+        options["driver"] = driver == "pgvector" ? "postgres" : driver;
+    }
+    return options;
+}
+
+func openConnection(GebwebApp app, string name): db.Connection {
+    let options = connectionOptions(app, name);
+    ?db.Connection opened = null;
+    try {
+        opened = db.Connection(options);
+    } catch (Error error) {
+        string masked = configmod.maskDatabaseUrl(options["url"] as string);
+        throw RuntimeError("gebweb: database connection '" + name + "' (" + masked + ") failed to open: " + error.message);
+    }
+    let conn = opened as db.Connection;
+    trackOwnedResource(app, "database connection '" + name + "'", func(): void {
+        conn.close();
+    });
+    return conn;
+}
+
+func declaredConnections(GebwebApp app): string {
+    list<string> names = [];
+    for (name in app.connectionSpecs.keys()) {
+        names.push(name as string);
+    }
+    return names.isEmpty() ? "none" : names.join(", ");
+}
+
+/** The default (`"default"`) or a named configured database connection, opened on first use. */
+export func connection(GebwebApp app, string name = "default"): db.Connection {
+    if (name == "default") {
+        let conn = registeredConnection(app);
+        if (conn == null) {
+            throw RuntimeError("gebweb.connection: no default database connection; add a database section or register a db.Connection");
+        }
+        return conn as db.Connection;
+    }
+    app.connectionLock.lock();
+    try {
+        if (!app.connectionSpecs.contains(name)) {
+            throw RuntimeError("gebweb: unknown database connection '" + name + "' (declared: " + declaredConnections(app) + ")");
+        }
+        if (!app.namedConnections.contains(name)) {
+            app.namedConnections[name] = openConnection(app, name);
+        }
+        return app.namedConnections[name] as db.Connection;
+    } finally {
+        app.connectionLock.unlock();
+    }
+}
+
+func declaredNames(dict<string, dict<string, any>> specs): string {
+    list<string> names = [];
+    for (name in specs.keys()) {
+        names.push(name as string);
+    }
+    return names.isEmpty() ? "none" : names.join(", ");
+}
+
+func registerRedisClients(GebwebApp app, dict<string, any> section): void {
+    dict<string, any> defaults = {};
+    for (key, value in section) {
+        if (key != "clients") {
+            defaults[key as string] = value;
+        }
+    }
+    dict<string, dict<string, any>> specs = {"default": defaults};
+    let named = section.get("clients");
+    if (named != null) {
+        for (name, entry in named as dict<string, any>) {
+            specs[name as string] = (entry ?? {}) as dict<string, any>;
+        }
+    }
+    app.connectionLock.lock();
+    app.redisSpecs = specs;
+    app.connectionLock.unlock();
+}
+
+/* URL precedence: the environment variable, then the configured url. */
+func redisOptions(GebwebApp app, string name): dict<string, any> {
+    let spec = app.redisSpecs[name];
+    string envName = configmod.urlEnvName("REDIS", name);
+    string url = envValue(envName);
+    if (url.isEmpty() && spec.get("url") != null) {
+        url = "${resolveParamValue(app, spec["url"], [] as set<string>)}";
+    }
+    if (url.isEmpty()) {
+        throw RuntimeError("gebweb: redis client '" + name + "' has no URL; set " + envName + " or " + (name == "default" ? "redis.url" : "redis.clients." + name + ".url"));
+    }
+    dict<string, any> options = {};
+    try {
+        options = configmod.redisUrlOptions(url);
+    } catch (ValueError error) {
+        throw RuntimeError("gebweb: redis client '" + name + "': " + error.message);
+    }
+    if (spec.contains("poolSize")) {
+        let size = resolveParamValue(app, spec["poolSize"], [] as set<string>);
+        if (!(size instanceof int)) {
+            throw ValueError("gebweb config: the poolSize of redis client '" + name + "' must be an int");
+        }
+        options["poolSize"] = size;
+    }
+    if (spec.contains("tls")) {
+        let tls = resolveParamValue(app, spec["tls"], [] as set<string>);
+        string where = "gebweb config: the tls of redis client '" + name + "'";
+        if (tls instanceof dict) {
+            try {
+                options["tls"] = configmod.clientTlsOptions(tls as dict<string, any>);
+            } catch (ValueError error) {
+                throw ValueError(where + ": " + error.message);
+            }
+        } else if (tls == false && options.contains("tls")) {
+            throw ValueError(where + " is false but its URL is rediss://");
+        } else if (tls == true) {
+            options["tls"] = true;
+        } else if (tls != false) {
+            throw ValueError(where + " must be a bool or a mapping");
+        }
+    }
+    options["url"] = url;
+    return options;
+}
+
+/** The default (`"default"`) or a named configured redis client: one connection pool shared by every redis-backed store. */
+export func redisClient(GebwebApp app, string name = "default"): redisbk.RedisPool {
+    app.connectionLock.lock();
+    try {
+        if (!app.redisSpecs.contains(name)) {
+            throw RuntimeError("gebweb: unknown redis client '" + name + "' (declared: " + declaredNames(app.redisSpecs) + ")");
+        }
+        if (!app.redisClients.contains(name)) {
+            let pool = redisbk.RedisPool(redisOptions(app, name));
+            app.redisClients[name] = pool;
+            trackOwnedResource(app, "redis client '" + name + "'", func(): void {
+                pool.close();
+            });
+        }
+        return app.redisClients[name] as redisbk.RedisPool;
+    } finally {
+        app.connectionLock.unlock();
+    }
+}
+
+func startRedis(GebwebApp app): void {
+    for (name in app.redisSpecs.keys()) {
+        let pool = redisClient(app, name as string);
+        try {
+            pool.withClient(func(any c): any { return c.ping(); });
+        } catch (Error error) {
+            string masked = configmod.maskDatabaseUrl(
+                redisOptions(app, name as string)["url"] as string
+            );
+            throw RuntimeError("gebweb: redis client '" + (name as string) + "' (" + masked + ") failed to open: " + error.message);
+        }
+    }
+}
+
+/* A store's `client`: "@id" is a DI service; a bare name is a declared redis client first, then a service id. */
+func redisClientOption(GebwebApp app, string value, string context): any {
+    if (!value.startsWith("@") && app.redisSpecs.contains(value)) {
+        return redisClient(app, value);
+    }
+    string id = stripAtPrefix(value);
+    if (!di.hasService(app.container, id)) {
+        if (value.startsWith("@")) {
+            throw ValueError(context + ": 'client' references unknown service id '" + id + "'");
+        }
+        throw ValueError(context + ": 'client' names no declared redis client or service id '" + value + "' (redis clients: " + declaredNames(app.redisSpecs) + ")");
+    }
+    return di.resolveService(app.container, id, parameterResolverFor(app));
+}
+
+/* Resolves a named `client`, else gives a redis driver with no client, pool or address the default client. */
+func redisClientKey(GebwebApp app, dict<string, any> options, string context, bool takesPool): void {
+    let given = options.get("client");
+    if (given instanceof string) {
+        options["client"] = redisClientOption(app, given as string, context);
+    } else if (given == null && options["driver"] == "redis" && !options.contains("pool") && !options.contains("address") && app.redisSpecs.contains("default")) {
+        options["client"] = redisClient(app);
+    }
+    if (!takesPool && options.get("client") instanceof redisbk.RedisPool) {
+        options["client"] = redisbk.PooledClient(options["client"] as redisbk.RedisPool);
+    }
+}
+
+func wireConnectionResolver(GebwebApp app): void {
+    app.container.connectionResolver = func(string name): any { return connection(app, name); };
+}
+
+/* Fixed dependency order: `apply` enables an unclaimed, enabled section, `run` always runs, bare entries are reserved. */
+func startupSteps(): list<dict<string, any>> {
+    return [
+        {
+            "section": "secrets",
+            "apply": func(GebwebApp app): void {
+                useSecrets(app);
+            },
+        },
+        {
+            "section": "logger",
+            "apply": func(GebwebApp app): void {
+                useLogger(app);
+            },
+        },
+        {"section": "database", "run": startDatabase},
+        {"section": "redis", "run": startRedis},
+        {"section": "messaging", "run": startMessaging},
+        {
+            "section": "cache",
+            "apply": func(GebwebApp app): void {
+                useCacheStore(app);
+            },
+        },
+        {
+            "section": "idempotency",
+            "apply": func(GebwebApp app): void {
+                useIdempotencyStore(app);
+            },
+        },
+        {
+            "section": "storage",
+            "apply": func(GebwebApp app): void {
+                useStorage(app);
+            },
+        },
+        {
+            "section": "mailer",
+            "apply": func(GebwebApp app): void {
+                useMailer(app);
+            },
+        },
+        {"section": "llm", "apply": func(GebwebApp app): void {
+            useLlm(app);
+        }},
+        {
+            "section": "session",
+            "apply": func(GebwebApp app): void {
+                useSession(app);
+            },
+        },
+        {
+            "section": "features",
+            "apply": func(GebwebApp app): void {
+                useFeatures(app);
+            },
+        },
+        {
+            "section": "locks",
+            "apply": func(GebwebApp app): void {
+                useLocks(app);
+            },
+        },
+        {
+            "section": "jobs",
+            "apply": func(GebwebApp app): void {
+                useJobs(app);
+            },
+            "run": startJobs,
+        },
+        {
+            "section": "scheduler",
+            "apply": func(GebwebApp app): void {
+                useScheduler(app, {});
+            },
+            "run": startScheduler,
+        },
+        {"section": "events", "apply": useEvents},
+        {
+            "section": "broadcast",
+            "apply": func(GebwebApp app): void {
+                useBroadcast(app);
+            },
+        },
+        {
+            "section": "transactions",
+            "apply": func(GebwebApp app): void {
+                useTransactions(app);
+            },
+            "run": startTransactions,
+        },
+        {
+            "section": "security",
+            "apply": func(GebwebApp app): void {
+                useSecurity(app);
+            },
+        },
+        {"section": "requestContext", "apply": useRequestContext},
+        {
+            "section": "admissionControl",
+            "apply": func(GebwebApp app): void {
+                useAdmissionControl(app, {});
+            },
+        },
+        {"section": "maxBodyBytes", "apply": applyMaxBodyBytesSection},
+        {
+            "section": "etag",
+            "apply": func(GebwebApp app): void {
+                useEtag(app);
+            },
+        },
+        {"section": "serverTiming", "apply": useServerTiming},
+        {
+            "section": "i18n",
+            "apply": func(GebwebApp app): void {
+                useI18n(app);
+            },
+        },
+        {"section": "tenant", "apply": applyTenantSection},
+        {
+            "section": "views",
+            "apply": func(GebwebApp app): void {
+                useViews(app);
+            },
+        },
+        {"section": "staticAssets", "apply": applyStaticAssetsSection},
+        {
+            "section": "csrf",
+            "apply": func(GebwebApp app): void {
+                useCsrf(app);
+            },
+        },
+        {
+            "section": "profilerBar",
+            "apply": func(GebwebApp app): void {
+                useProfilerBar(app);
+            },
+        },
+        {"section": "auth_flows", "apply": applyAuthFlowsSection, "run": startAuthFlows},
+        {"section": "auth", "apply": applyAuthSection, "run": joinAuthFlows},
+        {
+            "section": "permissions",
+            "apply": func(GebwebApp app): void {
+                usePermissions(
+                    app,
+                    buildHook(app, "permissions", "extractor") as hooks.PermissionExtractor
+                );
+            },
+        },
+        {
+            "section": "userScope",
+            "apply": func(GebwebApp app): void {
+                useUserScope(
+                    app,
+                    buildHook(app, "userScope", "extractor") as hooks.UserScopeExtractor
+                );
+            },
+        },
+        {
+            "section": "roleExtractor",
+            "apply": func(GebwebApp app): void {
+                useRoleExtractor(
+                    app,
+                    buildHook(app, "roleExtractor", "extractor") as hooks.RoleExtractor
+                );
+            },
+            "run": func(GebwebApp app): void {
+                attachAuthHooks(app, true);
+            },
+        },
+        {"section": "securitySchemes", "apply": applySecuritySchemesSection},
+        {"section": "jwks", "apply": applyJwksSection},
+        {"section": "oidc", "apply": applyOidcSection},
+        {
+            "section": "signedUrls",
+            "apply": func(GebwebApp app): void {
+                useSignedUrls(app);
+            },
+        },
+        {
+            "section": "docsAuth",
+            "apply": func(GebwebApp app): void {
+                useDocsAuth(app, buildHook(app, "docsAuth", "guard") as hooks.DocsGuard);
+            },
+        },
+        {
+            "section": "health",
+            "apply": func(GebwebApp app): void {
+                useHealth(app, []);
+            },
+            "run": startHealthChecks,
+        },
+        {"section": "ops", "apply": func(GebwebApp app): void {
+            useOps(app);
+        }},
+        {
+            "section": "metrics",
+            "apply": func(GebwebApp app): void {
+                useMetrics(app);
+            },
+        },
+        {
+            "section": "webhooks",
+            "apply": func(GebwebApp app): void {
+                useWebhooks(app);
+            },
+        },
+        {"section": "controllers", "run": startControllers},
+    ];
+}
+
+/** Applies `section` when it is enabled and no use* call configured it; startup and first use call this. */
+export func applySection(GebwebApp app, string section): void {
+    if (app.opsStore.get("startup") == "done") {
+        return;
+    }
+    /* Reentrant per goroutine: applying one section can apply the sections it depends on. */
+    int me = sys.goroutineId();
+    bool held = app.opsStore.get("sectionLockOwner") == me;
+    if (!held) {
+        app.sectionLock.lock();
+        app.opsStore.set("sectionLockOwner", me);
+    }
+    try {
+        applySectionLocked(app, section);
+    } finally {
+        if (!held) {
+            app.opsStore.set("sectionLockOwner", null);
+            app.sectionLock.unlock();
+        }
+    }
+}
+
+func applySectionLocked(GebwebApp app, string section): void {
+    if (app.featureOwners.contains(section) || !sectionEnabled(app, section)) {
+        return;
+    }
+    for (step in startupSteps()) {
+        if (step["section"] == section && step.contains("apply")) {
+            callable apply = step["apply"] as callable;
+            string outer = app.installingSection;
+            app.installingSection = FRAMEWORK_MIDDLEWARE.contains(section) ? section : "";
+            try {
+                apply(app);
+            } finally {
+                app.installingSection = outer;
+            }
+            app.featureOwners[section] = "section";
+        }
+    }
+}
+
+/* Registers the two framework middleware slots; app middleware registered later runs inside them. */
+func installFrameworkSlots(GebwebApp app): void {
+    if (app.frameworkSlots) {
+        return;
+    }
+    app.frameworkSlots = true;
+    callable first = func(dict<string, any> request): any {
+        for (mw in app.frameworkBefore) {
+            let result = (mw as callable)(request);
+            if (result != null) {
+                return result;
+            }
+        }
+        return null;
+    };
+    callable last = func(dict<string, any> request, dict<string, any> response): dict<string, any> {
+        dict<string, any> current = response;
+        for (let int i = app.frameworkAfter.length() - 1; i >= 0; i = i - 1) {
+            current = normalizeDispatchResponse(
+                (app.frameworkAfter[i] as callable)(request, current)
+            );
+        }
+        return current;
+    };
+    webrouter.before(app.router, first);
+    app.beforeChain.push(first);
+    webrouter.use(app.router, last);
+    app.afterChain.push(last);
+}
+
+func addSectionMiddleware(GebwebApp app, string phase, callable wrapped): void {
+    installFrameworkSlots(app);
+    string section = app.installingSection;
+    if (phase == "before") {
+        app.sectionBefore[section] = ((app.sectionBefore.get(section) ?? []) as list<callable>).push(
+            wrapped
+        );
+        app.frameworkBefore = inFrameworkOrder(app.sectionBefore);
+    } else {
+        app.sectionAfter[section] = ((app.sectionAfter.get(section) ?? []) as list<callable>).push(
+            wrapped
+        );
+        app.frameworkAfter = inFrameworkOrder(app.sectionAfter);
+    }
+}
+
+func inFrameworkOrder(dict<string, list<callable>> bySection): list<callable> {
+    list<callable> ordered = [];
+    for (name in FRAMEWORK_MIDDLEWARE) {
+        for (mw in bySection.get(name) ?? []) {
+            ordered.push(mw as callable);
+        }
+    }
+    return ordered;
+}
+
+/* Mounts GET `path` for a framework feature; a remount of the feature first drops its earlier paths. */
+func mountEndpoint(GebwebApp app, string feature, string path, string summary, list<dict<string, any>> responses, callable handler): void {
+    string key = "GET " + path;
+    app.endpointHandlers[key] = handler;
+    app.endpointFeatures[key] = feature;
+    if (!app.endpointRoutes.contains(key)) {
+        app.endpointRoutes.add(key);
+        webrouter.route(app.router, "GET", path, func(dict<string, any> request): dict<string, any> {
+            let current = app.endpointHandlers.get(key);
+            if (current == null) {
+                return {
+                    "status": 404,
+                    "headers": {"Content-Type": "text/plain"},
+                    "body": "not found",
+                };
+            }
+            return (current as callable)(request) as dict<string, any>;
+        });
+    }
+    app.routeMetadata.push({
+        "method": "GET",
+        "path": path,
+        "controller": "gebweb",
+        "controllerClass": null,
+        "handler": feature,
+        "handlerValue": handler,
+        "pathParamNames": [] as list<string>,
+        "tag": "gebweb",
+        "summary": summary,
+        "description": "",
+        "operationId": "",
+        "deprecated": false,
+        "sunset": "",
+        "version": "",
+        "apiResponses": responses,
+        "feature": feature,
+    });
+}
+
+func unmountEndpoints(GebwebApp app, string feature): void {
+    for (key, owner in app.endpointFeatures.copy()) {
+        if (owner == feature) {
+            app.endpointFeatures.remove(key as string);
+            app.endpointHandlers.remove(key as string);
+        }
+    }
+    list<dict<string, any>> kept = [];
+    for (entry in app.routeMetadata) {
+        if (entry.get("feature") != feature) {
+            kept.push(entry);
+        }
+    }
+    app.routeMetadata = kept;
+}
+
+func applyMaxBodyBytesSection(GebwebApp app): void {
+    let value = sectionOptions(app, "maxBodyBytes").get("maxBytes");
+    if (!(value instanceof int)) {
+        throw ValueError("gebweb config: the maxBodyBytes section needs maxBytes, an int number of bytes");
+    }
+    app.maxBodyBytes = value as int;
+}
+
+export func markCodeOwned(GebwebApp app, string section, string call): void {
+    app.featureOwners[section] = "code";
+    if (!app.featureCalls.contains(section)) {
+        app.featureCalls[section] = call;
+    }
+}
+
+/** Warnings for configuration sections that code overrides, sorted by section; `gebweb doctor` prints them. */
+export func configurationWarnings(GebwebApp app): list<string> {
+    list<string> out = [];
+    for (section in app.sectionSources.keys().sorted()) {
+        string name = section as string;
+        string where = name + " section in " + app.sectionSources[name] + " is ignored";
+        if (name == "database") {
+            if (app.opsStore.get("connectionByCode") == true && app.opsStore.get("connectionByServices") != true && databaseSectionHasDefault(app)) {
+                out.push(where + " for the default connection: " + (app.featureCalls.get("database") ?? "register") + "(app, db.Connection, ...) in code registers it");
+            }
+            continue;
+        }
+        if (app.featureOwners.get(name) != "code" || !app.featureCalls.contains(name)) {
+            continue;
+        }
+        if (name != "messaging" && !sectionEnabled(app, name)) {
+            continue;
+        }
+        out.push(where + ": " + (app.featureCalls[name] as string) + "(app, ...) in code configures " + name);
+    }
+    return out;
+}
+
+func databaseSectionHasDefault(GebwebApp app): bool {
+    for (key in ((app.databaseConfig ?? {}) as dict<string, any>).keys()) {
+        if (key != "connections") {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Records how `section` was configured and returns the options to apply: `opts` from code, else the section's. */
+func claimFeature(GebwebApp app, string section, dict<string, any> opts, bool fromCode, string call): dict<string, any> {
+    if (fromCode) {
+        markCodeOwned(app, section, call);
+        return opts;
+    }
+    app.featureOwners[section] = "section";
+    return sectionOptions(app, section);
+}
+
+/* The section's options with markers resolved and `enabled` removed; empty when the section is absent. */
+export func sectionOptions(GebwebApp app, string section): dict<string, any> {
+    dict<string, any> out = {};
+    if (!app.featureSections.contains(section)) {
+        return out;
+    }
+    let resolved = resolveParamValue(app, app.featureSections[section], [] as set<string>) as dict<string, any>;
+    for (key, value in resolved) {
+        if (key != "enabled") {
+            out[key as string] = value;
+        }
+    }
+    return out;
+}
+
+func sectionEnablesExplicitly(GebwebApp app, string section): bool {
+    return app.featureSections.contains(section) && (app.featureSections[section] as dict<string, any>).contains("enabled") && sectionEnabled(app, section);
+}
+
+func sectionEnabled(GebwebApp app, string section): bool {
+    if (!app.featureSections.contains(section)) {
+        return false;
+    }
+    let raw = app.featureSections[section] as dict<string, any>;
+    if (!raw.contains("enabled")) {
+        return true;
+    }
+    let flag = resolveParamValue(app, raw["enabled"], [] as set<string>);
+    if (!(flag instanceof bool)) {
+        throw ValueError("gebweb config: " + section + ".enabled must be a bool");
+    }
+    return flag as bool;
+}
+
+/* Hook sections name an imported class that implements the hook's interface; DI builds it at startup. */
+func hookClass(string where, any name, string iface): any {
+    if (!(name instanceof string) || (name as string).isEmpty()) {
+        throw ValueError("gebweb config: " + where + " must name an imported class");
+    }
+    any cls = null;
+    try {
+        cls = reflect.class(name as string);
+    } catch (Error error) {
+        cls = null;
+    }
+    if (cls == null) {
+        throw ValueError("gebweb config: " + where + " names unknown class '" + (name as string) + "'; hook classes must be imported by the application");
+    }
+    if (!iface.isEmpty() && !implementsInterface(cls, iface)) {
+        throw ValueError("gebweb config: " + where + " names class '" + (name as string) + "', which does not implement " + iface);
+    }
+    return cls;
+}
+
+/* Interface names are compared bare, as bindings compare them; parents of each declared interface count. */
+func implementsInterface(any cls, string iface): bool {
+    list<string> names = di.collectInheritedInterfaces(cls);
+    int next = 0;
+    while (next < names.length()) {
+        string name = names[next];
+        next += 1;
+        if (name == iface || name.endsWith("." + iface)) {
+            return true;
+        }
+        try {
+            let declared = reflect.interface(name);
+            if (declared != null) {
+                for (parentName in reflect.interfaceParents(declared)) {
+                    if (!names.contains(parentName as string)) {
+                        names.push(parentName as string);
+                    }
+                }
+            }
+        } catch (Error error) {
+            continue;
+        }
+    }
+    return false;
+}
+
+func buildHookClass(GebwebApp app, string where, any name, string iface): any {
+    let cls = hookClass(where, name, iface);
+    try {
+        return resolve(app, cls);
+    } catch (Error error) {
+        throw RuntimeError("gebweb config: " + where + ": cannot build " + (name as string) + ": " + error.message);
+    }
+}
+
+/* Builds the class `section.key` names; the key was checked when the configuration loaded. */
+func buildHook(GebwebApp app, string section, string key): any {
+    return buildHookClass(app, section + "." + key, sectionOptions(app, section).get(key), "");
+}
+
+/* The key and interface of each single-class hook section. */
+const HOOK_KEYS = {
+    "permissions": ["extractor", "PermissionExtractor"],
+    "roleExtractor": ["extractor", "RoleExtractor"],
+    "userScope": ["extractor", "UserScopeExtractor"],
+    "tenant": ["resolver", "TenantResolver"],
+    "docsAuth": ["guard", "DocsGuard"],
+    "oidc": ["userResolver", "OidcUserResolver"],
+    "auth_flows": ["provider", "UserProvider"],
+};
+
+/* Class names are checked when the configuration loads, so a typo fails before startup. */
+func validateHookSections(GebwebApp app, string configPath): void {
+    try {
+        for (section, hook in HOOK_KEYS) {
+            if (!app.featureSections.contains(section as string)) {
+                continue;
+            }
+            string key = (hook as list<string>)[0];
+            string iface = (hook as list<string>)[1];
+            let spec = sectionOptions(app, section as string);
+            if (spec.contains(key)) {
+                hookClass((section as string) + "." + key, spec[key], iface);
+            } else if (section != "auth_flows" && sectionEnabled(app, section as string)) {
+                throw ValueError("gebweb config: the " + (section as string) + " section needs " + key + ", an imported class implementing " + iface);
+            }
+        }
+        validateAuthSection(app);
+        validateOidcSection(app);
+        if (app.featureSections.contains("health")) {
+            let checks = (sectionOptions(app, "health").get("checks") ?? []) as list<any>;
+            for (int i = 0; i < checks.length(); i += 1) {
+                hookClass("health.checks[${i}]", checks[i], "");
+            }
+        }
+        securitySchemeEntries(app);
+    } catch (ValueError error) {
+        throw ValueError(error.message + " (" + configPath + ")");
+    }
+}
+
+func validateAuthSection(GebwebApp app): void {
+    if (!app.featureSections.contains("auth")) {
+        return;
+    }
+    let spec = sectionOptions(app, "auth");
+    bool enabled = sectionEnabled(app, "auth");
+    if (spec.contains("user")) {
+        hookClass("auth.user", spec["user"], "");
+    } else if (enabled) {
+        throw ValueError("gebweb config: the auth section needs user, the imported class handlers receive as the signed-in user");
+    }
+    let authenticators = (spec.get("authenticators") ?? []) as list<any>;
+    for (int i = 0; i < authenticators.length(); i += 1) {
+        hookClass("auth.authenticators[${i}]", authenticators[i], "Authenticator");
+    }
+    for (scheme in [["apiKey", "resolver", "ApiKeyResolver"], ["session", "loader", "SessionUserLoader"], ["jwt", "resolver", "JwtUserResolver"]]) {
+        string name = scheme[0] as string;
+        if (!spec.contains(name)) {
+            continue;
+        }
+        let options = (spec[name] ?? {}) as dict<string, any>;
+        string where = "auth." + name + "." + (scheme[1] as string);
+        if (options.contains(scheme[1] as string)) {
+            hookClass(where, options[scheme[1] as string], scheme[2] as string);
+        } else if (enabled) {
+            throw ValueError("gebweb config: " + where + " is required, an imported class implementing " + (scheme[2] as string));
+        }
+        if (name == "jwt" && enabled && !options.contains("key")) {
+            throw ValueError("gebweb config: auth.jwt.key is required");
+        }
+        if (name == "jwt" && enabled && !options.contains("alg") && !options.contains("allowedAlgs")) {
+            throw ValueError("gebweb config: auth.jwt needs alg or allowedAlgs");
+        }
+    }
+}
+
+func validateOidcSection(GebwebApp app): void {
+    if (!app.featureSections.contains("oidc") || !sectionEnabled(app, "oidc")) {
+        return;
+    }
+    let spec = sectionOptions(app, "oidc");
+    if (!spec.contains("stateSecret")) {
+        throw ValueError("gebweb config: the oidc section needs stateSecret");
+    }
+    let providers = (spec.get("providers") ?? {}) as dict<string, any>;
+    if (providers.isEmpty()) {
+        throw ValueError("gebweb config: the oidc section needs at least one provider under providers");
+    }
+    for (name, raw in providers) {
+        let options = (raw ?? {}) as dict<string, any>;
+        list<string> required = name == "google" || name == "github" ? ["clientId", "clientSecret"] : ["issuer", "clientId", "authEndpoint", "tokenEndpoint"];
+        for (key in required) {
+            if (!options.contains(key)) {
+                throw ValueError("gebweb config: oidc provider '" + (name as string) + "' needs " + key);
+            }
+        }
+    }
+}
+
+/* The securitySchemes section without `enabled`; more than one default is an error. */
+func securitySchemeEntries(GebwebApp app): dict<string, any> {
+    if (!app.featureSections.contains("securitySchemes")) {
+        return {};
+    }
+    let entries = sectionOptions(app, "securitySchemes");
+    list<string> defaults = [];
+    for (name, definition in entries) {
+        if (((definition as dict<string, any>).get("default") ?? false) == true) {
+            defaults.push(name as string);
+        }
+    }
+    if (defaults.length() > 1) {
+        throw ValueError("gebweb config: securitySchemes marks more than one scheme as default (" + defaults.join(", ") + ")");
+    }
+    return entries;
+}
+
+func applyTenantSection(GebwebApp app): void {
+    let spec = sectionOptions(app, "tenant");
+    dict<string, any> opts = spec.contains("required") ? {"required": spec["required"]} : {};
+    useTenant(app, buildHook(app, "tenant", "resolver") as hooks.TenantResolver, opts);
+}
+
+/* Listed authenticators first, then the built-in schemes in the order apiKey, jwt, session. */
+func applyAuthSection(GebwebApp app): void {
+    let spec = sectionOptions(app, "auth");
+    let userClass = hookClass("auth.user", spec.get("user"), "");
+    list<authentication.Authenticator> chain = [];
+    let listed = (spec.get("authenticators") ?? []) as list<any>;
+    for (int i = 0; i < listed.length(); i += 1) {
+        chain.push(
+            buildHookClass(app, "auth.authenticators[${i}]", listed[i], "Authenticator") as authentication.Authenticator
+        );
+    }
+    if (app.authFlows != null) {
+        chain.push(authFlowsAuthenticator(app));
+    }
+    if (spec.contains("apiKey")) {
+        let options = ((spec["apiKey"] ?? {}) as dict<string, any>).copy();
+        let resolver = buildHookClass(app, "auth.apiKey.resolver", options["resolver"], "") as hooks.ApiKeyResolver;
+        options.remove("resolver");
+        chain.push(authentication.apiKeyAuthenticator(resolver, options));
+    }
+    if (spec.contains("jwt")) {
+        let options = ((spec["jwt"] ?? {}) as dict<string, any>).copy();
+        let resolver = buildHookClass(app, "auth.jwt.resolver", options["resolver"], "") as hooks.JwtUserResolver;
+        let key = options["key"];
+        if (!options.contains("allowedAlgs")) {
+            options["allowedAlgs"] = [options["alg"]];
+        }
+        for (name in ["resolver", "key", "alg"]) {
+            options.remove(name);
+        }
+        chain.push(authentication.jwtAuthenticator(key, resolver, options));
+    }
+    if (spec.contains("session")) {
+        let options = (spec["session"] ?? {}) as dict<string, any>;
+        if (app.sessionStore == null) {
+            throw RuntimeError("gebweb config: auth.session needs a session store; add a session section or call gebweb.useSession");
+        }
+        let loader = buildHookClass(app, "auth.session.loader", options["loader"], "") as hooks.SessionUserLoader;
+        chain.push(authentication.sessionAuthenticator(app.sessionStore, loader));
+    }
+    if (chain.isEmpty()) {
+        throw RuntimeError("gebweb config: the auth section needs at least one of authenticators, apiKey, session or jwt, or the account flows of an auth_flows section or gebweb.authFlows call");
+    }
+    dict<string, any> opts = {};
+    for (name in ["challenge", "defaultScheme"]) {
+        if (spec.contains(name)) {
+            opts[name] = spec[name];
+        }
+    }
+    useAuth(app, userClass, chain, opts);
+}
+
+func applySecuritySchemesSection(GebwebApp app): void {
+    if (app.auth == null) {
+        throw RuntimeError("gebweb config: the securitySchemes section needs an authenticator; add an auth section or call useAuth, useAuthenticator, useApiKeyAuth or useSessionAuth");
+    }
+    for (name, raw in securitySchemeEntries(app)) {
+        let definition = (raw as dict<string, any>).copy();
+        bool isDefault = (definition.get("default") ?? false) == true;
+        definition.remove("default");
+        authmod.registerSecurityScheme(
+            app.auth as authmod.AuthConfig,
+            name as string,
+            definition,
+            isDefault
+        );
+    }
+}
+
+func oidcSectionProvider(GebwebApp app, string name, dict<string, any> raw): oidcmod.OidcProvider {
+    let options = raw.copy();
+    if (options.get("httpClient") instanceof string) {
+        options["httpClient"] = httpClient(app, options["httpClient"] as string);
+    }
+    if (name == "google") {
+        return oidcmod.google(
+            options["clientId"] as string,
+            options["clientSecret"] as string,
+            options
+        );
+    }
+    if (name == "github") {
+        return oidcmod.github(
+            options["clientId"] as string,
+            options["clientSecret"] as string,
+            options
+        );
+    }
+    options["name"] = name;
+    return oidcmod.generic(options);
+}
+
+func applyOidcSection(GebwebApp app): void {
+    let opts = sectionOptions(app, "oidc");
+    list<oidcmod.OidcProvider> providers = [];
+    for (name, raw in (opts["providers"] ?? {}) as dict<string, any>) {
+        providers.push(oidcSectionProvider(app, name as string, (raw ?? {}) as dict<string, any>));
+    }
+    opts["providers"] = providers;
+    opts["userResolver"] = buildHook(app, "oidc", "userResolver");
+    configureOidc(app, opts);
+}
+
+/* Callback routes mount from the provider names at load; the providers are built at startup. */
+func mountOidcSection(GebwebApp app): void {
+    if (app.featureOwners.contains("oidc") || !sectionEnabled(app, "oidc")) {
+        return;
+    }
+    let opts = sectionOptions(app, "oidc");
+    string prefix = (opts["callbackPathPrefix"] ?? "/auth") as string;
+    unmountEndpoints(app, "oidc");
+    for (name in ((opts["providers"] ?? {}) as dict<string, any>).keys()) {
+        mountOidcCallback(app, prefix, name as string);
+    }
+}
+
+func mountOidcCallback(GebwebApp app, string prefix, string providerName): void {
+    mountEndpoint(app, "oidc", prefix + "/" + providerName + "/callback", "OIDC sign-in callback (" + providerName + ")", [{"status": 302, "description": "Redirect after sign-in"}], func(dict<string, any> request): dict<string, any> {
+        if (app.oidcConfig == null) {
+            return {
+                "status": 503,
+                "headers": {"Content-Type": "text/plain"},
+                "body": "sign-in is not ready",
+            };
+        }
+        let cfg = app.oidcConfig as oidcmod.OidcConfig;
+        for (provider in cfg.providers) {
+            if (provider.name == providerName) {
+                return makeOidcCallback(app, provider, cfg)(request) as dict<string, any>;
+            }
+        }
+        return {"status": 404, "headers": {"Content-Type": "text/plain"}, "body": "not found"};
+    });
+}
+
+/* The auth_flows section mounts the account-flow routes when it names a provider and routes is not false. */
+func mountAuthFlowsSection(GebwebApp app): void {
+    if (app.featureOwners.contains("auth_flows") || !sectionEnabled(app, "auth_flows")) {
+        return;
+    }
+    let opts = sectionOptions(app, "auth_flows");
+    let routes = opts.get("routes") ?? true;
+    if (!opts.contains("provider") || routes == false || app.opsStore.get("authFlowsSectionRoutes") != null) {
+        return;
+    }
+    let mount = app.sectionHooks.get("auth_flows.routes");
+    if (mount == null) {
+        throw RuntimeError("gebweb config: the auth_flows section needs the gebweb module; create the app with gebweb.app");
+    }
+    let controller = (mount as callable)(app, routes == true ? {} : routes);
+    app.opsStore.set("authFlowsSectionRoutes", controller);
+}
+
+/** Drops the account-flow routes the auth_flows section registered, before they are built; false once built. */
+export func dropAuthFlowsSectionRoutes(GebwebApp app): bool {
+    let controller = app.opsStore.get("authFlowsSectionRoutes");
+    if (controller == null) {
+        return true;
+    }
+    list<dict<string, any>> kept = [];
+    for (lazy in app.lazyControllers) {
+        if (lazy["class"] == controller) {
+            if (lazy["built"] == true) {
+                return false;
+            }
+            continue;
+        }
+        kept.push(lazy);
+    }
+    app.lazyControllers = kept;
+    list<dict<string, any>> routes = [];
+    for (entry in app.routeMetadata) {
+        if (entry.get("controllerClass") != controller) {
+            routes.push(entry);
+        }
+    }
+    app.routeMetadata = routes;
+    let registered = registeredControllerSet(app);
+    registered.remove(reflect.className(controller) as string);
+    app.opsStore.set("registeredControllers", registered);
+    app.opsStore.delete("authFlowsSectionRoutes");
+    return true;
+}
+
+func applyAuthFlowsSection(GebwebApp app): void {
+    let configure = app.sectionHooks.get("auth_flows.apply");
+    if (configure == null) {
+        throw RuntimeError("gebweb config: the auth_flows section needs the gebweb module; create the app with gebweb.app");
+    }
+    let spec = sectionOptions(app, "auth_flows");
+    if (!spec.contains("provider")) {
+        throw RuntimeError("gebweb config: the auth_flows section needs provider, an imported class implementing UserProvider, unless gebweb.authFlows(app, provider) configures the flows");
+    }
+    (configure as callable)(app, buildHook(app, "auth_flows", "provider"));
+}
+
+/* Health checks named in the section are built at startup; their routes mounted at load. */
+func startHealthChecks(GebwebApp app): void {
+    if (app.featureOwners.get("health") != "section" || app.healthConfig == null || app.opsStore.get("healthChecksBuilt") == true) {
+        return;
+    }
+    let checks = (sectionOptions(app, "health").get("checks") ?? []) as list<any>;
+    list<any> instances = [];
+    for (int i = 0; i < checks.length(); i += 1) {
+        instances.push(buildHookClass(app, "health.checks[${i}]", checks[i], ""));
+    }
+    healthmod.registerProbes(app.healthConfig as healthmod.HealthConfig, instances);
+    app.opsStore.set("healthChecksBuilt", true);
+}
+
+/** Opens configured resources once per app; a failure shuts the app down and rethrows. */
+export func startup(GebwebApp app): void {
+    if (!app.opsStore.compareAndSet("startup", null, "running")) {
+        if (app.opsStore.get("startup") == "failed") {
+            throw RuntimeError("gebweb: startup already failed: " + ((app.opsStore.get("startupError") ?? "") as string));
+        }
+        return;
+    }
+    try {
+        for (step in startupSteps()) {
+            applySection(app, step["section"] as string);
+            if (step.contains("run")) {
+                callable run = step["run"] as callable;
+                run(app);
+            }
+        }
+    } catch (Error error) {
+        app.opsStore.set("startup", "failed");
+        app.opsStore.set("startupError", error.message);
+        try {
+            shutdown(app, {"reason": "startup failed"});
+        } catch (Error cleanupError) {
+            io.stderrPrintln("shutdown after startup failure failed: " + cleanupError.message);
+        }
+        throw error;
+    }
+    app.opsStore.set("startup", "done");
+}
+
+func startDatabase(GebwebApp app): void {
+    for (name in app.connectionOverrides.keys()) {
+        if (!app.connectionSpecs.contains(name)) {
+            throw RuntimeError("gebweb.app: the connections option names '" + (name as string) + "', which is not a declared database connection (declared: " + declaredConnections(app) + ")");
+        }
+    }
+    for (name in app.connectionSpecs.keys()) {
+        if (name == "default" && app.opsStore.get("connectionByCode") == true) {
+            continue;
+        }
+        connection(app, name as string);
+    }
+}
+
+func startJobs(GebwebApp app): void {
+    bindFrameworkJobHandlers(app);
+    if (app.jobConfig != null) {
+        jobsmod.open(app.jobConfig as jobsmod.JobConfig);
+    }
+}
+
+func startScheduler(GebwebApp app): void {
+    scheduler(app);
+}
+
+func startTransactions(GebwebApp app): void {
+    if (app.transactionRequest != null) {
+        transactionConfigFor(app);
+    }
+}
+
+func authFlowsAuthenticator(GebwebApp app): authentication.Authenticator {
+    return app.authFlows.authenticator() as authentication.Authenticator;
+}
+
+/* Account flows join the app's authentication: alone they form the chain, and a useAuth chain without them gets them appended. */
+func joinAuthFlows(GebwebApp app): void {
+    if (app.authFlows == null) {
+        return;
+    }
+    if (app.auth == null) {
+        installAuthChain(app, null, [authFlowsAuthenticator(app)], {});
+        return;
+    }
+    let cfg = app.auth as authmod.AuthConfig;
+    if (!cfg.composed) {
+        return;
+    }
+    for (existing in cfg.chain) {
+        if (existing.name() == "authFlows") {
+            return;
+        }
+    }
+    let flows = authFlowsAuthenticator(app);
+    cfg.chain.push(flows);
+    if (flows instanceof authentication.CallbackAuthenticator) {
+        for (name, scheme in (flows as authentication.CallbackAuthenticator).securitySchemes) {
+            if (!cfg.securitySchemes.contains(name)) {
+                cfg.securitySchemes[name] = scheme;
+            }
+        }
+    }
+}
+
+func startAuthFlows(GebwebApp app): void {
+    if (app.authFlows != null) {
+        app.authFlows.connection();
+    }
+}
+
+func trackOwnedResource(GebwebApp app, string name, callable close): void {
+    app.resourceLock.lock();
+    app.ownedResources.push({"name": name, "close": close});
+    app.resourceLock.unlock();
+}
+
+/* Reverse open order, so a resource closes before what it was built on. */
+func closeOwnedResources(GebwebApp app): int {
+    app.resourceLock.lock();
+    let owned = app.ownedResources;
+    app.ownedResources = [];
+    app.resourceLock.unlock();
+    int problems = 0;
+    for (int i = owned.length() - 1; i >= 0; i -= 1) {
+        string name = owned[i]["name"] as string;
+        callable close = owned[i]["close"] as callable;
+        try {
+            close();
+            logAt(app, "info", "closed " + name, {"resource": name});
+        } catch (Error error) {
+            problems += 1;
+            logAt(app, "error", "closing " + name + " failed: " + error.message, {
+                "resource": name,
+                "error": error.message,
+            });
+        }
+    }
+    return problems;
+}
+
 func wireDatabaseDefaults(GebwebApp app): void {
     di.register(app.container, txmod.Database, func(): any { return database(app); });
+    di.register(app.container, sessmod.SessionStore, func(): any { return sessionStore(app); });
     app.container.genericFallback = func(string key): any { return autoRepository(app, key); };
 }
 
@@ -2851,9 +4937,11 @@ func autoRepository(GebwebApp app, string key): any {
  */
 export func useRepository(GebwebApp app, any entityClass): GebwebApp {
     entitiesmod.entityInfo(entityClass);
-    di.registerGeneric(app.container, repositoryTypeName(entityClass), func(): any {
-        return entitiesmod.SqlRepository(repositoryDatabase(app), entityClass);
-    });
+    di.registerGeneric(
+        app.container,
+        repositoryTypeName(entityClass),
+        func(): any { return entitiesmod.SqlRepository(repositoryDatabase(app), entityClass); }
+    );
     return app;
 }
 
@@ -2887,7 +4975,11 @@ export func reindexSearch(GebwebApp app, any target = null): list<dict<string, a
         for (cls in chosen) {
             let repo = entitiesmod.SqlRepository(repositoryDatabase(app), cls);
             int rows = repo.reindexSearch();
-            done.push({"entity": reflect.className(cls) as string, "table": repo.table(), "rows": rows});
+            done.push({
+                "entity": reflect.className(cls) as string,
+                "table": repo.table(),
+                "rows": rows,
+            });
         }
     };
     let cfg = transactionConfigFor(app);
@@ -2915,16 +5007,30 @@ export func currentTransaction(GebwebApp app): ?db.Transaction {
 }
 
 export func useSignedUrls(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    dict<string, any> settings = claimFeature(app, "signedUrls", opts, !opts.isEmpty(), "useSignedUrls");
     ?string fallback = app.csrfConfig == null ? null : (app.csrfConfig as csrfmod.CsrfConfig).secret;
-    app.signedUrlConfig = signedmod.newConfig(opts, fallback, oidcBaseUrl(app));
+    app.signedUrlConfig = signedmod.newConfig(settings, fallback, oidcBaseUrl(app));
     return app;
 }
 
 func oidcBaseUrl(GebwebApp app): string {
-    return app.oidcConfig == null ? "" : (app.oidcConfig as oidcmod.OidcConfig).publicBaseUrl;
+    if (app.oidcConfig != null) {
+        return (app.oidcConfig as oidcmod.OidcConfig).publicBaseUrl;
+    }
+    if (!sectionEnabled(app, "oidc")) {
+        return "";
+    }
+    /* The oidc section builds its providers at startup, but its base URL is known from load. */
+    string url = ((sectionOptions(app, "oidc").get("publicBaseUrl") ?? "") as string).trim();
+    while (url.endsWith("/")) {
+        url = url.substring(0, url.length() - 1);
+    }
+    return url;
 }
 
 func signedUrlConfigFor(GebwebApp app): ?signedmod.SignedUrlConfig {
+    applySection(app, "csrf");
+    applySection(app, "signedUrls");
     if (app.signedUrlConfig != null) {
         return app.signedUrlConfig;
     }
@@ -2963,16 +5069,12 @@ func routeTemplate(GebwebApp app, string routeOrPath): string {
     throw ValueError("gebweb.signedUrl: no GET route " + routeOrPath);
 }
 
-/** The `auth_flows:` configuration section with markers resolved, overlaid by `opts`. */
-export func authFlowsSettings(GebwebApp app, dict<string, any> opts): dict<string, any> {
-    if (app.authFlowsConfig == null) {
-        return opts;
-    }
-    let merged = (resolveParamValue(app, app.authFlowsConfig, [] as set<string>) as dict<string, any>).copy();
-    for (key, value in opts) {
-        merged[key] = value;
-    }
-    return merged;
+/** The flow options of the `auth_flows:` section, with markers resolved. */
+export func authFlowsSectionOptions(GebwebApp app): dict<string, any> {
+    let options = sectionOptions(app, "auth_flows");
+    options.remove("provider");
+    options.remove("routes");
+    return options;
 }
 
 /* Answers 403 for a signed-in user whose email address is not verified; signed-out requests reach the auth gate. */
@@ -2982,9 +5084,14 @@ func wrapRequiresVerified(GebwebApp app, callable adapter, string routeName): ca
             throw RuntimeError("@RequiresVerified on " + routeName + " needs gebweb.authFlows(app, provider, opts)");
         }
         if (app.auth != null) {
-            let result = authmod.authenticate(app.auth as authmod.AuthConfig, reqmod.Request(request));
+            let result = authmod.authenticate(
+                app.auth as authmod.AuthConfig,
+                reqmod.Request(request)
+            );
             if (result.status == "authenticated" && !((app.verifiedCheck as callable)(result.user) as bool)) {
-                return weberrors.problemResponse(weberrors.ForbiddenError("Email address is not verified."));
+                return weberrors.problemResponse(
+                    weberrors.ForbiddenError("Email address is not verified.")
+                );
             }
         }
         return adapter(request) as dict<string, any>;
@@ -3024,12 +5131,13 @@ export func requireValidSignature(GebwebApp app): callable {
  * measured against per-request memory under load.
  */
 export func useAdmissionControl(GebwebApp app, dict<string, any> opts): GebwebApp {
-    int max = opts["maxConcurrent"] as int;
+    dict<string, any> settings = claimFeature(app, "admissionControl", opts, !opts.isEmpty(), "useAdmissionControl");
+    int max = settings["maxConcurrent"] as int;
     if (max <= 0) {
         throw errors.new("RuntimeError", "gebweb.useAdmissionControl: opts.maxConcurrent must be a positive integer");
     }
     /* opsStore is shared across request clones so the dispatcher gate sees one counter. */
-    app.opsStore.set("admission", {"counter": atomic.AtomicInt(0), "max": max, "opts": opts});
+    app.opsStore.set("admission", {"counter": atomic.AtomicInt(0), "max": max, "opts": settings});
     return app;
 }
 
@@ -3079,6 +5187,21 @@ func admissionOverload(dict<string, any> opts): any {
  *                   also accept unhashed names (default false)
  */
 export func useStaticAssets(GebwebApp app, string dir, dict<string, any> opts = {}): GebwebApp {
+    claimFeature(app, "staticAssets", {}, true, "useStaticAssets");
+    return mountStaticAssets(app, dir, opts);
+}
+
+func applyStaticAssetsSection(GebwebApp app): void {
+    dict<string, any> settings = sectionOptions(app, "staticAssets");
+    if (!(settings["dir"] instanceof string)) {
+        throw ValueError("gebweb config: the staticAssets section needs dir, the asset directory");
+    }
+    string dir = settings["dir"] as string;
+    settings.remove("dir");
+    mountStaticAssets(app, dir, settings);
+}
+
+func mountStaticAssets(GebwebApp app, string dir, dict<string, any> opts): GebwebApp {
     app.assetConfig = assetsmod.newConfig(dir, opts);
     /* Register `asset()` as a view-engine filter so templates call
      * it inline: `{{ asset("x.css") }}`. Engine filters take the
@@ -3102,10 +5225,21 @@ export func assets(GebwebApp app): ?assetsmod.AssetConfig {
     return app.assetConfig;
 }
 
+export func useSessionAuth(GebwebApp app, any store, any userClass, hooks.SessionUserLoader loader, dict<string, any> opts = {}): GebwebApp {
+    return useSessionAuth(
+        app,
+        store,
+        userClass,
+        func(dict<string, any> session): ?any { return loader.load(session); },
+        opts
+    );
+}
+
 export func useSessionAuth(GebwebApp app, any store, any userClass, callable fromSession, dict<string, any> opts = {}): GebwebApp {
+    markCodeOwned(app, "auth", "useSessionAuth");
     useSession(app, store, opts);
     let authenticator = func(any request): ?any {
-        let data = store.load((request as reqmod.Request).toDict()) as dict<string, any>;
+        let data = app.sessionStore.load((request as reqmod.Request).toDict()) as dict<string, any>;
         if (data.isEmpty()) {
             return null;
         }
@@ -3133,12 +5267,14 @@ export func useSessionAuth(GebwebApp app, any store, any userClass, callable fro
  * tenant when one user can act in several). Must be called AFTER
  * useAuthenticator.
  */
+export func useUserScope(GebwebApp app, hooks.UserScopeExtractor extractor): GebwebApp {
+    return useUserScope(app, func(any user): ?string { return extractor.scope(user); });
+}
+
 export func useUserScope(GebwebApp app, callable extractor): GebwebApp {
-    if (app.auth == null) {
-        throw RuntimeError("useUserScope requires a prior useAuthenticator call");
-    }
-    let cfg = app.auth as authmod.AuthConfig;
-    cfg.userScopeExtractor = extractor;
+    markCodeOwned(app, "userScope", "useUserScope");
+    app.authHooks["useUserScope"] = extractor;
+    attachAuthHooks(app, false);
     return app;
 }
 
@@ -3149,12 +5285,14 @@ export func useUserScope(GebwebApp app, callable extractor): GebwebApp {
  * dict, an opaque type, or stores roles under a different field.
  * Must be called AFTER useAuthenticator.
  */
+export func useRoleExtractor(GebwebApp app, hooks.RoleExtractor extractor): GebwebApp {
+    return useRoleExtractor(app, func(any user): list<string> { return extractor.roles(user); });
+}
+
 export func useRoleExtractor(GebwebApp app, callable extractor): GebwebApp {
-    if (app.auth == null) {
-        throw RuntimeError("useRoleExtractor requires a prior useAuthenticator call");
-    }
-    let cfg = app.auth as authmod.AuthConfig;
-    cfg.roleExtractor = extractor;
+    markCodeOwned(app, "roleExtractor", "useRoleExtractor");
+    app.authHooks["useRoleExtractor"] = extractor;
+    attachAuthHooks(app, false);
     return app;
 }
 
@@ -3177,6 +5315,7 @@ export func useSecurityScheme(GebwebApp app, string name, dict<string, any> defi
     if (app.auth == null) {
         throw RuntimeError("useSecurityScheme requires a prior useAuthenticator call");
     }
+    markCodeOwned(app, "securitySchemes", "useSecurityScheme");
     let cfg = app.auth as authmod.AuthConfig;
     authmod.registerSecurityScheme(cfg, name, definition, setAsDefault);
     return app;
@@ -3193,6 +5332,10 @@ export func use(GebwebApp app, callable mw): GebwebApp {
         app.opsStore.set("requestLogInstalled", true);
     }
     callable wrapped = wrapAfterMiddleware(mw);
+    if (!app.installingSection.isEmpty()) {
+        addSectionMiddleware(app, "after", wrapped);
+        return app;
+    }
     webrouter.use(app.router, wrapped);
     app.afterChain.push(wrapped);
     return app;
@@ -3207,6 +5350,10 @@ export func use(GebwebApp app, callable mw): GebwebApp {
  */
 export func before(GebwebApp app, callable mw): GebwebApp {
     callable wrapped = wrapBeforeMiddleware(mw);
+    if (!app.installingSection.isEmpty()) {
+        addSectionMiddleware(app, "before", wrapped);
+        return app;
+    }
     webrouter.before(app.router, wrapped);
     app.beforeChain.push(wrapped);
     return app;
@@ -3733,6 +5880,7 @@ func serverOpts(GebwebApp app, ?dict<string, any> opts): dict<string, any> {
 
 /** Start the app on `address` in the background; returns an `http.shutdown` / `http.close` handle. `opts` matches `serve`. */
 export func listen(GebwebApp app, string address, ?dict<string, any> opts = null): int {
+    startup(app);
     if (app.opsStore.compareAndSet("started", null, true)) {
         try {
             emitLifecycle(app, "app.start", {"address": address});
@@ -3841,6 +5989,7 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
         return (app.opsStore.get("shutdownClean") ?? true) as bool;
     }
     problems += runShutdownHooks(app, deadline);
+    problems += closeOwnedResources(app);
     notifyLifecycle(app, "app.stopped", {});
     int total = time.monotonic() - started;
     if (problems == 0) {
@@ -3938,19 +6087,32 @@ export func setAppName(GebwebApp app, string name): void {
     }
 }
 
-export func useLogger(GebwebApp app, any logger): GebwebApp {
+/** Sets the framework logger to `logger`, or with no logger to one built from the `logger:` section. */
+export func useLogger(GebwebApp app, any logger = null): GebwebApp {
+    dict<string, any> settings = claimFeature(app, "logger", {}, logger != null, "useLogger");
+    if (logger == null) {
+        app.opsStore.set("loggerOptions", settings);
+        app.opsStore.set("logger", null);
+        return app;
+    }
     app.opsStore.set("logger", logger);
     app.opsStore.set("loggerIsDefault", false);
     return app;
 }
 
-/** The framework logger: text lines prefixed with the app name, or JSON with GEBWEB_LOG_FORMAT=json. */
+/** The framework logger: text lines prefixed with the app name, or JSON with GEBWEB_LOG_FORMAT=json; the `logger:` section sets level and format. */
 export func logger(GebwebApp app): any {
     let existing = app.opsStore.get("logger");
     if (existing != null) {
         return existing;
     }
-    let created = loggingmod.defaultLogger((app.opsStore.get("appName") ?? "gebweb") as string);
+    applySection(app, "logger");
+    let options = (app.opsStore.get("loggerOptions") ?? {}) as dict<string, any>;
+    let created = loggingmod.defaultLogger(
+        (app.opsStore.get("appName") ?? "gebweb") as string,
+        (options["level"] ?? "") as string,
+        (options["format"] ?? "") as string
+    );
     app.opsStore.set("logger", created);
     app.opsStore.set("loggerIsDefault", true);
     return created;
@@ -3996,6 +6158,11 @@ export func useAuth(GebwebApp app, any userClass, list<authentication.Authentica
     if (authenticators.isEmpty()) {
         throw ValueError("useAuth requires at least one authenticator");
     }
+    markCodeOwned(app, "auth", "useAuth");
+    return installAuthChain(app, userClass, authenticators, opts);
+}
+
+func installAuthChain(GebwebApp app, any userClass, list<authentication.Authenticator> authenticators, dict<string, any> opts): GebwebApp {
     list<authentication.Authenticator> chain = authenticators.copy();
     list<string> names = [];
     for (authenticator in chain) {
@@ -4019,6 +6186,7 @@ export func useAuth(GebwebApp app, any userClass, list<authentication.Authentica
         return rejected ?? authentication.AuthResult("absent");
     });
     config.composed = true;
+    config.chain = chain;
     config.securitySchemes = {};
     config.defaultSchemeName = "";
     for (authenticator in chain) {
@@ -4050,6 +6218,9 @@ func observeAuthentication(GebwebApp app, authmod.AuthConfig config): void {
 }
 
 export func authenticate(GebwebApp app, reqmod.Request request): authentication.AuthResult {
+    applySection(app, "auth_flows");
+    applySection(app, "auth");
+    joinAuthFlows(app);
     if (app.auth == null) {
         throw ValueError("no authentication configured");
     }

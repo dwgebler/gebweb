@@ -1,0 +1,42 @@
+/**
+ * @title Database locks inside request transactions
+ * @summary On SQLite a database lock store on the request's connection joins
+ * a request transaction instead of waiting for it. Leases are kept as the
+ * route left them when the request rolls back, as other workers would see
+ * them on a server database.
+ */
+import test;
+import io;
+import gebweb;
+import locks_tx_donor as donor;
+
+class LocksTransactionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-locks-tx-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    @test
+    func leasesOutliveARolledBackRequest(): void {
+        for (url in ["sqlite::memory:", "sqlite:" + this.dir + "/app.db"]) {
+            string file = this.dir + "/services.yaml";
+            io.writeText(file, "database:\n  url: \"" + url + "\"\nlocks:\n  driver: database\n");
+            let app = gebweb.app([donor.Leases], {"docs": false, "env": false});
+            gebweb.loadConfig(app, file);
+            let client = gebweb.TestClient(app);
+            let taken = client.post("/leases/report/500", {});
+            this.assertEquals(500, taken.status);
+            this.assertEquals(true, taken.json()["held"]);
+            this.assertEquals(false, client.get("/leases/report").json());
+            let released = client.post("/leases/nightly/release/422", {});
+            this.assertEquals(true, released.json()["released"]);
+            this.assertEquals(true, client.get("/leases/nightly").json());
+            this.assertEquals(false, client.post("/leases/report/200", {}).json()["held"]);
+        }
+    }
+}

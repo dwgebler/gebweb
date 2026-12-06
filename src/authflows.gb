@@ -8,6 +8,7 @@ module gebweb.authflows;
 
 import crypt;
 import db;
+import async.sync as sync;
 import encoding;
 import secrets;
 import time;
@@ -17,6 +18,7 @@ import gebweb.csrf as csrfmod;
 import gebweb.forms as formsmod;
 import gebweb.mailing as mailingmod;
 import gebweb.request as reqmod;
+import gebweb.transactions as txmod;
 
 /** The application's account store, as the flows need it. Ids are strings. */
 export interface UserProvider {
@@ -269,11 +271,24 @@ export func appendCookie(dict<string, any> response, string header): dict<string
     return response;
 }
 
+func bumpEpoch(txmod.StoreConnection sql, string userId): void {
+    let bumped = sql.exec("UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?", userId);
+    if ((bumped["rowsAffected"] as int) == 0) {
+        if (!sql.tryExec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES (?, 1)", userId)) {
+            sql.exec("UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?", userId);
+        }
+    }
+}
+
 /** The services behind the flows; reach them with `gebweb.authFlows(app)`. */
 export class AuthFlows {
     appmod.GebwebApp app;
     UserProvider provider;
-    db.Connection conn;
+    ?db.Connection conn;
+    any connectionSource;
+    bool _installed;
+    ?txmod.StoreConnection _sql;
+    sync.Mutex _installLock;
     callable clock;
     callable sendMail;
     string issuer;
@@ -306,10 +321,13 @@ export class AuthFlows {
             }
         }
         let conn = opts["connection"] ?? null;
-        if (!(conn instanceof db.Connection)) {
-            throw ValueError("gebweb.authFlows: opts.connection must be a db.Connection");
+        if (conn != null && !(conn instanceof db.Connection) && !(conn instanceof string)) {
+            throw ValueError("gebweb.authFlows: opts.connection must be a db.Connection or a connection name");
         }
         ?string secret = opts["secret"] as ?string;
+        if (secret == null) {
+            appmod.applySection(app, "csrf");
+        }
         if (secret == null && app.csrfConfig != null) {
             secret = (app.csrfConfig as csrfmod.CsrfConfig).secret;
         }
@@ -322,7 +340,11 @@ export class AuthFlows {
         }
         this.app = app;
         this.provider = provider;
-        this.conn = conn as db.Connection;
+        this.conn = conn instanceof db.Connection ? conn as db.Connection : null;
+        this.connectionSource = conn;
+        this._installed = false;
+        this._sql = null;
+        this._installLock = sync.Mutex();
         this.clock = clock == null ? systemClock : clock as callable;
         this.sendMail = sendMail;
         this.issuer = stringOption(opts, "issuer", (app.info["title"] ?? "Gebweb") as string);
@@ -352,6 +374,29 @@ export class AuthFlows {
         this._hashKey = crypt.hmacSha256(key, "gebweb.auth-flows.hash.v1");
         this._totpKey = crypt.hmacSha256Bytes(key, "gebweb.auth-flows.totp.v1");
         this._dummyHash = crypt.passwordHash(secrets.randomHex(16));
+    }
+
+    /** The flows' connection; the first call resolves it and creates any missing flow tables. */
+    func connection(): db.Connection {
+        this._installLock.lock();
+        defer this._installLock.unlock();
+        if (!this._installed) {
+            if (this.conn == null) {
+                this.conn = appmod.featureConnection(this.app, this.connectionSource, "gebweb.authFlows");
+            }
+            install(this.conn as db.Connection);
+            this._installed = true;
+        }
+        return this.conn as db.Connection;
+    }
+
+    /* Joins a request transaction on the flows' connection, which would otherwise wait for it. */
+    func sql(): txmod.StoreConnection {
+        let conn = this.connection();
+        if (this._sql == null) {
+            this._sql = appmod.storeConnection(this.app, conn);
+        }
+        return this._sql as txmod.StoreConnection;
     }
 
     func now(): int {
@@ -404,7 +449,7 @@ export class AuthFlows {
 
     /** Seconds until `key` unlocks, or 0. */
     func lockRemaining(string key): int {
-        let rows = this.conn.query("SELECT locked_until FROM gebweb_auth_throttle WHERE throttle_key = ?", key).all();
+        let rows = this.sql().query("SELECT locked_until FROM gebweb_auth_throttle WHERE throttle_key = ?", key).all();
         if (rows.isEmpty()) {
             return 0;
         }
@@ -412,45 +457,48 @@ export class AuthFlows {
         return remaining > 0 ? remaining : 0;
     }
 
+    /* Durable, so a rolled-back request still counts the failure. */
     func recordFailure(string key, int maxFailures): void {
         int now = this.now();
         int windowStart = now - this.lockoutWindow;
-        let bumped = this.conn.exec(
-            "UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ? AND window_start > ?",
-            key,
-            windowStart
-        );
-        if ((bumped["rowsAffected"] as int) == 0) {
-            let reset = this.conn.exec(
-                "UPDATE gebweb_auth_throttle SET failures = 1, window_start = ? WHERE throttle_key = ? AND window_start <= ?",
-                now,
+        int lockFor = this.lockoutSeconds;
+        this.sql().durable(func(txmod.StoreConnection sql): void {
+            let bumped = sql.exec(
+                "UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ? AND window_start > ?",
                 key,
                 windowStart
             );
-            if ((reset["rowsAffected"] as int) == 0) {
-                try {
-                    this.conn.exec(
+            if ((bumped["rowsAffected"] as int) == 0) {
+                let reset = sql.exec(
+                    "UPDATE gebweb_auth_throttle SET failures = 1, window_start = ? WHERE throttle_key = ? AND window_start <= ?",
+                    now,
+                    key,
+                    windowStart
+                );
+                if ((reset["rowsAffected"] as int) == 0) {
+                    bool inserted = sql.tryExec(
                         "INSERT INTO gebweb_auth_throttle (throttle_key, failures, window_start, locked_until) VALUES (?, 1, ?, 0)",
                         key,
                         now
                     );
-                } catch (Error e) {
-                    /* A concurrent failure inserted the row first. */
-                    this.conn.exec("UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ?", key);
+                    if (!inserted) {
+                        /* A concurrent failure inserted the row first. */
+                        sql.exec("UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ?", key);
+                    }
                 }
             }
-        }
-        this.conn.exec(
-            "UPDATE gebweb_auth_throttle SET locked_until = ? WHERE throttle_key = ? AND failures >= ? AND locked_until <= ?",
-            now + this.lockoutSeconds,
-            key,
-            maxFailures,
-            now
-        );
+            sql.exec(
+                "UPDATE gebweb_auth_throttle SET locked_until = ? WHERE throttle_key = ? AND failures >= ? AND locked_until <= ?",
+                now + lockFor,
+                key,
+                maxFailures,
+                now
+            );
+        });
     }
 
     func clearThrottle(string key): void {
-        this.conn.exec("DELETE FROM gebweb_auth_throttle WHERE throttle_key = ?", key);
+        this.sql().exec("DELETE FROM gebweb_auth_throttle WHERE throttle_key = ?", key);
     }
 
     /** Clears the sign-in and two-factor lockouts of a user. */
@@ -493,20 +541,13 @@ export class AuthFlows {
     /* ----- sessions ----- */
 
     func sessionEpoch(string userId): int {
-        let rows = this.conn.query("SELECT session_epoch FROM gebweb_auth_state WHERE user_id = ?", userId).all();
+        let rows = this.sql().query("SELECT session_epoch FROM gebweb_auth_state WHERE user_id = ?", userId).all();
         return rows.isEmpty() ? 0 : rows[0]["session_epoch"] as int;
     }
 
     /** Ends every session the user has open, on every device. */
     func invalidateSessions(string userId): void {
-        let bumped = this.conn.exec("UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?", userId);
-        if ((bumped["rowsAffected"] as int) == 0) {
-            try {
-                this.conn.exec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES (?, 1)", userId);
-            } catch (Error e) {
-                this.conn.exec("UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?", userId);
-            }
-        }
+        bumpEpoch(this.sql(), userId);
     }
 
     /** Session data for a signed-in user. */
@@ -609,15 +650,19 @@ export class AuthFlows {
         string sel = selector.isEmpty() ? secrets.randomHex(12) : selector;
         string validator = secrets.randomHex(32);
         int now = this.now();
-        this.conn.exec(
-            "INSERT INTO gebweb_auth_tokens (selector, purpose, user_id, validator_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            sel,
-            purpose,
-            userId,
-            crypt.sha256(validator),
-            now + ttl,
-            now
-        );
+        string hash = crypt.sha256(validator);
+        /* The token leaves in a cookie or an email whatever the request's outcome. */
+        this.sql().durable(func(txmod.StoreConnection sql): void {
+            sql.exec(
+                "INSERT INTO gebweb_auth_tokens (selector, purpose, user_id, validator_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                sel,
+                purpose,
+                userId,
+                hash,
+                now + ttl,
+                now
+            );
+        });
         return sel + "." + validator;
     }
 
@@ -627,7 +672,7 @@ export class AuthFlows {
             return null;
         }
         string selector = token.substring(0, dot);
-        let rows = this.conn.query(
+        let rows = this.sql().query(
             "SELECT selector, user_id, validator_hash, expires_at FROM gebweb_auth_tokens WHERE selector = ? AND purpose = ?",
             selector,
             purpose
@@ -653,13 +698,17 @@ export class AuthFlows {
         let row = found as dict<string, any>;
         string userId = row["user_id"] as string;
         if (row["validatorMatches"] != true) {
-            this.revokeRememberTokens(userId);
-            this.invalidateSessions(userId);
+            this.sql().durable(func(txmod.StoreConnection sql): void {
+                sql.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'remember'", userId);
+                bumpEpoch(sql, userId);
+            });
             return null;
         }
         int remaining = (row["expires_at"] as int) - this.now();
         if (remaining <= 0) {
-            this.conn.exec("DELETE FROM gebweb_auth_tokens WHERE selector = ?", row["selector"]);
+            this.sql().durable(func(txmod.StoreConnection sql): void {
+                sql.exec("DELETE FROM gebweb_auth_tokens WHERE selector = ?", row["selector"]);
+            });
             return null;
         }
         let user = this.provider.findById(userId);
@@ -667,12 +716,16 @@ export class AuthFlows {
             return null;
         }
         string validator = secrets.randomHex(32);
-        let rotated = this.conn.exec(
-            "UPDATE gebweb_auth_tokens SET validator_hash = ? WHERE selector = ? AND validator_hash = ?",
-            crypt.sha256(validator),
-            row["selector"],
-            row["validator_hash"]
-        );
+        string rotatedHash = crypt.sha256(validator);
+        /* The rotated token is in the response's cookie, so the rotation must survive a rollback. */
+        let rotated = this.sql().durable(func(txmod.StoreConnection sql): dict<string, any> {
+            return sql.exec(
+                "UPDATE gebweb_auth_tokens SET validator_hash = ? WHERE selector = ? AND validator_hash = ?",
+                rotatedHash,
+                row["selector"],
+                row["validator_hash"]
+            );
+        }) as dict<string, any>;
         if ((rotated["rowsAffected"] as int) != 1) {
             return null;
         }
@@ -682,12 +735,15 @@ export class AuthFlows {
     func revokeRememberToken(string token): void {
         int dot = token.indexOf(".");
         if (dot > 0) {
-            this.conn.exec("DELETE FROM gebweb_auth_tokens WHERE selector = ? AND purpose = 'remember'", token.substring(0, dot));
+            string selector = token.substring(0, dot);
+            this.sql().durable(func(txmod.StoreConnection sql): void {
+                sql.exec("DELETE FROM gebweb_auth_tokens WHERE selector = ? AND purpose = 'remember'", selector);
+            });
         }
     }
 
     func revokeRememberTokens(string userId): void {
-        this.conn.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'remember'", userId);
+        this.sql().exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'remember'", userId);
     }
 
     /** Session first, then a remember-me cookie; a valid session wins. */
@@ -803,7 +859,9 @@ export class AuthFlows {
             return;
         }
         string id = this.provider.idOf(user);
-        this.conn.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'reset'", id);
+        this.sql().durable(func(txmod.StoreConnection sql): void {
+            sql.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'reset'", id);
+        });
         string token = this.newToken("reset", id, this.resetTtl);
         string url = appmod.signedUrl(this.app, "/auth/password/reset", {"token": token}, this.resetTtl);
         string address = this.provider.emailOf(user);
@@ -841,7 +899,7 @@ export class AuthFlows {
         if (row["validatorMatches"] != true || (row["expires_at"] as int) <= this.now()) {
             return false;
         }
-        let spent = this.conn.exec(
+        let spent = this.sql().exec(
             "DELETE FROM gebweb_auth_tokens WHERE selector = ? AND validator_hash = ?",
             row["selector"],
             row["validator_hash"]
@@ -861,7 +919,7 @@ export class AuthFlows {
     /* ----- TOTP two-factor ----- */
 
     func totpRow(string userId): ?dict<string, any> {
-        let rows = this.conn.query("SELECT secret, confirmed, last_step FROM gebweb_auth_totp WHERE user_id = ?", userId).all();
+        let rows = this.sql().query("SELECT secret, confirmed, last_step FROM gebweb_auth_totp WHERE user_id = ?", userId).all();
         return rows.isEmpty() ? null : rows[0] as dict<string, any>;
     }
 
@@ -888,8 +946,8 @@ export class AuthFlows {
             throw ValueError("two-factor authentication is already enabled");
         }
         string secret = newSecret();
-        this.conn.exec("DELETE FROM gebweb_auth_totp WHERE user_id = ?", id);
-        this.conn.exec(
+        this.sql().exec("DELETE FROM gebweb_auth_totp WHERE user_id = ?", id);
+        this.sql().exec(
             "INSERT INTO gebweb_auth_totp (user_id, secret, confirmed, last_step, created_at) VALUES (?, ?, 0, 0, ?)",
             id,
             this.sealSecret(id, secret),
@@ -926,12 +984,15 @@ export class AuthFlows {
         if (matched < 0) {
             return -1;
         }
-        let used = this.conn.exec(
-            "UPDATE gebweb_auth_totp SET last_step = ? WHERE user_id = ? AND last_step < ?",
-            matched,
-            userId,
-            matched
-        );
+        /* Durable, so a code stays spent when the request rolls back. */
+        let used = this.sql().durable(func(txmod.StoreConnection sql): dict<string, any> {
+            return sql.exec(
+                "UPDATE gebweb_auth_totp SET last_step = ? WHERE user_id = ? AND last_step < ?",
+                matched,
+                userId,
+                matched
+            );
+        }) as dict<string, any>;
         return (used["rowsAffected"] as int) == 1 ? matched : -1;
     }
 
@@ -941,7 +1002,7 @@ export class AuthFlows {
         if (this.matchTotp(id, code, false) < 0) {
             return null;
         }
-        this.conn.exec("UPDATE gebweb_auth_totp SET confirmed = 1 WHERE user_id = ?", id);
+        this.sql().exec("UPDATE gebweb_auth_totp SET confirmed = 1 WHERE user_id = ?", id);
         return this.newRecoveryCodes(id);
     }
 
@@ -972,8 +1033,8 @@ export class AuthFlows {
             return false;
         }
         string id = this.provider.idOf(user);
-        this.conn.exec("DELETE FROM gebweb_auth_totp WHERE user_id = ?", id);
-        this.conn.exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ?", id);
+        this.sql().exec("DELETE FROM gebweb_auth_totp WHERE user_id = ?", id);
+        this.sql().exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ?", id);
         return true;
     }
 
@@ -984,7 +1045,7 @@ export class AuthFlows {
     }
 
     func newRecoveryCodes(string userId): list<string> {
-        this.conn.exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ?", userId);
+        this.sql().exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ?", userId);
         list<string> codes = [];
         while (codes.length() < this.recoveryCodeCount) {
             string raw = encoding.base32Encode(secrets.randomBytes(7)).lower().substring(0, 10);
@@ -993,7 +1054,7 @@ export class AuthFlows {
                 continue;
             }
             codes.push(code);
-            this.conn.exec("INSERT INTO gebweb_auth_recovery_codes (user_id, code_hash) VALUES (?, ?)", userId, this.recoveryHash(code));
+            this.sql().exec("INSERT INTO gebweb_auth_recovery_codes (user_id, code_hash) VALUES (?, ?)", userId, this.recoveryHash(code));
         }
         return codes;
     }
@@ -1009,7 +1070,7 @@ export class AuthFlows {
 
     /** How many unused recovery codes the user has. */
     func recoveryCodesRemaining(any user): int {
-        return this.conn.query(
+        return this.sql().query(
             "SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?",
             this.provider.idOf(user)
         ).all().length();
@@ -1018,7 +1079,7 @@ export class AuthFlows {
     func useRecoveryCode(string userId, string code): bool {
         string wanted = this.recoveryHash(code);
         ?string matched = null;
-        for (row in this.conn.query("SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?", userId).all()) {
+        for (row in this.sql().query("SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?", userId).all()) {
             string stored = row["code_hash"] as string;
             if (secrets.constantTimeEqual(stored, wanted)) {
                 matched = stored;
@@ -1027,7 +1088,10 @@ export class AuthFlows {
         if (matched == null) {
             return false;
         }
-        let spent = this.conn.exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ? AND code_hash = ?", userId, matched);
+        string spentHash = matched as string;
+        let spent = this.sql().durable(func(txmod.StoreConnection sql): dict<string, any> {
+            return sql.exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ? AND code_hash = ?", userId, spentHash);
+        }) as dict<string, any>;
         return (spent["rowsAffected"] as int) == 1;
     }
 }

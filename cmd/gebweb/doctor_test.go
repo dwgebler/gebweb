@@ -93,3 +93,76 @@ export func main(list<string> args): int {
 		t.Fatal("static mode executed setup")
 	}
 }
+
+func TestDoctorWarnsAboutSectionsCodeOverridesAndFailsWithStrict(t *testing.T) {
+	bin, framework := scaffoldToolchain(t)
+	root := t.TempDir()
+	chdir(t, root)
+	t.Setenv("GEBLANG_BIN", bin)
+	files := map[string]string{
+		"geblang.yaml":         "name: warn-probe\nversion: 1.0.0\nsource: src\ndependencies:\n  gebweb:\n    path: " + framework + "\n",
+		"config/services.yaml": "session:\n  driver: memory\ncsrf:\n  secret: doctor-probe-secret-AAAAAAAAAAAAAA\n",
+		"src/main.gb": `module main;
+import gebweb;
+import web.session as wsess;
+
+class Home {
+    @Get("/")
+    func index(): string {
+        return "ok";
+    }
+}
+
+export func main(list<string> args): int {
+    let app = gebweb.app([Home()], {"docs": false});
+    gebweb.useSession(app, wsess.memorySessionStore(600));
+    gebweb.cli(app);
+    return 0;
+}
+`,
+	}
+	for name, body := range files {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := "warning: session section in config/services.yaml is ignored: useSession(app, ...) in code configures session\n"
+	var output bytes.Buffer
+
+	code := doctorTo(&output, nil)
+
+	if code != 0 || !strings.Contains(output.String(), want) || strings.Contains(output.String(), "gebweb-doctor-warning") {
+		t.Fatalf("doctor exit %d:\n%s", code, output.String())
+	}
+	if strings.Count(output.String(), "warning: ") != 1 || !strings.Contains(output.String(), "Home.index") {
+		t.Fatalf("doctor must report only the session warning and the routes:\n%s", output.String())
+	}
+	output.Reset()
+
+	code = doctorTo(&output, []string{"--strict"})
+
+	if code != 1 || !strings.Contains(output.String(), want) || !strings.Contains(output.String(), "error: 1 configuration warning(s) with --strict") {
+		t.Fatalf("doctor --strict exit %d:\n%s", code, output.String())
+	}
+	if err := os.WriteFile("config/services.yaml", []byte("csrf:\n  secret: doctor-probe-secret-AAAAAAAAAAAAAA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+
+	code = doctorTo(&output, []string{"--strict"})
+
+	if code != 0 || strings.Contains(output.String(), "warning: ") {
+		t.Fatalf("doctor --strict without warnings exit %d:\n%s", code, output.String())
+	}
+}
+
+func TestSplitDoctorWarningsKeepsOtherOutput(t *testing.T) {
+	rest, warnings := splitDoctorWarnings("gebweb-doctor-warning: a b\nMETHOD  PATH\ngebweb-doctor-warning: c\nGET /\n")
+
+	if rest != "METHOD  PATH\nGET /\n" || len(warnings) != 2 || warnings[0] != "a b" || warnings[1] != "c" {
+		t.Fatalf("rest %q warnings %q", rest, warnings)
+	}
+}

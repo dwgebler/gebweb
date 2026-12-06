@@ -1,0 +1,91 @@
+module resource_discovery_donor;
+import gebweb.repository as repository;
+import store;
+
+export const built = store.Store();
+
+@ApiResource("/donated-gadgets")
+export class DonatedGadget {
+    @Groups("read")
+    string id;
+
+    @Groups("read", "write")
+    string name;
+
+    static func repositoryClass(): any {
+        return DonatedGadgetRepository;
+    }
+}
+
+/* A subclass with its own @ApiResource is a separate resource that inherits the fields. */
+@ApiResource("/special-gadgets")
+export class SpecialGadget extends DonatedGadget {
+    static func repositoryClass(): any {
+        return SpecialGadgetRepository;
+    }
+}
+
+/* Without its own decorator a subclass is not a resource; discovery must not mount it again. */
+export class PlainGadget extends DonatedGadget {}
+
+export class DonatedGadgetRepository implements repository.Repository<DonatedGadget> {
+    store.Store rows = store.Store();
+    store.Store sequence = store.Store();
+
+    func DonatedGadgetRepository() {
+        built.incr("donated");
+    }
+
+    func find(string id): ?DonatedGadget {
+        return this.rows.get(id) as ?DonatedGadget;
+    }
+
+    func list(repository.Page page): list<DonatedGadget> {
+        list<DonatedGadget> out = [];
+        for (value in this.rows.values()) {
+            out.push(value as DonatedGadget);
+        }
+        return out;
+    }
+
+    func save(DonatedGadget entity): DonatedGadget {
+        entity.id = "g" + (this.sequence.incr("id") as string);
+        this.rows.set(entity.id, entity);
+        return entity;
+    }
+
+    func delete(string id): void {
+        this.rows.delete(id);
+    }
+}
+
+export class SpecialGadgetRepository implements repository.Repository<SpecialGadget> {
+    store.Store rows = store.Store();
+    store.Store sequence = store.Store();
+
+    func SpecialGadgetRepository() {
+        built.incr("special");
+    }
+
+    func find(string id): ?SpecialGadget {
+        return this.rows.get(id) as ?SpecialGadget;
+    }
+
+    func list(repository.Page page): list<SpecialGadget> {
+        list<SpecialGadget> out = [];
+        for (value in this.rows.values()) {
+            out.push(value as SpecialGadget);
+        }
+        return out;
+    }
+
+    func save(SpecialGadget entity): SpecialGadget {
+        entity.id = "s" + (this.sequence.incr("id") as string);
+        this.rows.set(entity.id, entity);
+        return entity;
+    }
+
+    func delete(string id): void {
+        this.rows.delete(id);
+    }
+}

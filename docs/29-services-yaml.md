@@ -1,6 +1,12 @@
-# services.yaml: parameters, services, bindings, secrets
+# Configuration
 
 <!-- doctest:strict -->
+<!-- docsite:nav-after 01-getting-started.md -->
+
+An application takes its setup from `config/services.yaml` and the
+environment: database connections, sessions, mail, jobs, authentication and
+the other framework features, plus parameters, services, interface bindings
+and secrets. This chapter is the reference for that file.
 
 `gebweb.app()` loads `config/services.yaml` from the working directory when it
 exists. The file can populate parameters, register services, bind interfaces
@@ -11,8 +17,10 @@ the import graph; YAML names do not import source modules or scan directories.
 
 Keep ownership clear before choosing a configuration mechanism:
 
-1. The entry point loads `.env.local`, then `.env`, checks CLI arguments and
-   opens application-owned resources. Process values take precedence over files.
+1. `gebweb.app()` loads `.env.local`, then `.env` (see
+   [Environment files](#environment-files)); process values take precedence
+   over files. The entry point checks CLI arguments and opens
+   application-owned resources.
 2. The app factory receives those resources and registers them with DI. Tests
    call the same factory with isolated dependencies.
 3. Put application values and service bindings in `config/services.yaml` when
@@ -38,10 +46,10 @@ Each section is optional:
 | `parameters` | Flat string keys mapped to values, including lists and dictionaries. |
 | `services` | Service IDs mapped to class/configuration entries or aliases. |
 | `bindings` | Interface names mapped to registered service IDs. |
-| `session` | The session store `gebweb.useSession(app)` builds; see [Session stores](24a-session-stores.md#choosing-the-store-in-configuration). |
-| `broadcast` | The shared hub `gebweb.useBroadcast(app)` registers; see [WebSockets and SSE](11-websockets-and-sse.md#configuring-the-shared-hub). |
+| Feature sections | `session`, `features`, `locks`, `broadcast` and more: each turns its feature on at startup; see [Feature sections](#feature-sections). |
 | `httpClients` | Named outbound HTTP clients; see [Outbound HTTP clients](34a-http-client.md#configuring-clients-in-servicesyaml). |
-| `auth_flows` | Default options for `gebweb.authFlows`; see [Account flows](40a-account-flows.md#configuration). |
+| Hook sections | `auth`, `permissions`, `tenant`, `oidc`, `auth_flows` and more: each names an imported class that DI builds; see [Hook sections](#hook-sections). |
+| `database` | The default and named database connections; see [Databases](#databases). |
 
 Unknown top-level sections fail during configuration loading and name the
 file and permitted sections. Put application-specific keys under `parameters`;
@@ -57,6 +65,7 @@ parameters:
   copied.port: "%app.port%"
   app.url: "http://localhost:%app.port%"
   progress: "50%%"
+  app.workers: "%env(int:APP_WORKERS:-4)%"
 ```
 
 Read the automatically loaded values:
@@ -99,13 +108,36 @@ read-only after setup.
 | Marker | Resolution |
 |--------|------------|
 | `%env(NAME)%` | Nonempty process environment string; unset or empty throws. |
+| `%env(NAME:-default)%` | The variable, or `default` when it is unset or empty. |
+| `%env(int:NAME)%` | The variable as an `int`; `bool` and `decimal` work the same way. |
+| `%env(int:NAME:-4)%` | A typed marker with a default; the default is converted too. |
 | `%secret(name)%` | String returned by the registered secrets provider; missing provider throws. |
 | `%other.key%` | Another parameter, recursively; unknown keys and cycles throw. |
 | `%%` | Literal percent sign. |
 
 An entire single marker preserves the referenced type, as `copied.port` does
-above. Embedded markers compose text. Environment values are strings: a
-parameter containing `%env(PORT)%` does not automatically become an integer.
+above. Embedded markers compose text. `%env(NAME)%` gives a string; add `int`,
+`bool` or `decimal` before the name to convert it. An `int` or `decimal` value
+must parse completely, and a `bool` value must be `true` or `false` (in any
+case), `1` or `0`. A value that does not convert throws, naming the variable
+and the type. A typed marker that is the whole value keeps its type; inside
+longer text it is converted back to text.
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+let app = gebweb.app([], {"docs": false});
+let workers = gebweb.getParameter(app, "app.workers");
+io.println(workers instanceof int);
+io.println(workers);
+```
+
+```text
+true
+4
+```
 
 Constructor `@Param` uses the same resolver:
 
@@ -135,25 +167,74 @@ catalog:8080
 
 ### Environment files
 
-`%env(NAME)%` reads the process, not a `.env` file. At application startup,
-load a local file explicitly before building the app:
+`gebweb.app()` loads environment files from the working directory before it
+reads `config/services.yaml`: `.env.local`, then `.env`. A file never replaces
+a variable the process already has, even an empty one, so the real
+environment wins, then `.env.local`, then `.env`. Missing files are skipped; a
+file that cannot be read fails with its path. A line that is not blank, a `#`
+comment or `KEY=VALUE` (optionally prefixed with `export `) also fails, naming
+the file and the line without echoing the line's text:
+`gebweb: cannot load environment file .env.local: dotenv: .env.local: line 3: expected KEY=VALUE`.
+Calling `gebweb.app()` again changes nothing, because every variable is
+already set.
 
-<!-- doctest:fragment context=script -->
-```gb
-import dotenv;
-
-if (io.exists(".env")) {
-    dotenv.loadAndApply(".env");
-}
+<!-- doctest:file .env.local -->
+```text
+APP_GREETING=hello from .env.local
 ```
 
-`loadAndApply` never overwrites existing environment variables: a value
-already set in the process wins over the file. To layer files, load the most
-specific one first (for example `.env.local`, then `.env`); each later file only
-fills in what is still missing. Keep this a local convenience; do not ship
-`.env` in a release or commit credentials. Follow the
-[standard entry point](01-getting-started.md), including `cli.checkArgs` before
-building the app so `--dev` takes effect before configuration is loaded.
+<!-- doctest:file .env -->
+```text
+APP_GREETING=hello from .env
+APP_WORKERS=8
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import sys;
+
+let app = gebweb.app([], {"docs": false});
+io.println(sys.getenv("APP_GREETING"));
+io.println(gebweb.getParameter(app, "app.workers"));
+```
+
+```text
+hello from .env.local
+8
+```
+
+The environment name is chosen in this order: the `--dev` argument, the real
+`GEBWEB_ENV`, `GEBWEB_ENV` from `.env.local`, then from `.env`, otherwise
+`prod`. `gebweb.app()` sees `--dev` among the process arguments and sets
+`GEBWEB_ENV=dev` before it loads YAML, so the `services_dev.yaml` overlay
+applies; `gebweb.cli` still validates every argument. When the process runs
+with `GEBWEB_ENV=test`, `.env.test` is loaded instead of `.env.local`, so a
+developer's local settings do not leak into tests.
+
+Pass `"env": false` to load no files, for example in tests that must not
+depend on a developer's `.env.local`:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import sys;
+
+let app = gebweb.app([], {"docs": false, "env": false});
+io.println(sys.getenv("APP_WORKERS") == null);
+io.println(gebweb.getParameter(app, "app.workers"));
+```
+
+```text
+true
+4
+```
+
+Keep `.env` files a local convenience; do not ship them in a release or
+commit credentials. Production settings belong in the real environment or a
+secrets provider.
 
 ## Services entries
 
@@ -601,16 +682,734 @@ Call binding once during setup and pass the resulting configuration to services.
 It does not register the object in DI automatically. Resolve any marker-bearing
 parameter explicitly with `getParameter` before using it as a typed field.
 
+## Databases
+
+The `database` section builds the app's connections, so an app needs no
+connection code. `url` and the pool and SQLite options (`maxOpenConns`,
+`maxIdleConns`, `connMaxLifetimeMs`, `connMaxIdleTimeMs`, `busyTimeoutMs`,
+`wal`, `synchronous`, `foreignKeys`, `cacheSizeKb`, `mmapSizeMb`,
+`tempStoreMemory`, `txLock`) configure the default connection; `connections`
+declares named ones with the same keys. The URL forms and options are those of
+Geblang's `db.Connection`; an option key wins over the same option in the URL,
+and the SQLite options apply to file databases only.
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:notes.db"
+  foreignKeys: true
+  connections:
+    reports:
+      url: "sqlite::memory:"
+```
+
+<!-- doctest:run -->
+```gb
+import db;
+import gebweb;
+import io;
+
+class NoteStore {
+    db.Connection notes;
+    db.Connection reports;
+
+    func NoteStore(db.Connection notes, @Connection("reports") db.Connection reports) {
+        this.notes = notes;
+        this.reports = reports;
+    }
+}
+
+class NotesController {
+    NoteStore store;
+
+    func NotesController(NoteStore store) {
+        this.store = store;
+    }
+
+    @Get("/notes/count")
+    func count(): dict<string, any> {
+        let row = this.store.notes.queryOne("SELECT count(*) AS n FROM notes") as dict<string, any>;
+        return {"notes": row["n"]};
+    }
+}
+
+let app = gebweb.app([NotesController], {"docs": false});
+let notes = gebweb.connection(app);
+notes.exec("CREATE TABLE IF NOT EXISTS notes (body TEXT)");
+notes.exec("DELETE FROM notes");
+notes.exec("INSERT INTO notes (body) VALUES ('first')");
+let client = gebweb.TestClient(app);
+io.println(client.get("/notes/count").text());
+io.println(notes.queryOne("PRAGMA foreign_keys"));
+io.println(gebweb.connection(app, "reports") is notes);
+```
+
+```text
+{"notes":1}
+{"foreign_keys": 1}
+false
+```
+
+The default connection injects as `db.Connection` (and `gebweb.Database`,
+repositories and transactions use it); a named one injects into a constructor
+parameter marked `@Connection("name")`, whose type must be `db.Connection`, or
+comes from `gebweb.connection(app, name)`. An unknown name is an error listing
+the declared connections. Features that need a database (`useJobs`,
+`useScheduler`, `authFlows`, `useTransactions`, and the `database` drivers of
+the session, feature-flag and lock stores) use the default connection, or a
+named one given as their `connection` option; see
+[Background jobs](18-background-jobs.md#queue-configuration).
+
+Environment variables win over the file: `DATABASE_URL` replaces the default
+connection's `url`, and `DATABASE_<NAME>_URL` a named one's, with the name
+upper-cased and `-` and `.` turned into `_` (`reports-db` reads
+`DATABASE_REPORTS_DB_URL`). A named connection must still be declared, but
+`reports: {}` is enough when its URL comes from the environment. The framework
+creates connections only when the `database` section exists: an empty
+`database: {}` with `DATABASE_URL` set is enough, but `DATABASE_URL` without
+the section opens nothing. A declared connection with no URL anywhere fails at startup,
+naming the variable to set. For a URL without a scheme, `DB_DRIVER` names the
+driver (`sqlite`, `postgres` or `postgresql`, `mysql`).
+
+Connections open lazily, but the startup phase of `gebweb.cli`, `serve`,
+`listen`, `TestClient` and the worker entry points opens every one of them, so
+a wrong URL or an unreachable server fails before the app serves. A failure
+shuts the app down, closing what had opened, and rethrows with the
+connection's name and its URL, with the password masked as `xxxxx`
+(`gebweb: database connection 'default' (postgres://app:xxxxx@db/app) failed
+to open: ...`). The framework closes the connections it built during
+`gebweb.shutdown`, after the shutdown hooks, in reverse opening order. Printing routes and exporting the entity
+schema open nothing.
+
+Code wins over configuration: when the app registers `db.Connection` itself
+(`registerInstance`, `register` or `registerPerRequest`), the configured
+default is never opened, and the registered connection stays the caller's to
+close. A `services` entry for `db.Connection` together with a `database`
+section is an error, because either could build it. `gebweb doctor` warns
+when a code registration replaces a configured default connection.
+
+Tests can replace URLs without touching the environment:
+
+<!-- doctest:fragment context=script -->
+```gb
+let app = gebweb.app([], {
+    "connections": {"default": "sqlite::memory:", "reports": "sqlite::memory:"},
+});
+```
+
+The keys of a connections option must be declared connections; the option
+wins over the environment and the file. `gebweb migrate` and
+`gebweb worker dlq` read the same section; see [Migrations](17-migrations.md).
+
+## Feature sections
+
+A feature section turns its feature on when the app starts, as calling its
+`use*` function with the section's keys would. The section name is the
+function name without `use`, in lower camel case, and its keys are that
+function's options:
+
+| Section | Same as | Keys |
+|---------|---------|------|
+| `session` | `useSession(app)` | see [Session stores](24a-session-stores.md#choosing-the-store-in-configuration); the store injects as `web.session.SessionStore` |
+| `features` | `useFeatures(app)` | see [Feature flags](31a-feature-flags.md#stores-and-caching) |
+| `locks` | `useLocks(app)` | see [Distributed locks](18a-distributed-locks.md#configuration) |
+| `broadcast` | `useBroadcast(app)` | see [WebSockets and SSE](11-websockets-and-sse.md#configuring-the-shared-hub) |
+| `jobs` | `useJobs(app)` | see [Background jobs](18-background-jobs.md#configuration) |
+| `scheduler` | `useScheduler(app)` | see [Background jobs](18-background-jobs.md#configuration) |
+| `events` | `useEvents(app)` | none; see [Events](19-events.md#configuration) |
+| `transactions` | `useTransactions(app)` | see [Transactions](06c-transactions.md#configuration) |
+| `security` | `useSecurity(app)` | see [Security](27-security.md#configuration) |
+| `requestContext` | `useRequestContext(app)` | none; see [Middleware](09-middleware.md#configuration) |
+| `admissionControl` | `useAdmissionControl(app, opts)` | `maxConcurrent` |
+| `maxBodyBytes` | `useMaxBodyBytes(app, maxBytes)` | `maxBytes` (required) |
+| `etag` | `useEtag(app)` | `minBytes`, `maxBytes`, `weak` |
+| `serverTiming` | `useServerTiming(app)` | none |
+| `i18n` | `useI18n(app)` | see [Internationalisation](30-i18n.md#configuration) |
+| `health` | `useHealth(app, [])` | `livenessPath`, `readinessPath`, `checks` (see [Hook sections](#hook-sections)); see [Health checks](32-health-checks.md#configuration) |
+| `metrics` | `useMetrics(app)` | `path` |
+| `ops` | `useOps(app)` | the keys of `health` and `metrics` |
+| `views` | `useViews(app)` | `dir`, `reload`; see [Views](04a-views.md#configuration) |
+| `staticAssets` | `useStaticAssets(app, dir, opts)` | `dir` (required) and the options; see [Assets](26-assets.md#configuration) |
+| `csrf` | `useCsrf(app)` | see [CSRF](23-csrf.md#configuration) |
+| `profilerBar` | `useProfilerBar(app)` | `enabled: true` forces it on; see [Profiler bar](36-profiler-bar.md#configuration) |
+| `jwks` | `useJwks(app, keys, opts)` | `keys` (required), `path` |
+| `signedUrls` | `useSignedUrls(app)` | `keys`, `publicBaseUrl`; see [Signed URLs](27b-signed-urls.md#configuration) |
+| `webhooks` | `useWebhooks(app)` | see [Webhooks](34-webhooks.md#configuration) |
+
+The endpoint sections (`health`, `ops`, `metrics`, `jwks`) mount their routes
+when the file loads, so `gebweb routes`, the route table and the OpenAPI
+document list them without starting the app. The other sections start in
+dependency order: stores (`session`, `features`, `locks`), then
+infrastructure (`jobs`, `scheduler`, `events`, `broadcast`, `transactions`),
+the request pipeline (`security`, `requestContext`, `admissionControl`,
+`maxBodyBytes`, `etag`, `serverTiming`, `i18n`, `tenant`), views (`views`,
+`staticAssets`, `csrf`, `profilerBar`), auth (`auth_flows`, `auth`,
+`permissions`, `userScope`, `roleExtractor`, `securitySchemes`, `oidc`,
+`signedUrls`, `docsAuth`) and `webhooks`.
+Controllers are built last.
+
+This application turns on feature flags, CSRF protection, security headers,
+request ids and the metrics endpoint from configuration alone:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+features:
+  flags:
+    beta: true
+csrf:
+  secret: "%env(CSRF_SECRET:-dev-only-csrf-secret-0123456789abcdef)%"
+security:
+  frameOptions: SAMEORIGIN
+requestContext: {}
+metrics: {}
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class NotesController {
+    @Get("/beta")
+    @Feature("beta")
+    func beta(): dict<string, any> {
+        return {"beta": true};
+    }
+
+    @Post("/notes")
+    func create(dict<string, any> body): dict<string, any> {
+        return body;
+    }
+}
+
+let app = gebweb.app([NotesController], {"docs": false});
+let client = gebweb.TestClient(app);
+let page = client.get("/beta");
+io.println(page.status);
+io.println(page.headers["X-Frame-Options"]);
+io.println(page.headers.contains("X-Request-Id"));
+io.println(client.post("/notes", {"text": "hi"}).status);
+io.println(client.get("/metrics").status);
+```
+
+```text
+200
+SAMEORIGIN
+true
+403
+200
+```
+
+- A section that is present, even empty (`features: {}`), enables its feature;
+  `enabled: false` leaves it off. The environment overlay can switch a section
+  either way, and `enabled` takes markers such as
+  `"%env(bool:FLAGS_ON:-false)%"`.
+- Keys are checked when the file loads: an unknown key or a value of the
+  wrong type fails, naming the file, the section and the key.
+- Code wins, wholesale: a `use*` call given options or a backend (a store, a
+  connection) uses only those and the section is ignored. A bare call
+  (`gebweb.useFeatures(app)`) reads the section at once, even one with
+  `enabled: false`, and the startup phase then leaves the feature alone.
+  `gebweb doctor` warns about each section that code overrides this way
+  (see [CLI](15-cli.md)).
+- Options that only code can supply (callables such as `onOverload`, or
+  probe instances) have no key; pass them in a `use*` call instead.
+- A feature used before startup applies its section on that first use, once,
+  even from concurrent tasks: `registerJobHandlers` and `enqueue` (`jobs`),
+  `publish` (`events`), `flags` (`features`), `locks`, `gebweb.view` and a
+  template `Mailable` (`views`), `gebweb.t` (`i18n`), `subscribeWebhook` and
+  `dispatchWebhook` (`webhooks`), `signedUrl` (`signedUrls`, else `csrf`),
+  `broadcastHub` (`broadcast`), `database` (`transactions`), `authenticate`
+  (`auth`) and `sessionStore` (`session`).
+- Sections apply in a fixed order, dependencies first, during the startup
+  phase of `gebweb.cli`, `serve`, `listen`, `TestClient` and the worker entry
+  points.
+- A later `use*` call for an endpoint section replaces the routes the section
+  mounted: a path it no longer serves answers 404 and leaves the route table,
+  and no route is listed twice.
+
+### Middleware order
+
+Middleware a section installs runs ahead of every middleware the
+application registers with `gebweb.before`, `gebweb.use` or `gebweb.after`,
+wherever those calls are, in this fixed order:
+
+| Step | Request phase | Response phase |
+|------|---------------|----------------|
+| 1 | `admissionControl` sheds load | |
+| 2 | `maxBodyBytes` rejects large bodies; `staticAssets` serves files | |
+| 3 | `requestContext` assigns the request id | `requestContext` adds `X-Request-Id` (last) |
+| 4 | `serverTiming` starts timing | `serverTiming` adds `Server-Timing` |
+| 5 | `security` creates the CSP nonce | `security` adds the security headers |
+| 6 | | `etag` adds `ETag` or answers 304 |
+| 7 | | `session` clears flash and form state |
+| 8 | `i18n` picks the locale | |
+| 9 | `tenant` resolves the tenant | |
+| 10 | `profilerBar` starts its timer | `profilerBar` injects the bar (first) |
+| 11 | application middleware | application middleware |
+
+Steps 1 and 2 run in the dispatcher before any middleware. The response
+phase runs from step 11 back to step 3, so every section header lands on the
+final response and the ETag covers the body the application middleware
+produced. CSRF checks run at the route, after all middleware. A `use*` call
+in code installs its middleware where the call is, among the application
+middleware.
+
+`httpClients` and `database` are not feature sections: `httpClients`
+registers named clients when the file loads, and `database` is described
+above.
+
+## Hook sections
+
+A hook section configures a feature whose setup is application code. It
+names a class instead of a value, and the class implements one of the
+framework interfaces below. The class must be loaded through the import
+graph, as for `services` entries: import its module before the app is built.
+A name that resolves to no class, or to a class that does not implement the
+interface (directly, through a parent class or through an interface that
+extends it), fails when the file loads, naming the section and the key.
+
+DI builds each class at startup, after the connections and stores, so its
+constructor can take a `db.Connection`, a `@Connection("name")` connection,
+a repository, `@Param` values or any registered service, as a controller's
+can. A constructor DI cannot satisfy fails startup, naming the key.
+
+| Section | Key | Interface | Method |
+|---------|-----|-----------|--------|
+| `auth` | `user` | the user class | - |
+| `auth` | `authenticators` | `Authenticator` | `name(): string`, `authenticate(Request request): AuthResult` |
+| `auth` | `apiKey.resolver` | `ApiKeyResolver` | `findByKey(string key): ?any` |
+| `auth` | `session.loader` | `SessionUserLoader` | `load(dict<string, any> session): ?any` |
+| `auth` | `jwt.resolver` | `JwtUserResolver` | `fromClaims(dict<string, any> claims): ?any` |
+| `permissions` | `extractor` | `PermissionExtractor` | `permissions(any user): list<string>` |
+| `roleExtractor` | `extractor` | `RoleExtractor` | `roles(any user): list<string>` |
+| `userScope` | `extractor` | `UserScopeExtractor` | `scope(any user): ?string` |
+| `tenant` | `resolver` | `TenantResolver` | `resolve(Request request): ?Tenant` |
+| `docsAuth` | `guard` | `DocsGuard` | `deny(Request request): ?dict<string, any>` (null lets the request through) |
+| `oidc` | `userResolver` | `OidcUserResolver` | `resolve(dict<string, any> claims, OidcProvider provider): ?dict<string, any>` |
+| `auth_flows` | `provider` | `UserProvider` | see [Account flows](40a-account-flows.md#connect-your-user-store) |
+| `health` | `checks` | a list of classes with `@HealthCheck` methods | - |
+
+The interfaces are on `gebweb` (`gebweb.ApiKeyResolver`, ...). Each mirrors
+the callable the matching `use*` call takes, and that call also accepts an
+instance: `gebweb.usePermissions(app, Grants())` is the same as passing the
+extractor function. The sections and their equivalent calls:
+
+| Section | Same as | Other keys |
+|---------|---------|------------|
+| `auth` | `useAuth(app, user, authenticators)` | `challenge`, `defaultScheme`; see [Authentication](40-authentication.md#configuration) |
+| `permissions` | `usePermissions(app, extractor)` | |
+| `roleExtractor` | `useRoleExtractor(app, extractor)` | |
+| `userScope` | `useUserScope(app, extractor)` | |
+| `tenant` | `useTenant(app, resolver, opts)` | `required`; see [Multi-tenancy](31-multi-tenancy.md#configuration) |
+| `docsAuth` | `useDocsAuth(app, guard)` | |
+| `oidc` | `useOidc(app, opts)` | see [OIDC](33-oidc.md#configuration) |
+| `auth_flows` | `authFlows(app, provider, opts)` and `useAuthFlows(app)`; a code `authFlows(app, provider, opts)` call ignores the whole section | see [Account flows](40a-account-flows.md#configuration) |
+| `health` | `useHealth(app, checks)` | `livenessPath`, `readinessPath` |
+| `securitySchemes` | `useSecurityScheme(app, name, definition, default)` | see [OpenAPI](13-openapi.md#configuration) |
+
+This application configures authentication, permissions and a readiness
+check without any setup code. The hook classes live in their own module:
+
+<!-- doctest:file members.gb -->
+```gb
+module members;
+import db;
+import gebweb;
+
+export class Member {
+    string id;
+    list<string> grants;
+
+    func Member(string id, list<string> grants) {
+        this.id = id;
+        this.grants = grants;
+    }
+}
+
+export class ApiKeys implements gebweb.ApiKeyResolver {
+    db.Connection conn;
+
+    func ApiKeys(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    func findByKey(string key): ?any {
+        let row = this.conn.queryOne("SELECT id, grants FROM members WHERE api_key = ?", [key]);
+        if (row == null) {
+            return null;
+        }
+        let r = row as dict<string, any>;
+        string grants = r["grants"] as string;
+        return Member(r["id"] as string, grants.isEmpty() ? [] : grants.split(","));
+    }
+}
+
+export class Grants implements gebweb.PermissionExtractor {
+    func permissions(any user): list<string> {
+        return (user as Member).grants;
+    }
+}
+
+export class DatabaseCheck {
+    db.Connection conn;
+
+    func DatabaseCheck(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    @HealthCheck(name: "database", kind: "readiness")
+    func database(): bool {
+        return this.conn.queryOne("SELECT 1 AS ok") != null;
+    }
+}
+
+export class Reports {
+    @Get("/reports")
+    @Auth
+    @RequiresPermission("reports.read")
+    func list(Member user): dict<string, any> {
+        return {"for": user.id};
+    }
+}
+```
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:members.db"
+auth:
+  user: Member
+  apiKey:
+    resolver: ApiKeys
+permissions:
+  extractor: Grants
+health:
+  checks: [DatabaseCheck]
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import members;
+
+let app = gebweb.app([members.Reports], {"docs": false});
+let client = gebweb.TestClient(app);
+let conn = gebweb.connection(app);
+conn.exec("CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, api_key TEXT, grants TEXT)");
+conn.exec("DELETE FROM members");
+conn.exec("INSERT INTO members VALUES ('ada', 'key-ada', 'reports.read'), ('lin', 'key-lin', '')");
+io.println(client.get("/reports").status);
+io.println(client.request("GET", "/reports", null, {"X-API-Key": "key-ada"}).json()["for"]);
+io.println(client.request("GET", "/reports", null, {"X-API-Key": "key-lin"}).status);
+io.println(client.get("/readyz").status);
+```
+
+```text
+401
+ada
+403
+200
+```
+
+- The rules of feature sections hold: a present section enables the
+  feature, `enabled: false` leaves it off, keys are checked at load, and a
+  `use*` call given a callable or an instance wins over the whole section.
+  `useAuth`, `useAuthenticator`, `useApiKeyAuth` and `useSessionAuth` all
+  replace the `auth` section.
+- `permissions`, `roleExtractor` and `userScope` need an authenticator, from
+  the `auth` section, the account flows or code; without one startup fails.
+- Configured account flows (an `auth_flows` section or a `gebweb.authFlows`
+  call) join the authentication: after the `auth` section's listed
+  `authenticators` and before `apiKey`, `jwt` and `session`, so `auth` may
+  name only `user`. With no `auth` section they authenticate alone: the
+  `@Auth` and role gates work, but a handler receives the user as a typed
+  parameter only once `auth` names its class. See
+  [Account flows](40a-account-flows.md#configuration).
+- The `health` routes mount when the file loads, the check classes are built
+  at startup. The `oidc` callback routes and the `auth_flows` account routes
+  also mount at load, from the provider names, so the route table lists them
+  without starting the app.
+- `useAuthenticator(app, user, callable)` stays code-only; to configure a
+  custom scheme, implement `Authenticator` and list the class under
+  `auth.authenticators`.
+
+## Backend sections
+
+Backend sections build the shared clients and backends the app needs. They
+apply first at startup, in this order: `secrets` and `logger`, then the
+connections (`database`, `redis`), then the stores and backends that use
+them. Like feature sections, a section is checked when the file loads, a
+present section is enough to enable it, `enabled: false` leaves it off, and
+a `use*` call given a backend replaces it while a bare call reads it.
+
+| Section | URL schemes | Environment | Keys |
+|---------|-------------|-------------|------|
+| `secrets` | | | `file` (`config/secrets.enc`), `keyFile` (`config/secrets.key`) |
+| `logger` | | | `level` (`debug`, `info`, `warn`, `error`), `format` (`text`, `json`) |
+| `redis` | `redis://[:password@]host[:port][/db]`, `rediss://` (TLS) | `REDIS_URL`, `REDIS_<NAME>_URL` | `url`, `poolSize` (8), `tls`, `clients` |
+| `cache` | | | `driver` (`memory`, `redis`), `ttl` (300), `capacity` (memory), `client` (redis) |
+| `idempotency` | | | `driver` (`memory`, `redis`, `database`), `client` (redis), `connection`, `table` (`gebweb_idempotency`), `install` (`true`) (database) |
+| `storage` | `file:DIR`, `s3://BUCKET?region=R&endpoint=E`, `memory:` | `STORAGE_URL` | `url` or `driver` (`file`, `s3`, `memory`); `dir`, `urlPrefix` (file); `bucket`, `region`, `endpoint`, `accessKey`, `secretKey`, `sessionToken`, `timeoutMs` (s3) |
+| `mailer` | `smtp://user:pass@host:port?startTLS=&tls=&requireTLS=`, `smtps://`, `ses://REGION?endpoint=E`, `log:`, `memory:` | `MAILER_URL` | `url` or `driver` (`smtp`, `ses`, `log`, `memory`); `from`; `host`, `port`, `username`, `password`, `startTLS`, `tls`, `requireTLS` (smtp); `region`, `endpoint`, `accessKey`, `secretKey`, `sessionToken` (ses) |
+| `messaging` | `amqp://user:pass@host:port/vhost`, `amqps://`, `stomp://user:pass@host:port`, `stomp+ssl://`, `kafka://B1,B2` | `MESSAGING_<NAME>_URL` | per handle: `url` or `driver` (`rabbitmq`, `stomp`, `kafka`, `sqs`, `sns`), `kind` (`queue`, `topic`); `queue`, `exchange`, `routingKey`, `durable` (rabbitmq); `virtualHost`, `destination`, `ackMode`, `tls` (stomp); `topic`, `groupId`, `autoCreateTopic` (kafka); `queueUrl`, `region`, `accessKey`, `secretKey`, `sessionToken` (sqs); `topicArn`, `region`, `accessKey`, `secretKey`, `sessionToken`, `queueUrl`, `endpoint` (sns) |
+| `llm` | | | the options of `gebweb.llmClient`: `provider`, `apiKey`, `endpoint`, `apiVersion`, `organization`, `timeoutMs`, `region`, `accessKey`, `secretKey`, `sessionToken`, `controlEndpoint` |
+
+A URL from the environment wins over the section's `url`. `<NAME>` is the
+client name upper-cased with `-` and `.` as `_`. A section must be present
+for its variable to apply: `redis: {}` with `REDIS_URL` set is enough. A URL
+scheme the section does not support fails when the file loads and lists the
+supported ones. Every error that shows a URL masks its password as `xxxxx`.
+A literal `%` in a URL, as in a percent-escaped password, is written `%%`.
+
+### Secrets and logging
+
+The `secrets` section is the encrypted-file provider of
+[Secrets](#secrets): `%secret(name)%` markers in every other section and in
+`parameters` resolve through it, whenever they are read, so no `useSecrets`
+call is needed. `gebweb.useSecrets(app, provider)` replaces it.
+
+```yaml
+secrets:
+  file: config/secrets.enc
+csrf:
+  secret: "%secret(csrf.key)%"
+logger:
+  level: warn
+  format: json
+```
+
+The `logger` section configures the framework logger described in
+[Deployment](37-deployment.md#logging): `level` is the lowest level written
+and `format: json` writes one JSON object per line, as
+`GEBWEB_LOG_FORMAT=json` does. `gebweb.useLogger(app, handle)` replaces it.
+
+### Mail, storage, cache and idempotency
+
+A backend with a URL takes `url`, or `driver` with that driver's keys, not
+both. Keys a URL cannot carry (the mailer's `from`, a file store's
+`urlPrefix`, AWS credentials, `timeoutMs`) sit beside it. A URL from
+`MAILER_URL` or `STORAGE_URL` replaces the section's `url` or `driver`, and
+the section's keys for the other driver are then ignored. SMTP credentials
+are percent-decoded from the URL; `smtps://` means implicit TLS on port 465,
+`smtp://` defaults to port 587.
+
+`ses://` and `s3://` take no credentials in the URL. They read
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, unless
+the section sets `accessKey` and `secretKey` (and optionally
+`sessionToken`), which then replace all three:
+
+```yaml
+storage:
+  url: "s3://media?region=eu-west-1"
+mailer:
+  url: "ses://eu-west-1"
+  from: "noreply@example.com"
+  accessKey: "%secret(ses.key)%"
+  secretKey: "%secret(ses.secret)%"
+```
+
+This application gets its mailer, its file storage and its response cache
+from configuration alone:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+mailer:
+  url: "memory:"
+  from: "noreply@example.com"
+storage:
+  url: "file:storage"
+cache:
+  ttl: 120
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import store;
+
+const served = store.Store();
+
+class NoteBody {
+    string text;
+}
+
+class SavedMail extends gebweb.Mailable {
+    func SavedMail() {
+        parent();
+        this.to = "ada@example.com";
+    }
+
+    func subject(): string {
+        return "Note saved";
+    }
+
+    func html(): string {
+        return "<p>Your note is safe.</p>";
+    }
+}
+
+class NotesController {
+    gebweb.GebwebApp app;
+
+    func NotesController(gebweb.GebwebApp app) {
+        this.app = app;
+    }
+
+    @Post("/notes/{name}")
+    func save(string name, NoteBody body): dict<string, any> {
+        gebweb.put(this.app, "notes/" + name, body.text);
+        gebweb.send(this.app, SavedMail());
+        return {"saved": name};
+    }
+
+    @Get("/stats")
+    @Cache(ttl: 60)
+    func stats(): dict<string, any> {
+        return {"computed": served.incr("stats")};
+    }
+}
+
+let app = gebweb.app([NotesController], {"docs": false});
+let client = gebweb.TestClient(app);
+io.println(client.post("/notes/today.txt", {"text": "buy milk"}).status);
+io.println(io.readText("storage/notes/today.txt"));
+let mail = gebweb.mailer(app) as gebweb.MemoryMailer;
+io.println(mail.sent[0]["subject"] + " from " + mail.sent[0]["from"]);
+io.println(client.get("/stats").json()["computed"]);
+io.println(client.get("/stats").json()["computed"]);
+```
+
+```text
+200
+buy milk
+Note saved from noreply@example.com
+1
+1
+```
+
+The `cache` and `idempotency` sections choose a store by `driver`: `memory`
+(the default) keeps entries in this process, `redis` shares them through a
+[Redis client](#redis-clients), and the idempotency `database` driver keeps
+records in a table on the default connection or `connection`. The `llm`
+section takes the options of `gebweb.llmClient`; keep keys in the
+environment or the secrets vault. A `bedrock` provider without `accessKey`
+and `secretKey` reads the same three AWS variables as `ses://` and `s3://`:
+
+```yaml
+llm:
+  provider: anthropic
+  apiKey: "%secret(anthropic.key)%"
+  timeoutMs: 60000
+```
+
+A bare call (`gebweb.useMailer(app)`, `useStorage`, `useCacheStore`,
+`useIdempotencyStore`, `useLlm`) reads the section at once; given a
+transport, backend, store or client it replaces the section. The first use of
+`gebweb.mailer(app)`, `gebweb.send`, `gebweb.put` and the other storage
+helpers, `gebweb.llm(app)` or `cacheInvalidate` before startup applies its
+section.
+
+### Redis clients
+
+The `redis` section builds one connection pool per client: the default from
+`url` and `poolSize`, and a named one for each entry of `clients`. Every
+Redis-backed store (sessions, feature flags, locks, the broadcast backplane,
+the cache and the idempotency store) uses the default client unless its
+section names another with `client`; a store's own `address` or `pool` keys
+still take precedence. Clients connect when the app starts, so a wrong
+address fails before serving, and close at shutdown after the shutdown hooks,
+in reverse order of opening.
+
+```yaml
+redis:
+  url: "redis://localhost:6379/0"
+  poolSize: 16
+  clients:
+    locking:
+      url: "redis://locks.internal:6379/0"   # REDIS_LOCKING_URL overrides
+session:
+  driver: redis
+locks:
+  driver: redis
+  client: locking
+```
+
+`gebweb.redisClient(app, name = "default")` returns a client's pool, for
+code such as `gebweb.redisRateLimit({"pool": gebweb.redisClient(app)})`. A
+`client` value that starts with `@` is a service id, as before; a bare name
+is a client of the section first, then a service id.
+
+A `rediss://` URL connects over TLS (default port 6379), verifying the server
+against the system trust store. A client's `tls` key turns TLS on for a
+`redis://` URL too, and as a mapping sets `caCerts` (PEM text, not a path),
+`caCertsOnly`, `clientCert`, `clientKey` (mutual TLS), `serverName` and
+`verify` (`false` only for testing). `tls: false` with a `rediss://` URL is an
+error rather than a silent downgrade. A store that connects by `address`
+(features, locks, the broadcast `redis` setting, sessions) takes the same
+`tls` key beside it; with `client` or `pool`, TLS belongs to that client and a
+`tls` key is an error.
+
+```yaml
+redis:
+  url: "rediss://:%secret(redis.password)%@cache.internal:6380/0"
+  tls:
+    caCerts: "%env(REDIS_CA_PEM)%"
+```
+
+### Message broker handles
+
+Each entry of the `messaging` section is a named broker handle, the name
+that `@OnMessage` refers to. It is a queue unless `kind: topic`, and it is
+what `gebweb.useMessageQueue` or `gebweb.useMessageTopic` registers from the
+options of `messaging.connect` or `messaging.topic`. `MESSAGING_<NAME>_URL`
+(the name upper-cased, `-` and `.` as `_`) replaces a handle's `url` or
+`driver`. SQS and SNS take `driver` with their keys and read
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` unless
+`accessKey` and `secretKey` (and optionally `sessionToken`) are set, which
+then replace all three; SNS also takes `endpoint`. `stomp+ssl://` connects to
+the broker over TLS (default port 61614); a STOMP handle's `tls` key takes the
+same mapping as a Redis client's, or `true` to use TLS with a `stomp://` URL.
+
+```yaml
+messaging:
+  orders:
+    url: "amqp://app:%secret(amqp.password)%@rabbit:5672/"
+    queue: orders
+  audit:
+    url: "kafka://kafka-1:9092,kafka-2:9092"
+    topic: audit
+    kind: topic
+  jobs:
+    driver: sqs
+    queueUrl: "https://sqs.eu-west-1.amazonaws.com/123456789012/jobs"
+    region: eu-west-1
+```
+
+Handles open when the app starts, so an unreachable broker fails before
+serving, and close at shutdown in reverse order of opening. Registering any
+handle in code replaces the whole section.
+
 ## Errors
 
 | Symptom | Check |
 |---------|-------|
 | Unknown class during YAML loading | Import its module before building/loading configuration. |
+| A hook class `does not implement` an interface | Implement the interface the section's key names; see [Hook sections](#hook-sections). |
+| `cannot build` a hook class | Register what its constructor needs, or declare the connection it takes. |
 | Missing env/secret/parameter marker | Supply the value/provider before reading or resolving consumers. |
 | Cyclic parameter or import error | Remove the configuration dependency cycle. |
 | ID registered to a different class | Use distinct IDs; loading another file is not service replacement. |
 | Multiple interface implementations | Add the explicit `bindings` entry. |
 | Missing typed configuration field | Supply the named environment variable or correctly typed parameter. |
+| Unknown key or wrong type in a feature section | Use the keys of the matching `use*` options; the message names the file, section and key. |
+| Unknown key in the `database` section | Use `url`, a pool or SQLite option, or `connections`; the message names the file and section. |
+| Database connection has no URL | Set the named `DATABASE_..._URL` variable or the connection's `url`. |
+| A backend section `needs url or driver` | Set `url`, `driver` or the `MAILER_URL` / `STORAGE_URL` variable. |
+| `no AWS credentials` | Set `accessKey` and `secretKey`, or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. |
+| Redis client has no URL or fails to open | Set `REDIS_URL` / `REDIS_<NAME>_URL` or the client's `url`; the message names the client and its masked URL. |
 | Invalid key / authentication failure | Check the decoded key length, vault/key pairing and ciphertext integrity. |
 
 ## Reference
@@ -619,13 +1418,16 @@ parameter explicitly with `getParameter` before using it as a typed field.
 |-----|---------|
 | `loadConfig(app, path = "config/services.yaml")` | Load parameters/services/bindings and imports/overlay; returns the app. |
 | `currentEnv()` | Normalized framework environment name. |
+| `connection(app, name = "default")` | The default or a named configured `db.Connection`. |
+| `sessionStore(app)` | The session store of the `session` section or `useSession`; also injected as `web.session.SessionStore`. |
 | `parameter(app, key, value)` / `getParameter(app, key)` | Store a value / read with marker resolution. |
 | `service(app, id)` / `hasService(app, id)` | Resolve a service / check registration. |
 | `serviceIds(app)` | Registered service IDs, excluding aliases. |
 | `taggedServices(app, tag)` / `taggedServiceIds(app, tag)` | Tagged instances / IDs in registration order. |
 | `tagsForService(app, id)` | Tags for one service. |
 | `interfaceBindings(app)` | Interface-name to service-ID bindings. |
-| `useSecrets(app, provider)` | Attach a secrets provider. |
+| `useSecrets(app, provider = null)` | Attach a secrets provider; with none, the `secrets` section's encrypted file. |
+| `redisClient(app, name = "default")` | The pool of a client of the `redis` section. |
 | `encryptedFileSecrets(path)` / `encryptSecrets(values, key)` | Read a vault provider / create encrypted vault text. |
 | `bindConfig(app, ConfigClass, opts = {})` | Hydrate and validate a typed configuration object. |
 

@@ -83,6 +83,7 @@ func runMigrateDiff(args []string) int {
 	name := "schema_diff"
 	entry := "src/main.gb"
 	var ignore []string
+	connection := ""
 	for i := 0; i < len(args); i++ {
 		if i+1 >= len(args) {
 			fmt.Fprintf(os.Stderr, "gebweb migrate diff: %s needs a value\n", args[i])
@@ -95,6 +96,8 @@ func runMigrateDiff(args []string) int {
 			entry = args[i+1]
 		case "--ignore-table":
 			ignore = append(ignore, args[i+1])
+		case "--connection":
+			connection = args[i+1]
 		default:
 			fmt.Fprintf(os.Stderr, "gebweb migrate diff: unknown flag %q\n", args[i])
 			return 2
@@ -110,7 +113,7 @@ func runMigrateDiff(args []string) int {
 		fmt.Fprintf(os.Stderr, "gebweb migrate diff: %v\n", err)
 		return 1
 	}
-	db, err := openMigrationDB()
+	db, _, err := openMigrationDB(connection)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb migrate diff: %v\n", err)
 		return 1

@@ -52,7 +52,7 @@ func TestMigrateMySQL_UpAndDownTrackSchemaChanges(t *testing.T) {
 	if up != 0 || again != 0 {
 		t.Fatalf("up exit codes: first=%d second=%d", up, again)
 	}
-	conn, err := openMigrationDB()
+	conn, _, err := openMigrationDB("")
 	if err != nil {
 		t.Fatal(err)
 	}

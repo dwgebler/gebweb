@@ -1,0 +1,301 @@
+/**
+ * @title Environment files and typed %env()% markers
+ * @summary gebweb.app loads .env.local / .env (or .env.test / .env) without
+ * replacing set variables; --dev selects the dev environment first; %env()%
+ * markers convert to int, bool or decimal and accept a default.
+ */
+import test;
+import io;
+import sys;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.config as configmod;
+
+let EF_VARS = [
+    "GW_EF_LOCAL_A", "GW_EF_LOCAL_B", "GW_EF_REAL_A", "GW_EF_REAL_B", "GW_EF_TEST_A", "GW_EF_TEST_B", "GW_EF_TEST_C",
+    "GW_EF_DEV_A", "GW_EF_TWICE", "GW_EF_OPTOUT", "GW_EF_FILEENV_A", "GW_EF_FILEENV_B", "GW_EF_BAD_A",
+];
+
+func restoreEnv(string name, ?string value): void {
+    if (value == null) {
+        sys.unsetenv(name);
+    } else {
+        sys.setenv(name, value as string);
+    }
+}
+
+class EnvFilesTest extends test.Test {
+    string dir = "";
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-env-files-");
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.unsetenv("GEBWEB_ENV");
+    }
+
+    func tearDown(): void {
+        for (name in [".env", ".env.local", ".env.test", "services.yaml", "services_dev.yaml"]) {
+            string file = this.dir + "/" + name;
+            if (io.exists(file)) {
+                io.remove(file);
+            }
+        }
+        io.remove(this.dir);
+        for (name in EF_VARS) {
+            sys.unsetenv(name);
+        }
+        restoreEnv("GEBWEB_ENV", this.savedEnv);
+    }
+
+    func write(string name, string text): void {
+        io.writeText(this.dir + "/" + name, text);
+    }
+
+    @test
+    func localFileBeatsSharedFile(): void {
+        this.write(".env.local", "GW_EF_LOCAL_A=local\n");
+        this.write(".env", "GW_EF_LOCAL_A=shared\nGW_EF_LOCAL_B=shared\n");
+        let loaded = configmod.loadEnvironment(this.dir, []);
+        this.assertEquals([this.dir + "/.env.local", this.dir + "/.env"], loaded);
+        this.assertEquals("local", sys.getenv("GW_EF_LOCAL_A"));
+        this.assertEquals("shared", sys.getenv("GW_EF_LOCAL_B"));
+    }
+
+    @test
+    func realEnvironmentBeatsBothFilesEvenWhenEmpty(): void {
+        sys.setenv("GW_EF_REAL_A", "real");
+        sys.setenv("GW_EF_REAL_B", "");
+        this.write(".env.local", "GW_EF_REAL_A=local\nGW_EF_REAL_B=local\n");
+        this.write(".env", "GW_EF_REAL_A=shared\n");
+        configmod.loadEnvironment(this.dir, []);
+        this.assertEquals("real", sys.getenv("GW_EF_REAL_A"));
+        this.assertEquals("", sys.getenv("GW_EF_REAL_B"));
+    }
+
+    @test
+    func testEnvironmentLoadsEnvTestInsteadOfEnvLocal(): void {
+        sys.setenv("GEBWEB_ENV", "test");
+        this.write(".env.test", "GW_EF_TEST_A=test\n");
+        this.write(".env.local", "GW_EF_TEST_A=local\nGW_EF_TEST_B=local\n");
+        this.write(".env", "GW_EF_TEST_A=shared\nGW_EF_TEST_C=shared\n");
+        let loaded = configmod.loadEnvironment(this.dir, []);
+        this.assertEquals([this.dir + "/.env.test", this.dir + "/.env"], loaded);
+        this.assertEquals("test", sys.getenv("GW_EF_TEST_A"));
+        this.assertNull(sys.getenv("GW_EF_TEST_B"));
+        this.assertEquals("shared", sys.getenv("GW_EF_TEST_C"));
+    }
+
+    @test
+    func devArgumentWinsOverTheRealEnvironment(): void {
+        sys.setenv("GEBWEB_ENV", "test");
+        this.write(".env.local", "GW_EF_DEV_A=local\n");
+        this.write(".env.test", "GW_EF_DEV_A=test\n");
+        configmod.loadEnvironment(this.dir, ["--port", "9000", "--dev"]);
+        this.assertEquals("dev", configmod.currentEnv());
+        this.assertEquals("local", sys.getenv("GW_EF_DEV_A"));
+    }
+
+    @test
+    func devArgumentSelectsTheDevOverlay(): void {
+        io.writeText(this.dir + "/services.yaml", "parameters:\n  mode: base\n");
+        io.writeText(this.dir + "/services_dev.yaml", "parameters:\n  mode: dev\n");
+        appmod.loadAppEnvironment(null, this.dir, ["--dev"]);
+        let app = gebweb.app([], {"docs": false, "env": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        this.assertEquals("dev", gebweb.getParameter(app, "mode"));
+    }
+
+    @test
+    func envFileSelectsTheDevOverlayWhenTheRealEnvironmentHasNone(): void {
+        for (name in [".env.local", ".env"]) {
+            sys.unsetenv("GEBWEB_ENV");
+            this.write(name, "GEBWEB_ENV=dev\n");
+            io.writeText(this.dir + "/services.yaml", "parameters:\n  mode: base\n");
+            io.writeText(this.dir + "/services_dev.yaml", "parameters:\n  mode: dev\n");
+            this.assertEquals([this.dir + "/" + name], appmod.loadAppEnvironment(null, this.dir, []));
+            this.assertEquals("dev", configmod.currentEnv());
+            let app = gebweb.app([], {"docs": false, "env": false});
+            gebweb.loadConfig(app, this.dir + "/services.yaml");
+            this.assertEquals("dev", gebweb.getParameter(app, "mode"));
+            io.remove(this.dir + "/" + name);
+        }
+    }
+
+    @test
+    func testEnvironmentFromAFileDoesNotSwitchTheFileSet(): void {
+        this.write(".env.local", "GEBWEB_ENV=test\nGW_EF_FILEENV_A=local\n");
+        this.write(".env.test", "GW_EF_FILEENV_A=test\nGW_EF_FILEENV_B=test\n");
+        this.write(".env", "GW_EF_FILEENV_A=shared\n");
+        let loaded = configmod.loadEnvironment(this.dir, []);
+        this.assertEquals([this.dir + "/.env.local", this.dir + "/.env"], loaded);
+        this.assertEquals("local", sys.getenv("GW_EF_FILEENV_A"));
+        this.assertNull(sys.getenv("GW_EF_FILEENV_B"));
+        this.assertEquals("test", configmod.currentEnv());
+    }
+
+    @test
+    func malformedLineFailsNamingTheFileAndLine(): void {
+        string file = this.dir + "/.env.local";
+        this.write(".env.local", "GW_EF_BAD_A=1\n# comment\n\nsk_live_secret\n");
+        string message = "";
+        try {
+            appmod.loadAppEnvironment({"docs": false}, this.dir, []);
+        } catch (RuntimeError e) {
+            message = e.message;
+        }
+        this.assertEquals("gebweb: cannot load environment file " + file + ": dotenv: " + file + ": line 4: expected KEY=VALUE", message);
+        this.assertFalse(message.contains("sk_live"));
+        this.assertNull(sys.getenv("GW_EF_BAD_A"));
+    }
+
+    @test
+    func emptyRealEnvironmentNameIsNotReplaced(): void {
+        this.write(".env", "GEBWEB_ENV=staging\n");
+        sys.setenv("GEBWEB_ENV", "");
+        configmod.loadEnvironment(this.dir, []);
+        this.assertEquals("prod", configmod.currentEnv());
+    }
+
+    @test
+    func missingFilesAreSkipped(): void {
+        this.assertEquals([], configmod.loadEnvironment(this.dir, []));
+    }
+
+    @test
+    func repeatedLoadsAreIdempotent(): void {
+        this.write(".env", "GW_EF_TWICE=first\n");
+        configmod.loadEnvironment(this.dir, []);
+        this.write(".env", "GW_EF_TWICE=second\n");
+        configmod.loadEnvironment(this.dir, []);
+        this.assertEquals("first", sys.getenv("GW_EF_TWICE"));
+    }
+
+    @test
+    func unreadableFileFailsNamingTheFile(): void {
+        string file = this.dir + "/.env.local";
+        io.mkdir(file, 0o755);
+        string message = "";
+        try {
+            configmod.loadEnvironment(this.dir, []);
+        } catch (RuntimeError e) {
+            message = e.message;
+        } finally {
+            io.remove(file);
+        }
+        this.assertTrue(message.contains("cannot load environment file " + file));
+    }
+
+    @test
+    func envFalseLoadsNothing(): void {
+        this.write(".env", "GW_EF_OPTOUT=loaded\n");
+        this.assertEquals([], appmod.loadAppEnvironment({"env": false}, this.dir, ["--dev"]));
+        this.assertNull(sys.getenv("GW_EF_OPTOUT"));
+        this.assertEquals("prod", configmod.currentEnv());
+        this.assertEquals([this.dir + "/.env"], appmod.loadAppEnvironment({"docs": false}, this.dir, []));
+        this.assertEquals("loaded", sys.getenv("GW_EF_OPTOUT"));
+    }
+}
+
+class EnvMarkerTest extends test.Test {
+    func tearDown(): void {
+        for (name in sys.environ().keys()) {
+            if (name.startsWith("GW_EM_")) {
+                sys.unsetenv(name);
+            }
+        }
+    }
+
+    func value(string marker): any {
+        let app = gebweb.app([], {"docs": false, "env": false});
+        gebweb.parameter(app, "p", marker);
+        return gebweb.getParameter(app, "p");
+    }
+
+    func failure(string marker): string {
+        try {
+            this.value(marker);
+        } catch (RuntimeError e) {
+            return e.message;
+        }
+        return "";
+    }
+
+    @test
+    func typedMarkersKeepTheirType(): void {
+        sys.setenv("GW_EM_INT", "-42");
+        sys.setenv("GW_EM_DEC", "2.50");
+        sys.setenv("GW_EM_TRUE", "TRUE");
+        sys.setenv("GW_EM_ONE", "1");
+        sys.setenv("GW_EM_FALSE", "False");
+        sys.setenv("GW_EM_ZERO", "0");
+        this.assertEquals(-42, this.value("%env(int:GW_EM_INT)%"));
+        this.assertTrue(this.value("%env(int:GW_EM_INT)%") instanceof int);
+        this.assertTrue(this.value("%env(decimal:GW_EM_DEC)%") instanceof decimal);
+        this.assertEquals(2.5, this.value("%env(decimal:GW_EM_DEC)%"));
+        this.assertEquals(true, this.value("%env(bool:GW_EM_TRUE)%"));
+        this.assertEquals(true, this.value("%env(bool:GW_EM_ONE)%"));
+        this.assertEquals(false, this.value("%env(bool:GW_EM_FALSE)%"));
+        this.assertEquals(false, this.value("%env(bool:GW_EM_ZERO)%"));
+        this.assertEquals("-42", this.value("%env(GW_EM_INT)%"));
+    }
+
+    @test
+    func defaultAppliesWhenUnsetOrEmpty(): void {
+        sys.setenv("GW_EM_EMPTY", "");
+        sys.setenv("GW_EM_SET", "set");
+        this.assertEquals("fallback", this.value("%env(GW_EM_UNSET:-fallback)%"));
+        this.assertEquals("fallback", this.value("%env(GW_EM_EMPTY:-fallback)%"));
+        this.assertEquals("set", this.value("%env(GW_EM_SET:-fallback)%"));
+        this.assertEquals("", this.value("%env(GW_EM_UNSET:-)%"));
+        this.assertEquals("a:-b", this.value("%env(GW_EM_UNSET:-a:-b)%"));
+    }
+
+    @test
+    func typedDefaultIsConverted(): void {
+        sys.setenv("GW_EM_WORKERS", "8");
+        this.assertEquals(4, this.value("%env(int:GW_EM_UNSET:-4)%"));
+        this.assertTrue(this.value("%env(int:GW_EM_UNSET:-4)%") instanceof int);
+        this.assertEquals(8, this.value("%env(int:GW_EM_WORKERS:-4)%"));
+        this.assertEquals(false, this.value("%env(bool:GW_EM_UNSET:-false)%"));
+        this.assertEquals(0.5, this.value("%env(decimal:GW_EM_UNSET:-0.5)%"));
+    }
+
+    @test
+    func missingValueWithoutDefaultFails(): void {
+        sys.setenv("GW_EM_BLANK", "");
+        this.assertEquals("gebweb config: env var 'GW_EM_UNSET' is not set", this.failure("%env(GW_EM_UNSET)%"));
+        this.assertEquals("gebweb config: env var 'GW_EM_BLANK' is not set", this.failure("%env(int:GW_EM_BLANK)%"));
+    }
+
+    @test
+    func badValuesFailNamingTheVariableAndType(): void {
+        sys.setenv("GW_EM_BAD", "4x");
+        sys.setenv("GW_EM_YES", "yes");
+        sys.setenv("GW_EM_FRACTION", "1.5");
+        this.assertEquals("gebweb config: env var 'GW_EM_BAD' must be an int", this.failure("%env(int:GW_EM_BAD)%"));
+        this.assertEquals("gebweb config: env var 'GW_EM_FRACTION' must be an int", this.failure("%env(int:GW_EM_FRACTION)%"));
+        this.assertEquals("gebweb config: env var 'GW_EM_BAD' must be a decimal", this.failure("%env(decimal:GW_EM_BAD)%"));
+        this.assertEquals("gebweb config: env var 'GW_EM_YES' must be a bool (true, false, 1 or 0)", this.failure("%env(bool:GW_EM_YES)%"));
+        this.assertEquals("gebweb config: env var 'GW_EM_UNSET' must be an int", this.failure("%env(int:GW_EM_UNSET:-four)%"));
+        this.assertTrue(this.failure("%env(float:GW_EM_BAD)%").contains("unknown %env() type 'float' for env var 'GW_EM_BAD'"));
+    }
+
+    @test
+    func typedMarkersStringifyInsideText(): void {
+        sys.setenv("GW_EM_PORT", "8080");
+        this.assertEquals("http://localhost:8080/", this.value("http://localhost:%env(int:GW_EM_PORT)%/"));
+        this.assertEquals("debug=true", this.value("debug=%env(bool:GW_EM_UNSET:-1)%"));
+        this.assertEquals("workers=4", this.value("workers=%env(int:GW_EM_UNSET:-4)%"));
+    }
+
+    @test
+    func typedMarkersReachConfigSectionsAndParam(): void {
+        sys.setenv("GW_EM_TIMEOUT", "2500");
+        let app = gebweb.app([], {"docs": false, "env": false});
+        gebweb.parameter(app, "nested", {"timeoutMs": "%env(int:GW_EM_TIMEOUT)%", "list": ["%env(bool:GW_EM_UNSET:-true)%"]});
+        let nested = gebweb.getParameter(app, "nested") as dict<string, any>;
+        this.assertEquals(2500, nested["timeoutMs"]);
+        this.assertEquals([true], nested["list"]);
+    }
+}

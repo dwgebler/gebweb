@@ -15,6 +15,7 @@ import gebweb.decorators as gwdec;
 import gebweb.redisbackend as redisbk;
 import gebweb.request as reqmod;
 import gebweb.tenancy as tenancymod;
+import gebweb.transactions as txmod;
 
 const DEFINITION_KEYS = ["enabled", "percentage", "users", "tenants", "roles"];
 
@@ -65,10 +66,12 @@ export class ConfigFlagStore implements FlagStore {
 export class DatabaseFlagStore implements FlagStore {
     db.Connection conn;
     string table;
+    txmod.StoreConnection sql;
 
     func DatabaseFlagStore(db.Connection conn, string table = "gebweb_feature_flags", bool install = true) {
         this.conn = conn;
         this.table = checkedTable(table);
+        this.sql = txmod.StoreConnection(conn);
         if (install) {
             this.install();
         }
@@ -79,7 +82,7 @@ export class DatabaseFlagStore implements FlagStore {
     }
 
     func get(string name): any {
-        let rows = this.conn.query("SELECT definition FROM " + this.table + " WHERE name = ?", name).all();
+        let rows = this.sql.query("SELECT definition FROM " + this.table + " WHERE name = ?", name).all();
         if (rows.length() == 0) {
             return null;
         }
@@ -93,16 +96,16 @@ export class DatabaseFlagStore implements FlagStore {
         } else {
             sql += "ON CONFLICT (name) DO UPDATE SET definition = excluded.definition";
         }
-        this.conn.exec(sql, name, json.stringify(definition));
+        this.sql.exec(sql, name, json.stringify(definition));
     }
 
     func delete(string name): void {
-        this.conn.exec("DELETE FROM " + this.table + " WHERE name = ?", name);
+        this.sql.exec("DELETE FROM " + this.table + " WHERE name = ?", name);
     }
 
     func names(): list<string> {
         list<string> out = [];
-        for (row in this.conn.query("SELECT name FROM " + this.table + " ORDER BY name").all()) {
+        for (row in this.sql.query("SELECT name FROM " + this.table + " ORDER BY name").all()) {
             out.push(row["name"] as string);
         }
         return out;
@@ -259,7 +262,7 @@ export func storeFromConfig(dict<string, any> config): FlagStore {
     dict<string, list<string>> accepted = {
         "config": ["flags"],
         "database": ["connection", "table", "install"],
-        "redis": ["client", "pool", "address", "password", "db", "poolSize", "key"],
+        "redis": ["client", "pool", "address", "password", "db", "poolSize", "tls", "key"],
     };
     if (!accepted.contains(driver)) {
         throw ValueError("gebweb features config: unknown driver '" + driver + "'; use config, database or redis");

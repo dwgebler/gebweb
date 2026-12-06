@@ -4,8 +4,9 @@
 
 Cross-Site Request Forgery protection checks that a browser submitting a
 state-changing request also supplies the application's CSRF token. Enable it
-with `gebweb.useCsrf(app, opts)`. It is opt-in: without that call, the CSRF
-wrapper passes requests through.
+with a `csrf` section in `config/services.yaml`, or in code with
+`gebweb.useCsrf(app, opts)`. It is opt-in: without either, the CSRF wrapper
+passes requests through.
 
 Gebweb controller routes and generated resource routes check POST, PUT, PATCH
 and DELETE unless marked `@CsrfExempt`. GET, HEAD and OPTIONS do not require a
@@ -23,6 +24,20 @@ Put this template in `templates/posts/form.html`:
     <button>Publish</button>
 </form>
 ```
+
+Turn on views and CSRF protection in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+views:
+  dir: templates
+csrf:
+  secret: "%env(CSRF_SECRET:-example-only-csrf-signing-secret)%"
+```
+
+The fallback secret in the marker is only for the example. In production, set
+`CSRF_SECRET` to a dedicated, stable secret shared by every instance, and drop
+the fallback so a missing variable fails startup.
 
 The app below renders the form and accepts a typed, validated body. The upload
 route will also be used later in this chapter. Put it in `src/post_forms.gb`:
@@ -75,17 +90,15 @@ class PostController extends gebweb.Controller {
 }
 
 export func build(): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.useViews(app, "templates");
-    gebweb.useCsrf(app, {"secret": "example-only-csrf-signing-secret"});
-    return app;
+    return gebweb.app();
 }
 ```
 
-The signing secret above is only for the example. Load a dedicated, stable
-secret from application configuration in production. Configure CSRF during
-`build(conn)` alongside views and other setup, before serving with `gebweb.cli`;
-see [Getting started](01-getting-started.md).
+The same setup in code is `gebweb.useViews(app, "templates")` and
+`gebweb.useCsrf(app, {"secret": secret})` in `build`, before serving with
+`gebweb.cli`. A call given options wins over the section, and `gebweb doctor`
+reports the section it overrides. The later examples in this chapter call
+`useCsrf` so each is complete on its own.
 
 For ordinary form tests, use `TestClient(app, {"cookieJar": true})` and
 `client.cookie("geb_csrf")`; see [Testing](14-testing.md). The examples here
@@ -387,8 +400,23 @@ seed a CSRF cookie for another protected form.
 | `Domain` | Omitted | Cookie domain; omitted leaves a host-only cookie. |
 
 The cookie path is always `/`; `Path` is not a configurable attribute here.
-In production, load the secret from configuration. This example also forces
-`Secure` for a deployment whose TLS ends at a proxy the app does not trust:
+The options are the keys of the `csrf` section (`cookieOptions` keeps its
+case-sensitive keys). This one also forces `Secure` for a deployment whose TLS
+ends at a proxy the app does not trust:
+
+```yaml
+csrf:
+  secret: "%env(CSRF_SECRET)%"
+  cookieName: app_csrf
+  cookieOptions:
+    SameSite: Lax
+    Secure: true
+    HttpOnly: true
+  ttlSeconds: 3600
+```
+
+`%env(CSRF_SECRET)%` without a fallback fails startup when the variable is
+missing. The same settings in code:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -413,6 +441,9 @@ do not replace them. SameSite cookies are an additional browser defense, not a
 reason to remove checks from cookie-authenticated writes. For the wider threat
 model and alternative token designs, see the
 [OWASP CSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
+
+`gebweb.useCsrf(app)` with no options reads the section; a call with options
+replaces it. See [Feature sections](29-services-yaml.md#feature-sections).
 
 ## OpenAPI and SwaggerUI
 

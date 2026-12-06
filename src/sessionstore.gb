@@ -1,0 +1,143 @@
+module gebweb.sessionstore;
+
+/**
+ * The database session store gebweb installs: its statements join a request
+ * transaction on its connection, and its writes are kept when that request
+ * rolls back, matching the session cookie the response sends.
+ */
+
+import datetime;
+import web.http as http;
+import json;
+import secrets;
+import web.session as sessmod;
+import gebweb.transactions as txmod;
+
+export class TransactionalSessionStore extends sessmod.DatabaseSessionStore {
+    txmod.StoreConnection sql;
+
+    func TransactionalSessionStore(txmod.StoreConnection sql, string table, int ttl, string cookieName = "geb_sid") {
+        parent(sql.connection(), table, ttl, cookieName);
+        this.sql = sql;
+    }
+
+    func load(dict<string, any> request): dict<string, any> {
+        string id = http.requestObject(request).cookie(this.cookieName);
+        if (id.isEmpty()) {
+            return {};
+        }
+        let row = this.sql.queryOne("select data, expires_at from " + this.table + " where id = ?", id);
+        if (row == null) {
+            return {};
+        }
+        if (((row as dict<string, any>)["expires_at"] as int) <= datetime.nowUnix()) {
+            this.sql.exec("delete from " + this.table + " where id = ?", id);
+            return {};
+        }
+        return json.parse((row as dict<string, any>)["data"] as string) as dict<string, any>;
+    }
+
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        string id = currentSessionId(this.cookieName, response, request);
+        if (!id.isEmpty()) {
+            let row = this.sql.queryOne("select expires_at from " + this.table + " where id = ?", id);
+            if (row == null || ((row as dict<string, any>)["expires_at"] as int) <= datetime.nowUnix()) {
+                id = "";
+            }
+        }
+        if (id.isEmpty()) {
+            id = secrets.randomHex(32);
+        }
+        string table = this.table;
+        string payload = json.stringify(data);
+        int expiresAt = datetime.nowUnix() + this.ttl;
+        this.sql.durable(func(txmod.StoreConnection sql): void {
+            let updated = sql.exec("update " + table + " set data = ?, expires_at = ? where id = ?", payload, expiresAt, id);
+            if ((updated["rowsAffected"] as int) == 0) {
+                sql.exec("insert into " + table + " (id, data, expires_at) values (?, ?, ?)", id, payload, expiresAt);
+            }
+        });
+        return http.withCookieOptions(response, this.cookieName, id, cookieOptions(options, this.ttl));
+    }
+
+    func regenerate(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        string id = secrets.randomHex(32);
+        string table = this.table;
+        string payload = json.stringify(data);
+        int expiresAt = datetime.nowUnix() + this.ttl;
+        list<string> previous = previousSessionIds(this.cookieName, response, request);
+        this.sql.durable(func(txmod.StoreConnection sql): void {
+            for (old in previous) {
+                sql.exec("delete from " + table + " where id = ?", old);
+            }
+            sql.exec("insert into " + table + " (id, data, expires_at) values (?, ?, ?)", id, payload, expiresAt);
+        });
+        return http.withCookieOptions(response, this.cookieName, id, cookieOptions(options, this.ttl));
+    }
+
+    func clear(dict<string, any> response, dict<string, any> request): dict<string, any> {
+        string table = this.table;
+        list<string> previous = previousSessionIds(this.cookieName, response, request);
+        this.sql.durable(func(txmod.StoreConnection sql): void {
+            for (id in previous) {
+                sql.exec("delete from " + table + " where id = ?", id);
+            }
+        });
+        return http.deleteCookie(response, this.cookieName);
+    }
+}
+
+func cookieOptions(dict<string, any> options, int ttl): dict<string, any> {
+    let out = options.copy();
+    for (key, value in {"path": "/", "maxAge": ttl, "httpOnly": true, "sameSite": "Lax"}) {
+        if (!out.hasKey(key)) {
+            out[key] = value;
+        }
+    }
+    return out;
+}
+
+func responseSessionIds(string cookieName, dict<string, any> response): list<string> {
+    list<string> ids = [];
+    if (!(response["headers"] instanceof dict)) {
+        return ids;
+    }
+    for (name, value in response["headers"] as dict<string, any>) {
+        if (name.lower() != "set-cookie") {
+            continue;
+        }
+        let values = value instanceof list ? value as list<any> : [value];
+        for (raw in values) {
+            let pair = (raw as string).split(";")[0].trim();
+            if (pair.startsWith(cookieName + "=")) {
+                ids.push(pair.substring(cookieName.length() + 1));
+            }
+        }
+    }
+    return ids;
+}
+
+/* An id an earlier save in this response set wins over the request's cookie. */
+func currentSessionId(string cookieName, dict<string, any> response, dict<string, any> request): string {
+    let fromResponse = responseSessionIds(cookieName, response);
+    if (!fromResponse.isEmpty()) {
+        return fromResponse[fromResponse.length() - 1];
+    }
+    return request.isEmpty() ? "" : http.requestObject(request).cookie(cookieName);
+}
+
+func previousSessionIds(string cookieName, dict<string, any> response, dict<string, any> request): list<string> {
+    list<string> ids = [];
+    if (!request.isEmpty()) {
+        string fromRequest = http.requestObject(request).cookie(cookieName);
+        if (!fromRequest.isEmpty()) {
+            ids.push(fromRequest);
+        }
+    }
+    for (id in responseSessionIds(cookieName, response)) {
+        if (!id.isEmpty() && !ids.contains(id)) {
+            ids.push(id);
+        }
+    }
+    return ids;
+}

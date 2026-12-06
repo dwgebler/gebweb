@@ -1,0 +1,493 @@
+/**
+ * @title Hook sections: tenant, docs guard, health checks, security schemes, OIDC and account flows
+ * @summary Each section names imported classes that DI builds at startup and
+ * behaves like the matching use* call; health, OIDC and account-flow routes
+ * are listed when the configuration loads, before startup.
+ */
+import test;
+import io;
+import sys;
+import http;
+import json;
+import store;
+import crypt;
+import datetime;
+import gebweb;
+import gebweb.oidc as oidc;
+import config_hooks_donor as donor;
+
+const ISSUER = "https://issuer.example";
+
+/* Shared with the local identity server, which runs handlers in isolation. */
+const idp = store.Store();
+
+func identityServer(dict<string, any> request): dict<string, any> {
+    string path = request["path"] as string;
+    if (path == "/jwks") {
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.stringify(idp.get("jwks")),
+        };
+    }
+    if (path == "/token") {
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.stringify({"access_token": "at", "id_token": idp.get("idToken")}),
+        };
+    }
+    return {"status": 404, "body": ""};
+}
+
+func paths(gebweb.GebwebApp app): list<string> {
+    list<string> out = [];
+    for (entry in gebweb.routes(app)) {
+        out.push(entry["path"] as string);
+    }
+    return out;
+}
+
+class ConfigHooksSectionsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-hooks-sections-");
+    }
+
+    func tearDown(): void {
+        sys.unsetenv("GEBWEB_PRINT_ROUTES");
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml, dict<string, any> opts = {"docs": false}): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"sqlite:" + this.dir + "/app.db\"\n" + yaml);
+        let app = gebweb.app([donor.Pages], opts);
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func client(gebweb.GebwebApp app): gebweb.TestClient {
+        let client = gebweb.TestClient(app);
+        donor.seed(gebweb.connection(app));
+        return client;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func startupError(gebweb.GebwebApp app): string {
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func status(gebweb.TestClient client, string path, dict<string, any> headers = {}): int {
+        return client.request("GET", path, null, headers).status;
+    }
+
+    func tenantStatuses(gebweb.TestClient client): list<any> {
+        let tenant = client.request("GET", "/tenant", null, {"X-Tenant": "acme"});
+        return [this.status(client, "/open"), tenant.status, tenant.json()["tenant"]];
+    }
+
+    @test
+    func tenantSectionMatchesTheCodeCall(): void {
+        let fromSection = this.client(this.configured("tenant:\n  resolver: HeaderTenant\n"));
+        this.assertEquals([400, 200, "acme"], this.tenantStatuses(fromSection));
+
+        let viaInstance = this.configured("");
+        gebweb.useTenant(viaInstance, donor.HeaderTenant());
+        this.assertEquals([400, 200, "acme"], this.tenantStatuses(this.client(viaInstance)));
+
+        let viaCallable = this.configured("");
+        gebweb.useTenant(viaCallable, func(gebweb.Request request): ?gebweb.Tenant {
+            return donor.HeaderTenant().resolve(request);
+        });
+        this.assertEquals([400, 200, "acme"], this.tenantStatuses(this.client(viaCallable)));
+
+        let optional = this.client(
+            this.configured("tenant:\n  resolver: HeaderTenant\n  required: false\n")
+        );
+        this.assertEquals(200, this.status(optional, "/open"));
+    }
+
+    @test
+    func tenantSectionRunsAheadOfAppMiddleware(): void {
+        let app = this.configured("tenant:\n  resolver: HeaderTenant\n  required: false\n");
+        gebweb.before(app, func(gebweb.Request request): ?dict<string, any> {
+            return request.contains("_tenant") ? null : {"status": 418, "headers": {}, "body": ""};
+        });
+        let client = this.client(app);
+        this.assertEquals(200, this.status(client, "/open", {"X-Tenant": "acme"}));
+        this.assertEquals(418, this.status(client, "/open"));
+    }
+
+    @test
+    func docsGuardSectionMatchesTheCodeCall(): void {
+        let fromSection = this.client(
+            this.configured("docsAuth:\n  guard: TokenDocsGuard\n", {"docs": true})
+        );
+        let inCode = this.configured("", {"docs": true});
+        gebweb.useDocsAuth(inCode, donor.TokenDocsGuard());
+        let viaCode = this.client(inCode);
+        for (client in [fromSection, viaCode]) {
+            this.assertEquals(401, this.status(client, "/openapi.json"));
+            this.assertEquals(
+                200,
+                this.status(client, "/openapi.json", {"X-Docs-Token": "let-me-in"})
+            );
+            this.assertEquals(200, this.status(client, "/open"));
+        }
+        this.assertContains(
+            this.loadError("docsAuth:\n  guard: HeaderTenant\n"),
+            "docsAuth.guard names class 'HeaderTenant', which does not implement DocsGuard"
+        );
+    }
+
+    @test
+    func healthChecksAreBuiltWithInjectedConnections(): void {
+        let app = this.configured("health:\n  checks: [DatabaseProbe]\n  readinessPath: /ready\n");
+        this.assertTrue(paths(app).contains("/ready"));
+        let client = this.client(app);
+        let ready = client.get("/ready");
+        this.assertEquals(200, ready.status);
+        this.assertEquals(
+            "ok",
+            ((ready.json()["checks"] as dict<string, any>)["members"] as dict<string, any>)["status"]
+        );
+        gebweb.connection(app).exec("DELETE FROM members");
+        this.assertEquals(503, client.get("/ready").status);
+
+        let inCode = this.configured("");
+        gebweb.useHealth(inCode, [donor.DatabaseProbe(gebweb.connection(inCode))], {
+            "readinessPath": "/ready",
+        });
+        this.assertEquals(200, this.client(inCode).get("/ready").status);
+    }
+
+    @test
+    func healthCodeCallReplacesTheSectionChecks(): void {
+        let app = this.configured("health:\n  checks: [DatabaseProbe]\n");
+        gebweb.useHealth(app, [], {"livenessPath": "/healthz"});
+        let client = gebweb.TestClient(app);
+        this.assertEquals("{}", json.stringify(client.get("/readyz").json()["checks"]));
+        this.assertContains(
+            this.loadError("health:\n  checks: [Missing]\n"),
+            "health.checks[0] names unknown class 'Missing'"
+        );
+    }
+
+    @test
+    func securitySchemesReachTheOpenApiDocument(): void {
+        let app = this.configured(
+            "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\nsecuritySchemes:\n  partner:\n    type: apiKey\n    in: header\n    name: X-Partner\n    default: true\n  basic:\n    type: http\n    scheme: basic\n",
+            {"docs": true}
+        );
+        let spec = this.client(app).get("/openapi.json").json();
+        let schemes = (spec["components"] as dict<string, any>)["securitySchemes"] as dict<string, any>;
+        this.assertEquals("X-Partner", (schemes["partner"] as dict<string, any>)["name"]);
+        this.assertFalse((schemes["partner"] as dict<string, any>).contains("default"));
+        this.assertEquals("basic", (schemes["basic"] as dict<string, any>)["scheme"]);
+        let me = ((spec["paths"] as dict<string, any>)["/me"] as dict<string, any>)["get"] as dict<string, any>;
+        this.assertEquals("[{\"partner\":[]}]", json.stringify(me["security"]));
+
+        this.assertContains(
+            this.loadError(
+                "securitySchemes:\n  a:\n    type: http\n    default: true\n  b:\n    type: http\n    default: true\n"
+            ),
+            "securitySchemes marks more than one scheme as default (a, b)"
+        );
+        this.assertContains(
+            this.loadError("securitySchemes:\n  a: plain\n"),
+            "securitySchemes entry 'a'"
+        );
+        this.assertContains(
+            this.startupError(this.configured("securitySchemes:\n  a:\n    type: http\n")),
+            "the securitySchemes section needs an authenticator"
+        );
+
+        let inCode = this.configured(
+            "securitySchemes:\n  partner:\n    type: apiKey\n    in: header\n    name: X-Partner\n    default: true\n",
+            {"docs": true}
+        );
+        gebweb.useAuthenticator(
+            inCode,
+            donor.Member,
+            func(gebweb.Request request): ?any { return null; }
+        );
+        gebweb.useSecurityScheme(inCode, "code", {"type": "http", "scheme": "basic"}, true);
+        let codeSpec = this.client(inCode).get("/openapi.json").json();
+        let codeSchemes = (codeSpec["components"] as dict<string, any>)["securitySchemes"] as dict<string, any>;
+        this.assertTrue(codeSchemes.contains("code"));
+        this.assertFalse(codeSchemes.contains("partner"));
+    }
+
+    func oidcYaml(string base): string {
+        return "session:\n  driver: file\n  directory: \""
+            + this.dir
+            + "/sessions\"\n"
+            + "oidc:\n  stateSecret: state-secret\n  userResolver: ClaimsToSession\n  successRedirect: /home\n  providers:\n"
+            + "    google:\n      clientId: google-client\n      clientSecret: google-secret\n"
+            + "    local:\n      issuer: \""
+            + ISSUER
+            + "\"\n      clientId: client-1\n      authEndpoint: \""
+            + base
+            + "/auth\"\n"
+            + "      tokenEndpoint: \""
+            + base
+            + "/token\"\n      jwksUri: \""
+            + base
+            + "/jwks\"\n";
+    }
+
+    @test
+    func oidcCallbackRoutesAreListedWithoutStartup(): void {
+        let app = this.configured(this.oidcYaml("http://127.0.0.1:1"));
+        this.assertTrue(paths(app).contains("/auth/google/callback"));
+        this.assertTrue(paths(app).contains("/auth/local/callback"));
+        sys.setenv("GEBWEB_PRINT_ROUTES", "1");
+        gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        this.assertTrue(app.oidcConfig == null);
+        sys.unsetenv("GEBWEB_PRINT_ROUTES");
+        gebweb.TestClient(app);
+        let cfg = app.oidcConfig as oidc.OidcConfig;
+        this.assertEquals("google-client", cfg.providers[0].clientId);
+        this.assertEquals(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            cfg.providers[0].authEndpoint
+        );
+        this.assertEquals("local", cfg.providers[1].name);
+        this.assertEquals(ISSUER, cfg.providers[1].issuer);
+        let login = gebweb.oidcLoginUrl(app, "local", {
+            "headers": {"Host": "app.test"},
+            "path": "/",
+            "query": "",
+        });
+        this.assertTrue(
+            (login["url"] as string).startsWith("http://127.0.0.1:1/auth?client_id=client-1")
+        );
+    }
+
+    @test
+    func oidcCallbackUsesTheResolverClass(): void {
+        let key = crypt.generateEcKey("P-256");
+        idp.set("jwks", crypt.jwks([{"pem": crypt.publicKey(key), "kid": "k1"}]));
+        int exp = (datetime.nowUnix() as int) + 300;
+        idp.set(
+            "idToken",
+            crypt.jwtSign({"iss": ISSUER, "sub": "person-1", "aud": "client-1", "exp": exp}, key, {
+                "alg": "ES256",
+                "kid": "k1",
+            })
+        );
+        let server = http.listen("127.0.0.1:0", identityServer);
+        defer http.close(server);
+        let app = this.configured(this.oidcYaml("http://" + http.serverAddr(server)));
+        let client = gebweb.TestClient(app);
+        let cfg = app.oidcConfig as oidc.OidcConfig;
+        let login = oidc.loginUrl(
+            cfg.providers[1],
+            "http://localhost/auth/local/callback",
+            "state-secret"
+        );
+        string cookie = login["stateCookie"] as string;
+        string state = (cookie.split(".")[0] as string).replace("+", "%2B").replace("/", "%2F").replace(
+            "=",
+            "%3D"
+        );
+        let response = client.request("GET", "/auth/local/callback?code=c1&state=" + state, null, {
+            "Cookie": "geb_oidc=" + cookie,
+        });
+        this.assertEquals(302, response.status);
+        this.assertEquals("/home", response.headers["Location"]);
+        string sessionCookie = "";
+        for (name, value in response.headers) {
+            if ((name as string).lower() == "set-cookie" && ("${value}").contains("geb_sid=")) {
+                sessionCookie = ("${value}").substring(("${value}").indexOf("geb_sid="));
+            }
+        }
+        string sid = sessionCookie.split(";")[0] as string;
+        let data = app.sessionStore.load({"headers": {"Cookie": sid}}) as dict<string, any>;
+        this.assertEquals("person-1", data["member"]);
+        this.assertEquals("local", data["provider"]);
+    }
+
+    @test
+    func oidcCodeCallWinsAndAcceptsAResolverInstance(): void {
+        let app = this.configured(this.oidcYaml("http://127.0.0.1:1"));
+        gebweb.useOidc(app, {
+            "providers": [gebweb.oidcGithub("gh-client", "gh-secret")],
+            "stateSecret": "code-secret",
+            "userResolver": donor.ClaimsToSession(),
+        });
+        this.assertTrue(paths(app).contains("/auth/github/callback"));
+        this.assertFalse(paths(app).contains("/auth/google/callback"));
+        let client = gebweb.TestClient(app);
+        this.assertEquals(404, client.get("/auth/google/callback").status);
+        this.assertEquals(1, (app.oidcConfig as oidc.OidcConfig).providers.length());
+        let resolved = ((app.oidcConfig as oidc.OidcConfig).userResolver)({"sub": "s-1"}, (app.oidcConfig as oidc.OidcConfig).providers[0]) as dict<string, any>;
+        this.assertEquals("github", resolved["provider"]);
+    }
+
+    @test
+    func oidcConfigurationProblemsFailAtLoad(): void {
+        this.assertContains(
+            this.loadError(
+                "oidc:\n  userResolver: ClaimsToSession\n  providers:\n    google:\n      clientId: a\n      clientSecret: b\n"
+            ),
+            "the oidc section needs stateSecret"
+        );
+        this.assertContains(
+            this.loadError(
+                "oidc:\n  stateSecret: s\n  userResolver: ClaimsToSession\n  providers:\n    corp:\n      clientId: a\n"
+            ),
+            "oidc provider 'corp' needs issuer"
+        );
+        this.assertContains(
+            this.loadError(
+                "oidc:\n  stateSecret: s\n  userResolver: ClaimsToSession\n  providers:\n    google:\n      clientId: a\n      clientSecret: b\n      issuer: x\n"
+            ),
+            "unknown key 'issuer' in section oidc.providers.google"
+        );
+        this.assertContains(
+            this.loadError(
+                "oidc:\n  stateSecret: s\n  userResolver: KeyLookup\n  providers:\n    google:\n      clientId: a\n      clientSecret: b\n"
+            ),
+            "does not implement OidcUserResolver"
+        );
+        this.assertEquals("", this.loadError("oidc:\n  enabled: false\n"));
+    }
+
+    func flowsYaml(string routes): string {
+        return "session:\n  driver: file\n  directory: \"" + this.dir + "/sessions\"\nauth_flows:\n  provider: FlowAccounts\n  secret: auth-flow-secret-for-tests-0123456789abcdef\n  passwordMinLength: 10\n" + routes;
+    }
+
+    @test
+    func authFlowsSectionConfiguresTheFlowsAndMountsTheRoutes(): void {
+        let app = this.configured(this.flowsYaml(""));
+        this.assertTrue(paths(app).contains("/auth/login"));
+        this.assertTrue(app.authFlows == null);
+        let client = gebweb.TestClient(app);
+        let flows = gebweb.authFlows(app);
+        this.assertEquals(10, flows.passwordMinLength);
+        (flows.provider as donor.FlowAccounts).add("1", "ada@example.test", "correct horse");
+        this.assertEquals(
+            200,
+            client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"}).status
+        );
+        this.assertEquals(
+            401,
+            client.post("/auth/login", {"email": "ada@example.test", "password": "wrong"}).status
+        );
+        this.assertEquals("section", app.featureOwners["auth_flows"]);
+        this.assertThrows(func(): void {
+            gebweb.useAuthFlows(app, {});
+        }, "gebweb.useAuthFlows: the auth_flows section already mounted the account-flow routes");
+    }
+
+    @test
+    func authFlowsRoutesFollowTheRoutesKey(): void {
+        let off = this.configured(this.flowsYaml("  routes: false\n"));
+        this.assertFalse(paths(off).contains("/auth/login"));
+        let client = gebweb.TestClient(off);
+        this.assertTrue(gebweb.authFlows(off) != null);
+        this.assertEquals(404, client.get("/auth/login").status);
+
+        let homed = this.configured(this.flowsYaml("  routes:\n    homePath: /dashboard\n"));
+        let homedClient = gebweb.TestClient(homed);
+        (gebweb.authFlows(homed).provider as donor.FlowAccounts).add(
+            "1",
+            "ada@example.test",
+            "correct horse"
+        );
+        let html = homedClient.request(
+            "POST",
+            "/auth/login",
+            "email=ada%40example.test&password=correct+horse",
+            {"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"}
+        );
+        this.assertEquals("/dashboard", html.headers["Location"]);
+    }
+
+    @test
+    func authFlowsAccessorAppliesTheSectionBeforeStartup(): void {
+        let app = this.configured(this.flowsYaml(""));
+        let flows = gebweb.authFlows(app);
+        this.assertTrue(flows.provider instanceof donor.FlowAccounts);
+        gebweb.TestClient(app);
+        this.assertTrue(gebweb.authFlows(app) == flows);
+    }
+
+    @test
+    func authFlowsCodeCallIgnoresTheWholeSection(): void {
+        let app = this.configured(this.flowsYaml(""));
+        let accounts = donor.FlowAccounts(gebweb.connection(app));
+        this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([], {"docs": false}), accounts); }, "gebweb.authFlows: opts.secret must be at least 32 characters (or call gebweb.useCsrf first)");
+        let flows = gebweb.authFlows(app, accounts, {"secret": "code-auth-flow-secret-0123456789abcdef"});
+        this.assertFalse(paths(app).contains("/auth/login"));
+        this.assertEquals(8, flows.passwordMinLength);
+        gebweb.useAuthFlows(app, {"homePath": "/code"});
+        int listed = 0;
+        for (path in paths(app)) {
+            listed += path == "/auth/login" ? 1 : 0;
+        }
+        this.assertEquals(2, listed);
+        let client = gebweb.TestClient(app);
+        accounts.add("1", "ada@example.test", "correct horse");
+        this.assertEquals(
+            200,
+            client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"}).status
+        );
+        this.assertEquals("code", app.featureOwners["auth_flows"]);
+    }
+
+    @test
+    func authFlowsUseAuthFlowsReplacesTheSectionRoutes(): void {
+        let app = this.configured(this.flowsYaml(""));
+        gebweb.useAuthFlows(app, {"homePath": "/mine"});
+        let client = gebweb.TestClient(app);
+        (gebweb.authFlows(app).provider as donor.FlowAccounts).add(
+            "1",
+            "ada@example.test",
+            "correct horse"
+        );
+        let html = client.request(
+            "POST",
+            "/auth/login",
+            "email=ada%40example.test&password=correct+horse",
+            {"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"}
+        );
+        this.assertEquals("/mine", html.headers["Location"]);
+    }
+
+    @test
+    func authFlowsSectionWithoutAProviderNeedsACodeCall(): void {
+        let app = this.configured(
+            "auth_flows:\n  secret: auth-flow-secret-for-tests-0123456789abcdef\n"
+        );
+        this.assertContains(this.startupError(app), "the auth_flows section needs provider");
+        this.assertContains(
+            this.loadError("auth_flows:\n  provider: KeyLookup\n"),
+            "auth_flows.provider names class 'KeyLookup', which does not implement UserProvider"
+        );
+        this.assertContains(
+            this.loadError("auth_flows:\n  provider: FlowAccounts\n  routes:\n    prefix: /x\n"),
+            "unknown key 'prefix' in section auth_flows.routes"
+        );
+        let disabled = this.configured("auth_flows:\n  enabled: false\n  provider: FlowAccounts\n");
+        this.assertFalse(paths(disabled).contains("/auth/login"));
+        gebweb.TestClient(disabled);
+        this.assertTrue(disabled.authFlows == null);
+    }
+}

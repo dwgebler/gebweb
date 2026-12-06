@@ -61,6 +61,7 @@ import gebweb.forms as formsmod;
 import gebweb.i18n as i18nmod;
 import gebweb.tenancy as tenancymod;
 import gebweb.health as healthmod;
+import gebweb.hooks as hooksmod;
 import gebweb.htmx as htmxmod;
 import gebweb.httpclient as httpclientmod;
 import gebweb.oidc as oidcmod;
@@ -80,7 +81,6 @@ import gebweb.middleware as mwmod;
 import gebweb.redisbackend as redisbk;
 import gebweb.waf as wafmod;
 import gebweb.plugin as pluginmod;
-import gebweb.profilerbar as profilerbarmod;
 import gebweb.query as querymod;
 import gebweb.repository as repomod;
 import gebweb.response as responsemod;
@@ -124,6 +124,25 @@ export type Plugin = pluginmod.Plugin;
  *  internal `gebweb.plugin` module. */
 export interface PluginContract extends pluginmod.PluginContract {}
 
+/* Hook interfaces: a configuration section names a class implementing one, and each matching use* call takes an instance. */
+export interface ApiKeyResolver extends hooksmod.ApiKeyResolver {}
+
+export interface SessionUserLoader extends hooksmod.SessionUserLoader {}
+
+export interface JwtUserResolver extends hooksmod.JwtUserResolver {}
+
+export interface PermissionExtractor extends hooksmod.PermissionExtractor {}
+
+export interface RoleExtractor extends hooksmod.RoleExtractor {}
+
+export interface UserScopeExtractor extends hooksmod.UserScopeExtractor {}
+
+export interface TenantResolver extends hooksmod.TenantResolver {}
+
+export interface DocsGuard extends hooksmod.DocsGuard {}
+
+export interface OidcUserResolver extends hooksmod.OidcUserResolver {}
+
 /**
  * Optional base class for controllers. Extending it gives helper
  * methods (`this.json(...)`, `this.notFound(...)`, `this.created(...)`,
@@ -159,6 +178,7 @@ export func newHub(dict<string, any> opts = {}): broadcastmod.Hub {
 
 /** Carries hub messages between app instances; implement it for a custom transport. */
 export interface Backplane extends broadcastmod.Backplane {}
+
 export type MemoryBackplane = broadcastmod.MemoryBackplane;
 export type MessagingBackplane = broadcastmod.MessagingBackplane;
 export type RedisBackplane = broadcastmod.RedisBackplane;
@@ -178,7 +198,7 @@ export func redisBackplane(dict<string, any> opts): broadcastmod.RedisBackplane 
     return broadcastmod.redisBackplane(opts);
 }
 
-/** Register the shared Hub from the `broadcast:` configuration section and `opts`. */
+/** Register the shared Hub from `opts`, or from the `broadcast:` configuration section when `opts` is empty. */
 export func useBroadcast(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
     return appmod.useBroadcast(app, opts);
 }
@@ -209,11 +229,17 @@ export func broadcastHub(appmod.GebwebApp app): broadcastmod.Hub {
 
 /** Builds a Gebweb app from optional controller entries. With an empty list,
  * decorated controllers are discovered when the app first handles requests.
- * If `config/services.yaml` exists in the working directory it is
- * loaded before controllers are registered, so YAML-defined
- * parameters / services are visible during DI autowiring. */
+ * `.env.local` and `.env` load first (`"env": false` opts out), then
+ * `config/services.yaml` if it exists in the working directory, before
+ * controllers are registered, so YAML-defined parameters / services are
+ * visible during DI autowiring. */
 export func app(list<any> controllers = [], ?dict<string, any> opts = null): appmod.GebwebApp {
-    return appmod.app(controllers, opts);
+    return appmod.app(controllers, opts, {
+        "auth_flows.routes": registerSectionAuthFlowsRoutes,
+        "auth_flows.apply": func(appmod.GebwebApp target, any provider): void {
+            configureAuthFlows(target, provider as authflowsmod.UserProvider, appmod.authFlowsSectionOptions(target));
+        },
+    });
 }
 
 /** Explicitly load YAML configuration into the app. Use when the
@@ -394,6 +420,7 @@ export func cli(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     /* CLI exits must happen before discovered services are constructed. */
     climod.checkArgs(sys.args(), opts);
     try {
+        appmod.startup(app);
         logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
         climod.serve(app, opts);
     } catch (Error error) {
@@ -416,6 +443,7 @@ export func serve(appmod.GebwebApp app, string address, ?dict<string, any> opts 
     if (cliCommandInstead(app, opts)) {
         return;
     }
+    appmod.startup(app);
     logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
     appmod.serve(app, address, opts);
 }
@@ -429,6 +457,7 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
     }
     let seedOut = sys.getenv("GEBWEB_SEED");
     if (seedOut != null && !(seedOut as string).isEmpty()) {
+        appmod.startup(app);
         ensureDiscovered(app, discoveryCachePath(opts));
         let ran = seedersmod.runSeeders(
             app,
@@ -440,6 +469,7 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
     }
     let reindexOut = sys.getenv("GEBWEB_SEARCH_REINDEX");
     if (reindexOut != null && !(reindexOut as string).isEmpty()) {
+        appmod.startup(app);
         ensureDiscovered(app, discoveryCachePath(opts));
         string only = (sys.getenv("GEBWEB_SEARCH_ENTITY") ?? "") as string;
         let done = appmod.reindexSearch(app, only.isEmpty() ? null : only);
@@ -450,8 +480,21 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
     if (printRoutes == null || (printRoutes as string) != "1") {
         return false;
     }
+    /* gebweb doctor also starts the app, so controller and connection errors surface. */
+    bool doctor = sys.getenv("GEBWEB_DOCTOR") == "1";
+    if (doctor) {
+        appmod.startup(app);
+    }
     ensureDiscovered(app, discoveryCachePath(opts));
+    if (doctor) {
+        for (warning in appmod.configurationWarnings(app)) {
+            io.print("gebweb-doctor-warning: " + (warning as string) + "\n");
+        }
+    }
     io.print(formatRouteTable(routes(app)));
+    if (doctor) {
+        appmod.shutdown(app, {"reason": "doctor"});
+    }
     return true;
 }
 
@@ -460,12 +503,18 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
  * the same `opts` shape as `serve`.
  */
 export func listen(appmod.GebwebApp app, string address, ?dict<string, any> opts = null): int {
+    appmod.startup(app);
     logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
     return appmod.listen(app, address, opts);
 }
 
 /** Register a guard that runs before /openapi.json and /docs. */
 export func useDocsAuth(appmod.GebwebApp app, callable guard): appmod.GebwebApp {
+    return appmod.useDocsAuth(app, guard);
+}
+
+/** Register a `DocsGuard` instance that runs before /openapi.json and /docs. */
+export func useDocsAuth(appmod.GebwebApp app, hooksmod.DocsGuard guard): appmod.GebwebApp {
     return appmod.useDocsAuth(app, guard);
 }
 
@@ -489,8 +538,9 @@ export func requireAppAuth(appmod.GebwebApp app, list<string> requiredRoles = []
     return appmod.requireAppAuth(app, requiredRoles);
 }
 
-/** Returns the in-process dispatcher closure: callable(request): response. */
+/** Starts the app and returns the in-process dispatcher closure: callable(request): response. */
 export func dispatcher(appmod.GebwebApp app): callable {
+    appmod.startup(app);
     ensureDiscovered(app, "");
     return appmod.dispatcher(app);
 }
@@ -529,6 +579,7 @@ func padRouteCol(string s, int width): string {
 
 /** Build an in-process TestClient for the given Gebweb app. */
 export func TestClient(appmod.GebwebApp app, dict<string, any> opts = {}): testclientmod.TestClient {
+    appmod.startup(app);
     ensureDiscovered(app, "");
     return testclientmod.TestClient(app, opts);
 }
@@ -718,6 +769,11 @@ export func useApiKeyAuth(appmod.GebwebApp app, any userClass, callable resolveB
     return appmod.useApiKeyAuth(app, userClass, resolveByKey);
 }
 
+/** `useApiKeyAuth` with an `ApiKeyResolver` instance in place of the callable. */
+export func useApiKeyAuth(appmod.GebwebApp app, any userClass, hooksmod.ApiKeyResolver resolver): appmod.GebwebApp {
+    return appmod.useApiKeyAuth(app, userClass, resolver);
+}
+
 /**
  * Override the permission extractor used by `@RequiresPermission`.
  * The callable takes the authenticated user and returns the
@@ -728,12 +784,17 @@ export func usePermissions(appmod.GebwebApp app, callable extractor): appmod.Geb
     return appmod.usePermissions(app, extractor);
 }
 
+/** `usePermissions` with a `PermissionExtractor` instance. */
+export func usePermissions(appmod.GebwebApp app, hooksmod.PermissionExtractor extractor): appmod.GebwebApp {
+    return appmod.usePermissions(app, extractor);
+}
+
 /**
- * Attach a view engine to the app, rooted at `dir` (default
- * "templates/"). Subsequent calls to `gebweb.view(app, name, ctx)`
+ * Attach a view engine to the app, rooted at `dir` (default: the `views`
+ * section's `dir`, else "templates/"). Subsequent calls to `gebweb.view(app, name, ctx)`
  * resolve templates relative to that directory.
  */
-export func useViews(appmod.GebwebApp app, string dir = "templates", dict<string, any> options = {}): appmod.GebwebApp {
+export func useViews(appmod.GebwebApp app, string dir = "", dict<string, any> options = {}): appmod.GebwebApp {
     return appmod.useViews(app, dir, options);
 }
 
@@ -816,6 +877,11 @@ export func useTenant(appmod.GebwebApp app, callable resolver, dict<string, any>
     return appmod.useTenant(app, resolver, opts);
 }
 
+/** `useTenant` with a `TenantResolver` instance. */
+export func useTenant(appmod.GebwebApp app, hooksmod.TenantResolver resolver, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useTenant(app, resolver, opts);
+}
+
 export type Tenant = tenancymod.Tenant;
 
 export func currentTenant(dict<string, any> request): ?tenancymod.Tenant {
@@ -885,8 +951,8 @@ export func onShutdown(appmod.GebwebApp app, string name, callable hook, dict<st
     return appmod.onShutdown(app, name, hook, opts);
 }
 
-/** Replace the framework logger with a `log` handle (for example `log.file(path)`). */
-export func useLogger(appmod.GebwebApp app, any logger): appmod.GebwebApp {
+/** Replace the framework logger with a `log` handle (for example `log.file(path)`); with none, build it from the `logger:` section. */
+export func useLogger(appmod.GebwebApp app, any logger = null): appmod.GebwebApp {
     return appmod.useLogger(app, logger);
 }
 
@@ -993,10 +1059,10 @@ export func useServerTiming(appmod.GebwebApp app): appmod.GebwebApp {
     return appmod.useServerTiming(app);
 }
 
-/** Mount the dev profiler bar. Enabled in non-prod (or via opts.enabled); injects
+/** Mount the dev profiler bar. Enabled in the dev environment (or via opts.enabled); injects
  * a toolbar into HTML responses. */
 export func useProfilerBar(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
-    return profilerbarmod.mount(app, opts) as appmod.GebwebApp;
+    return appmod.useProfilerBar(app, opts);
 }
 
 export func recordTiming(dict<string, any> request, string label, int durationMs): void {
@@ -1022,8 +1088,9 @@ export func failing(string message): healthmod.ProbeResult {
  * rehydration. The store implements `web.session.SessionStore` (the stdlib
  * file, Redis, database, memory and cookie stores do); a legacy store with
  * only `load(request)` and `save(response, data, opts)` is still accepted,
- * and anything else is rejected. With no store, the `session:`
- * configuration section chooses one. `opts.cookie` overrides the session
+ * and anything else is rejected. With no store and no options, the `session:`
+ * configuration section configures it; options without a store need `driver`
+ * and the other section keys. `opts.cookie` overrides the session
  * cookie attributes (`httpOnly`, `sameSite`, `secure`, `domain`, `path`,
  * `maxAge`). `opts.identityKeys` names the session keys that identify the
  * signed-in user (default `user`, `id`, `userId`, `user_id`, `sub`); a
@@ -1049,7 +1116,7 @@ export type DatabaseFlagStore = featuresmod.DatabaseFlagStore;
 
 export type RedisFlagStore = featuresmod.RedisFlagStore;
 
-/** Turn on feature flags from `store`, or from the `features:` configuration section when null. */
+/** Turn on feature flags from `store` and `opts`, or from the `features:` configuration section when both are empty. */
 export func useFeatures(appmod.GebwebApp app, ?featuresmod.FlagStore store = null, dict<string, any> opts = {}): appmod.GebwebApp {
     return appmod.useFeatures(app, store, opts);
 }
@@ -1079,7 +1146,7 @@ export type DatabaseLockStore = locksmod.DatabaseLockStore;
 
 export type RedisLockStore = locksmod.RedisLockStore;
 
-/** Turn on distributed locks from `store`, or from the `locks:` configuration section when null. */
+/** Turn on distributed locks from `store` and `opts`, or from the `locks:` configuration section when both are empty. */
 export func useLocks(appmod.GebwebApp app, ?locksmod.LockStore store = null, dict<string, any> opts = {}): appmod.GebwebApp {
     return appmod.useLocks(app, store, opts);
 }
@@ -1111,6 +1178,16 @@ export func useTransactions(appmod.GebwebApp app, ?db.Connection conn = null, di
 /** The app's transaction-aware database, on the registered `db.Connection` unless useTransactions chose another. */
 export func database(appmod.GebwebApp app): txmod.Database {
     return appmod.database(app);
+}
+
+/** The session store `useSession` set or the session section builds; throws when the app has none. */
+export func sessionStore(appmod.GebwebApp app): sessmod.SessionStore {
+    return appmod.sessionStore(app);
+}
+
+/** The default or a named configured database connection; an unknown name lists the declared ones. */
+export func connection(appmod.GebwebApp app, string name = "default"): db.Connection {
+    return appmod.connection(app, name);
 }
 
 /** The request (or test) transaction open on this task, or null. */
@@ -1239,12 +1316,17 @@ export interface UserProvider extends authflowsmod.UserProvider {}
 
 /**
  * Configures the app's auth flows over `provider` and returns the service;
- * later calls with only the app return it. `opts.connection` (a
- * `db.Connection`) is required; the `auth_flows:` configuration section
- * supplies defaults for the other options.
+ * later calls with only the app return it, applying the `auth_flows:`
+ * section first when it names a provider. `opts.connection` (a
+ * `db.Connection` or connection name) defaults to the default connection,
+ * where missing flow tables are created at startup. A call with a provider
+ * ignores the whole `auth_flows:` section.
  */
 export func authFlows(appmod.GebwebApp app, ?authflowsmod.UserProvider provider = null, dict<string, any> opts = {}): authflowsmod.AuthFlows {
     if (provider == null) {
+        if (app.authFlows == null && appmod.sectionOptions(app, "auth_flows").contains("provider")) {
+            appmod.applySection(app, "auth_flows");
+        }
         if (app.authFlows == null) {
             throw RuntimeError("gebweb.authFlows: not configured; call gebweb.authFlows(app, provider, opts) first");
         }
@@ -1253,11 +1335,22 @@ export func authFlows(appmod.GebwebApp app, ?authflowsmod.UserProvider provider 
     if (app.authFlows != null) {
         throw RuntimeError("gebweb.authFlows: already configured for this app");
     }
+    appmod.markCodeOwned(app, "auth_flows", "authFlows");
+    appmod.dropAuthFlowsSectionRoutes(app);
+    return configureAuthFlows(app, provider as authflowsmod.UserProvider, opts);
+}
+
+func configureAuthFlows(appmod.GebwebApp app, authflowsmod.UserProvider provider, dict<string, any> opts): authflowsmod.AuthFlows {
+    if (app.authFlows != null) {
+        throw RuntimeError("gebweb.authFlows: already configured for this app");
+    }
     let flows = authflowsmod.AuthFlows(
         app,
-        provider as authflowsmod.UserProvider,
-        appmod.authFlowsSettings(app, opts),
-        func(mailingmod.Mailable mail): void { send(app, mail); }
+        provider,
+        opts,
+        func(mailingmod.Mailable mail): void {
+            send(app, mail);
+        }
     );
     app.authFlows = flows;
     app.verifiedCheck = func(any user): bool { return flows.provider.isVerified(user); };
@@ -1272,14 +1365,34 @@ export func authFlows(appmod.GebwebApp app, ?authflowsmod.UserProvider provider 
     return flows;
 }
 
-/** Mounts the default `/auth/...` routes (opts: `views`, `homePath`); configure `authFlows` first. */
+/** Mounts the default `/auth/...` routes (opts: `views`, `homePath`), replacing those the `auth_flows:` section mounts; configure `authFlows` first. */
 export func useAuthFlows(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
-    return appmod.addControllers(app, [authflowsroutesmod.AuthFlowsController(authFlows(app), opts)]);
+    let flows = authFlows(app);
+    if (!appmod.dropAuthFlowsSectionRoutes(app)) {
+        throw RuntimeError("gebweb.useAuthFlows: the auth_flows section already mounted the account-flow routes");
+    }
+    return appmod.addControllers(app, [authflowsroutesmod.AuthFlowsController(flows, opts)]);
+}
+
+/* The section's routes register at load and build at startup, once its flows exist. */
+func registerSectionAuthFlowsRoutes(appmod.GebwebApp app, dict<string, any> routeOpts): any {
+    register(
+        app,
+        authflowsroutesmod.AuthFlowsController,
+        func(): any { return authflowsroutesmod.AuthFlowsController(authFlows(app), routeOpts); }
+    );
+    appmod.addControllers(app, [authflowsroutesmod.AuthFlowsController]);
+    return authflowsroutesmod.AuthFlowsController;
 }
 
 /** Creates the `gebweb_auth_*` tables when they are missing. */
 export func migrateAuthFlows(db.Connection conn): void {
     authflowsmod.install(conn);
+}
+
+/** Creates the `gebweb_auth_*` tables on the app's default or named connection when they are missing. */
+export func migrateAuthFlows(appmod.GebwebApp app, string connection = "default"): void {
+    authflowsmod.install(appmod.featureConnection(app, connection, "gebweb.migrateAuthFlows"));
 }
 
 /** The RFC 6238 code for a base32 secret at `unixSeconds` (opts: algorithm, digits, period). */
@@ -1299,6 +1412,7 @@ export func totpUri(string secret, string issuer, string account, dict<string, a
  *     return store.save(response, data, gebweb.sessionCookieOptions(app, request), request);
  */
 export func sessionCookieOptions(appmod.GebwebApp app, any request): dict<string, any> {
+    appmod.applySection(app, "session");
     dict<string, any> raw = request instanceof requestmod.Request ? (request as requestmod.Request).toDict() : request as dict<string, any>;
     return formsmod.sessionCookieOptions(raw, app.sessionCookieOptions);
 }
@@ -1416,10 +1530,12 @@ export func htmlView(appmod.GebwebApp app, dict<string, any> request, string nam
 }
 
 /**
- * Attach a background-job queue to the app, backed by `conn`.
+ * Attach a background-job queue to the app on `conn`, else
+ * `opts.connection` (a db.Connection or connection name), else the default
+ * connection; the queue tables are created at startup.
  * See `gebweb.docs.background-jobs` for the full options dict.
  */
-export func useJobs(appmod.GebwebApp app, db.Connection conn, dict<string, any> opts = {}): appmod.GebwebApp {
+export func useJobs(appmod.GebwebApp app, ?db.Connection conn = null, dict<string, any> opts = {}): appmod.GebwebApp {
     return appmod.useJobs(app, conn, opts);
 }
 
@@ -1428,6 +1544,7 @@ export func migrateJobs(db.Connection conn, dict<string, any> opts = {}): any {
 }
 
 export func workerCli(appmod.GebwebApp app, list<string> args): int {
+    appmod.startup(app);
     if (args.contains("--messaging-only")) {
         if (args.contains("--jobs-only")) {
             io.stderrPrintln("gebweb: worker kinds conflict");
@@ -1458,6 +1575,7 @@ export func workerCli(appmod.GebwebApp app, list<string> args): int {
         throw ValueError("gebweb: configure jobs before workerCli");
     }
     let config = configured as jobsmod.JobConfig;
+    jobsmod.open(config);
     ?jobcore.Scheduler scheduler = null;
     let scheduleConfig = appmod.scheduler(app);
     if (scheduleConfig != null) {
@@ -1484,7 +1602,7 @@ export func workerCli(appmod.GebwebApp app, list<string> args): int {
 export func registerJobHandlers(appmod.GebwebApp app, list<any> instances): appmod.GebwebApp {
     let cfg = appmod.jobs(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app, conn) first");
+        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app) first");
     }
     jobsmod.registerHandlers(cfg as jobsmod.JobConfig, instances);
     return app;
@@ -1498,7 +1616,7 @@ export func registerJobHandlers(appmod.GebwebApp app, list<any> instances): appm
 export func enqueue(appmod.GebwebApp app, string name, dict<string, any> payload, dict<string, any> opts = {}): string {
     let cfg = appmod.jobs(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app, conn) first");
+        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app) first");
     }
     return jobsmod.enqueue(
         cfg as jobsmod.JobConfig,
@@ -1513,8 +1631,9 @@ export func enqueue(appmod.GebwebApp app, string name, dict<string, any> payload
 export func enqueueIn(appmod.GebwebApp app, db.Transaction tx, string name, dict<string, any> payload, dict<string, any> opts = {}): string {
     let cfg = appmod.jobs(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app, conn) first");
+        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app) first");
     }
+    jobsmod.open(cfg as jobsmod.JobConfig);
     if (!(tx._connection is (cfg as jobsmod.JobConfig).conn)) {
         throw ValueError("gebweb.enqueueIn: the transaction must belong to the job queue's connection");
     }
@@ -1533,9 +1652,10 @@ export func enqueueIn(appmod.GebwebApp app, db.Transaction tx, string name, dict
  * polls so cron-style tasks fire on the same process.
  */
 export func runWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
+    appmod.startup(app);
     let cfg = appmod.jobs(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app, conn) first");
+        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app) first");
     }
     /* Plumb a scheduler tick into the worker loop if one is
      * registered. jobs.gb deliberately doesn't import scheduler. */
@@ -1636,8 +1756,8 @@ func mergeDict(dict<string, any> a, dict<string, any> b): dict<string, any> {
 export type Job = jobsmod.Job;
 
 /**
- * Attach the scheduler to the app. Uses the connection from the
- * job queue (so call `useJobs` first) unless `opts.conn` is set.
+ * Attach the scheduler to the app. Its connection is `opts.connection` (a
+ * db.Connection or connection name), else the job queue's, else the default.
  */
 export func useScheduler(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
     return appmod.useScheduler(app, opts);
@@ -1656,6 +1776,7 @@ export func registerScheduledTasks(appmod.GebwebApp app, list<any> instances): a
 /** Run one scheduler tick directly. Mostly used by tests; the
  *  worker loop calls this automatically. */
 export func tickScheduler(appmod.GebwebApp app): void {
+    appmod.startup(app);
     let cfg = appmod.scheduler(app);
     if (cfg == null) {
         throw errorsmod.InternalServerError("no scheduler registered; call gebweb.useScheduler(app) first");
@@ -1706,9 +1827,7 @@ export type Event = eventsmod.Event;
  *     gebweb.useMessageQueue(app, "orders", q);
  */
 export func useMessageQueue(appmod.GebwebApp app, string name, any handle): appmod.GebwebApp {
-    appmod.useMessaging(app);
-    messagingmod.useQueue(appmod.messaging(app) as messagingmod.MessagingConfig, name, handle);
-    return app;
+    return appmod.useMessageHandle(app, name, handle, "queue");
 }
 
 /**
@@ -1718,9 +1837,7 @@ export func useMessageQueue(appmod.GebwebApp app, string name, any handle): appm
  * topic's subscribe loop by `runMessageWorker`.
  */
 export func useMessageTopic(appmod.GebwebApp app, string name, any handle): appmod.GebwebApp {
-    appmod.useMessaging(app);
-    messagingmod.useTopic(appmod.messaging(app) as messagingmod.MessagingConfig, name, handle);
-    return app;
+    return appmod.useMessageHandle(app, name, handle, "topic");
 }
 
 /** Register a set of `@OnMessage` handler instances. */
@@ -1742,6 +1859,7 @@ export func registerMessageHandlers(appmod.GebwebApp app, list<any> instances): 
  * `async.scope` to run multiple handle loops concurrently.
  */
 export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
+    appmod.startup(app);
     let cfg = appmod.messaging(app);
     if (cfg == null) {
         throw errorsmod.InternalServerError("no messaging config registered; call gebweb.useMessageQueue or gebweb.useMessageTopic first");
@@ -1780,12 +1898,18 @@ export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}):
 /* ----- Mailer ----- */
 
 export type Mailable = mailingmod.Mailable;
+export type MemoryMailer = mailingmod.MemoryMailer;
 
 export interface MailerContract extends mailingmod.MailerContract {}
 
-/** Attach a mailer transport. */
-export func useMailer(appmod.GebwebApp app, mailingmod.MailerContract transport): appmod.GebwebApp {
+/** Attach a mailer transport, or with none the `mailer:` section's. */
+export func useMailer(appmod.GebwebApp app, ?mailingmod.MailerContract transport = null): appmod.GebwebApp {
     return appmod.useMailer(app, transport);
+}
+
+/** The mailer transport: the one `useMailer` registered, else the `mailer:` section's, or null. */
+export func mailer(appmod.GebwebApp app): ?mailingmod.MailerContract {
+    return appmod.mailer(app);
 }
 
 /** Build an SMTP mailer from a {host, port, username, password,
@@ -1795,13 +1919,13 @@ export func smtpMailer(dict<string, any> opts): mailingmod.SmtpMailer {
 }
 
 /** In-memory mailer for tests; capture and inspect via `.sent`. */
-export func memoryMailer(): mailingmod.MemoryMailer {
-    return mailingmod.MemoryMailer();
+export func memoryMailer(string from = ""): mailingmod.MemoryMailer {
+    return mailingmod.MemoryMailer(from);
 }
 
 /** Mailer that writes each delivery to stdout (dev). */
-export func logMailer(): mailingmod.LogMailer {
-    return mailingmod.LogMailer();
+export func logMailer(string from = ""): mailingmod.LogMailer {
+    return mailingmod.LogMailer(from);
 }
 
 /** Build an LLM client (`llm.Client`) from a provider-agnostic
@@ -1817,7 +1941,7 @@ export func llmClient(dict<string, any> opts): llmmod.Client {
  *  also registers it in the DI container so handler constructors
  *  with an `llm.Client`-typed parameter resolve to this instance
  *  automatically. */
-export func useLlm(appmod.GebwebApp app, llmmod.Client client): appmod.GebwebApp {
+export func useLlm(appmod.GebwebApp app, ?llmmod.Client client = null): appmod.GebwebApp {
     return appmod.useLlm(app, client);
 }
 
@@ -1826,9 +1950,9 @@ export func useLlm(appmod.GebwebApp app, llmmod.Client client): appmod.GebwebApp
  *  internal module. */
 export interface SecretsProvider extends secretsmod.SecretsProvider {}
 
-/** Wires a secrets provider onto the app. %secret(name)% markers in
- *  YAML parameters call provider.getSecret(name) on read. */
-export func useSecrets(appmod.GebwebApp app, secretsmod.SecretsProvider provider): appmod.GebwebApp {
+/** Wires a secrets provider onto the app, or with none the encrypted file of the `secrets:` section. %secret(name)% markers in
+ *  YAML call provider.getSecret(name) on read. */
+export func useSecrets(appmod.GebwebApp app, ?secretsmod.SecretsProvider provider = null): appmod.GebwebApp {
     return appmod.useSecrets(app, provider);
 }
 
@@ -1939,8 +2063,8 @@ export func send(appmod.GebwebApp app, mailingmod.Mailable mail): void {
 
 export interface StorageContract extends storagemod.StorageContract {}
 
-/** Attach a storage backend (memory, local disk, or custom). */
-export func useStorage(appmod.GebwebApp app, storagemod.StorageContract backend): appmod.GebwebApp {
+/** Attach a storage backend (memory, local disk, or custom), or with none the `storage:` section's. */
+export func useStorage(appmod.GebwebApp app, ?storagemod.StorageContract backend = null): appmod.GebwebApp {
     return appmod.useStorage(app, backend);
 }
 
@@ -2157,6 +2281,11 @@ export func useSessionAuth(appmod.GebwebApp app, any store, any userClass, calla
     return appmod.useSessionAuth(app, store, userClass, fromSession, opts);
 }
 
+/** `useSessionAuth` with a `SessionUserLoader` instance in place of `fromSession`. */
+export func useSessionAuth(appmod.GebwebApp app, any store, any userClass, hooksmod.SessionUserLoader loader, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useSessionAuth(app, store, userClass, loader, opts);
+}
+
 /**
  * Register a response cache store on the app. `store` is one of
  * `web.cache.{redisCacheStore, fileCacheStore, databaseCacheStore}` or the
@@ -2235,16 +2364,26 @@ export func requestLogger(any request, any logger = null): mwmod.RequestLogger {
     return mwmod.requestLogger(request, logger);
 }
 
-export func useCacheStore(appmod.GebwebApp app, any store): appmod.GebwebApp {
+export func useCacheStore(appmod.GebwebApp app, any store = null): appmod.GebwebApp {
     return appmod.useCacheStore(app, store);
 }
 
-export func useIdempotencyStore(appmod.GebwebApp app, any store): appmod.GebwebApp {
+export func useIdempotencyStore(appmod.GebwebApp app, any store = null): appmod.GebwebApp {
     return appmod.useIdempotencyStore(app, store);
 }
 
 export func memoryIdempotencyStore(): idemmod.MemoryIdempotencyStore {
     return idemmod.memoryIdempotencyStore();
+}
+
+/** Idempotency records in a database table, created when `install` is true. */
+export func databaseIdempotencyStore(db.Connection conn, string table = "gebweb_idempotency", bool install = true): idemmod.DatabaseIdempotencyStore {
+    return idemmod.DatabaseIdempotencyStore(conn, table, install);
+}
+
+/** The default or a named client of the `redis:` section: a pool to pass as the pool option of redisCacheStore/redisRateLimit. */
+export func redisClient(appmod.GebwebApp app, string name = "default"): redisbk.RedisPool {
+    return appmod.redisClient(app, name);
 }
 
 /** Build a shared RedisPool to pass as pool opt to redisCacheStore/redisRateLimit. */
@@ -2272,6 +2411,11 @@ export func useUserScope(appmod.GebwebApp app, callable extractor): appmod.Gebwe
     return appmod.useUserScope(app, extractor);
 }
 
+/** `useUserScope` with a `UserScopeExtractor` instance. */
+export func useUserScope(appmod.GebwebApp app, hooksmod.UserScopeExtractor extractor): appmod.GebwebApp {
+    return appmod.useUserScope(app, extractor);
+}
+
 /**
  * Override the default role extractor (`user.roles` read as
  * `list<string>`). Useful when the user value stores roles under
@@ -2279,6 +2423,11 @@ export func useUserScope(appmod.GebwebApp app, callable extractor): appmod.Gebwe
  * after `useAuthenticator`.
  */
 export func useRoleExtractor(appmod.GebwebApp app, callable extractor): appmod.GebwebApp {
+    return appmod.useRoleExtractor(app, extractor);
+}
+
+/** `useRoleExtractor` with a `RoleExtractor` instance. */
+export func useRoleExtractor(appmod.GebwebApp app, hooksmod.RoleExtractor extractor): appmod.GebwebApp {
     return appmod.useRoleExtractor(app, extractor);
 }
 
@@ -2444,12 +2593,24 @@ export func jwtAuthenticator(any key, callable resolveUser, dict<string, any> op
     return authentication.jwtAuthenticator(key, resolveUser, opts);
 }
 
+export func jwtAuthenticator(any key, hooksmod.JwtUserResolver resolver, dict<string, any> opts): authentication.Authenticator {
+    return authentication.jwtAuthenticator(key, resolver, opts);
+}
+
 export func apiKeyAuthenticator(callable resolveByKey, dict<string, any> opts = {}): authentication.Authenticator {
     return authentication.apiKeyAuthenticator(resolveByKey, opts);
 }
 
+export func apiKeyAuthenticator(hooksmod.ApiKeyResolver resolver, dict<string, any> opts = {}): authentication.Authenticator {
+    return authentication.apiKeyAuthenticator(resolver, opts);
+}
+
 export func sessionAuthenticator(any store, callable fromSession): authentication.Authenticator {
     return authentication.sessionAuthenticator(store, fromSession);
+}
+
+export func sessionAuthenticator(any store, hooksmod.SessionUserLoader loader): authentication.Authenticator {
+    return authentication.sessionAuthenticator(store, loader);
 }
 
 export func on(appmod.GebwebApp app, string name, callable listener, int priority = 0): int {

@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.12.1 with Geblang 1.49.0 or later. Consult the
+This manual documents Gebweb 1.13.0 with Geblang 1.49.0 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 
@@ -20,28 +20,34 @@ Follow this path in order. Each stage adds a useful capability to a running app:
 1. [Install and run](01-getting-started.md#install-gebweb): create an API or a
    server-rendered app, install dependencies, apply its first migration and
    inspect a real response.
-2. [Add a typed route](01-getting-started.md#a-first-route): declare input,
+2. [Configure it](29-services-yaml.md): turn framework features on in
+   `config/services.yaml` and supply database URLs and secrets through the
+   environment and `.env` files.
+3. [Add a typed route](01-getting-started.md#a-first-route): declare input,
    validate it and return typed data. Learn [binding](03-parameter-binding.md),
    [validation](05-validation.md) and [responses](04-responses.md) at that boundary.
-3. [Construct the app once](06a-dependency-injection.md): keep the entry point
+4. [Construct the app once](06a-dependency-injection.md): keep the entry point
    small, register shared infrastructure, import controllers and reuse the app
    factory from tests. Read [best practices](39-best-practices.md) alongside it.
-4. [Persist data](06d-entities.md): use typed entities/repositories, own the
+5. [Persist data](06d-entities.md): use typed entities/repositories, own the
    database pool, make schema changes with [migrations](17-migrations.md) and
    choose [transaction boundaries](06c-transactions.md).
-5. Choose your next flow: an [HTML application](38-building-bookmarks.md) with
-   sessions, forms and CSRF, or an [authenticated API](40-authentication.md)
-   with explicit [serialization contracts](07-serialization-groups.md).
-6. [Test behavior](14-testing.md), including failures and browser flows. Use
+6. Choose your next flow: an [HTML application](38-tutorial-event-booking.md) with
+   accounts, forms and CSRF, or a [JSON API](38a-tutorial-task-board.md) with
+   token sign-in and a TypeScript client; [authentication](40-authentication.md)
+   and [serialization contracts](07-serialization-groups.md) go deeper.
+7. [Test behavior](14-testing.md), including failures and browser flows. Use
    `gebweb doctor` to check setup, DI and the route table before deployment.
-7. [Deploy](37-deployment.md): understand arguments, configuration, ownership,
+8. [Deploy](37-deployment.md): understand arguments, configuration, ownership,
    readiness, logging and shutdown. Add [jobs](18-background-jobs.md) or
    [broker workers](22-messaging.md) when the application needs background work.
 
-The [bookmarks](38-building-bookmarks.md) and
-[authentication](40-authentication.md) tutorials have checked-out source under
-`examples/`. Use them to see complete applications after learning the core
-request and construction model. [Account flows](40a-account-flows.md) extends
+The [event-booking](38-tutorial-event-booking.md) and
+[task-board](38a-tutorial-task-board.md) tutorials build a complete site and
+a complete API from configuration. The [authentication](40-authentication.md) tutorial
+and the [bookmarks application](examples/bookmarks/index.html) have
+checked-out source under `examples/`. Use them to see complete applications
+after learning the core request and construction model. [Account flows](40a-account-flows.md) extends
 a user store with verification, password reset, remember-me and two-factor sign-in.
 
 The framework CLI and imported package install separately. Examples use modern
@@ -67,6 +73,7 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | Chapter | Covers |
 |---------|--------|
 | [Getting started](01-getting-started.md) | Installation, a first API and application construction. |
+| [Configuration](29-services-yaml.md) | `config/services.yaml` sections, environment files, parameters, services, bindings and secrets. |
 | [Routing and decorators](02-routing.md) | HTTP methods, prefixes, path parameters and route metadata. |
 | [Parameter binding](03-parameter-binding.md) | Typed path, query, body and header inputs. |
 | [Responses](04-responses.md) | Typed JSON output, response builders, HTML, files and streams. |
@@ -98,7 +105,8 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | [Forms](25-forms.md) | Validation redirects, field errors, old input and multipart text fields. |
 | [Asset pipeline](26-assets.md) | Fingerprints, manifests, templates, reload modes and root containment. |
 | [Internationalisation](30-i18n.md) | Locale negotiation, catalogs, translation helpers, formatting and caching. |
-| [Build a bookmarks app](38-building-bookmarks.md) | Complete HTML/JSON application, CSRF-on tests and standalone builds. |
+| [Tutorial: an event-booking site](38-tutorial-event-booking.md) | A configured server-rendered site: accounts, forms, a transactional capacity rule, email and tests. |
+| [Tutorial: a team task board](38a-tutorial-task-board.md) | A configured JSON API: JWT sign-in, per-team policies, validation, cursor pagination, OpenAPI, a reminder job and a TypeScript page. |
 
 ### Identity and security
 
@@ -140,7 +148,6 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 |---------|--------|
 | [Testing](14-testing.md) | TestClient, OpenAPI contract tests, cookies, multipart bodies, client identity and both runtimes. |
 | [The `gebweb` CLI](15-cli.md) | Project creation, dev, build, routes, generators, migrations, seeding, workers and secrets. |
-| [services.yaml: parameters, services, bindings, secrets](29-services-yaml.md) | Configuration markers, environment overlays, DI and the secrets vault. |
 | [Health checks](32-health-checks.md) | Liveness/readiness, the ops bundle, metrics and graceful drain. |
 | [Concurrency and shared state](35-concurrency.md) | Shared lifetimes, Store operations, snapshots and transaction limits. |
 | [Dev profiler bar](36-profiler-bar.md) | Environment gating, timing entries, process measurements and CSP nonces. |

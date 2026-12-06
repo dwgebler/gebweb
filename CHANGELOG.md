@@ -1,5 +1,361 @@
 # Gebweb changelog
 
+## 1.13.0
+
+### Added
+
+- `gebweb.app()` loads `.env.local`, then `.env`, from the working directory
+  before reading `config/services.yaml`; when `GEBWEB_ENV` is `test` it loads
+  `.env.test` instead of `.env.local`. A file never replaces a variable the
+  process already has. `gebweb.app(controllers, {"env": false})` opts out.
+  A malformed line fails startup, naming the file and the line.
+- `gebweb.app()` honours a `--dev` process argument before loading
+  configuration, so the dev overlay applies without calling `cli.checkArgs`
+  first.
+- `%env()%` markers accept a type and a default: `%env(int:NAME)%`,
+  `%env(bool:NAME)%`, `%env(decimal:NAME)%`, `%env(NAME:-default)%` and
+  combinations such as `%env(int:WORKERS:-4)%`. A value that does not convert
+  fails naming the variable and the type.
+- A startup phase runs once per app in `gebweb.cli`, `gebweb.serve`,
+  `gebweb.listen`, `cli.serve`, `TestClient` and the worker entry points
+  (`workerCli`, `runWorker`, `runMessageWorker`, `tickScheduler`), before
+  discovery. It opens the resources the configuration declares, so a bad
+  setting fails before the app serves; a failure shuts the app down and
+  rethrows. Route printing and entity-schema export skip it.
+- Resources built from configuration are closed by `gebweb.shutdown` after
+  the shutdown hooks, in reverse opening order. Resources registered by code
+  are never closed by the framework.
+- A `database` section in `config/services.yaml` builds the default
+  connection (`url`, pool and SQLite options) and named ones under
+  `connections`. `DATABASE_URL` and `DATABASE_<NAME>_URL` override their
+  URLs, so an empty `database: {}` takes the default from `DATABASE_URL`;
+  without the section the app creates no connection. Keys are validated when
+  the file loads. A connection that fails to open names the connection and
+  its URL with the password masked.
+- The default connection injects as `db.Connection`; `@Connection("name")`
+  injects a named one into a constructor parameter, and
+  `gebweb.connection(app, name)` returns it.
+- `gebweb.app(controllers, {"connections": {NAME: URL}})` replaces connection
+  URLs for tests without touching the environment.
+- `gebweb migrate` and `gebweb worker dlq` read the `database` section of
+  `config/services.yaml` (with imports and the environment overlay, and
+  `%env()%` markers) with the app's precedence, and take
+  `--connection NAME` for a named connection.
+- `useJobs`, `useScheduler`, `authFlows` and `useTransactions` take their
+  connection from a `connection` option, as a `db.Connection` or the name of
+  a declared connection, and otherwise use the default connection:
+  `gebweb.useJobs(app)` needs no connection argument, and `authFlows` no
+  longer requires `opts.connection`. The connection resolves at startup, so
+  these calls may come before or after the `database` section or
+  `registerInstance`; an unknown name or a missing default fails startup
+  with a message naming it. `useScheduler` without a `connection` uses the
+  job queue's connection when `useJobs` is configured.
+- The auth flows create their missing tables on their connection at
+  startup, leaving existing tables untouched; `gebweb.migrateAuthFlows(app,
+  connection = "default")` does the same on demand.
+- The `connection` option of the `database` session, feature-flag and lock
+  store drivers accepts a declared connection name.
+- Feature sections turn their feature on: a `session`, `features`, `locks`,
+  `broadcast`, `jobs`, `scheduler`, `events`, `transactions`, `security`,
+  `requestContext`, `admissionControl`, `maxBodyBytes`, `etag`,
+  `serverTiming`, `i18n`, `health`, `metrics`, `ops`, `views`,
+  `staticAssets`, `csrf`, `profilerBar`, `jwks`, `signedUrls` or `webhooks`
+  section present in `config/services.yaml` (after imports and the
+  environment overlay) enables the feature at startup as the bare `use*`
+  call does. Its keys are the call's options. `enabled: false` in a section
+  leaves the feature off unless code calls its `use*` function. Section keys
+  are validated when the file loads; an unknown key or a value of the wrong
+  type fails naming the file, section and key. A feature first used before
+  startup (`registerJobHandlers`, `registerEventSubscribers`, `enqueue`,
+  `publish`, `flags`, `locks`) applies its section then.
+- The `health`, `ops`, `metrics` and `jwks` sections mount their routes when
+  the configuration loads, so `gebweb routes` and the OpenAPI document list
+  them without starting the app. A later `use*` call replaces those routes;
+  none is listed twice.
+- Middleware installed by a section runs ahead of all application
+  middleware, in a fixed documented order: request context, server timing,
+  security headers, ETag, session, i18n, tenant and the profiler bar.
+- A `secrets` section (`file`, `keyFile`) attaches the encrypted-file secrets
+  provider, so `%secret()%` markers resolve in every other section and in
+  `parameters` with no `useSecrets` call; `useSecrets(app)` with no provider
+  reads the section.
+- A `logger` section sets the framework logger's lowest `level` and its
+  `format` (`text` or `json`); `useLogger(app)` with no handle reads it.
+- A `redis` section builds a shared Redis connection pool from `url`
+  (`redis://[:password@]host[:port][/db]`, or `rediss://` for TLS), `poolSize`
+  and `tls` (`true`, or `caCerts`, `caCertsOnly`, `clientCert`, `clientKey`,
+  `serverName` and `verify`), plus named clients under `clients`. `REDIS_URL` and `REDIS_<NAME>_URL` override their URLs.
+  Redis-backed session, feature-flag and lock stores and the Redis broadcast
+  backplane use the default client unless their section names another with
+  `client`; their `address` and `pool` keys still work. Clients connect at
+  startup and close at shutdown. `gebweb.redisClient(app, name)` returns a
+  client's pool.
+- `mailer`, `storage`, `cache`, `idempotency` and `llm` sections build the
+  backends that `useMailer`, `useStorage`, `useCacheStore`,
+  `useIdempotencyStore` and `useLlm` register; those calls without a
+  backend read their section. The mailer takes `url` (`smtp://`, `smtps://`,
+  `ses://REGION`, `log:`, `memory:`) or `driver` with its keys, plus `from`;
+  storage takes `url` (`file:DIR`, `s3://BUCKET?region=&endpoint=`,
+  `memory:`) or `driver` with its keys. `MAILER_URL` and `STORAGE_URL`
+  override them. SMTP credentials in the URL are percent-decoded. SES and S3
+  read `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`
+  unless the section sets `accessKey` and `secretKey`; credentials in their
+  URL are rejected. The cache section takes `driver` (`memory` or `redis`),
+  `ttl`, `capacity` and `client`; the idempotency section `driver`
+  (`memory`, `redis` or `database`), `client`, `connection`, `table` and
+  `install`. Unknown schemes, keys and drivers fail when the file loads, and
+  errors mask credentials.
+- A `messaging` section declares named broker handles, each a queue or
+  (`kind: topic`) a topic, from `url` (`amqp://`, `amqps://`, `stomp://`,
+  `stomp+ssl://`, `kafka://B1,B2`) or `driver` with its keys (`rabbitmq`,
+  `stomp`, `kafka`, `sqs`, `sns`). `MESSAGING_<NAME>_URL` overrides a handle's
+  URL. A STOMP handle takes `tls` like a Redis client. SQS and SNS read
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` unless
+  the handle sets `accessKey` and `secretKey` (and optionally `sessionToken`);
+  SNS also takes `endpoint`. Handles open at
+  startup and close at shutdown; `useMessageQueue` and `useMessageTopic`
+  replace the section.
+- `gebweb.databaseIdempotencyStore(conn, table, install)`: idempotency
+  records in a database table, claimed atomically.
+- `gebweb.mailer(app)` returns the mailer transport in use.
+- `gebweb.memoryMailer(from)` and `gebweb.logMailer(from)` take a default
+  sender.
+- `gebweb.s3Storage` and `gebweb.sesMailer` accept `sessionToken` for
+  temporary AWS credentials.
+- The `llm` section takes `sessionToken`, and a `bedrock` provider without
+  `accessKey` and `secretKey` reads them and `AWS_SESSION_TOKEN` from the
+  environment.
+- `gebweb.redisPool` takes `tls`, passed to each connection it opens. The
+  `address` options of the Redis feature-flag and lock stores, the broadcast
+  `redis` setting and `gebweb.redisBackplane` take `tls`, checked like the
+  `redis` section's; the session section's Redis `address` takes `tls` and
+  `timeoutMs`. `tls` beside a `client` or `pool` is an error.
+- Hook sections name an imported class that DI builds at startup, so it can
+  take repositories and connections in its constructor: `auth` (`user`,
+  `authenticators`, and the `apiKey`, `jwt` and `session` schemes with a
+  `resolver` or `loader` class and their options), `permissions`,
+  `roleExtractor` and `userScope` (`extractor`), `tenant` (`resolver`,
+  `required`), `docsAuth` (`guard`), `oidc` (`userResolver`, `stateSecret`,
+  the redirect options and named `providers`: `google`, `github` or a
+  generic provider), `auth_flows` (`provider`, `routes`) and `securitySchemes`
+  (named definitions, at most one `default: true`). The `health` section
+  takes `checks`, a list of probe classes. An unknown class, or one that
+  does not implement the hook's interface, fails when the file loads, naming
+  the section and key; a code `use*` call replaces its section.
+- Hook interfaces `ApiKeyResolver`, `SessionUserLoader`, `JwtUserResolver`,
+  `PermissionExtractor`, `RoleExtractor`, `UserScopeExtractor`,
+  `TenantResolver`, `DocsGuard` and `OidcUserResolver`. `useApiKeyAuth`,
+  `useSessionAuth`, `usePermissions`, `useRoleExtractor`, `useUserScope`,
+  `useTenant`, `useDocsAuth`, `apiKeyAuthenticator`, `jwtAuthenticator` and
+  `sessionAuthenticator` accept an instance in place of the callable, and
+  `useOidc` an `OidcUserResolver` as `userResolver`.
+- The `oidc` callback routes and the `auth_flows` account-flow routes mount
+  when the configuration loads, so the route table lists them without
+  starting the app.
+- `gebweb doctor` warns about each configuration section that code
+  overrides, naming the section, its file and the `use*` call (or the
+  `db.Connection` registration for a `database` default). `--strict` makes
+  the warnings fail the check.
+- Discovery mounts loaded `@ApiResource` classes, as it mounts `@Controller`
+  classes, when `gebweb.app()` is given no controller list: importing a
+  resource's module is enough. Routes are listed by `gebweb routes`, the
+  route table and the OpenAPI document without building the repository; a
+  resource that is also listed or passed to `addControllers` mounts once,
+  and an explicit list remains the complete set. Discovery caches written
+  by earlier versions are rescanned.
+- `gebweb.sessionStore(app)` returns the app's session store, the one
+  `useSession` set or the `session` section builds (applying the section on
+  first use), and constructors receive it through a `web.session.SessionStore`
+  parameter. An app without a session store fails with an error saying so.
+- Configured account flows join the app's authentication. An `auth_flows`
+  section or a `gebweb.authFlows(app, provider)` call puts the flows'
+  authenticator in the `auth` section's chain, after its listed
+  `authenticators` and before `apiKey`, `jwt` and `session`; with no `auth`
+  section and no code `useAuth` the flows alone authenticate, so `@Auth`,
+  role and permission gates work from configuration alone. A `useAuth` chain
+  that does not list `flows.authenticator()` gets it appended.
+
+### Changed
+
+- The routes of `useHealth`, `useOps`, `useMetrics` and `useJwks` appear in
+  the route table and the OpenAPI document. Calling one of them again
+  replaces its earlier routes; a path no longer served answers 404.
+- `useJobs` and `useScheduler` create their tables at startup (or at the
+  first enqueue or worker run, if that comes earlier) instead of in the call.
+- `useScheduler` rejects the `conn` option; pass `connection` instead.
+- `useTransactions(app)` with no connection available fails at startup
+  instead of in the call.
+- The `session`, `features`, `locks` and `broadcast` sections enable their
+  feature at startup without a `use*` call; before, they only supplied
+  defaults for the call.
+- A `use*` call given options or a store uses only those and ignores its
+  configuration section: `useBroadcast(app, opts)` no longer merges `opts`
+  over the `broadcast` section key by key, `useFeatures` and `useLocks` with
+  a store or options no longer take `cacheTtl` or `pollMs` from the section,
+  and `useSession(app, null, opts)` builds its store from `opts` (which then
+  need `driver`) instead of from the section.
+- `useViews(app)` with no directory uses the `views` section's `dir`, else
+  `templates` as before.
+- `usePermissions`, `useRoleExtractor` and `useUserScope` attach to the
+  authenticator at startup, so they may come before it; startup fails,
+  naming them, when the app has no authenticator. Before, `usePermissions`
+  without an authenticator was silently ignored and the other two threw in
+  the call.
+
+- An `auth_flows` section that names a `provider` configures the flows and
+  mounts the account-flow routes (unless `routes: false`); before, the
+  section only supplied defaults for `gebweb.authFlows`. A section without a
+  provider fails startup when no `gebweb.authFlows(app, provider)` call
+  configures the flows. Its keys are validated when the file loads.
+- An `auth` section with a `user` and no scheme is valid when account flows
+  are configured; without them it fails at startup instead of when the file
+  loads. The `auth_flows` section now applies before the `auth` section.
+- `gebweb.authFlows(app, provider, opts)` uses only `opts` and ignores the
+  whole `auth_flows` section, including its provider and routes; before, the
+  section's keys were defaults for `opts`. A bare `gebweb.authFlows(app)`
+  reads the section.
+- The OIDC callback routes of `useOidc` appear in the route table and the
+  OpenAPI document; a later `useOidc` call replaces them.
+
+- Registering `db.Connection` from code replaces the configured default
+  connection; combining a `services` entry for `db.Connection` with a
+  `database` section is a configuration error.
+- The CLI's `.env` loading follows the app: `.env.test` replaces
+  `.env.local` when `GEBWEB_ENV` is `test`, and a malformed line is an error
+  naming the file and line instead of being skipped.
+- Controller classes listed in `gebweb.app([...])` or `addControllers` are
+  registered there and built at startup, like discovered controllers, and
+  `gebweb.dispatcher` now starts the app. Route printing and entity-schema
+  export construct none, and a constructor that throws fails startup instead
+  of `gebweb.app`. `gebweb doctor` runs the startup phase, so it still reports
+  controller and connection errors.
+- `gebweb new` generates a configuration-driven project. `src/main.gb` only
+  calls `gebweb.cli(application.build(), ...)`; the framework loads `.env`,
+  opens and closes the database. `src/app.gb`'s `build(opts)` takes
+  `gebweb.app` options instead of a connection. A new `config/services.yaml`
+  enables `database`, `requestContext`, `security` and `health` (plus
+  `session`, `csrf`, `views` and `staticAssets` for `--type app`) and carries
+  commented examples. `.env` sets `DATABASE_URL` as a URL (`sqlite:./app.db`,
+  `postgres://...`, `mysql://...`) with no `DB_DRIVER`, and a random
+  `CSRF_SECRET` for `--type app`; a new `.env.test` names an `app_test`
+  database; `.gitignore` adds `.env.local`. The generated tests build the app
+  on an in-memory SQLite database through the `connections` option and shut
+  it down in `tearDown`, with the framework logger at `warn`. The `/healthz` and `/readyz` endpoints replace the
+  `useOps` call, so `/metrics` is no longer mounted by default.
+- The tests that `gebweb generate test` and `gebweb generate resource` write
+  build the app from the project's `src/app.gb` on an in-memory SQLite
+  database through the `connections` option, add their controller or
+  resource with `addControllers`, and shut the app down in `teardown`. They
+  keep the project configuration without opening the development database;
+  the resource test echoes the CSRF cookie in `X-CSRF-Token` for its writes.
+  They need a `build(opts)` factory in `src/app.gb`, as `gebweb new` writes.
+- `gebweb docker` in a project with `config/services.yaml` copies `config/`
+  into the image and sets `DATABASE_URL` in `compose.yaml` to the database
+  service (for SQLite, a file in the `/data` volume).
+
+### Fixed
+
+- Account flows join a request transaction on their connection. An `@Auth`
+  route marked `@Transactional` no longer hangs on an in-memory SQLite
+  database or fails with `database is locked` on a file one. Failed sign-in
+  counts, issued and rotated tokens and spent two-factor codes are kept when
+  the request rolls back; `invalidateSessions` and `unlock` roll back with it.
+- A database session store set with `useSession` or a `session` section joins
+  a request transaction on its connection. A `@Transactional` route that
+  writes the session, for example with `redirectWithFlash`, no longer fails
+  with `database is locked` on SQLite or hangs on in-memory SQLite. Session
+  writes are kept when the request rolls back.
+- A database idempotency store joins a request transaction on its connection.
+  An `@Idempotent` `@Transactional` route no longer hangs on in-memory SQLite
+  or fails with `database is locked`; a rolled-back request leaves no record,
+  so a retry runs again.
+- A database feature flag store joins a request transaction on its
+  connection. Flag reads in a transactional route no longer hang on in-memory
+  SQLite, and flag changes roll back with the request.
+- A database lock store on SQLite joins a request transaction on its
+  connection instead of hanging or failing with `database is locked`; leases
+  are kept as the route left them when the request rolls back.
+- A `web.cache` database store given to `useCacheStore` joins a request
+  transaction on its connection, so a cached `@Transactional` route no longer
+  hangs or fails with `database is locked` on SQLite.
+- An unterminated `%` marker error masks the password of the URL it shows.
+- `gebweb.redisPool` rejects a `poolSize` below 1 instead of blocking on
+  first use.
+- The mail and webhook delivery job handlers are registered when `useJobs`
+  comes after `useMailer` or `useWebhooks`; before, mail queued in that
+  order was never delivered.
+- An OIDC callback saves the sign-in through the session store the app has
+  when the callback runs, so `useSession` after `useOidc` works.
+- `useViews` after `useStaticAssets` keeps the `asset()` template helper.
+- `gebweb worker dlq` without `--entry` accepts a raw connection string in
+  `DATABASE_URL` with `DB_DRIVER`, like `gebweb migrate`.
+- The CLI accepts `DB_DRIVER=postgresql`.
+- `useHealth`, `useOps` and the `health` section run `@HealthCheck` methods a
+  probe class inherits; before, only the class's own methods were probes.
+- `registerEventSubscribers` and event discovery register `@On` methods a
+  subscriber class inherits.
+- `registerPolicies` and policy discovery register `@Policy` methods a policy
+  class inherits.
+- `useSession` accepts a load/save store whose `load` or `save` is inherited
+  from a parent class.
+- A cache store whose `supportsTags` is inherited from a parent class gets
+  distributed tag invalidation; before, tags stayed process-local.
+- The OpenAPI document leaves out handler parameters the framework supplies
+  (the request, the raw request dict, uploads, locale, translator, tenant and
+  the user); a handler taking `gebweb.Request` with other parameters listed it
+  as a required `request` query parameter with a missing schema.
+- The OpenAPI document gives each use of a generic class its own schema with
+  the type arguments filled in, such as `CursorPage_Task` for
+  `CursorPage<Task>`, including nested and optional arguments and generic
+  fields a subclass inherits; before, one schema referred to a missing `T`.
+- Enum fields and parameters work end to end: responses (including
+  `list<Enum>` fields) encode them as the JSON module does, a backed enum as
+  its value and a plain enum as its case name; path, query, header and form
+  values bind to enum parameters and fields, with a 400 naming the allowed
+  values; the OpenAPI document describes them as
+  `{"type": "integer"|"string", "enum": [...]}` instead of a missing `$ref`. An
+  enum with a case that carries data fails the OpenAPI build with an error.
+- Configured features work before the app starts, as jobs, mail and storage
+  already did: `gebweb.view` (and so a template `Mailable` sent with
+  `gebweb.send`), `gebweb.t`, `subscribeWebhook`, `unsubscribeWebhook`,
+  `dispatchWebhook`, `signedUrl`, `broadcastHub`, `database`,
+  `authenticate`, `oidcLoginUrl` and `sessionCookieOptions` apply their
+  `views`, `i18n`, `webhooks`, `signedUrls`, `broadcast`, `transactions`,
+  `auth`, `oidc` or `session` section on first use. Before, they acted as if
+  the section were absent; `database` could bind transactions to the default
+  connection instead of the configured one. A section applies once, also when
+  first used from concurrent tasks, and a `use*` call still wins.
+- `gebweb.authFlows(app, provider)` takes its secret from a configured `csrf`
+  section before startup, as it does from `useCsrf`.
+- A bare `gebweb.useEvents(app)` no longer makes `gebweb doctor` report the
+  `events` section as overridden.
+- An empty, comment-only or whitespace-only `config/services.yaml`, overlay
+  or imported file loads as an empty mapping in the app and in `gebweb
+  migrate`; before, the app failed with `cannot cast null to dict`. A list or
+  scalar at the top level fails with a message naming the file.
+- `gebweb migrate` masks the database password when opening or pinging the
+  database fails, including in errors the driver echoes back.
+
+### Documentation
+
+- Two tutorials replace the bookmarks chapter: an event-booking site
+  (server-rendered pages, account flows, a transactional capacity rule, mail)
+  and a team task board (a JSON API with JWT sign-in, per-team authorization
+  policies, cursor pagination, OpenAPI, a reminder job and a TypeScript page).
+  The old bookmarks URL redirects to the first. Every example in both runs on
+  the VM and the evaluator as part of the test suite.
+- Manual examples marked as `.ts`, `.tsx`, `.js` or `.jsx` files are bundled
+  with esbuild when the manual is tested.
+- The feature chapters lead with the `config/services.yaml` section and show
+  the `use*` call as the code alternative, noting that a call wins over the
+  section and that `gebweb doctor` reports the overridden section; runnable
+  examples now build their database, jobs, locks, events, storage, mail,
+  sessions, CSRF, assets, security headers, signed URLs, i18n, webhooks,
+  tenancy and account flows from configuration.
+- Corrected: the scheduler takes a `connection` option (not `conn`), the S3
+  storage factory and section and the SES mailer take `sessionToken`, and OIDC
+  callbacks use the session store registered when the callback runs.
+
 ## 1.12.1
 
 Requires Geblang 1.49.0 or later.

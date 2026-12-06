@@ -1,0 +1,43 @@
+module gebweb.cachestore;
+
+/** The database cache store gebweb installs: its statements join a request transaction on its connection. */
+
+import datetime;
+import json;
+import web.cache as webcache;
+import gebweb.transactions as txmod;
+
+export class TransactionalCacheStore extends webcache.DatabaseCacheStore {
+    txmod.StoreConnection sql;
+
+    func TransactionalCacheStore(txmod.StoreConnection sql, string table, int ttl) {
+        parent(sql.connection(), table, ttl);
+        this.sql = sql;
+    }
+
+    func get(string name): any {
+        let row = this.sql.queryOne("select data, expires_at from " + this.table + " where cache_key = ?", name);
+        if (row == null) {
+            return null;
+        }
+        if (((row as dict<string, any>)["expires_at"] as int) <= datetime.nowUnix()) {
+            this.sql.exec("delete from " + this.table + " where cache_key = ?", name);
+            return null;
+        }
+        return json.parse((row as dict<string, any>)["data"] as string);
+    }
+
+    func set(string name, any value): bool {
+        this.sql.exec("delete from " + this.table + " where cache_key = ?", name);
+        this.sql.exec("insert into " + this.table + " (cache_key, data, expires_at) values (?, ?, ?)", name, json.stringify(value), datetime.nowUnix() + this.ttl);
+        return true;
+    }
+
+    func delete(string name): bool {
+        return (this.sql.exec("delete from " + this.table + " where cache_key = ?", name)["rowsAffected"] as int) > 0;
+    }
+
+    func has(string name): bool {
+        return this.get(name) != null;
+    }
+}

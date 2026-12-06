@@ -2,12 +2,24 @@
 
 <!-- doctest:strict -->
 
-`gebweb.useProfilerBar(app)` adds a collapsible toolbar to in-memory HTML
-responses. Use it during development to inspect request elapsed time, recorded
+A `profilerBar` section in `config/services.yaml`, or
+`gebweb.useProfilerBar(app)` in code, adds a collapsible toolbar to in-memory
+HTML responses. Use it during development to inspect request elapsed time, recorded
 timings and process resource measurements. It is disabled unless the environment
 is explicitly development, or you enable it through an option.
 
 ## Mounting
+
+In configuration, `profilerBar: {}` mounts the bar when the environment
+allows it (see [When it runs](#when-it-runs)):
+
+```yaml
+profilerBar: {}
+```
+
+The examples in this chapter mount it in code instead, so one program can
+force it on and off. A `useProfilerBar` call given options wins over the
+section, and `gebweb doctor` reports the section it overrides.
 
 Put this application in `src/profiler_app.gb`. The controller records timings
 on the current request. The build function accepts profiler options so tests
@@ -87,8 +99,8 @@ is open at a time.
 
 ## When it runs
 
-| Option | Default | Effect |
-|--------|---------|--------|
+| Key / option | Default | Effect |
+|--------------|---------|--------|
 | `enabled` | Environment gate | Boolean override, evaluated when the middleware is mounted. |
 
 Without an override, only `GEBWEB_ENV=dev` and `GEBWEB_ENV=development` enable
@@ -147,7 +159,7 @@ a `Server-Timing` header; mounting the bar alone does not emit that header.
 
 ## Content Security Policy
 
-When `useSecurity` generates a request CSP nonce, the bar attaches that nonce
+When the `security` section or `useSecurity` generates a request CSP nonce, the bar attaches that nonce
 to its inline `<style>` and `<script>`. Include the nonce source in both
 `styleSrc` and `scriptSrc`; a policy that disallows the tags can prevent the
 bar from working even though its HTML is present.
@@ -194,6 +206,21 @@ authentication: `enabled: true` overrides it even in production and exposes
 request details and application timing labels to the response recipient.
 Avoid serving cached development HTML after disabling the bar. For operational
 monitoring, see [observability](32-health-checks.md) instead.
+
+## Configuration
+
+A `profilerBar:` section in `config/services.yaml` mounts the bar at startup:
+`profilerBar: {}` follows the environment like `useProfilerBar(app)`, and
+`enabled: true` turns it on in any environment, like `{"enabled": true}`.
+`enabled` takes a marker, so a variable can switch it instead:
+
+```yaml
+profilerBar:
+  enabled: "%env(bool:PROFILER_BAR:-false)%"
+```
+
+A `useProfilerBar` call with options replaces the section. See
+[Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference
 

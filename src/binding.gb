@@ -105,9 +105,45 @@ export func parseQueryString(string raw): dict<string, string> {
 export func handlerParameters(any handler): list<dict<string, any>> {
     list<dict<string, any>> out = [];
     for (p in reflect.parameters(handler)) {
-        out = out.push(p as dict<string, any>);
+        let param = p as dict<string, any>;
+        param["enum"] = scalarEnum(handler, param["type"] as string);
+        out = out.push(param);
     }
     return out;
+}
+
+/* The enum a parameter or field is declared as, resolved where it is declared; null for anything else. */
+export func scalarEnum(any scope, string declaredType): any {
+    string base = types.baseTypeName(declaredType);
+    if (types.isPrimitiveType(base) || base.contains("<") || base.endsWith("[]")) {
+        return null;
+    }
+    return reflect.resolveEnum(scope, base);
+}
+
+/* An enum variant from a path, query, header or form string: the backing value, or the case name of a plain enum. */
+func enumParameter(any enumType, string raw, string label): any {
+    let backing = reflect.enumBacking(enumType);
+    any found = null;
+    if (backing == "int") {
+        try {
+            found = enumType.tryFrom(raw.toInt());
+        } catch (Error e) {
+            found = null;
+        }
+    } else if (backing == "string") {
+        found = enumType.tryFrom(raw);
+    } else {
+        found = enumType.fromName(raw);
+    }
+    if (found == null) {
+        list<string> allowed = [];
+        for (variant in reflect.enumCases(enumType)) {
+            allowed.push("${(variant as dict<string, any>)["value"] ?? (variant as dict<string, any>)["name"]}");
+        }
+        throw errors.BadRequestError("${label} expects one of ${allowed.join(", ")}, got '${raw}'");
+    }
+    return found;
 }
 
 /* Returns a {kind, key} dict naming the routing source explicitly
@@ -237,17 +273,7 @@ export func bodyParameterIndex(list<dict<string, any>> params, list<string> path
         if (isPath) {
             continue;
         }
-        if (authmod.isUserParameter(p, userClassName)) {
-            continue;
-        }
-        let baseT = types.baseTypeName(t);
-        if (baseT == "Locale" || baseT.endsWith(".Locale")) {
-            continue;
-        }
-        if (baseT == "Translator" || baseT.endsWith(".Translator")) {
-            continue;
-        }
-        if (baseT == "Tenant" || baseT.endsWith(".Tenant")) {
+        if (injectedKind(p, userClassName) != "" || (p["enum"] ?? null) != null) {
             continue;
         }
         if (types.isBodyType(t)) {
@@ -268,11 +294,14 @@ export func bodyParameterIndex(list<dict<string, any>> params, list<string> path
  * Converts a path, query, header or form value to the declared type. `label`
  * names the value in the 400 response, e.g. "path parameter 'id'".
  */
-export func coerceParameter(string raw, string declaredType, string label): any {
+export func coerceParameter(string raw, string declaredType, string label, any enumType = null): any {
     string base = types.baseTypeName(declaredType);
     bool nullable = declaredType.startsWith("?");
     if (raw.isEmpty() && nullable) {
         return null;
+    }
+    if (enumType != null) {
+        return enumParameter(enumType, raw, label);
     }
     if (base == "bool") {
         let parsed = types.boolWord(raw);
@@ -436,9 +465,10 @@ func formFieldsToBody(dict<string, any> form, string declaredType, dict<string, 
         string fname = f["name"] as string;
         if (canonical.hasKey(fname)) {
             string wire = ser.fieldName(f, cls);
+            let enumType = scalarEnum(f["declaringClass"] ?? cls, f["type"] as string);
             coerced[fname] = coerceParameter(
                 canonical[fname] as string,
-                f["type"] as string,
+                enumType != null && reflect.enumBacking(enumType) == "int" ? "int" : f["type"] as string,
                 "form field '${wire}'"
             );
         }
@@ -533,6 +563,36 @@ func isBaseType(string baseT, string simple): bool {
 }
 
 /**
+ * What the framework supplies for a parameter the client never sends: "user",
+ * "_locale", "_translator", "_tenant", "request", "rawRequest" or "uploads";
+ * "" when the request binds it. Path parameters and routing decorators win
+ * over this, as in bindWithPlan.
+ */
+export func injectedKind(dict<string, any> p, string userClassName): string {
+    if (authmod.isUserParameter(p, userClassName)) {
+        return "user";
+    }
+    string t = p["type"] as string;
+    string baseT = types.baseTypeName(t);
+    if (isBaseType(baseT, "Locale")) {
+        return "_locale";
+    }
+    if (isBaseType(baseT, "Translator")) {
+        return "_translator";
+    }
+    if (isBaseType(baseT, "Tenant")) {
+        return "_tenant";
+    }
+    if (isBaseType(baseT, "Request")) {
+        return "request";
+    }
+    if (types.isRawRequestType(t) && p["name"] == "request") {
+        return "rawRequest";
+    }
+    return types.isUploadsMapType(t) ? "uploads" : "";
+}
+
+/**
  * The per-route part of argument binding: everything about each parameter
  * that does not depend on the request (routing decorator, type
  * classification, body slot). Built once per route; bindWithPlan only
@@ -549,16 +609,8 @@ export func bindingPlan(list<dict<string, any>> params, list<string> pathParamNa
         let p = params[i];
         string name = p["name"] as string;
         string t = p["type"] as string;
-        string baseT = types.baseTypeName(t);
         let action = routingDecoratorAction(p);
-        string special = "";
-        if (isBaseType(baseT, "Locale")) {
-            special = "_locale";
-        } else if (isBaseType(baseT, "Translator")) {
-            special = "_translator";
-        } else if (isBaseType(baseT, "Tenant")) {
-            special = "_tenant";
-        }
+        string injected = injectedKind(p, userClassName);
         steps.push({
             "name": name,
             "type": t,
@@ -567,16 +619,20 @@ export func bindingPlan(list<dict<string, any>> params, list<string> pathParamNa
             "actionKind": action == null ? "" : ((action as dict<string, any>)["kind"] as string),
             "actionKey": action == null ? "" : ((action as dict<string, any>)["key"] as string),
             "inPath": pathParamNames.contains(name),
-            "isUser": authmod.isUserParameter(p, userClassName),
-            "special": special,
-            "isRich": isBaseType(baseT, "Request"),
-            "isRawNamed": types.isRawRequestType(t) && name == "request",
-            "isUploads": types.isUploadsMapType(t),
+            "isUser": injected == "user",
+            "special": injected.startsWith("_") ? injected : "",
+            "isRich": injected == "request",
+            "isRawNamed": injected == "rawRequest",
+            "isUploads": injected == "uploads",
             "isBody": i == bodyIdx,
             "param": p,
         });
     }
     return {"raw": false, "rich": false, "steps": steps, "bodyIdx": bodyIdx};
+}
+
+func stepEnum(dict<string, any> step): any {
+    return (step["param"] as dict<string, any>)["enum"] ?? null;
 }
 
 func requestRawQuery(dict<string, any> request): string {
@@ -649,7 +705,7 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
             if (pathParams.contains(key)) {
                 let raw = pathParams[key];
                 args.push(
-                    raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${key}'") : raw
+                    raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${key}'", stepEnum(step)) : raw
                 );
             } else if (step["nullable"] as bool) {
                 args.push(null);
@@ -670,7 +726,7 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
             }
             let queryParams = queryCache as dict<string, string>;
             args.push(
-                queryParams.contains(key) ? coerceParameter(queryParams[key], t, "query parameter '${key}'") : missingArgument(step, "query parameter '" + key + "'")
+                queryParams.contains(key) ? coerceParameter(queryParams[key], t, "query parameter '${key}'", stepEnum(step)) : missingArgument(step, "query parameter '" + key + "'")
             );
             continue;
         }
@@ -679,7 +735,7 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
             let hv = lookupHeader(request, key);
             if (hv != null) {
                 args.push(
-                    hv instanceof string ? coerceParameter(hv as string, t, "header '${key}'") : hv
+                    hv instanceof string ? coerceParameter(hv as string, t, "header '${key}'", stepEnum(step)) : hv
                 );
             } else {
                 args.push(missingArgument(step, "header '" + key + "'"));
@@ -690,7 +746,7 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
         if ((step["inPath"] as bool) && pathParams.contains(name)) {
             let raw = pathParams[name];
             args.push(
-                raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${name}'") : raw
+                raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${name}'", stepEnum(step)) : raw
             );
             continue;
         }
@@ -729,7 +785,7 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
         }
         let queryParams = queryCache as dict<string, string>;
         if (queryParams.contains(name)) {
-            args.push(coerceParameter(queryParams[name], t, "query parameter '${name}'"));
+            args.push(coerceParameter(queryParams[name], t, "query parameter '${name}'", stepEnum(step)));
             continue;
         }
         args.push(missingArgument(step, "parameter '" + name + "'"));

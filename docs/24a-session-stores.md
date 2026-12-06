@@ -2,10 +2,11 @@
 
 <!-- doctest:strict -->
 
-`gebweb.useSession(app, store)` gives the app a session: the store that flash
-messages, form state, session authentication and OIDC sign-in read and write.
-This chapter covers the stores Geblang provides, how to choose one from
-configuration, and what a custom store must implement.
+A `session` section in `config/services.yaml`, or `gebweb.useSession(app,
+store)` in code, gives the app a session: the store that flash messages, form
+state, session authentication and OIDC sign-in read and write. This chapter
+covers the stores Geblang provides, how to choose one in configuration, and
+what a custom store must implement.
 
 ## The built-in stores
 
@@ -24,6 +25,18 @@ Every store keeps one session id across ordinary saves and issues a new one
 when the signed-in identity changes; see
 [Authentication](08-auth.md) and the Geblang manual's `web.session` reference
 for the store contract.
+
+### Database store
+
+`session.databaseSessionStore(conn, table, ttl)` keeps each session as a row.
+When the app uses the store, through `useSession` or a `session` section with
+`driver: database`, its statements join a request transaction open on the same
+connection, so a `@Transactional` route never waits for its own session, on
+SQLite as on a server database. Session writes are kept when the request rolls
+back: a flash message added to a 422 response, or a new session id in its
+cookie, is still there on the next request. `gebweb.sessionStore(app)` returns
+this store; it is still a `session.DatabaseSessionStore`. See
+[Transactions](06c-transactions.md#framework-stores).
 
 ### Memory store
 
@@ -53,6 +66,79 @@ AES-256-GCM into the cookie, so there is no server-side storage.
 Each save writes a new cookie value, and Gebweb's [CSRF](23-csrf.md) cookie is
 re-bound to it automatically, so forms rendered earlier keep working.
 
+## Choosing the store in configuration
+
+A `session:` section in the loaded configuration turns sessions on when the
+app starts; `gebweb.useSession(app)` with no store or options builds the same
+store at once. Put this in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+session:
+  driver: memory
+  ttl: 1800
+  maxSessions: 5000
+  cookie:
+    sameSite: Strict
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import web.session as session;
+
+let app = gebweb.app([], {"docs": false});
+gebweb.useSession(app);
+let store = gebweb.sessionStore(app) as session.MemorySessionStore;
+io.println([store.ttl, store.maxSessions]);
+io.println(app.sessionCookieOptions["sameSite"]);
+```
+
+```text
+[1800, 5000]
+Strict
+```
+
+`driver` selects the store. `ttl` (default 3600 seconds) and `cookieName`
+(default `geb_sid`) apply to every driver, `cookie` holds the session cookie
+attributes that `useSession` accepts as `opts.cookie`, `identityKeys` the
+list it accepts as `opts.identityKeys` (see
+[Rotation](#rotation-when-the-signed-in-user-changes)), and the other options
+depend on the driver:
+
+| Driver | Options |
+|--------|---------|
+| `file` | `directory` (required) |
+| `memory` | `maxSessions` (10000), `sweepIntervalSeconds` (60) |
+| `redis` | `client` (a client of the [`redis` section](29-services-yaml.md#redis-clients), or `@service-id` of a Redis client) or `address` (`host:port`) with `tls` and `timeoutMs`, `prefix` (`session:`); with neither, the default client of the `redis` section |
+| `database` | `connection` (`@service-id`; defaults to the registered `db.Connection`), `table` (`sessions`), `install` (`false`) |
+| `cookie` | `keys` (required), `maxBytes` (4096) |
+
+Values may use the usual markers, for example
+`keys: ["%secret(session.key)%"]` (see [Configuration](29-services-yaml.md#secrets)).
+A key no driver accepts, or a value of the wrong type, fails when the file
+loads, naming the file, section and key. An unknown driver, an option the
+chosen driver does not accept or a missing required option raises an error
+naming it when the store is built, at startup or in `useSession`.
+
+Code that passes a store or options to `useSession` replaces the section
+entirely, and `gebweb doctor` reports the section it overrides: `useSession(app, null, {"driver": "memory", "cookie": {...}})`
+builds its store from those options alone, so options without a store need
+`driver`. `enabled: false` in the section leaves sessions off unless code
+calls `useSession`.
+
+`gebweb.sessionStoreFromConfig(app, config)` builds a store from a dictionary
+of the same shape without registering it, for example to build the store in
+code from your own settings:
+
+<!-- doctest:fragment context=script -->
+```gb
+func sessionsFor(gebweb.GebwebApp app, string key): any {
+    return gebweb.sessionStoreFromConfig(app, {"driver": "cookie", "keys": [key], "ttl": 900});
+}
+```
+
 ## Rotation when the signed-in user changes
 
 A session id that survives sign-in allows session fixation: someone who planted
@@ -65,7 +151,8 @@ the saved data to a new id, deletes the old record, keeps the cookie attributes
 the handler chose (such as a longer `maxAge`) and rotates the
 [CSRF](23-csrf.md) nonce as an explicit sign-in does.
 
-This login handler only calls `save`, and still gets a new id:
+This login handler only calls `save`, and still gets a new id. It passes its
+store to `useSession` in code because the handler holds it directly:
 
 <!-- doctest:run -->
 ```gb
@@ -111,7 +198,15 @@ true
 
 The identity keys default to `user`, `id`, `userId`, `user_id` and `sub`, which
 cover `web.auth.login` (it stores `user`) and the usual `useSessionAuth`
-loaders. Name your own with `identityKeys`, or pass `[]` to turn the check off:
+loaders. Name your own with `identityKeys`, or set `[]` to turn the check off:
+
+```yaml
+session:
+  driver: memory
+  identityKeys: [accountId, tenant]
+```
+
+In code, the same keys go in `useSession`'s options:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -134,21 +229,12 @@ The rules:
 - Only the store registered with `useSession` (or `useSessionAuth`) is
   checked; a store used only through `sessionAuthenticator` is not.
 
-## Choosing the store in configuration
+## Using the store in your code
 
-With no store argument, `gebweb.useSession(app)` builds the store from the
-`session:` section of the loaded configuration. Put this in
-`config/services.yaml`:
-
-<!-- doctest:file config/services.yaml -->
-```yaml
-session:
-  driver: memory
-  ttl: 1800
-  maxSessions: 5000
-  cookie:
-    sameSite: Strict
-```
+The store the app uses, whether `useSession` set it or the `session` section
+built it, injects into a constructor parameter typed
+`web.session.SessionStore`, and `gebweb.sessionStore(app)` returns it. A
+handler that writes its own session data, such as a sign-in, uses it:
 
 <!-- doctest:run -->
 ```gb
@@ -156,47 +242,38 @@ import gebweb;
 import io;
 import web.session as session;
 
-let app = gebweb.app([], {"docs": false});
-gebweb.useSession(app);
-let store = app.sessionStore as session.MemorySessionStore;
-io.println([store.ttl, store.maxSessions]);
-io.println(app.sessionCookieOptions["sameSite"]);
+class Visits {
+    session.SessionStore sessions;
+
+    func Visits(session.SessionStore sessions) {
+        this.sessions = sessions;
+    }
+
+    @Post("/visit")
+    func visit(gebweb.Request request): dict<string, any> {
+        let data = this.sessions.load(request.toDict());
+        data["visits"] = ((data.get("visits") ?? 0) as int) + 1;
+        let response = {"status": 200, "headers": {}, "body": "visit " + (data["visits"] as string)};
+        return this.sessions.save(response, data, {}, request.toDict());
+    }
+}
+
+let app = gebweb.app([Visits], {"docs": false});
+let client = gebweb.TestClient(app, {"cookieJar": true});
+io.println(client.post("/visit", {}).text());
+io.println(client.post("/visit", {}).text());
+io.println(gebweb.sessionStore(app) instanceof session.MemorySessionStore);
 ```
 
 ```text
-[1800, 5000]
-Strict
+visit 1
+visit 2
+true
 ```
 
-`driver` selects the store. `ttl` (default 3600 seconds) and `cookieName`
-(default `geb_sid`) apply to every driver, `cookie` holds the session cookie
-attributes that `useSession` accepts as `opts.cookie`, `identityKeys` the
-list it accepts as `opts.identityKeys`, and the other options
-depend on the driver:
-
-| Driver | Options |
-|--------|---------|
-| `file` | `directory` (required) |
-| `memory` | `maxSessions` (10000), `sweepIntervalSeconds` (60) |
-| `redis` | `client` (`@service-id` of a Redis client) or `address` (`host:port`), `prefix` (`session:`) |
-| `database` | `connection` (`@service-id`; defaults to the registered `db.Connection`), `table` (`sessions`), `install` (`false`) |
-| `cookie` | `keys` (required), `maxBytes` (4096) |
-
-Values may use the usual markers, for example
-`keys: ["%secret(session.key)%"]` (see [services.yaml](29-services-yaml.md)).
-An unknown driver, an option the driver does not accept, a missing required
-option or a wrong value type raises an error naming it when `useSession` runs.
-
-`gebweb.sessionStoreFromConfig(app, config)` builds a store from a dictionary
-of the same shape without registering it, for example to build the store in
-code from your own settings:
-
-<!-- doctest:fragment context=script -->
-```gb
-func sessionsFor(gebweb.GebwebApp app, string key): any {
-    return gebweb.sessionStoreFromConfig(app, {"driver": "cookie", "keys": [key], "ttl": 900});
-}
-```
+Called before the app starts, `gebweb.sessionStore` builds the section's store
+then. An app with neither a section nor a `useSession` call has no store, and
+both the accessor and the injection fail with an error saying so.
 
 ## Custom stores
 

@@ -137,6 +137,7 @@ class MistypedRetryHandler {
 
 class JobsTest extends test.Test {
     func seedAbandoned(jobsmod.JobConfig cfg, string id, string name, int attempts, int maximum): void {
+        jobsmod.open(cfg);
         let generated = cfg.engine.enqueue(name, {});
         cfg.conn.exec("UPDATE " + cfg.engine.prefix + "_items SET id = ?, status = 'running', attempts = ?, sequence = ?, max_attempts = ?, retry_json = '{\"backoffMs\":[0]}', claim_token = 'lost', owner = 'dead', lease_until_ms = 1 WHERE id = ?", id, attempts, attempts, maximum, generated);
         cfg.conn.exec("INSERT INTO " + cfg.engine.prefix + "_attempts (job_id, sequence, token, owner, started_at_ms, outcome) VALUES (?, ?, 'lost', 'dead', 1, 'running')", id, attempts);
@@ -422,7 +423,8 @@ class JobsTest extends test.Test {
             "locked_at TEXT, locked_by TEXT, created_at TEXT, last_error TEXT)");
         conn.exec("INSERT INTO gebweb_jobs (id, name, payload_json, run_at, attempts, status, created_at) VALUES ('legacy', 'greet', '{}', '2024-01-01T00:00:00Z', 0, 'pending', '2024-01-01T00:00:00Z')");
         let app = gebweb.app([]);
-        this.assertThrows(func(): void { gebweb.useJobs(app, conn, {}); });
+        gebweb.useJobs(app, conn, {});
+        this.assertThrows(func(): void { gebweb.enqueue(app, "greet", {}); }, "existing job table requires explicit migrateJobs");
         this.assertEquals(0, jobsmod.migrate(conn).invalid);
         jobsmod.migrate(conn, {"dryRun": false, "stopped": true});
         gebweb.useJobs(app, conn, {});

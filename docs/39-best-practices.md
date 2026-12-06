@@ -6,8 +6,8 @@ Each section below states a practice, explains what goes wrong without it, and
 shows code to avoid next to code to prefer. The "avoid" examples are valid
 Geblang that runs; the trouble they cause shows up under concurrent load, on a
 second instance, or on a failure path, which is why they are easy to ship.
-The [bookmarks tutorial](38-building-bookmarks.md) applies all of them in one
-complete application.
+The [bookmarks application](examples/bookmarks/index.html) applies all of them
+in one complete application.
 
 ## Keep boundaries typed and explicit
 
@@ -146,9 +146,15 @@ gebweb.registerInstance(app, NoteRepository, NoteRepository(conn));
 gebweb.cli(app, {"name": "notes"});
 ```
 
-Prefer a `build` function that receives every dependency and configuration
-value, an entry point that is the only code reading the environment, and tests
-that call the same `build`:
+Prefer declaring resources and features in `config/services.yaml`, a `build`
+function that the entry point and the tests share, and test overrides passed
+to `build`:
+
+```yaml
+database: {}
+csrf:
+  secret: "%env(CSRF_SECRET)%"
+```
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -160,31 +166,32 @@ class NoteRepository {
     }
 }
 
-func build(db.Connection conn, string csrfSecret): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.registerInstance(app, NoteRepository, NoteRepository(conn));
-    gebweb.useCsrf(app, {"secret": csrfSecret});
-    return app;
+func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
 }
 
 class NotesTest extends test.Test {
-    db.Connection conn;
     gebweb.TestClient client;
 
     func setUp(): void {
-        this.conn = db.connect("sqlite", ":memory:");
-        this.client = gebweb.TestClient(build(this.conn, "test-secret"));
+        this.client = gebweb.TestClient(build({"connections": {"default": "sqlite::memory:"}}));
     }
 
     func tearDown(): void {
-        this.conn.close();
+        gebweb.shutdown(this.client.app);
     }
 }
 ```
 
+The framework opens the connection `DATABASE_URL` names at startup, injects
+it into `NoteRepository` and closes it at shutdown. Tests replace its URL
+without touching the environment, and `.env.test` supplies `CSRF_SECRET`
+when `GEBWEB_ENV` is `test`. When a dependency cannot come from
+configuration, `build` takes it as a parameter and registers it with
+`gebweb.registerInstance`; the entry point then owns its cleanup.
+
 [Getting started](01-getting-started.md#a-first-api) shows the full shape:
-`app.gb` holds `build`, and `main.gb` reads configuration, calls `build` and
-serves. Register infrastructure-backed services in `build` before the first
+`app.gb` holds `build`, and `main.gb` calls it and serves. Register infrastructure-backed services in `build` before the first
 request, and import every module that holds controllers or handlers there,
 because discovery only sees loaded classes.
 
@@ -692,6 +699,13 @@ whether its value is usable: an empty string is present, and a port of `"abc"`
 is a string like any other. A bad value then fails far from its cause, on the
 first request that uses it.
 
+Configuration does much of this checking for you. In `config/services.yaml`,
+a `%env(NAME)%` marker without a default fails startup when the variable is
+missing, and a typed marker such as `%env(int:DB_POOL_SIZE:-8)%` fails,
+naming the variable, when the value does not convert; section keys are
+checked when the file loads. Rules a marker cannot express, such as a
+minimum secret length, belong in the entry point.
+
 Avoid using configuration straight from the environment:
 
 <!-- doctest:fragment context=entrypoint -->
@@ -719,9 +733,11 @@ if (!poolSize.isInt() || poolSize.toInt() < 1) {
 gebweb.cli(build(secret), {"name": "myapp"});
 ```
 
-`dotenv.loadAndApply` never overwrites existing environment variables, so a
-value already set in the process wins over the file; load the most specific
-file first. `gebweb.cli` then applies flags over the environment over its
+`gebweb.app()` loads `.env.local` and `.env` itself, but code that reads the
+environment before calling it, as `main` does here, must load them first with
+`dotenv.loadAndApply`, most specific file first. Neither replaces a variable
+the process already has. In `services.yaml`, a typed marker such as
+`%env(int:DB_POOL_SIZE:-8)%` rejects a value that does not convert. `gebweb.cli` then applies flags over the environment over its
 `opts` defaults; decide which source wins before relying on it. Keep
 `.env` files, databases, session directories and other runtime data out of
 source control and out of public asset directories. Every instance that must

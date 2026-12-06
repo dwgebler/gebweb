@@ -1,0 +1,164 @@
+/**
+ * @title Account flows join the app's authentication
+ * @summary With account flows configured, by an auth_flows section or a
+ * gebweb.authFlows call, their authenticator joins the auth chain: after the
+ * listed authenticators of an auth section, alone when there is no auth
+ * configuration, and appended to a useAuth chain that does not list it.
+ */
+import test;
+import io;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.auth as authmod;
+import authflows_join_donor as donor;
+
+func chainNames(gebweb.GebwebApp app): list<string> {
+    list<string> names = [];
+    for (authenticator in (app.auth as authmod.AuthConfig).chain) {
+        names.push(authenticator.name());
+    }
+    return names;
+}
+
+func resetToken(gebweb.GebwebApp app): string {
+    let mailer = gebweb.mailer(app) as gebweb.MemoryMailer;
+    string body = mailer.sent[mailer.sent.length() - 1]["body"] as string;
+    string link = body.substring(body.indexOf("href=\"") + 6, body.indexOf("\">")).replace("&amp;", "&");
+    return link.substring(link.indexOf("token=") + 6, link.indexOf("&expires="));
+}
+
+class AuthFlowsJoinTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-flows-join-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"sqlite:" + this.dir + "/app.db\"\nsession:\n  driver: memory\nmailer:\n  url: \"memory:\"\n  from: \"noreply@example.test\"\nsignedUrls:\n  keys: [\"" + donor.FLOW_SECRET + "\"]\n" + yaml
+        );
+        let app = gebweb.app([donor.JoinPages], {"docs": false, "env": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func flowsYaml(): string {
+        return "auth_flows:\n  provider: Accounts\n  secret: " + donor.FLOW_SECRET + "\n";
+    }
+
+    func seed(gebweb.GebwebApp app): void {
+        let accounts = gebweb.authFlows(app).provider as donor.Accounts;
+        accounts.add("ada", "ada@example.test", "correct horse");
+        accounts.add("org", "org@example.test", "correct horse", "organiser");
+    }
+
+    func login(gebweb.TestClient client, string email, string password = "correct horse"): int {
+        return client.post("/auth/login", {"email": email, "password": password}).status;
+    }
+
+    @test
+    func configOnlyFlowsAuthenticateTheAuthSectionUser(): void {
+        let app = this.configured(this.flowsYaml() + "auth:\n  user: Account\n");
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.seed(app);
+        this.assertEquals(["authFlows"], chainNames(app));
+        this.assertEquals(401, client.get("/me").status);
+        this.assertEquals(200, this.login(client, "ada@example.test"));
+        this.assertEquals("ada@example.test", client.get("/me").json()["email"]);
+        this.assertEquals(403, client.get("/organisers").status);
+        this.assertEquals(200, client.post("/auth/logout", {}).status);
+        this.assertEquals(401, client.get("/me").status);
+
+        this.assertEquals(200, this.login(client, "org@example.test"));
+        this.assertEquals(200, client.get("/organisers").status);
+        gebweb.authFlows(app).invalidateSessions("org");
+        this.assertEquals(401, client.get("/organisers").status);
+
+        this.assertEquals(200, this.login(client, "ada@example.test"));
+        gebweb.authFlows(app).requestPasswordReset("ada@example.test");
+        this.assertTrue(gebweb.authFlows(app).resetPassword(resetToken(app), "a new passphrase"));
+        this.assertEquals(401, client.get("/me").status);
+        this.assertEquals(401, this.login(client, "ada@example.test"));
+        this.assertEquals(200, this.login(client, "ada@example.test", "a new passphrase"));
+        this.assertEquals(200, client.get("/me").status);
+        this.assertEquals("section", app.featureOwners["auth"]);
+        this.assertEquals("section", app.featureOwners["auth_flows"]);
+        this.assertEquals(0, appmod.configurationWarnings(app).length());
+    }
+
+    @test
+    func flowsAloneGateRoutesWithoutAnAuthSection(): void {
+        let app = this.configured(this.flowsYaml());
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.seed(app);
+        this.assertEquals(["authFlows"], chainNames(app));
+        this.assertEquals(401, client.get("/gate").status);
+        this.assertEquals(200, this.login(client, "org@example.test"));
+        this.assertEquals(200, client.get("/gate").status);
+        this.assertEquals(200, client.get("/organisers").status);
+        this.assertEquals(0, appmod.configurationWarnings(app).length());
+    }
+
+    @test
+    func flowsFollowListedAuthenticatorsAndPrecedeTheBuiltInSchemes(): void {
+        let app = this.configured(
+            this.flowsYaml() + "auth:\n  user: Account\n  apiKey:\n    resolver: StaticKeys\n"
+        );
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.seed(app);
+        this.assertEquals(["authFlows", "apiKey"], chainNames(app));
+        this.assertEquals(200, client.request("GET", "/gate", null, {"X-API-Key": "key-org"}).status);
+        this.assertEquals(200, this.login(client, "ada@example.test"));
+        this.assertEquals("ada@example.test", client.get("/me").json()["email"]);
+    }
+
+    @test
+    func codeAuthFlowsJoinWithoutUseAuth(): void {
+        let app = this.configured("");
+        gebweb.authFlows(app, donor.Accounts(gebweb.connection(app)), {"secret": donor.FLOW_SECRET});
+        gebweb.useAuthFlows(app);
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.seed(app);
+        this.assertEquals(["authFlows"], chainNames(app));
+        this.assertEquals(401, client.get("/gate").status);
+        this.assertEquals(200, this.login(client, "ada@example.test"));
+        this.assertEquals(200, client.get("/gate").status);
+    }
+
+    @test
+    func useAuthChainsGetTheFlowsAppendedOnce(): void {
+        let app = this.configured(this.flowsYaml());
+        let accounts = donor.Accounts(gebweb.connection(app));
+        gebweb.useAuth(app, donor.Account, [gebweb.apiKeyAuthenticator(donor.StaticKeys(accounts))]);
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.seed(app);
+        this.assertEquals(["apiKey", "authFlows"], chainNames(app));
+        this.assertEquals(200, client.request("GET", "/gate", null, {"X-API-Key": "key-org"}).status);
+        this.assertEquals(200, this.login(client, "ada@example.test"));
+        this.assertEquals("ada@example.test", client.get("/me").json()["email"]);
+
+        let listed = this.configured(this.flowsYaml());
+        gebweb.useAuth(listed, donor.Account, [gebweb.authFlows(listed).authenticator()]);
+        gebweb.TestClient(listed);
+        this.assertEquals(["authFlows"], chainNames(listed));
+    }
+
+    @test
+    func anAuthSectionWithoutAnySchemeNeedsTheFlows(): void {
+        let app = this.configured("auth:\n  user: Account\n");
+        string message = "";
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            message = error.message;
+        }
+        this.assertContains(message, "the auth section needs at least one of authenticators, apiKey, session or jwt");
+    }
+}

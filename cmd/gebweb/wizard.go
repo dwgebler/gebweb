@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -173,7 +175,7 @@ func promptYesNo(r *bufio.Reader, label string, def bool) bool {
 }
 
 func scaffoldProject(opts newOptions) error {
-	dirs := []string{filepath.Join(opts.name, "src"), filepath.Join(opts.name, "migrations")}
+	dirs := []string{filepath.Join(opts.name, "src"), filepath.Join(opts.name, "migrations"), filepath.Join(opts.name, "config")}
 	if opts.typ == "app" {
 		dirs = append(dirs, filepath.Join(opts.name, "templates"), filepath.Join(opts.name, "assets"))
 	}
@@ -182,12 +184,18 @@ func scaffoldProject(opts newOptions) error {
 			return err
 		}
 	}
+	csrfSecret, err := randomSecret()
+	if err != nil {
+		return err
+	}
 
 	files := map[string]string{
 		"geblang.yaml":                      manifestContent(opts),
-		".env":                              envContent(opts),
-		".gitignore":                        "/build/\n*.db\n.env\n",
+		".env":                              envContent(opts, csrfSecret),
+		".env.test":                         envTestContent(opts),
+		".gitignore":                        "/build/\n*.db\n.env\n.env.local\n",
 		"README.md":                         readmeContent(opts),
+		"config/services.yaml":              servicesContent(opts),
 		"src/widget.gb":                     modelContent(),
 		"src/widget_repository.gb":          repositoryContent(),
 		"src/main.gb":                       mainContent(opts),
@@ -226,22 +234,23 @@ func scaffoldProject(opts newOptions) error {
 	return nil
 }
 
-func dbDriver(db string) string {
-	if db == "pgvector" {
-		return "postgres"
-	}
-	return db
-}
-
-func dbDSN(db string) string {
+func databaseURL(db, name string) string {
 	switch db {
 	case "postgres", "pgvector":
-		return "postgres://app:app@localhost:5432/app?sslmode=disable"
+		return "postgres://app:app@localhost:5432/" + name + "?sslmode=disable"
 	case "mysql":
-		return "app:app@tcp(localhost:3306)/app"
+		return "mysql://app:app@localhost:3306/" + name
 	default:
-		return "./app.db"
+		return "sqlite:./" + name + ".db"
 	}
+}
+
+func randomSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 func manifestContent(opts newOptions) string {
@@ -259,9 +268,50 @@ func manifestContent(opts newOptions) string {
 	return b.String()
 }
 
-func envContent(opts newOptions) string {
-	return fmt.Sprintf("GEBWEB_PORT=%d\nDB_DRIVER=%s\nDATABASE_URL=%s\n",
-		opts.port, dbDriver(opts.db), dbDSN(opts.db))
+func envContent(opts newOptions, csrfSecret string) string {
+	env := fmt.Sprintf("GEBWEB_PORT=%d\nDATABASE_URL=%s\n", opts.port, databaseURL(opts.db, "app"))
+	if opts.typ == "app" {
+		env += "CSRF_SECRET=" + csrfSecret + "\n"
+	}
+	return env
+}
+
+// envTestContent is loaded instead of .env.local when GEBWEB_ENV=test.
+func envTestContent(opts newOptions) string {
+	return "DATABASE_URL=" + databaseURL(opts.db, "app_test") + "\n"
+}
+
+func servicesContent(opts newOptions) string {
+	var b strings.Builder
+	b.WriteString("## Each section turns a framework feature on; see Configuration in the\n")
+	b.WriteString("## Gebweb manual. The database URL comes from DATABASE_URL.\n")
+	b.WriteString("database: {}\nrequestContext: {}\nsecurity: {}\nhealth: {}\n")
+	if opts.typ == "app" {
+		b.WriteString("session:\n  driver: database\n")
+		b.WriteString("csrf:\n  secret: \"%env(CSRF_SECRET)%\"\n")
+		b.WriteString("views:\n  dir: templates\n")
+		b.WriteString("staticAssets:\n  dir: build/assets\n")
+	} else {
+		b.WriteString("\n## Document an auth scheme in OpenAPI once an authenticator is configured:\n")
+		b.WriteString("# securitySchemes:\n")
+		b.WriteString("#   apiKey:\n")
+		b.WriteString("#     type: apiKey\n")
+		b.WriteString("#     in: header\n")
+		b.WriteString("#     name: X-API-Key\n")
+		b.WriteString("#     default: true\n")
+	}
+	b.WriteString("\n## More features: uncomment a section to turn it on.\n")
+	b.WriteString("# jobs:\n")
+	b.WriteString("#   maxAttempts: 5\n")
+	b.WriteString("# mailer:\n")
+	b.WriteString("#   url: \"log:\"                     # MAILER_URL overrides\n")
+	b.WriteString("#   from: \"noreply@example.com\"\n")
+	b.WriteString("# redis:\n")
+	b.WriteString("#   url: \"redis://localhost:6379/0\"  # REDIS_URL overrides\n")
+	b.WriteString("# cache:\n")
+	b.WriteString("#   driver: redis\n")
+	b.WriteString("#   ttl: 300\n")
+	return b.String()
 }
 
 func modelContent() string {
@@ -381,24 +431,21 @@ func widgetMigration(driver string) string {
 
 func appContent(opts newOptions) string {
 	controller := "widget_controller"
-	features := ""
 	if opts.typ == "app" {
 		controller = "home_controller"
-		features = "    gebweb.useViews(app, \"templates\");\n    gebweb.useStaticAssets(app, \"build/assets\");\n"
 	}
-	return fmt.Sprintf(`/** @allowUnusedImports */
+	return `/**
+ * Builds the app; configuration comes from config/services.yaml and the environment.
+ * @allowUnusedImports
+ */
 module app;
-import db;
 import gebweb;
-import %s;
+import ` + controller + `;
 
-export func build(db.Connection conn): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.registerInstance(app, db.Connection, conn);
-    gebweb.useOps(app);
-%s    return app;
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
 }
-`, controller, features)
+`
 }
 
 func templateContent(name string) string {
@@ -426,42 +473,13 @@ func templateContent(name string) string {
 func mainContent(opts newOptions) string {
 	return fmt.Sprintf(`module main;
 import app as application;
-import db;
-import dotenv;
 import gebweb;
-import gebweb.cli as cli;
-import io;
-import sys;
 
 export func main(list<string> args): int {
-    for (path in [".env.local", ".env"]) {
-        if (io.exists(path)) {
-            dotenv.loadAndApply(path);
-        }
-    }
-    let defaults = {"name": "%s", "port": %d};
-    cli.checkArgs(args, defaults);
-    let conn = db.connect(
-        sys.getenv("DB_DRIVER") ?? "%s",
-        sys.getenv("DATABASE_URL") ?? "%s"
-    );
-    ?gebweb.GebwebApp app = null;
-    try {
-        app = application.build(conn);
-        gebweb.onShutdown(app as gebweb.GebwebApp, "database", func(): void {
-            conn.close();
-        });
-        gebweb.cli(app as gebweb.GebwebApp, defaults);
-    } finally {
-        if (app == null) {
-            conn.close();
-        } else {
-            gebweb.shutdown(app as gebweb.GebwebApp);
-        }
-    }
+    gebweb.cli(application.build(), {"name": "%s", "port": %d});
     return 0;
 }
-`, opts.name, opts.port, dbDriver(opts.db), dbDSN(opts.db))
+`, opts.name, opts.port)
 }
 
 func testContent(opts newOptions) string {
@@ -496,24 +514,25 @@ func testContent(opts newOptions) string {
 `
 	}
 	return fmt.Sprintf(`import app as application;
-import db;
 import gebweb;
+import log;
 import test;
 
 class MainTest extends test.Test {
-    db.Connection conn;
+    gebweb.GebwebApp app;
     gebweb.TestClient client;
 
     func setUp(): void {
-        this.conn = db.connect("sqlite", ":memory:");
-        this.conn.exec(
+        this.app = application.build({"connections": {"default": "sqlite::memory:"}});
+        gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
+        gebweb.connection(this.app).exec(
             "CREATE TABLE widgets (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL)"
         );
-        this.client = gebweb.TestClient(application.build(this.conn));
+        this.client = gebweb.TestClient(this.app);
     }
 
     func tearDown(): void {
-        this.conn.close();
+        gebweb.shutdown(this.app);
     }
 
     @test
@@ -521,6 +540,11 @@ class MainTest extends test.Test {
         let response = this.client.get("%s");
 
         response.assertStatus(200);
+    }
+
+    @test
+    func healthEndpointAnswers(): void {
+        this.client.get("/healthz").assertStatus(200);
     }
 %s}
 `, path, extra)
@@ -534,9 +558,10 @@ func readmeContent(opts newOptions) string {
 	}
 	fmt.Fprintf(&b, "# %s\n\nA Gebweb %s (database: %s).\n\n", opts.name, kind, opts.db)
 	b.WriteString("## Install dependencies\n\n    geblang install\n\n")
-	b.WriteString("## Prepare the database\n\n    gebweb migrate up\n\nThe app and migration CLI share DB_DRIVER and DATABASE_URL from the process, .env.local, then .env.\n\n")
+	b.WriteString("## Configure\n\nconfig/services.yaml turns the framework features on. The environment wins over\nthe files: the process, then .env.local, then .env. DATABASE_URL names the\ndatabase; with GEBWEB_ENV=test, .env.test replaces .env.local.\n\n")
+	b.WriteString("## Prepare the database\n\n    gebweb migrate up\n\nThe app and the migration CLI read the same DATABASE_URL.\n\n")
 	b.WriteString("## Develop\n\n    gebweb dev\n\n")
-	b.WriteString("## Test\n\n    geblang test src/\n    geblang test --runtime=evaluator src/\n\nTests build the same app with an isolated SQLite database and close it in tearDown.\n\n")
+	b.WriteString("## Test\n\n    geblang test src/\n    geblang test --runtime=evaluator src/\n\nTests build the same app on an in-memory SQLite database (the `connections` option of `gebweb.app`) and shut it down in tearDown.\n\n")
 	b.WriteString("## Build\n\n    gebweb build            # single binary at build/app\n")
 	if opts.docker {
 		b.WriteString("    gebweb build --docker   # also (re)generate Docker files\n\n")

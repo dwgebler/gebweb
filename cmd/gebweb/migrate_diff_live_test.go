@@ -82,7 +82,7 @@ func TestMigrateDiffMySQLLive(t *testing.T) {
 	}
 	u.Path = "/" + schema
 	t.Setenv("DATABASE_URL", u.String())
-	conn, err := openMigrationDB()
+	conn, _, err := openMigrationDB("")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -190,8 +190,21 @@ To verify that responses match these declarations, use
 ## Security schemes
 
 Schemes describe credentials to API clients; declaring a scheme does not
-install an authenticator. Configure authentication first. This example uses an
-API key, then gives its scheme a custom name:
+install an authenticator. Configure authentication first, then name and
+describe the scheme in the `securitySchemes` section of
+`config/services.yaml` (see [Configuration](#configuration) below):
+
+```yaml
+securitySchemes:
+  serviceKey:
+    type: apiKey
+    in: header
+    name: X-API-Key
+    default: true
+```
+
+The same in code: this example installs an API-key authenticator, then gives
+its scheme a custom name with `useSecurityScheme`:
 
 <!-- doctest:run -->
 ```gb
@@ -253,6 +266,16 @@ configuration. The definition is passed through as supplied.
 explicit default means the published schemes are alternatives. A composed
 custom authenticator without a scheme marks gated operations with
 `x-authentication-required` instead.
+
+### Configuration
+
+The `securitySchemes` section of `config/services.yaml` maps scheme names to
+their definitions, as `useSecurityScheme` takes them; `default: true` marks
+the default scheme, and more than one default fails when the file loads. The
+schemes are checked when the file loads and registered on the
+authenticator at startup, so the section needs an authenticator from the
+`auth` section or code. Any `useSecurityScheme` call replaces the whole
+section. See [Hook sections](29-services-yaml.md#hook-sections).
 
 Role, permission and policy gates mark an operation as requiring authentication;
 the required roles are not expressed as bearer scopes. The injected user is
@@ -321,8 +344,39 @@ points at local assets in a built binary. See [CLI](15-cli.md).
 
 ## Hiding the docs in production
 
-If you enable docs in production, configure a guard before `gebweb.cli` or the
-first request. `useDocsAuth` applies to the page, JSON spec and bundled assets:
+If you enable docs in production, protect them with a guard. It applies to
+the page, the JSON spec and the bundled assets. A guard class implements
+`gebweb.DocsGuard` and is named in the `docsAuth` section; DI builds it, so it
+can take its credentials as a parameter:
+
+```yaml
+parameters:
+  docs.key: "%env(DOCS_KEY)%"
+docsAuth:
+  guard: DocsKeyGuard
+```
+
+<!-- doctest:fragment context=script -->
+```gb
+class DocsKeyGuard implements gebweb.DocsGuard {
+    string key;
+
+    func DocsKeyGuard(@Param("docs.key") string key) {
+        this.key = key;
+    }
+
+    func deny(gebweb.Request request): ?dict<string, any> {
+        if (request.header("X-Docs-Key") == this.key) {
+            return null;
+        }
+        return {"status": 403, "headers": {"Content-Type": "text/plain"}, "body": "Forbidden"};
+    }
+}
+```
+
+The built-in guards are functions, so they are set in code with
+`useDocsAuth`, before `gebweb.cli` or the first request; a `useDocsAuth` call
+replaces the section:
 
 <!-- doctest:run -->
 ```gb
@@ -357,8 +411,8 @@ credentials loaded from configuration or secrets into the guard.
 | `bearerTokenGuard(expected)` | 401 with a Bearer challenge for a missing or wrong shared token, compared in constant time. |
 | `requireAppAuth(app, requiredRoles = [])` | 401 without an authenticated user, 403 if none of the required roles match. Auth must already be configured. |
 
-A custom guard receives a `gebweb.Request` and returns null to continue or a
-response dict to deny access:
+A guard function in code receives a `gebweb.Request` and returns null to
+continue or a response dict to deny access, like a `DocsGuard`'s `deny`:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -372,8 +426,9 @@ gebweb.useDocsAuth(app, func(gebweb.Request request): ?dict<string, any> {
 
 ### SwaggerUI with CSRF protection
 
-With `gebweb.useCsrf`, a successful `/docs` request issues the CSRF cookie and
-embeds its token in the page's request interceptor. SwaggerUI sends
+With CSRF protection on (a `csrf` section or `gebweb.useCsrf`), a successful
+`/docs` request issues the CSRF cookie and embeds its token in the page's
+request interceptor. SwaggerUI sends
 `X-CSRF-Token` on "Try it out" requests; it does not need to read the HttpOnly
 cookie in JavaScript. A rejected docs guard does not issue the token.
 
@@ -452,7 +507,7 @@ configured app you deploy, so auth schemes and discovered controllers agree.
 | `gebweb.setInfo(app, info): GebwebApp` | Merge OpenAPI `info` values. |
 | `gebweb.app(controllers = [], opts = null): GebwebApp` | Construct the app; `docs`, `openapi` and `swaggerUi` control mounts. |
 | `gebweb.useSecurityScheme(app, name, definition, setAsDefault): GebwebApp` | Register a security scheme after configuring authentication. |
-| `gebweb.useDocsAuth(app, guard): GebwebApp` | Protect `/docs`, `/openapi.json` and bundled assets. |
+| `gebweb.useDocsAuth(app, guard): GebwebApp` | Protect `/docs`, `/openapi.json` and bundled assets; the `docsAuth` section names a `DocsGuard` class instead. |
 | `gebweb.basicAuthGuard(user, password): callable` | Build an HTTP Basic docs guard. |
 | `gebweb.bearerTokenGuard(expected): callable` | Build a shared-token docs guard. |
 | `gebweb.requireAppAuth(app, requiredRoles = []): callable` | Reuse app authentication, optionally requiring any listed role. |

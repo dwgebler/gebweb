@@ -26,6 +26,7 @@ func startMockS3(): dict<string, any> {
     let server = http.listen("127.0.0.1:0", func(dict<string, any> req): dict<string, any> {
         let headers = req["headers"] as dict<string, any>;
         io.writeText(path.join(dir, "lastAuth"), (headers["Authorization"] ?? "") as string);
+        io.writeText(path.join(dir, "lastToken"), (headers["X-Amz-Security-Token"] ?? "") as string);
         let method = req["method"] as string;
         let rawPath = req["path"] as string;
         let safe = rawPath.replace("/", "_");
@@ -132,6 +133,25 @@ class S3StorageTest extends test.Test {
         this.assertTrue(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
         this.assertTrue(auth.contains("Signature="));
         http.shutdown(mock["server"]);
+    }
+
+    @test
+    func sessionTokenIsSentAndSigned(): void {
+        let mock = startMockS3();
+        defer io.remove(mock["dir"] as string);
+        let s3 = gebweb.s3Storage({
+            "bucket": "test-bucket",
+            "region": "us-east-1",
+            "accessKey": "ASIATEMPORARY",
+            "secretKey": "temporary-secret",
+            "sessionToken": "session-token-value",
+            "endpoint": mock["url"] as string
+        });
+        s3.put("file.txt", "hello");
+        http.shutdown(mock["server"]);
+        let auth = io.readText(path.join(mock["dir"] as string, "lastAuth"));
+        this.assertTrue(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
+        this.assertEquals("session-token-value", io.readText(path.join(mock["dir"] as string, "lastToken")));
     }
 
     @test

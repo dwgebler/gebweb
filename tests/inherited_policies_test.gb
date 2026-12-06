@@ -1,0 +1,55 @@
+/**
+ * @title Inherited policies
+ * @summary `@Policy` methods a policy class inherits are registered like its
+ * own, for a parent in the same module or another one.
+ */
+import test;
+import gebweb;
+import inherited_methods_donor as donor;
+
+class Memo {
+    bool shared;
+
+    func Memo(bool shared) {
+        this.shared = shared;
+    }
+}
+
+class BaseMemoPolicy {
+    @Policy("Memo")
+    func read(any user, Memo memo): bool {
+        return memo.shared;
+    }
+}
+
+class MemoPolicy extends BaseMemoPolicy {}
+
+class RemoteReportPolicy extends donor.ReportPolicy {}
+
+class InheritedPoliciesTest extends test.Test {
+    func appWith(list<any> policies): gebweb.GebwebApp {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.registerPolicies(app, policies);
+        return app;
+    }
+
+    @test
+    func sameModuleSubclassInheritsPolicy(): void {
+        let app = this.appWith([MemoPolicy()]);
+        this.assertTrue(gebweb.can(app, {}, "read", Memo(true)));
+        this.assertFalse(gebweb.can(app, {}, "read", Memo(false)));
+    }
+
+    @test
+    func crossModuleSubclassInheritsPolicy(): void {
+        let app = this.appWith([RemoteReportPolicy()]);
+        this.assertTrue(gebweb.can(app, {}, "view", donor.Report(true)));
+        this.assertFalse(gebweb.can(app, {}, "view", donor.Report(false)));
+    }
+
+    @test
+    func donorModuleSubclassInheritsPolicy(): void {
+        let app = this.appWith([donor.DonorReportPolicy()]);
+        this.assertTrue(gebweb.can(app, {}, "view", donor.Report(true)));
+    }
+}

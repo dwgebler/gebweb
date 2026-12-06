@@ -9,6 +9,7 @@ import db;
 import secrets;
 import time;
 import gebweb.redisbackend as redisbk;
+import gebweb.transactions as txmod;
 
 let REDIS_RELEASE = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
 let REDIS_EXTEND = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end";
@@ -154,10 +155,12 @@ export class MemoryLockStore implements LockStore {
 export class DatabaseLockStore implements LockStore {
     db.Connection conn;
     string table;
+    txmod.StoreConnection sql;
 
     func DatabaseLockStore(db.Connection conn, string table = "gebweb_locks", bool install = true) {
         this.conn = conn;
         this.table = checkedTable(table);
+        this.sql = txmod.StoreConnection(conn);
         if (install) {
             this.install();
         }
@@ -167,44 +170,72 @@ export class DatabaseLockStore implements LockStore {
         this.conn.exec("CREATE TABLE IF NOT EXISTS " + this.table + " (lock_key VARCHAR(191) NOT NULL PRIMARY KEY, owner VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL)");
     }
 
+    /* Leases must be visible to other connections at once, so only SQLite, which already admits one writer, joins a request transaction. */
+    func leases(): txmod.StoreConnection {
+        return this.conn.driver() == "sqlite" ? this.sql : txmod.StoreConnection(this.conn);
+    }
+
     func acquire(string key, string token, int ttlMs): bool {
-        int now = time.now();
-        string insert = "INSERT INTO " + this.table + " (lock_key, owner, expires_at) VALUES (?, ?, ?)";
-        if (this.conn.driver() == "mysql") {
-            insert += " ON DUPLICATE KEY UPDATE lock_key = lock_key";
-        } else {
-            insert += " ON CONFLICT DO NOTHING";
+        let sql = this.leases();
+        string table = this.table;
+        bool got = claimLease(sql, table, key, token, ttlMs);
+        if (got) {
+            sql.redoOnRollback(func(txmod.StoreConnection again): void { claimLease(again, table, key, token, ttlMs); });
         }
-        if (affected(this.conn.exec(insert, key, token, now + ttlMs)) > 0) {
-            return true;
-        }
-        return affected(this.conn.exec(
-            "UPDATE " + this.table + " SET owner = ?, expires_at = ? WHERE lock_key = ? AND expires_at <= ?",
-            token,
-            now + ttlMs,
-            key,
-            now
-        )) > 0;
+        return got;
     }
 
     func release(string key, string token): bool {
-        if (affected(this.conn.exec("DELETE FROM " + this.table + " WHERE lock_key = ? AND owner = ? AND expires_at > ?", key, token, time.now())) > 0) {
-            return true;
-        }
-        this.conn.exec("DELETE FROM " + this.table + " WHERE lock_key = ? AND owner = ?", key, token);
-        return false;
+        string table = this.table;
+        return this.leases().durable(func(txmod.StoreConnection sql): bool {
+            if (affected(sql.exec("DELETE FROM " + table + " WHERE lock_key = ? AND owner = ? AND expires_at > ?", key, token, time.now())) > 0) {
+                return true;
+            }
+            sql.exec("DELETE FROM " + table + " WHERE lock_key = ? AND owner = ?", key, token);
+            return false;
+        }) as bool;
     }
 
     func extend(string key, string token, int ttlMs): bool {
-        int now = time.now();
-        return affected(this.conn.exec(
-            "UPDATE " + this.table + " SET expires_at = ? WHERE lock_key = ? AND owner = ? AND expires_at > ?",
-            now + ttlMs,
-            key,
-            token,
-            now
-        )) > 0;
+        let sql = this.leases();
+        string table = this.table;
+        bool kept = extendLease(sql, table, key, token, ttlMs);
+        if (kept) {
+            sql.redoOnRollback(func(txmod.StoreConnection again): void { extendLease(again, table, key, token, ttlMs); });
+        }
+        return kept;
     }
+}
+
+func claimLease(txmod.StoreConnection sql, string table, string key, string token, int ttlMs): bool {
+    int now = time.now();
+    string insert = "INSERT INTO " + table + " (lock_key, owner, expires_at) VALUES (?, ?, ?)";
+    if (sql.connection().driver() == "mysql") {
+        insert += " ON DUPLICATE KEY UPDATE lock_key = lock_key";
+    } else {
+        insert += " ON CONFLICT DO NOTHING";
+    }
+    if (affected(sql.exec(insert, key, token, now + ttlMs)) > 0) {
+        return true;
+    }
+    return affected(sql.exec(
+        "UPDATE " + table + " SET owner = ?, expires_at = ? WHERE lock_key = ? AND expires_at <= ?",
+        token,
+        now + ttlMs,
+        key,
+        now
+    )) > 0;
+}
+
+func extendLease(txmod.StoreConnection sql, string table, string key, string token, int ttlMs): bool {
+    int now = time.now();
+    return affected(sql.exec(
+        "UPDATE " + table + " SET expires_at = ? WHERE lock_key = ? AND owner = ? AND expires_at > ?",
+        now + ttlMs,
+        key,
+        token,
+        now
+    )) > 0;
 }
 
 /** Leases as Redis keys (`gebweb:lock:<key>`) set with NX and PX, so expiry follows the Redis clock. */
@@ -241,7 +272,7 @@ export func storeFromConfig(dict<string, any> config): LockStore {
     string driver = (config["driver"] ?? "database") as string;
     dict<string, list<string>> accepted = {
         "database": ["connection", "table", "install"],
-        "redis": ["client", "pool", "address", "password", "db", "poolSize", "prefix"],
+        "redis": ["client", "pool", "address", "password", "db", "poolSize", "tls", "prefix"],
         "memory": [],
     };
     if (!accepted.contains(driver)) {

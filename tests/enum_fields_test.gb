@@ -1,0 +1,91 @@
+/**
+ * @title Enum fields and parameters
+ * @summary Responses encode enums as the JSON module does, bodies, forms and
+ *          path, query and header parameters decode them, and the OpenAPI
+ *          document describes them, for enums declared in another module.
+ */
+import enum_fields_donor as donor;
+import gebweb;
+import json;
+import openapi_spec_check as speccheck;
+import test;
+
+enum Size: string {
+    Small = "s",
+    Large = "l",
+}
+
+class Order {
+    Size size = Size.Small;
+}
+
+@Controller("/orders")
+class OrderController {
+    @Post("")
+    func create(Order order): Order {
+        return order;
+    }
+}
+
+class EnumFieldsTest extends test.Test {
+    func client(): gebweb.TestClient {
+        return gebweb.TestClient(gebweb.app([donor.TicketController, OrderController], {"docs": true}));
+    }
+
+    @test
+    func responsesEncodeEnums(): void {
+        let client = this.client();
+        this.assertEquals("[{\"byTeam\":{\"core\":5},\"colours\":[\"Blue\",\"Red\"],\"priority\":1,\"status\":\"closed\"}]", client.get("/tickets").text());
+        this.assertEquals("{\"byTeam\":{\"core\":5},\"colours\":[],\"priority\":1,\"status\":null}", client.get("/tickets/plain").text());
+        this.assertEquals("[\"Red\"]", client.get("/tickets/colours").text());
+    }
+
+    @test
+    func bodiesAndFormsDecodeEnums(): void {
+        let client = this.client();
+        let created = client.post("/tickets", {"priority": 5, "status": "open", "colours": ["Blue"]});
+        this.assertEquals("{\"priority\":5,\"status\":\"open\",\"colours\":[\"Blue\"]}", created.text());
+        this.assertEquals(400, client.post("/tickets", {"priority": 7}).status);
+        this.assertEquals("{\"size\":\"l\"}", client.form("/orders", {"size": "l"}).text());
+        this.assertEquals(400, client.form("/orders", {"size": "m"}).status);
+    }
+
+    @test
+    func parametersDecodeEnums(): void {
+        let client = this.client();
+        let shown = client.request("GET", "/tickets/5?colour=Blue", null, {"X-Status": "closed"});
+        this.assertEquals("{\"priority\":5,\"colour\":\"Blue\",\"status\":\"closed\"}", shown.text());
+        this.assertEquals("{\"priority\":1,\"colour\":null,\"status\":null}", client.get("/tickets/1").text());
+        let wrong = client.get("/tickets/3");
+        this.assertEquals(400, wrong.status);
+        this.assertTrue(wrong.text().contains("path parameter 'priority' expects one of 1, 5, got '3'"));
+        this.assertEquals(400, client.get("/tickets/1?colour=Green").status);
+    }
+
+    @test
+    func theSpecDescribesEnums(): void {
+        let spec = this.client().get("/openapi.json").json() as dict<string, any>;
+        this.assertEquals([], speccheck.problems(spec));
+        let parameters = json.stringify(spec["paths"]["/tickets/{priority}"]["get"]["parameters"]);
+        this.assertTrue(parameters.contains("{\"name\":\"priority\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\",\"enum\":[1,5]}}"));
+        this.assertTrue(parameters.contains("\"schema\":{\"type\":[\"string\",\"null\"],\"enum\":[\"Red\",\"Blue\",null]}"));
+        this.assertTrue(parameters.contains("\"schema\":{\"type\":[\"string\",\"null\"],\"enum\":[\"open\",\"closed\",null]}"));
+        let ticket = spec["components"]["schemas"]["Ticket"]["properties"];
+        this.assertEquals("{\"type\":\"integer\",\"enum\":[1,5]}", json.stringify(ticket["priority"]));
+        this.assertEquals("{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"Red\",\"Blue\"]}}", json.stringify(ticket["colours"]));
+        let body = spec["components"]["schemas"]["TicketInput"]["properties"];
+        this.assertEquals("{\"type\":[\"string\",\"null\"],\"enum\":[\"open\",\"closed\",null]}", json.stringify(body["status"]));
+        this.assertEquals("{\"type\":\"string\",\"enum\":[\"s\",\"l\"]}", json.stringify(spec["components"]["schemas"]["Order"]["properties"]["size"]));
+    }
+
+    @test
+    func anEnumWithDataCannotBeDescribed(): void {
+        let client = gebweb.TestClient(gebweb.app([donor.ShapeController], {"docs": true}));
+        try {
+            client.get("/openapi.json");
+            this.fail("expected the spec build to fail");
+        } catch (Error e) {
+            this.assertTrue(e.message.contains("OpenAPI cannot describe enum em.Shape: case Circle carries data"));
+        }
+    }
+}

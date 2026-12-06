@@ -26,48 +26,31 @@ the view decides which categories to display and how to style them:
 </form>
 ```
 
+Turn on views and a file session store in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+views:
+  dir: templates
+session:
+  driver: file
+  directory: var/sessions
+  ttl: 3600
+```
+
+Use a persistent, application-owned directory in deployment. Over HTTPS the
+session cookie gets `Secure` automatically. When TLS ends at a proxy the app
+does not trust, add `cookie: {secure: true}` to the section; its keys apply to
+every save the framework makes, including the later flash consumption. See
+[Session stores](24a-session-stores.md#choosing-the-store-in-configuration)
+for the other drivers.
+
 This application acknowledges a submitted name and redirects with two
-notifications. It uses a file session store. The small wrapper sets `Secure` on
-every save, including the framework's later flash consumption, for a deployment
-whose TLS ends at a proxy the app does not trust. Its `save` accepts the
-request and forwards it so the store keeps the request's session id, and its
-`regenerate` forwards the same way for sign-in. Put it in
-`src/notice_app.gb`:
+notifications. Put it in `src/notice_app.gb`:
 
 <!-- doctest:file notice_app.gb -->
 ```gb
 import gebweb;
-import web.session as session;
-
-class BrowserSessions implements session.SessionStore {
-    session.FileSessionStore inner;
-    bool secureCookies;
-
-    func BrowserSessions(string directory, bool secureCookies) {
-        this.inner = session.fileSessionStore(directory, 3600);
-        this.secureCookies = secureCookies;
-    }
-
-    func load(dict<string, any> request): dict<string, any> {
-        return this.inner.load(request);
-    }
-
-    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
-        let cookieOptions = options.copy();
-        cookieOptions["secure"] = this.secureCookies;
-        return this.inner.save(response, data, cookieOptions, request);
-    }
-
-    func regenerate(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
-        let cookieOptions = options.copy();
-        cookieOptions["secure"] = this.secureCookies;
-        return this.inner.regenerate(response, data, cookieOptions, request);
-    }
-
-    func clear(dict<string, any> response, dict<string, any> request): dict<string, any> {
-        return this.inner.clear(response, request);
-    }
-}
 
 class NameInput {
     @Assert.notBlank
@@ -98,17 +81,16 @@ class NoticeController extends gebweb.Controller {
     }
 }
 
-export func build(string sessionDirectory, bool secureCookies = false): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.useViews(app, "templates");
-    gebweb.useSession(app, BrowserSessions(sessionDirectory, secureCookies));
-    return app;
+export func build(): gebweb.GebwebApp {
+    return gebweb.app();
 }
 ```
 
-Use a temporary directory for tests and a persistent, application-owned location
-for deployment. Set `secureCookies` to `true` for an HTTPS browser application.
-The wrapper is application code, not an extra Gebweb configuration option.
+In code, `gebweb.useViews(app, "templates")` and
+`gebweb.useSession(app, session.fileSessionStore(directory, 3600), {"cookie":
+{"secure": true}})` (with `import web.session as session`) do the same. A call
+given a store or options wins over the section, a bare `gebweb.useSession(app)`
+reads it, and `gebweb doctor` reports a section that code overrides.
 For cookie-authenticated forms, also configure [CSRF protection](23-csrf.md);
 the test here isolates flash behavior.
 
@@ -142,7 +124,7 @@ import gebweb;
 import io;
 import notice_app;
 
-let client = gebweb.TestClient(notice_app.build(io.tempDir("flash-example-")));
+let client = gebweb.TestClient(notice_app.build());
 let redirect = client.post("/notice", {"name": "Ada"});
 io.println(redirect.status);
 io.println(redirect.headers["Location"]);
@@ -175,15 +157,15 @@ and return the newest value on subsequent requests.
 
 ## Setup and controller helpers
 
-`gebweb.useSession(app, store)` installs the flash, old-input and validation-error
-view injectors and their response cleanup. `gebweb.useSessionAuth` performs the
+The `session` section, or `gebweb.useSession(app, store)` in code, installs the
+flash, old-input and validation-error view injectors and their response cleanup. `gebweb.useSessionAuth` performs the
 same setup when configuring legacy session authentication. Combining those
 setup calls does not install the response middleware twice.
 
-For composed authentication with `sessionAuthenticator`, configure `useSession`
-explicitly when the app also needs flash/form view state. Choose one store and
-cookie identity for the browser flow. Register it during the app's `build(conn)`
-setup, before serving with `gebweb.cli`; see
+For composed authentication with `sessionAuthenticator`, configure the session
+store (the `session` section or `useSession`) when the app also needs flash/form
+view state. Choose one store and cookie identity for the browser flow, set up
+before serving with `gebweb.cli`; see
 [Getting started](01-getting-started.md) and [Authentication](40-authentication.md).
 
 | Controller helper | Result |
@@ -249,9 +231,10 @@ lower camel case and differ from `useCsrf`'s cookie options:
 Every session cookie the framework writes (flash, form state, their automatic
 consumption, OIDC sign-in) uses these defaults. The request scheme is the one
 the engine resolved, so behind a proxy listed in `trustedProxies` an
-`X-Forwarded-Proto: https` request gets `Secure`. For a persistent policy, pass
-`{"cookie": {...}}` as the third argument of `gebweb.useSession` (or the fifth
-of `useSessionAuth`); those keys apply to every framework save, and a per-flash
+`X-Forwarded-Proto: https` request gets `Secure`. For a persistent policy, set
+the `session` section's `cookie` mapping, or in code pass `{"cookie": {...}}` as
+the third argument of `gebweb.useSession` (or the fifth of `useSessionAuth`);
+those keys apply to every framework save, and a per-flash
 dictionary applies on top for that save only. In your own handlers, pass
 `gebweb.sessionCookieOptions(app, request)` as the options for the same
 attributes.
@@ -287,7 +270,7 @@ import gebweb;
 import io;
 import notice_app;
 
-let client = gebweb.TestClient(notice_app.build(io.tempDir("flash-escape-")));
+let client = gebweb.TestClient(notice_app.build());
 let redirect = client.post("/notice", {"name": "<b>Ada</b>"});
 let page = client.request("GET", "/notice", null, {
     "Cookie": flash_cookies.pair(redirect.headers["Set-Cookie"]),
@@ -327,7 +310,8 @@ For the normal one-shot browser flow, retain the response's latest session cooki
 The store implements `web.session.SessionStore` (`load`, `save`,
 `regenerate` and `clear`); `useSession` rejects a value that does not. The
 `web.session` module provides file, Redis, database, memory and encrypted
-cookie stores, and `gebweb.useSession(app)` can choose one from configuration.
+cookie stores, and the `session` section's `driver` chooses one; a custom
+store is code-only, passed to `gebweb.useSession`.
 [Session stores](24a-session-stores.md) compares them.
 
 | Store factory | Required configuration |

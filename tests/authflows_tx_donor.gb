@@ -1,0 +1,118 @@
+module authflows_tx_donor;
+
+/* Accounts and routes for account flows inside request transactions. */
+import crypt;
+import gebweb;
+
+export const TX_SECRET = "tx-flow-secret-for-tests-0123456789abcdef";
+
+export class Member {
+    string id;
+    string email;
+    string passwordHash;
+
+    func Member(string id, string email, string passwordHash) {
+        this.id = id;
+        this.email = email;
+        this.passwordHash = passwordHash;
+    }
+}
+
+export class Members implements gebweb.UserProvider {
+    gebweb.Database database;
+
+    func Members(gebweb.Database database) {
+        this.database = database;
+        database.exec("CREATE TABLE IF NOT EXISTS tx_members (id TEXT PRIMARY KEY, email TEXT, password_hash TEXT)");
+        database.exec("CREATE TABLE IF NOT EXISTS tx_notes (body TEXT)");
+    }
+
+    func add(string id, string email, string password): void {
+        this.database.exec("INSERT INTO tx_members (id, email, password_hash) VALUES (?, ?, ?)", id, email, crypt.passwordHash(password));
+    }
+
+    func row(string column, string value): ?any {
+        let found = this.database.queryOne("SELECT id, email, password_hash FROM tx_members WHERE " + column + " = ?", value);
+        if (found == null) {
+            return null;
+        }
+        let r = found as dict<string, any>;
+        return Member(r["id"] as string, r["email"] as string, r["password_hash"] as string);
+    }
+
+    func findByEmail(string email): ?any {
+        return this.row("email", email.lower());
+    }
+
+    func findById(string id): ?any {
+        return this.row("id", id);
+    }
+
+    func idOf(any user): string {
+        return (user as Member).id;
+    }
+
+    func emailOf(any user): string {
+        return (user as Member).email;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as Member).passwordHash;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        this.database.exec("UPDATE tx_members SET password_hash = ? WHERE id = ?", hash, this.idOf(user));
+    }
+
+    func isVerified(any user): bool {
+        return true;
+    }
+
+    func markVerified(any user): void {}
+}
+
+class NoteInput {
+    string body;
+    int status = 201;
+}
+
+@Controller("")
+export class TxPages extends gebweb.Controller {
+    gebweb.GebwebApp app;
+    gebweb.Database database;
+
+    func TxPages(gebweb.GebwebApp app, gebweb.Database database) {
+        parent();
+        this.app = app;
+        this.database = database;
+    }
+
+    @Post("/notes")
+    @Auth
+    @Transactional
+    func add(Member user, NoteInput body): gebweb.Response {
+        this.database.exec("INSERT INTO tx_notes (body) VALUES (?)", user.email + ": " + body.body);
+        return this.json({"notes": this.count()}, body.status);
+    }
+
+    @Get("/notes")
+    @Auth
+    func count(): int {
+        return this.database.queryOne("SELECT COUNT(*) AS n FROM tx_notes")["n"] as int;
+    }
+
+    @Post("/sign-out-everywhere/{status}")
+    @Auth
+    @Transactional
+    func signOutEverywhere(Member user, int status): gebweb.Response {
+        gebweb.authFlows(this.app).invalidateSessions(user.id);
+        return this.json({"done": true}, status);
+    }
+
+    @Post("/check-password")
+    @Transactional
+    func checkPassword(NoteInput body): gebweb.Response {
+        let result = gebweb.authFlows(this.app).attempt("ada@example.test", body.body, "10.0.0.9");
+        return this.json({"result": result.status}, 401);
+    }
+}

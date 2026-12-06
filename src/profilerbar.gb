@@ -2,22 +2,9 @@ module gebweb.profilerbar;
 
 import profiler;
 import time;
-import gebweb.config as configmod;
-import gebweb.app as appmod;
 import gebweb.response as respmod;
 
-/* Off unless the environment is explicitly development, so a misspelled or unknown env never exposes it. */
-export func mount(any app, dict<string, any> opts): any {
-    bool enabled = opts.contains("enabled")
-        ? (opts["enabled"] as bool)
-        : configmod.isDevEnv();
-    if (!enabled) { return app; }
-    appmod.before(app, beforeMiddleware());
-    appmod.use(app, afterMiddleware());
-    return app;
-}
-
-func beforeMiddleware(): callable {
+export func beforeMiddleware(): callable {
     return func(any request): ?dict<string, any> {
         request.set("_profilerBar", {"start": time.monotonicNs(), "snap": profiler.snapshot()});
         if (!request.contains("_serverTiming")) { request.set("_serverTiming", []); }
@@ -25,7 +12,7 @@ func beforeMiddleware(): callable {
     };
 }
 
-func afterMiddleware(): callable {
+export func afterMiddleware(): callable {
     return func(any request, any response): any {
         if (!request.contains("_profilerBar")) { return response; }
         # A streamed file response has no in-memory body to inject into; leave it untouched.

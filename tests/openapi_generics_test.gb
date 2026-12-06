@@ -1,0 +1,122 @@
+/**
+ * @title OpenAPI schemas for generic classes
+ * @summary Each concrete instantiation of a generic class gets its own
+ *          component schema with its type parameters substituted, across
+ *          aliased imports, nesting, inheritance and fields.
+ */
+import gebweb;
+import gebweb.repository as repository;
+import json;
+import openapi_generics_donor as donor;
+import openapi_spec_check as speccheck;
+import test;
+
+class Note {
+    int id = 0;
+    string text = "";
+}
+
+@Controller("/notes")
+class NotesController {
+    @Get("")
+    func list(): repository.CursorPage<Note> {
+        return repository.CursorPage<Note>([Note()], null);
+    }
+}
+
+class OpenApiGenericsTest extends test.Test {
+    dict<string, any> spec = {};
+
+    func setUp(): void {
+        let app = gebweb.app([NotesController, donor.GenericController], {"docs": true});
+        this.spec = gebweb.TestClient(app).get("/openapi.json").json() as dict<string, any>;
+    }
+
+    func schemas(): dict<string, any> {
+        return this.spec["components"]["schemas"] as dict<string, any>;
+    }
+
+    func schema(string name): string {
+        return json.stringify(this.schemas()[name]);
+    }
+
+    func returned(string path): string {
+        return json.stringify(this.spec["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]);
+    }
+
+    @test
+    func theSpecIsValid(): void {
+        this.assertEquals([], speccheck.problems(this.spec));
+    }
+
+    @test
+    func eachInstantiationHasItsOwnSchema(): void {
+        this.assertEquals("{\"$ref\":\"#/components/schemas/CursorPage_Note\"}", this.returned("/notes"));
+        this.assertEquals(
+            "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/Note\"}},\"nextCursor\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"items\"]}",
+            this.schema("CursorPage_Note")
+        );
+        for (generic in ["CursorPage", "Page", "Box", "Pair"]) {
+            this.assertFalse(this.schemas().contains(generic));
+        }
+    }
+
+    @test
+    func listsAndOptionalsOfArgumentsAreSubstituted(): void {
+        this.assertEquals("{\"$ref\":\"#/components/schemas/Page_List_Item\"}", this.returned("/generic/lists"));
+        this.assertEquals(
+            "{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/Item\"}}}",
+            json.stringify(this.schemas()["Page_List_Item"]["properties"]["items"])
+        );
+        this.assertEquals("{\"$ref\":\"#/components/schemas/Box_Optional_Item\"}", this.returned("/generic/optional"));
+        this.assertEquals(
+            "{\"type\":\"object\",\"properties\":{\"value\":{\"oneOf\":[{\"$ref\":\"#/components/schemas/Item\"},{\"type\":\"null\"}]}}}",
+            this.schema("Box_Optional_Item")
+        );
+    }
+
+    @test
+    func argumentsBindInDeclaredOrder(): void {
+        this.assertEquals("{\"$ref\":\"#/components/schemas/Pair_Int_Item\"}", this.returned("/generic/pair"));
+        let properties = this.schemas()["Pair_Int_Item"]["properties"];
+        this.assertEquals("{\"$ref\":\"#/components/schemas/Item\"}", json.stringify(properties["key"]));
+        this.assertEquals("{\"type\":\"integer\"}", json.stringify(properties["value"]));
+    }
+
+    @test
+    func nestedInheritedAndFieldInstantiations(): void {
+        this.assertEquals("{\"$ref\":\"#/components/schemas/Box_Page_Item\"}", this.returned("/generic/nested"));
+        this.assertEquals("{\"$ref\":\"#/components/schemas/Page_Item\"}", json.stringify(this.schemas()["Box_Page_Item"]["properties"]["value"]));
+        this.assertEquals(
+            "{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/Item\"}}",
+            json.stringify(this.schemas()["ItemPage"]["properties"]["items"])
+        );
+        this.assertEquals("{\"type\":\"integer\"}", json.stringify(this.schemas()["ItemPage"]["properties"]["total"]));
+        let report = this.schemas()["Report"]["properties"];
+        this.assertEquals("{\"$ref\":\"#/components/schemas/Box_Item\"}", json.stringify(report["featured"]));
+        this.assertEquals(
+            "{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/Page_Item\"}}",
+            json.stringify(report["history"])
+        );
+    }
+
+    @test
+    func listResponsesAndRequestBodies(): void {
+        this.assertEquals(
+            "{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/Box_Item\"}}",
+            this.returned("/generic/boxes")
+        );
+        let body = this.spec["paths"]["/generic/boxes"]["post"]["requestBody"]["content"]["application/json"]["schema"];
+        this.assertEquals("{\"$ref\":\"#/components/schemas/Box_Item\"}", json.stringify(body));
+    }
+
+    @test
+    func serializationGroupsApplyInsideInstantiations(): void {
+        string ref = this.returned("/generic/accounts");
+        this.assertTrue(ref.contains("Page_Account__read_"));
+        string key = ref.substring(ref.indexOf("schemas/") + 8, ref.length() - 2);
+        let page = this.schemas()[key]["properties"]["items"]["items"]["$ref"] as string;
+        let account = this.schemas()[page.substring(page.indexOf("schemas/") + 8, page.length())]["properties"] as dict<string, any>;
+        this.assertEquals(["name"], account.keys());
+    }
+}

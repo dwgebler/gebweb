@@ -1,0 +1,131 @@
+/**
+ * @title Discovery mounts @ApiResource classes
+ * @summary `gebweb.app()` with no controller list mounts every loaded
+ * `@ApiResource` class, including ones from imported modules and subclasses
+ * with their own decorator, without building repositories before a request.
+ * An explicit list stays the complete set, and listing or adding a resource
+ * that discovery also finds mounts it once.
+ */
+import gebweb;
+import gebweb.openapi as openapi;
+import io;
+import json;
+import resource_discovery_donor as donor;
+import test;
+
+@Controller("/plain")
+class PlainController {
+    @Get("")
+    func index(): string {
+        return "plain";
+    }
+}
+
+class ResourceDiscoveryTest extends test.Test {
+    func setUp(): void {
+        donor.built.set("donated", 0);
+        donor.built.set("special", 0);
+    }
+
+    func paths(gebweb.GebwebApp app): list<string> {
+        list<string> out = [];
+        for (r in gebweb.routes(app)) {
+            out.push("${r["method"]} ${r["path"]}");
+        }
+        return out;
+    }
+
+    func count(list<string> paths, string path): int {
+        int n = 0;
+        for (p in paths) {
+            if (p == path) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    @test
+    func routesListImportedResourcesWithoutBuildingRepositories(): void {
+        let app = gebweb.app();
+
+        let paths = this.paths(app);
+
+        this.assertEquals(1, this.count(paths, "GET /donated-gadgets"));
+        this.assertEquals(1, this.count(paths, "POST /donated-gadgets"));
+        this.assertEquals(1, this.count(paths, "GET /special-gadgets/{id}"));
+        this.assertTrue(paths.contains("GET /plain"));
+        this.assertEquals(0, donor.built.get("donated"));
+        this.assertEquals(0, donor.built.get("special"));
+        let spec = openapi.build({}, app.routeMetadata, null);
+        let specPaths = spec["paths"] as dict<string, any>;
+        this.assertTrue(specPaths.contains("/donated-gadgets"));
+        this.assertTrue(specPaths.contains("/special-gadgets/{id}"));
+    }
+
+    @test
+    func discoveredResourcesAnswerRequests(): void {
+        let client = gebweb.TestClient(gebweb.app([], {"docs": false}));
+
+        client.post("/donated-gadgets", {"name": "lamp"}).assertStatus(201);
+        client.post("/special-gadgets", {"name": "laser"}).assertStatus(201);
+
+        this.assertEquals("lamp", client.get("/donated-gadgets/g1").json()["name"]);
+        this.assertEquals("laser", client.get("/special-gadgets/s1").json()["name"]);
+        this.assertEquals(1, (client.get("/donated-gadgets").json()["items"] as list<any>).length());
+        this.assertEquals(1, (client.get("/special-gadgets").json()["items"] as list<any>).length());
+    }
+
+    @test
+    func listedOrAddedResourceMountsOnce(): void {
+        let app = gebweb.app();
+        gebweb.addControllers(app, [donor.DonatedGadget]);
+
+        let paths = this.paths(app);
+
+        this.assertEquals(1, this.count(paths, "GET /donated-gadgets"));
+        this.assertEquals(1, this.count(paths, "GET /special-gadgets"));
+    }
+
+    @test
+    func explicitListStaysTheCompleteSet(): void {
+        let app = gebweb.app([donor.SpecialGadget]);
+
+        this.assertEquals(
+            ["DELETE /special-gadgets/{id}", "GET /special-gadgets", "GET /special-gadgets/{id}", "PATCH /special-gadgets/{id}", "POST /special-gadgets", "PUT /special-gadgets/{id}"],
+            this.paths(app).sorted()
+        );
+    }
+
+    @test
+    func cachedDiscoveryMountsResources(): void {
+        let dir = io.tempDir();
+        let cachePath = dir + "/resource-discovery.json";
+        gebweb.discoverCached(gebweb.app(), cachePath);
+        let app = gebweb.app();
+
+        let report = gebweb.discoverCached(app, cachePath);
+
+        this.assertTrue(report.controllers.contains("DonatedGadget"));
+        this.assertEquals(1, this.count(this.paths(app), "GET /donated-gadgets/{id}"));
+        gebweb.TestClient(app).post("/donated-gadgets", {"name": "cached"}).assertStatus(201);
+        io.remove(dir);
+    }
+
+    @test
+    func cacheFromBeforeResourceDiscoveryIsRescanned(): void {
+        let dir = io.tempDir();
+        let cachePath = dir + "/resource-discovery.json";
+        gebweb.discoverCached(gebweb.app(), cachePath);
+        let manifest = json.parse(io.readText(cachePath)) as dict<string, any>;
+        manifest.delete("format");
+        manifest["controllers"] = ["PlainController"];
+        io.writeText(cachePath, json.stringify(manifest));
+        let app = gebweb.app();
+
+        let report = gebweb.discoverCached(app, cachePath);
+
+        this.assertTrue(report.controllers.contains("SpecialGadget"));
+        io.remove(dir);
+    }
+}

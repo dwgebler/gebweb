@@ -11,11 +11,27 @@ Delivery is at least once. The queue fences stale claims and records outcomes,
 but an external effect can succeed before the worker records completion. Make
 handlers idempotent and keep request latency independent of that work.
 
+The `jobs` section of `config/services.yaml` turns the queue on; see
+[Queue configuration](#queue-configuration) for its keys and the
+`gebweb.useJobs` call that does the same in code.
+
 ## A runnable application
 
 This SQLite application accepts a welcome request and records a receipt in a
 worker. The receipt's primary key makes repeating that effect harmless.
 Controllers and handlers share a repository holding the database connection.
+The configuration declares the database and the queue:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:welcome.db"
+  txLock: immediate
+jobs:
+  pollIntervalMs: 1
+```
+
+`DATABASE_URL` overrides the URL, in the same format `gebweb migrate` uses.
 
 Put this in `src/welcome_app.gb`:
 
@@ -84,39 +100,38 @@ class WelcomeController {
     }
 }
 
-export func build(db.Connection conn): gebweb.GebwebApp {
-    conn.migrate([
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    let app = gebweb.app([], opts);
+    gebweb.connection(app).migrate([
         {
             "id": "001_create_receipts",
             "sql": "CREATE TABLE receipts (user_id TEXT PRIMARY KEY, message TEXT NOT NULL)",
         },
     ]);
-    let app = gebweb.app();
-    gebweb.useJobs(app, conn, {"pollIntervalMs": 1});
-    gebweb.registerInstance(app, ReceiptRepository, ReceiptRepository(conn));
-    gebweb.discover(app);
     return app;
 }
 ```
 
-Discovery constructs the `@Tag("job.handler")` service through DI and registers
-its decorated methods. It also mounts the `@Controller` routes. Configure jobs
-and dependencies before discovery; a worker does not automatically discover
-handlers when `runWorker` is called.
+At startup, discovery constructs the `@Tag("job.handler")` service through DI,
+which injects the default connection into `ReceiptRepository`, and registers
+its decorated methods. It also mounts the `@Controller` routes. The startup
+phase runs when `TestClient`, a worker entry point or `gebweb.cli` first uses
+the app, so the HTTP process and a worker built from the same `build` share
+handlers and queue settings.
 
-The test below sends the same request twice before draining. Both responses
+The `connections` option points the test at an in-memory database. The test
+below sends the same request twice before draining. Both responses
 refer to the same active job, and the request itself has not written a receipt:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import gebweb.jobs as jobsmod;
 import io;
 import welcome_app;
 
-let conn = db.connect("sqlite", ":memory:");
-let app = welcome_app.build(conn);
+let app = welcome_app.build({"connections": {"default": "sqlite::memory:"}});
+let conn = gebweb.connection(app);
 let client = gebweb.TestClient(app);
 let first = client.post("/welcome", {"userId": "u-1", "name": "Ada"});
 let second = client.post("/welcome", {"userId": "u-1", "name": "Ada"});
@@ -128,7 +143,6 @@ gebweb.runWorker(app, {"drainOnce": true});
 io.println(conn.queryOne("SELECT message FROM receipts WHERE user_id = ?", "u-1")["message"]);
 let config = app.jobConfig as jobsmod.JobConfig;
 io.println(jobsmod.stats(config)["completed"]);
-conn.close();
 ```
 
 ```text
@@ -150,12 +164,37 @@ external broker cannot join it; use an outbox for those boundaries, or
 
 ## Queue configuration
 
-Call `gebweb.useJobs(app, conn, opts = {})` once during construction. New
-queues initialize versioned `geblang_jobs_*` tables. Producers and workers must
-use the same database, namespace and table prefix.
+The `jobs` section of `config/services.yaml` turns the queue on at startup;
+its keys are the options below:
+
+```yaml
+jobs:
+  connection: default
+  pollIntervalMs: 500
+  maxAttempts: 3
+```
+
+In code, call `gebweb.useJobs(app, conn = null, opts = {})` once during
+construction; a call given a connection or options replaces the section, a
+bare `gebweb.useJobs(app)` reads it, and `gebweb doctor` reports a section
+that code overrides. The queue runs on `conn`, else on the `connection`
+option (a `db.Connection` in code, or the name of a connection declared in
+the [database section](29-services-yaml.md#databases)), else on the default
+connection. The connection resolves at startup, where new queues initialize
+versioned `geblang_jobs_*` tables; `enqueue` and the workers resolve it first if
+they run before startup. The call order relative to the `database` section or
+`registerInstance(app, db.Connection, conn)` does not matter. An unknown name or
+a missing default fails startup with a message naming it. Producers and workers
+must use the same database, namespace and table prefix.
+
+<!-- doctest:fragment context=app -->
+```gb
+gebweb.useJobs(app, opts: {"connection": "default", "pollIntervalMs": 500});
+```
 
 | Option | Default | Effect |
 |--------|---------|--------|
+| `connection` | the default connection | A declared connection name, or in code a `db.Connection`; used when `conn` is not passed. |
 | `pollIntervalMs` | `1000` | Positive interval between empty queue polls. |
 | `maxAttempts` | `5` | Total attempt ceiling, including the initial attempt. |
 | `backoffMs` | `[1000, 5000, 30000, 120000, 600000]` | Retry delays in milliseconds; the last value is reused. |
@@ -168,7 +207,7 @@ use the same database, namespace and table prefix.
 
 Use a non-empty list of non-negative retry delays. A populated legacy
 `gebweb_jobs` table requires the explicit [maintenance migration](#maintenance-migration)
-before `useJobs`; an empty legacy table is ignored.
+before the queue starts; an empty legacy table is ignored.
 
 ## Enqueuing and handlers
 
@@ -307,23 +346,13 @@ in `src/welcome_worker.gb`:
 <!-- doctest:file welcome_worker.gb -->
 ```gb
 module welcome_worker;
-import db;
 import gebweb;
 import log;
-import sys;
 import welcome_app;
 
 export func main(list<string> args): int {
-    let conn = db.Connection({
-        "driver": "sqlite",
-        "dsn": sys.getenv("DATABASE_URL") ?? "welcome.db",
-        "txLock": "immediate",
-    });
-    let app = welcome_app.build(conn);
+    let app = welcome_app.build();
     gebweb.useLogger(app, log.stderr());
-    gebweb.onShutdown(app, "database", func(): void {
-        conn.close();
-    });
     try {
         return gebweb.workerCli(app, args);
     } finally {
@@ -333,7 +362,7 @@ export func main(list<string> args): int {
 ```
 
 The worker sends framework diagnostics to stderr, keeping stdout available for
-operator-command results. A finite smoke run on an empty queue returns without
+operator-command results. `gebweb.shutdown` closes the configured connection. A finite smoke run on an empty queue returns without
 starting a listener:
 
 <!-- doctest:run -->
@@ -347,10 +376,6 @@ io.println(welcome_worker.main(["--once"]));
 ```text
 0
 ```
-
-The `DATABASE_URL` value above is the app's SQLite connection string, not the
-migration CLI's scheme-prefixed URL. Choose and document one convention for
-your app; the framework does not automatically translate environment values.
 
 ```sh
 gebweb worker --entry welcome_worker
@@ -387,23 +412,13 @@ Keep the HTTP process separate from worker argument parsing:
 <!-- doctest:run file=main.gb -->
 ```gb
 module main;
-import db;
 import gebweb;
 import gebweb.cli as cli;
-import sys;
 import welcome_app;
 
 export func main(list<string> args): int {
     cli.checkArgs(args, {"name": "welcome"});
-    let conn = db.Connection({
-        "driver": "sqlite",
-        "dsn": sys.getenv("DATABASE_URL") ?? "welcome.db",
-        "txLock": "immediate",
-    });
-    let app = welcome_app.build(conn);
-    gebweb.onShutdown(app, "database", func(): void {
-        conn.close();
-    });
+    let app = welcome_app.build();
     gebweb.cli(app, {"name": "welcome", "port": 8080});
     return 0;
 }
@@ -418,7 +433,8 @@ POST    /welcome                      WelcomeController.create
 
 Both entry points load the same handlers and queue settings. In production,
 configure a suitable poll interval, bound payload sizes and give workers the
-same persistent database as the HTTP producers.
+same persistent database as the HTTP producers, through the same
+`DATABASE_URL`.
 
 ### Worker options and priorities
 
@@ -437,8 +453,8 @@ control. Its main options are:
 | `shutdownTimeoutMs` | `30000` | Worker shutdown budget. |
 | `maxStoreFailures` | `10` | Consecutive admission-store failures before the worker fails. |
 
-`pollIntervalMs` and lease/heartbeat settings come from `useJobs`, rather than
-worker-option overrides. `GEBWEB_WORKER_JOBS` supplies a comma-separated name
+`pollIntervalMs` and lease/heartbeat settings come from the `jobs` section or
+`useJobs`, rather than worker-option overrides. `GEBWEB_WORKER_JOBS` supplies a comma-separated name
 filter only when `names` is absent. The module CLI's `--job` selections override
 its environment-derived default.
 
@@ -486,7 +502,19 @@ still bound useful concurrency.
 
 ### In-process worker
 
-For a single-process deployment, `useJobs` can configure an embedded worker:
+For a single-process deployment, the queue can run an embedded worker.
+`inProcessWorker: true` uses the default worker options; a mapping sets them:
+
+```yaml
+jobs:
+  inProcessWorker:
+    queues: [default, reports]
+    maxConcurrency: 4
+    queueConcurrency:
+      reports: 1
+```
+
+The same in code:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -592,7 +620,15 @@ pending
 
 ## Scheduled tasks
 
-Configure jobs before `gebweb.useScheduler`. A scheduled method takes no
+A `scheduler` section turns the scheduler on at startup, as
+`gebweb.useScheduler(app, opts = {})` does in code (see
+[Configuration](#configuration)). It runs on the `connection` option (a
+declared connection name, or in code a `db.Connection`), else on the job
+queue's connection when jobs are configured, else on the default connection.
+Like the queue, it resolves the connection and creates its tables at startup,
+so the queue and the scheduler may be set up in either order. Queued execution
+needs the job queue and the queue's connection. The `conn` option of earlier
+versions is rejected; use `connection`. A scheduled method takes no
 arguments; use constructor injection for its dependencies. Cron expressions
 have five numeric fields and run in UTC:
 
@@ -670,7 +706,7 @@ queue. Register scheduled handlers before starting either scheduler or worker.
 | Scheduler option | Default | Effect |
 |------------------|---------|--------|
 | `execution` | `"direct"` | Direct callbacks or durable queued publication. |
-| `conn` | Job queue's connection | Connection used by scheduling; queued mode must use that exact connection. |
+| `connection` | Job queue's connection | Connection used by scheduling; queued mode must use that exact connection. |
 | `tickIntervalMs` | `30000` | Positive interval between checks. |
 | `leaseSec` | `60` | Direct scheduler's leader lease in seconds. |
 | `workerId` | `<hostname>:<pid>` | Direct scheduler's leader identity. |
@@ -699,8 +735,9 @@ when saturated workers could delay schedule checks:
 gebweb worker --entry welcome_worker --scheduler-only
 ```
 
-That command requires the entry module to configure a scheduler; add
-`useScheduler` and scheduled-handler registration to its factory first.
+That command requires the entry module's app to have a scheduler: add a
+`scheduler` section (or `useScheduler` in its factory) and register the
+scheduled handlers first.
 
 ### Runs that must not overlap
 
@@ -785,11 +822,33 @@ records are not invented. Incomplete migrations block queue startup. Never run
 old and new workers together. Keep the backup until counts and terminal states
 have been checked.
 
+## Configuration
+
+The `jobs` and `scheduler` sections of `config/services.yaml` turn the queue
+and the scheduler on at startup, with the options of `useJobs` and
+`useScheduler` as keys (`connection` names a declared database connection).
+This is the recommended setup; the examples above that call `useJobs` with a
+connection do so to stay self-contained:
+
+```yaml
+jobs:
+  pollIntervalMs: 500
+  maxAttempts: 3
+  inProcessWorker: true
+scheduler:
+  tickIntervalMs: 1000
+```
+
+`gebweb.useJobs(app)` and `gebweb.useScheduler(app)` with no options read the
+sections; a call with options or a connection replaces them. Handlers
+registered before startup, and discovered `@Tag("job.handler")` classes, bind
+to the configured queue. See [Feature sections](29-services-yaml.md#feature-sections).
+
 ## Reference
 
 | API | Purpose |
 |-----|---------|
-| `gebweb.useJobs(app, conn, opts = {})` | Configure a durable queue. |
+| `gebweb.useJobs(app, conn = null, opts = {})` | Configure a durable queue on `conn`, `opts.connection` or the default connection. |
 | `gebweb.registerJobHandlers(app, instances)` | Register decorated methods on supplied instances. |
 | `gebweb.enqueue(app, name, payload, opts = {})` | Enqueue work or return an active deduplicated ID. |
 | `gebweb.runWorker(app, opts = {})` | Run a worker; finite options are useful in tests. |

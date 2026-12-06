@@ -1,0 +1,92 @@
+/**
+ * @title Empty configuration files
+ * @summary An empty, comment-only or whitespace-only services file, overlay or
+ * import loads as an empty mapping; a list or scalar at the top level fails,
+ * naming the file.
+ */
+import test;
+import io;
+import sys;
+import gebweb;
+
+class EmptyConfigFilesTest extends test.Test {
+    string dir = "";
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-empty-config-");
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "staging");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func write(string name, string body): void {
+        io.writeText(this.dir + "/" + name, body);
+    }
+
+    func load(): gebweb.GebwebApp {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func loadError(): string {
+        try {
+            this.load();
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    @test
+    func emptyFilesLoadAsEmptyMappings(): void {
+        for (body in ["", "# only a comment\n", "   \n\n  \n"]) {
+            this.write("services.yaml", body as string);
+            this.assertEquals("", this.loadError());
+            this.write("services_staging.yaml", body as string);
+            this.assertEquals("", this.loadError());
+            this.write("services.yaml", "imports:\n  - extra.yaml\nparameters:\n  name: board\n");
+            this.write("extra.yaml", body as string);
+            let app = this.load();
+            this.assertEquals("board", gebweb.getParameter(app, "name"));
+            gebweb.TestClient(app);
+            io.remove(this.dir + "/services_staging.yaml");
+            io.remove(this.dir + "/extra.yaml");
+        }
+    }
+
+    @test
+    func emptyOverlayKeepsTheBaseSections(): void {
+        this.write("services.yaml", "parameters:\n  name: board\n");
+        this.write("services_staging.yaml", "# nothing differs in staging\n");
+        this.assertEquals("board", gebweb.getParameter(this.load(), "name"));
+    }
+
+    @test
+    func aNonMappingTopLevelFailsNamingTheFile(): void {
+        dict<string, string> cases = {"- a\n- b\n": "list", "hello\n": "string", "42\n": "int"};
+        for (body, kind in cases) {
+            for (file in ["services.yaml", "services_staging.yaml", "extra.yaml"]) {
+                this.write("services.yaml", "imports:\n  - { resource: extra.yaml, optional: true }\n");
+                this.write(file as string, body as string);
+                string message = this.loadError();
+                this.assertContains(message, this.dir + "/" + (file as string));
+                this.assertContains(message, "must be a mapping of sections at the top level (got " + (kind as string) + ")");
+                for (other in ["services_staging.yaml", "extra.yaml"]) {
+                    if (io.exists(this.dir + "/" + (other as string))) {
+                        io.remove(this.dir + "/" + (other as string));
+                    }
+                }
+            }
+        }
+    }
+}

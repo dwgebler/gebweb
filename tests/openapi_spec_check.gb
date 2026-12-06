@@ -1,0 +1,50 @@
+module openapi_spec_check;
+import re;
+
+/** Problems that make an OpenAPI document invalid: `$ref`s naming nothing and malformed component keys. */
+export func problems(dict<string, any> spec): list<string> {
+    list<string> found = [];
+    collectRefs(spec, spec, found);
+    let components = (spec["components"] ?? {}) as dict<string, any>;
+    for (kind, entries in components) {
+        for (key in (entries as dict<string, any>).keys()) {
+            if (!re.test("^[a-zA-Z0-9._-]+$", key as string)) {
+                found.push("invalid component key ${kind}/${key}");
+            }
+        }
+    }
+    return found;
+}
+
+func collectRefs(any node, dict<string, any> spec, list<string> found): void {
+    if (node instanceof dict) {
+        for (key, value in node as dict<string, any>) {
+            if (key == "$ref" && value instanceof string) {
+                if (!resolves(spec, value as string)) {
+                    found.push("dangling $ref " + (value as string));
+                }
+            } else {
+                collectRefs(value, spec, found);
+            }
+        }
+    } else if (node instanceof list) {
+        for (item in node as list<any>) {
+            collectRefs(item, spec, found);
+        }
+    }
+}
+
+func resolves(dict<string, any> spec, string ref): bool {
+    if (!ref.startsWith("#/")) {
+        return false;
+    }
+    any node = spec;
+    for (part in ref.substring(2, ref.length()).split("/")) {
+        string key = (part as string).replace("~1", "/").replace("~0", "~");
+        if (!(node instanceof dict) || !(node as dict<string, any>).contains(key)) {
+            return false;
+        }
+        node = (node as dict<string, any>)[key];
+    }
+    return true;
+}

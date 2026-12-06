@@ -1,0 +1,91 @@
+/**
+ * @title Database URL masking
+ * @summary gebweb.config.maskDatabaseUrl masks passwords with the engine's
+ * pkg/dburl.Redact rule (REDACT_CASES is its TestRedact table) and masks input
+ * it cannot parse instead of echoing the password.
+ */
+import test;
+import gebweb.config as configmod;
+
+let REDACT_CASES = {
+    "postgres://app:secret@localhost/shop": "postgres://app:xxxxx@localhost/shop",
+    "postgres://app@localhost/shop": "postgres://app@localhost/shop",
+    "mysql://app:p@ss@localhost/shop": "mysql://app:xxxxx@localhost/shop",
+    "postgres://localhost/shop?user=a&password=secret": "postgres://localhost/shop?user=a&password=xxxxx",
+    "postgres://localhost:5432/shop?email=a@b": "postgres://localhost:5432/shop?email=a@b",
+    "sqlite:app.db": "sqlite:app.db",
+    "postgres://app:se?cret@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://app:123?secret@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://app:se/cret@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://app:a/b?c@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://app:se#cret@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://app:se@cret@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://app:se:cret@db/shop": "postgres://app:xxxxx@db/shop",
+    "mysql://app:se?cret@db/shop?x=1": "mysql://app:xxxxx@db/shop?x=1",
+    "postgres://app:secret@db/shop?email=a@b": "postgres://app:xxxxx@db/shop?email=a@b",
+    "postgres://app:secret": "postgres://app:xxxxx",
+    "postgres://app:se/cret": "postgres://app:xxxxx",
+    "postgres://[::1]/shop": "postgres://[::1]/shop",
+    "postgres://app:secret@[::1]:5432/shop": "postgres://app:xxxxx@[::1]:5432/shop",
+    "postgres://db/shop?Pass%77ord=secret&a=1": "postgres://db/shop?Pass%77ord=xxxxx&a=1",
+    "postgres://db/shop?password=": "postgres://db/shop?password=xxxxx",
+    "sqlite:app.db?password=secret&_fk=1": "sqlite:app.db?password=xxxxx&_fk=1",
+    "host=db user=app password=secret dbname=shop": "xxxxx",
+    "app:secret@tcp(db:3306)/shop": "xxxxx@tcp(db:3306)/shop",
+    "": "",
+};
+
+let GEBWEB_CASES = {
+    "postgresql://app:s3cr3t@db.internal:5432/shop?sslmode=require": "postgresql://app:xxxxx@db.internal:5432/shop?sslmode=require",
+    "mysql://app:secret@db:3306/shop?parseTime=true": "mysql://app:xxxxx@db:3306/shop?parseTime=true",
+    "postgres://app:secret@[::1]:5432/shop": "postgres://app:xxxxx@[::1]:5432/shop",
+    "postgres://[::1]/shop": "postgres://[::1]/shop",
+    "postgres://localhost/shop?Pass%77ord=secret": "postgres://localhost/shop?Pass%77ord=xxxxx",
+    "postgres://localhost/shop?PASSWORD=secret&a=1": "postgres://localhost/shop?PASSWORD=xxxxx&a=1",
+    "postgres://localhost/shop?password=": "postgres://localhost/shop?password=xxxxx",
+    "sqlite::memory:": "sqlite::memory:",
+    "sqlite:///var/app.db": "sqlite:///var/app.db",
+    "sqlite:app.db?password=secret&_fk=1": "sqlite:app.db?password=xxxxx&_fk=1",
+    "": "",
+};
+
+let MALFORMED_CASES = {
+    "postgres://app:se?cret@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://app:a/b?c@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://app:secret": "postgres://app:xxxxx",
+    "postgres://app:%zz@db/shop": "postgres://app:xxxxx@db/shop",
+    "postgres://localhost/shop?%zz=1&password=secret": "postgres://localhost/shop?%zz=1&password=xxxxx",
+    "host=db user=app password=secret dbname=shop": "xxxxx",
+    "app:secret@tcp(db:3306)/shop": "xxxxx@tcp(db:3306)/shop",
+    "postgres:app:secret@db/shop": "xxxxx@db/shop",
+};
+
+class DatabaseUrlMaskingTest extends test.Test {
+    func check(dict<string, any> cases): void {
+        for (raw, want in cases) {
+            string label = (raw as string) + " -> ";
+            this.assertEquals(label + (want as string), label + configmod.maskDatabaseUrl(raw as string));
+        }
+    }
+
+    @test
+    func matchesTheCliRedactCases(): void {
+        this.check(REDACT_CASES);
+    }
+
+    @test
+    func masksPostgresMysqlSqliteAndQueryPasswords(): void {
+        this.check(GEBWEB_CASES);
+    }
+
+    @test
+    func neverEchoesAPasswordItCannotParse(): void {
+        this.check(MALFORMED_CASES);
+        for (raw in MALFORMED_CASES.keys()) {
+            string masked = configmod.maskDatabaseUrl(raw as string);
+            for (fragment in ["cret", "b?c", "%zz@"]) {
+                this.assertFalse(masked.contains(fragment as string));
+            }
+        }
+    }
+}

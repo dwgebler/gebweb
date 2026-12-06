@@ -1,0 +1,170 @@
+/**
+ * @title Startup phase
+ * @summary Serving, test clients and workers run the startup phase once per
+ * app; route printing and entity-schema export open nothing; a startup
+ * failure shuts the app down and rethrows; connections built from
+ * configuration close after the shutdown hooks, in reverse open order.
+ */
+import test;
+import db;
+import io;
+import sys;
+import gebweb;
+import fixtures.log_capture as logcap;
+
+let BAD_URL = "postgres://app:secret@127.0.0.1:1/app";
+
+class StartupPhaseTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-startup-");
+    }
+
+    func tearDown(): void {
+        for (name in ["GEBWEB_PRINT_ROUTES", "GEBWEB_ENTITY_SCHEMA", "DATABASE_REPLICA_URL"]) {
+            sys.unsetenv(name);
+        }
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, yaml);
+        let app = gebweb.app([]);
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func sqliteUrl(string name): string {
+        return "sqlite:" + this.dir + "/" + name + ".db";
+    }
+
+    @test
+    func runsOncePerAppAcrossEntryPoints(): void {
+        let app = this.configured("database:\n  url: \"" + this.sqliteUrl("main") + "\"\n");
+        let early = gebweb.resolve(app, db.Connection) as db.Connection;
+        gebweb.TestClient(app);
+        gebweb.TestClient(app);
+        gebweb.listen(app, "127.0.0.1:0");
+        this.assertEquals(1, app.ownedResources.length());
+        this.assertTrue(gebweb.connection(app) is early);
+        this.assertTrue(gebweb.shutdown(app));
+        this.assertThrows(func(): void {
+            early.queryOne("select 1");
+        });
+    }
+
+    @test
+    func routeAndEntitySchemaModesOpenNothing(): void {
+        let app = this.configured("database:\n  url: \"" + BAD_URL + "\"\n");
+        sys.setenv("GEBWEB_PRINT_ROUTES", "1");
+        gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        gebweb.serve(app, "127.0.0.1:0");
+        sys.unsetenv("GEBWEB_PRINT_ROUTES");
+        string schema = this.dir + "/schema.json";
+        sys.setenv("GEBWEB_ENTITY_SCHEMA", schema);
+        gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        sys.unsetenv("GEBWEB_ENTITY_SCHEMA");
+        this.assertTrue(io.exists(schema));
+        this.assertEquals(0, app.ownedResources.length());
+        this.assertThrows(func(): void {
+            gebweb.TestClient(app);
+        }, "database connection 'default' (postgres://app:xxxxx@127.0.0.1:1/app) failed to open");
+    }
+
+    @test
+    func failureClosesWhatOpenedAndRethrows(): void {
+        for (entry in ["testclient", "cli"]) {
+            let app = this.configured(
+                "database:\n  url: \"" + this.sqliteUrl("main") + "\"\n  connections:\n    replica:\n      url: \"" + BAD_URL + "\"\n"
+            );
+            list<string> hooks = [];
+            gebweb.onShutdown(app, "user", func(): void {
+                hooks.push("ran");
+            });
+            string failure = "";
+            try {
+                if (entry == "cli") {
+                    gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+                } else {
+                    gebweb.TestClient(app);
+                }
+            } catch (Error error) {
+                failure = error.message;
+            }
+            this.assertTrue(
+                failure.startsWith("gebweb: database connection 'replica' (postgres://app:xxxxx@127.0.0.1:1/app) failed to open: ")
+            );
+            this.assertFalse(failure.contains("secret"));
+            this.assertEquals("ran", hooks.join(","));
+            this.assertTrue(gebweb.isDraining(app));
+            this.assertEquals(0, app.ownedResources.length());
+            let main = gebweb.connection(app);
+            this.assertThrows(func(): void {
+                main.queryOne("select 1");
+            });
+            this.assertThrows(func(): void {
+                gebweb.TestClient(app);
+            }, "gebweb: startup already failed: gebweb: database connection 'replica' (postgres://app:xxxxx@127.0.0.1:1/app) failed to open");
+        }
+    }
+
+    @test
+    func workerEntryPointsRunStartup(): void {
+        list<callable> entries = [
+            func(gebweb.GebwebApp app): void {
+                gebweb.workerCli(app, []);
+            },
+            func(gebweb.GebwebApp app): void {
+                gebweb.runWorker(app, {"drainOnce": true});
+            },
+            func(gebweb.GebwebApp app): void {
+                gebweb.runMessageWorker(app);
+            },
+            func(gebweb.GebwebApp app): void {
+                gebweb.tickScheduler(app);
+            },
+        ];
+        for (run in entries) {
+            let app = this.configured("database:\n  url: \"" + BAD_URL + "\"\n");
+            this.assertThrows(func(): void {
+                run(app);
+            }, "gebweb: database connection 'default' (postgres://app:xxxxx@127.0.0.1:1/app) failed to open");
+        }
+    }
+
+    @test
+    func configuredConnectionsCloseAfterHooksInReverseOpenOrder(): void {
+        let app = this.configured(
+            "database:\n  url: \"" + this.sqliteUrl("main") + "\"\n  connections:\n    first:\n      url: \"" + this.sqliteUrl("first") + "\"\n    second:\n      url: \"" + this.sqliteUrl("second") + "\"\n"
+        );
+        let capture = logcap.Capture();
+        gebweb.useLogger(app, capture.handle);
+        list<string> seen = [];
+        gebweb.onShutdown(app, "user", func(): void {
+            for (name in ["default", "first", "second"]) {
+                gebweb.connection(app, name).queryOne("select 1");
+                seen.push(name);
+            }
+        });
+        gebweb.TestClient(app);
+        this.assertTrue(gebweb.shutdown(app));
+        this.assertEquals("default,first,second", seen.join(","));
+        list<string> tail = [];
+        for (message in capture.messages()) {
+            if (message.startsWith("shutdown hook") || message.startsWith("closed")) {
+                tail.push(message.startsWith("shutdown hook") ? "hook" : message);
+            }
+        }
+        this.assertEquals(
+            [
+                "hook",
+                "closed database connection 'second'",
+                "closed database connection 'first'",
+                "closed database connection 'default'",
+            ],
+            tail
+        );
+    }
+}

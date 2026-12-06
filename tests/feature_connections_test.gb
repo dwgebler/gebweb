@@ -1,0 +1,413 @@
+/**
+ * @title Feature connections
+ * @summary useJobs, useScheduler, authFlows and useTransactions run on the
+ * default connection, a named one or an explicit db.Connection; the
+ * connection resolves and the feature tables are created at startup, in any
+ * call order, with clear errors for unknown names and a missing default.
+ */
+import test;
+import db;
+import io;
+import sys;
+import gebweb;
+import feature_connections_donor as donor;
+import authflows_donor as accounts;
+
+let DB_VARS = ["DATABASE_URL", "DATABASE_REPLICA_URL", "DB_DRIVER"];
+
+class FeatureConnectionsTest extends test.Test {
+    string dir = "";
+    dict<string, any> saved = {};
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-featconn-");
+        this.saved = {};
+        for (name in DB_VARS) {
+            this.saved[name] = sys.getenv(name);
+            sys.unsetenv(name);
+        }
+        donor.notes["count"] = 0;
+    }
+
+    func tearDown(): void {
+        for (name in DB_VARS) {
+            let value = this.saved[name];
+            if (value == null) {
+                sys.unsetenv(name);
+            } else {
+                sys.setenv(name, value as string);
+            }
+        }
+        io.remove(this.dir);
+    }
+
+    func url(string name): string {
+        string file = this.dir + "/" + name + ".db";
+        let conn = db.connect("sqlite:" + file);
+        conn.exec("create table if not exists which (name text)");
+        conn.exec("delete from which");
+        conn.exec("insert into which (name) values (?)", [name]);
+        conn.close();
+        return "sqlite:" + file;
+    }
+
+    func tables(string name): list<string> {
+        let conn = db.connect("sqlite:" + this.dir + "/" + name + ".db");
+        list<string> names = [];
+        for (row in conn.query("select name from sqlite_master where type = 'table'").all()) {
+            names.push(row["name"] as string);
+        }
+        conn.close();
+        return names;
+    }
+
+    func configure(gebweb.GebwebApp app): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"" + this.url("main") + "\"\n  connections:\n    replica:\n      url: \"" + this.url("replica") + "\"\n");
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func configured(): gebweb.GebwebApp {
+        return this.configure(gebweb.app([]));
+    }
+
+    func startupError(gebweb.GebwebApp app): string {
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    @test
+    func jobsUseTheDefaultConnectionAndCreateTablesAtStartup(): void {
+        let app = this.configured();
+        gebweb.useJobs(app);
+        this.assertFalse(this.tables("main").contains("geblang_jobs_items"));
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("main").contains("geblang_jobs_items"));
+        this.assertFalse(this.tables("replica").contains("geblang_jobs_items"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func jobsUseANamedConnection(): void {
+        let app = this.configured();
+        gebweb.useJobs(app, opts: {"connection": "replica"});
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("replica").contains("geblang_jobs_items"));
+        this.assertFalse(this.tables("main").contains("geblang_jobs_items"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func jobsUseAnExplicitConnectionAndCreateTablesAtStartup(): void {
+        this.url("own");
+        let conn = db.connect("sqlite:" + this.dir + "/own.db");
+        let app = gebweb.app([]);
+        gebweb.useJobs(app, conn);
+        this.assertFalse(this.tables("own").contains("geblang_jobs_items"));
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("own").contains("geblang_jobs_items"));
+        gebweb.shutdown(app);
+        conn.close();
+    }
+
+    @test
+    func jobsAcceptAConnectionObjectInOpts(): void {
+        this.url("own");
+        let conn = db.connect("sqlite:" + this.dir + "/own.db");
+        let app = this.configured();
+        gebweb.useJobs(app, opts: {"connection": conn});
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("own").contains("geblang_jobs_items"));
+        this.assertFalse(this.tables("main").contains("geblang_jobs_items"));
+        this.assertThrows(func(): void { gebweb.useJobs(app, conn, {"connection": "replica"}); }, "not both");
+        this.assertThrows(func(): void { gebweb.useJobs(app, opts: {"connection": 3}); }, "a db.Connection or a connection name");
+        gebweb.shutdown(app);
+        conn.close();
+    }
+
+    @test
+    func jobsReportAnUnknownNameAtStartup(): void {
+        let app = this.configured();
+        gebweb.useJobs(app, null, {"connection": "reports"});
+        this.assertEquals(
+            "gebweb.useJobs: unknown database connection 'reports' (declared: default, replica)",
+            this.startupError(app)
+        );
+    }
+
+    @test
+    func jobsReportAMissingDefaultAtStartup(): void {
+        let app = gebweb.app([]);
+        gebweb.useJobs(app);
+        this.assertEquals(
+            "gebweb.useJobs: no default database connection; add a database section or register a db.Connection",
+            this.startupError(app)
+        );
+    }
+
+    @test
+    func jobsDoNotCareWhetherConfigurationComesFirst(): void {
+        let app = gebweb.app([]);
+        gebweb.useJobs(app);
+        this.configure(app);
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("main").contains("geblang_jobs_items"));
+        gebweb.shutdown(app);
+
+        this.url("own");
+        let conn = db.connect("sqlite:" + this.dir + "/own.db");
+        let coded = gebweb.app([]);
+        gebweb.useJobs(coded);
+        gebweb.registerInstance(coded, db.Connection, conn);
+        gebweb.TestClient(coded);
+        this.assertTrue(this.tables("own").contains("geblang_jobs_items"));
+        gebweb.shutdown(coded);
+        conn.close();
+    }
+
+    @test
+    func enqueueBeforeServingStillWorks(): void {
+        let app = this.configured();
+        gebweb.useJobs(app, opts: {"pollIntervalMs": 1});
+        gebweb.registerJobHandlers(app, [donor.NoteHandler()]);
+        gebweb.enqueue(app, "note", {});
+        this.assertTrue(this.tables("main").contains("geblang_jobs_items"));
+        gebweb.runWorker(app, {"drainOnce": true});
+        this.assertEquals(1, donor.notes["count"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func schedulerDefaultsToTheJobQueueConnection(): void {
+        let app = this.configured();
+        gebweb.useScheduler(app);
+        gebweb.useJobs(app, opts: {"connection": "replica"});
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("replica").contains("gebweb_scheduler_leader"));
+        this.assertFalse(this.tables("main").contains("gebweb_scheduler_leader"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func schedulerUsesTheDefaultWithoutJobs(): void {
+        let app = this.configured();
+        gebweb.useScheduler(app);
+        this.assertFalse(this.tables("main").contains("gebweb_scheduler_leader"));
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("main").contains("gebweb_scheduler_leader"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func schedulerUsesANamedOrExplicitConnection(): void {
+        let app = this.configured();
+        gebweb.useJobs(app);
+        gebweb.useScheduler(app, {"connection": "replica"});
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("replica").contains("gebweb_scheduler_leader"));
+        this.assertFalse(this.tables("main").contains("gebweb_scheduler_leader"));
+        this.assertTrue(this.tables("main").contains("geblang_jobs_items"));
+        gebweb.shutdown(app);
+
+        this.url("own");
+        let conn = db.connect("sqlite:" + this.dir + "/own.db");
+        let explicit = this.configured();
+        gebweb.useScheduler(explicit, {"connection": conn});
+        gebweb.TestClient(explicit);
+        this.assertTrue(this.tables("own").contains("gebweb_scheduler_leader"));
+        gebweb.shutdown(explicit);
+        conn.close();
+    }
+
+    @test
+    func schedulerReportsConnectionErrorsAtStartup(): void {
+        let named = this.configured();
+        gebweb.useScheduler(named, {"connection": "reports"});
+        this.assertEquals(
+            "gebweb.useScheduler: unknown database connection 'reports' (declared: default, replica)",
+            this.startupError(named)
+        );
+        let bare = gebweb.app([]);
+        gebweb.useScheduler(bare);
+        this.assertEquals(
+            "gebweb.useScheduler: no default database connection; add a database section or register a db.Connection",
+            this.startupError(bare)
+        );
+    }
+
+    @test
+    func schedulerRejectsTheOldConnKey(): void {
+        let app = this.configured();
+        let conn = db.connect("sqlite", ":memory:");
+        this.assertThrows(func(): void {
+            gebweb.useScheduler(app, {"conn": conn});
+        }, "gebweb.useScheduler: the 'conn' option is now 'connection' (a db.Connection or a connection name)");
+        conn.close();
+    }
+
+    @test
+    func authFlowsCreateMissingTablesOnTheDefaultAtStartup(): void {
+        let app = this.configured();
+        gebweb.authFlows(app, donor.provider(), {"secret": donor.SECRET});
+        this.assertFalse(this.tables("main").contains("gebweb_auth_tokens"));
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("main").contains("gebweb_auth_tokens"));
+        this.assertFalse(this.tables("replica").contains("gebweb_auth_tokens"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func authFlowsUseANamedConnection(): void {
+        let app = this.configured();
+        gebweb.authFlows(app, donor.provider(), {"connection": "replica", "secret": donor.SECRET});
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("replica").contains("gebweb_auth_recovery_codes"));
+        this.assertFalse(this.tables("main").contains("gebweb_auth_recovery_codes"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func authFlowsTakeAConnectionNameFromTheirSection(): void {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"" + this.url("main") + "\"\n  connections:\n    replica:\n      url: \"" + this.url("replica") + "\"\nauth_flows:\n  provider: AccountProvider\n  routes: false\n  connection: replica\n  secret: \"" + donor.SECRET + "\"\n");
+        let app = gebweb.app([]);
+        gebweb.loadConfig(app, file);
+        gebweb.registerInstance(app, accounts.AccountProvider, donor.provider());
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("replica").contains("gebweb_auth_tokens"));
+        this.assertFalse(this.tables("main").contains("gebweb_auth_tokens"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func authFlowsLeaveExistingTablesOnAnExplicitConnection(): void {
+        this.url("own");
+        let conn = db.connect("sqlite:" + this.dir + "/own.db");
+        conn.exec("CREATE TABLE gebweb_auth_state (user_id VARCHAR(255) NOT NULL PRIMARY KEY, session_epoch BIGINT NOT NULL)");
+        conn.exec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES ('kept', 7)");
+        let app = gebweb.app([]);
+        gebweb.authFlows(app, donor.provider(), {"connection": conn, "secret": donor.SECRET});
+        gebweb.TestClient(app);
+        this.assertTrue(this.tables("own").contains("gebweb_auth_tokens"));
+        this.assertEquals(7, conn.queryOne("SELECT session_epoch FROM gebweb_auth_state WHERE user_id = 'kept'")["session_epoch"]);
+        gebweb.shutdown(app);
+        conn.close();
+    }
+
+    @test
+    func authFlowsReportConnectionErrorsAtStartup(): void {
+        let named = this.configured();
+        gebweb.authFlows(named, donor.provider(), {"connection": "reports", "secret": donor.SECRET});
+        this.assertEquals(
+            "gebweb.authFlows: unknown database connection 'reports' (declared: default, replica)",
+            this.startupError(named)
+        );
+        let bare = gebweb.app([]);
+        gebweb.authFlows(bare, donor.provider(), {"secret": donor.SECRET});
+        this.assertEquals(
+            "gebweb.authFlows: no default database connection; add a database section or register a db.Connection",
+            this.startupError(bare)
+        );
+        this.assertThrows(func(): void {
+            gebweb.authFlows(gebweb.app([]), donor.provider(), {"connection": 3, "secret": donor.SECRET});
+        }, "opts.connection must be a db.Connection or a connection name");
+    }
+
+    @test
+    func migrateAuthFlowsTakesAConnectionOrTheApp(): void {
+        let app = this.configured();
+        gebweb.migrateAuthFlows(app);
+        this.assertTrue(this.tables("main").contains("gebweb_auth_tokens"));
+        this.assertFalse(this.tables("replica").contains("gebweb_auth_tokens"));
+        gebweb.migrateAuthFlows(app, "replica");
+        this.assertTrue(this.tables("replica").contains("gebweb_auth_tokens"));
+        this.assertThrows(func(): void { gebweb.migrateAuthFlows(app, "reports"); }, "unknown database connection 'reports'");
+        this.url("own");
+        let conn = db.connect("sqlite:" + this.dir + "/own.db");
+        gebweb.migrateAuthFlows(conn);
+        this.assertTrue(this.tables("own").contains("gebweb_auth_tokens"));
+        conn.close();
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func transactionsUseTheDefaultOrANamedConnection(): void {
+        let app = this.configured();
+        gebweb.useTransactions(app);
+        gebweb.TestClient(app);
+        this.assertEquals("main", gebweb.database(app).queryOne("select name from which")["name"]);
+        gebweb.shutdown(app);
+
+        let named = this.configured();
+        gebweb.useTransactions(named, opts: {"connection": "replica", "all": true});
+        gebweb.TestClient(named);
+        this.assertEquals("replica", gebweb.database(named).queryOne("select name from which")["name"]);
+        gebweb.shutdown(named);
+    }
+
+    @test
+    func transactionsResolveAConnectionRegisteredLater(): void {
+        this.url("own");
+        let conn = db.connect("sqlite:" + this.dir + "/own.db");
+        let app = gebweb.app([]);
+        gebweb.useTransactions(app);
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.TestClient(app);
+        this.assertEquals("own", gebweb.database(app).queryOne("select name from which")["name"]);
+        gebweb.shutdown(app);
+        conn.close();
+    }
+
+    @test
+    func transactionsReportConnectionErrorsAtStartup(): void {
+        let named = this.configured();
+        gebweb.useTransactions(named, opts: {"connection": "reports"});
+        this.assertEquals(
+            "gebweb.useTransactions: unknown database connection 'reports' (declared: default, replica)",
+            this.startupError(named)
+        );
+        let bare = gebweb.app([]);
+        gebweb.useTransactions(bare);
+        this.assertEquals(
+            "gebweb.useTransactions: no default database connection; add a database section or register a db.Connection",
+            this.startupError(bare)
+        );
+    }
+
+    @test
+    func featuresConfiguredFromAnotherModuleUseTheNamedConnection(): void {
+        let app = this.configured();
+        donor.useReplicaEverywhere(app);
+        gebweb.registerJobHandlers(app, [donor.NoteHandler()]);
+        gebweb.TestClient(app);
+        let replica = this.tables("replica");
+        this.assertTrue(replica.contains("geblang_jobs_items"));
+        this.assertTrue(replica.contains("gebweb_scheduler_leader"));
+        this.assertTrue(replica.contains("gebweb_auth_tokens"));
+        let main = this.tables("main");
+        this.assertFalse(main.contains("geblang_jobs_items"));
+        this.assertFalse(main.contains("gebweb_scheduler_leader"));
+        this.assertFalse(main.contains("gebweb_auth_tokens"));
+        this.assertEquals("replica", gebweb.database(app).queryOne("select name from which")["name"]);
+        gebweb.enqueue(app, "note", {});
+        gebweb.runWorker(app, {"drainOnce": true});
+        this.assertEquals(1, donor.notes["count"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func storeDriversAcceptAConnectionName(): void {
+        let app = this.configured();
+        gebweb.sessionStoreFromConfig(app, {"driver": "database", "connection": "replica"});
+        gebweb.lockStoreFromConfig(app, {"driver": "database", "connection": "replica"});
+        this.assertThrows(func(): void {
+            gebweb.featureStoreFromConfig(app, {"driver": "database", "connection": "reports"});
+        }, "gebweb features config: unknown database connection 'reports' (declared: default, replica)");
+        gebweb.shutdown(app);
+    }
+}

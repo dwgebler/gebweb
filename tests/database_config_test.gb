@@ -1,0 +1,362 @@
+/**
+ * @title Database configuration
+ * @summary The database section of services.yaml and DATABASE_URL /
+ * DATABASE_<NAME>_URL build the default and named connections; the default
+ * injects as db.Connection, named ones through @Connection("name") or
+ * gebweb.connection; code registrations win and are never closed by the framework.
+ */
+import test;
+import db;
+import io;
+import sys;
+import gebweb;
+import database_config_donor as donor;
+
+let DB_VARS = [
+    "DATABASE_URL",
+    "DATABASE_REPLICA_URL",
+    "DATABASE_REPORTS_DB_URL",
+    "DB_DRIVER",
+    "GW_DBC_POOL",
+];
+
+class MainReader {
+    db.Connection conn;
+
+    func MainReader(db.Connection conn) {
+        this.conn = conn;
+    }
+}
+
+class LocalReplicaReader {
+    db.Connection conn;
+
+    func LocalReplicaReader(@Connection("replica") db.Connection conn) {
+        this.conn = conn;
+    }
+}
+
+class InheritedReplicaReader extends donor.ReplicaReader {
+    func InheritedReplicaReader(@Connection("replica") db.Connection conn) {
+        parent(conn);
+    }
+}
+
+class WrongTypeReader {
+    func WrongTypeReader(@Connection("replica") string conn) {}
+}
+
+class WhichController {
+    db.Connection main;
+    db.Connection replica;
+
+    func WhichController(db.Connection main, @Connection("replica") db.Connection replica) {
+        this.main = main;
+        this.replica = replica;
+    }
+
+    @Get("/which")
+    func show(): dict<string, any> {
+        return {"main": nameIn(this.main), "replica": nameIn(this.replica)};
+    }
+}
+
+func nameIn(db.Connection conn): string {
+    return (conn.queryOne("select name from which") as dict<string, any>)["name"] as string;
+}
+
+class DatabaseConfigTest extends test.Test {
+    string dir = "";
+    dict<string, any> saved = {};
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-dbcfg-");
+        this.saved = {};
+        for (name in DB_VARS) {
+            this.saved[name] = sys.getenv(name);
+            sys.unsetenv(name);
+        }
+    }
+
+    func tearDown(): void {
+        for (name in DB_VARS) {
+            let value = this.saved[name];
+            if (value == null) {
+                sys.unsetenv(name);
+            } else {
+                sys.setenv(name, value as string);
+            }
+        }
+        io.remove(this.dir);
+    }
+
+    func database(string name): string {
+        string file = this.dir + "/" + name + ".db";
+        let conn = db.connect("sqlite:" + file);
+        conn.exec("create table if not exists which (name text)");
+        conn.exec("delete from which");
+        conn.exec("insert into which (name) values (?)", [name]);
+        conn.close();
+        return "sqlite:" + file;
+    }
+
+    func configured(string yaml, ?dict<string, any> opts = null): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, yaml);
+        let app = gebweb.app([], opts);
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    @test
+    func sectionBuildsTheDefaultWithPoolAndSqliteOptions(): void {
+        sys.setenv("GW_DBC_POOL", "3");
+        let app = this.configured(
+            "database:\n  url: \"" + this.database("main") + "\"\n  foreignKeys: true\n  maxOpenConns: \"%env(int:GW_DBC_POOL)%\"\n"
+        );
+        gebweb.TestClient(app);
+        let reader = gebweb.resolve(app, MainReader) as MainReader;
+        this.assertEquals("main", nameIn(reader.conn));
+        this.assertEquals(1, reader.conn.queryOne("PRAGMA foreign_keys")["foreign_keys"]);
+        this.assertEquals(3, reader.conn.stats()["maxOpenConnections"]);
+        this.assertTrue(gebweb.connection(app) is reader.conn);
+        this.assertTrue(gebweb.connection(app, "default") is reader.conn);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func databaseUrlWithoutASectionOpensNothing(): void {
+        sys.setenv("DATABASE_URL", this.database("main"));
+        let app = gebweb.app([]);
+        gebweb.TestClient(app);
+        this.assertEquals(0, app.ownedResources.length());
+        this.assertThrows(func(): void {
+            gebweb.connection(app);
+        }, "gebweb.connection: no default database connection; add a database section or register a db.Connection");
+        this.assertThrows(func(): void {
+            gebweb.resolve(app, MainReader);
+        });
+    }
+
+    @test
+    func emptySectionTakesTheUrlFromTheEnvironment(): void {
+        sys.setenv("DATABASE_URL", this.database("main"));
+        for (yaml in ["database: {}\n", "database:\n"]) {
+            let app = this.configured(yaml as string);
+            gebweb.TestClient(app);
+            this.assertEquals(1, app.ownedResources.length());
+            this.assertEquals("main", nameIn(gebweb.connection(app)));
+            this.assertEquals("main", nameIn(gebweb.database(app).connection()));
+            this.assertEquals("main", nameIn((gebweb.resolve(app, MainReader) as MainReader).conn));
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func connectionsOptionWithoutASectionFailsStartup(): void {
+        let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
+        this.assertThrows(func(): void {
+            gebweb.TestClient(app);
+        }, "gebweb.app: the connections option names 'default', which is not a declared database connection (declared: none)");
+    }
+
+    @test
+    func noSectionAndNoUrlCreatesNothing(): void {
+        let app = gebweb.app([]);
+        gebweb.TestClient(app);
+        this.assertThrows(func(): void {
+            gebweb.connection(app);
+        }, "gebweb.connection: no default database connection; add a database section or register a db.Connection");
+    }
+
+    @test
+    func environmentUrlsBeatTheSection(): void {
+        sys.setenv("DATABASE_URL", this.database("envmain"));
+        sys.setenv("DATABASE_REPLICA_URL", this.database("replica"));
+        sys.setenv("DATABASE_REPORTS_DB_URL", this.database("reports"));
+        let app = this.configured(
+            "database:\n  url: \"" + this.database("main") + "\"\n  connections:\n    replica: {}\n    reports-db:\n      url: \"sqlite::memory:\"\n"
+        );
+        gebweb.TestClient(app);
+        this.assertEquals("envmain", nameIn(gebweb.connection(app)));
+        this.assertEquals("replica", nameIn(gebweb.connection(app, "replica")));
+        this.assertEquals("reports", nameIn(gebweb.connection(app, "reports-db")));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func connectionInjectsAcrossModulesSubclassesAndControllers(): void {
+        sys.setenv("DATABASE_REPLICA_URL", this.database("replica"));
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"" + this.database("main") + "\"\n  connections:\n    replica: {}\n"
+        );
+        let app = gebweb.app([]);
+        gebweb.loadConfig(app, file);
+        gebweb.addControllers(app, [WhichController]);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(
+            "replica",
+            nameIn((gebweb.resolve(app, LocalReplicaReader) as LocalReplicaReader).conn)
+        );
+        this.assertEquals(
+            "replica",
+            (gebweb.resolve(app, donor.ReplicaReader) as donor.ReplicaReader).which()
+        );
+        let inherited = gebweb.resolve(app, InheritedReplicaReader) as InheritedReplicaReader;
+        this.assertEquals("replica", inherited.which());
+        this.assertTrue(inherited.conn is gebweb.connection(app, "replica"));
+        let response = client.get("/which");
+        this.assertEquals(200, response.status);
+        this.assertEquals({"main": "main", "replica": "replica"}, response.json());
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func connectionParameterMustBeTypedAsAConnection(): void {
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\n  connections:\n    replica:\n      url: \"sqlite::memory:\"\n"
+        );
+        this.assertThrows(func(): void {
+            gebweb.resolve(app, WrongTypeReader);
+        }, "cannot resolve WrongTypeReader: parameter 'conn': @Connection(\"replica\") needs the type db.Connection, not string");
+    }
+
+    @test
+    func unknownConnectionNamesListTheDeclaredOnes(): void {
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\n  connections:\n    replica:\n      url: \"sqlite::memory:\"\n"
+        );
+        this.assertThrows(func(): void {
+            gebweb.connection(app, "reports");
+        }, "gebweb: unknown database connection 'reports' (declared: default, replica)");
+    }
+
+    @test
+    func declaredConnectionWithoutUrlFailsAtStartupNamingTheVariable(): void {
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\n  connections:\n    reports-db: {}\n"
+        );
+        this.assertThrows(func(): void {
+            gebweb.TestClient(app);
+        }, "gebweb: database connection 'reports-db' has no URL; set DATABASE_REPORTS_DB_URL or database.connections.reports-db.url");
+    }
+
+    @test
+    func connectionsOptionReplacesUrlsWithoutTheEnvironment(): void {
+        sys.setenv("DATABASE_REPLICA_URL", "postgres://app:secret@127.0.0.1:1/app");
+        let app = this.configured(
+            "database:\n  url: \"postgres://app:secret@127.0.0.1:1/app\"\n  connections:\n    replica: {}\n",
+            {"connections": {"default": this.database("main"), "replica": this.database("replica")}}
+        );
+        gebweb.TestClient(app);
+        this.assertEquals("main", nameIn(gebweb.connection(app)));
+        this.assertEquals("replica", nameIn(gebweb.connection(app, "replica")));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func connectionsOptionMustNameDeclaredConnections(): void {
+        let app = this.configured("database:\n  url: \"sqlite::memory:\"\n", {
+            "connections": {"replica": "sqlite::memory:"},
+        });
+        this.assertThrows(func(): void {
+            gebweb.TestClient(app);
+        }, "gebweb.app: the connections option names 'replica', which is not a declared database connection (declared: default)");
+    }
+
+    @test
+    func codeRegisteredConnectionWinsAndIsNeverClosed(): void {
+        for (how in ["instance", "factory"]) {
+            let own = db.connect(this.database("own"));
+            let app = this.configured(
+                "database:\n  url: \"postgres://app:secret@127.0.0.1:1/app\"\n"
+            );
+            if (how == "instance") {
+                gebweb.registerInstance(app, db.Connection, own);
+            } else {
+                gebweb.register(app, db.Connection, func(): db.Connection { return own; });
+            }
+            gebweb.TestClient(app);
+            this.assertTrue(gebweb.connection(app) is own);
+            this.assertEquals("own", nameIn((gebweb.resolve(app, MainReader) as MainReader).conn));
+            this.assertTrue(gebweb.shutdown(app));
+            this.assertEquals("own", nameIn(own));
+            own.close();
+        }
+    }
+
+    @test
+    func servicesEntryForConnectionAndDatabaseSectionIsAmbiguous(): void {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "services:\n  appdb:\n    class: db.Connection\ndatabase:\n  url: \"sqlite::memory:\"\n"
+        );
+        let app = gebweb.app([]);
+        this.assertThrows(func(): void {
+            gebweb.loadConfig(app, file);
+        }, "gebweb config: db.Connection is registered in the services section and the database section also builds it; keep one of the two");
+    }
+
+    @test
+    func unknownKeysFailAtLoadNamingFileSectionAndKey(): void {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"sqlite::memory:\"\n  connections:\n    replica:\n      maxOpen: 2\n"
+        );
+        this.assertThrows(func(): void {
+            gebweb.loadConfig(gebweb.app([]), file);
+        }, "gebweb config: unknown key 'maxOpen' in section database.connections.replica of "
+            + file
+            + " (known: url, maxOpenConns, maxIdleConns, connMaxLifetimeMs, connMaxIdleTimeMs, busyTimeoutMs, wal, synchronous, foreignKeys, cacheSizeKb, mmapSizeMb, tempStoreMemory, txLock)");
+        io.writeText(file, "database:\n  uri: \"sqlite::memory:\"\n");
+        this.assertThrows(func(): void {
+            gebweb.loadConfig(gebweb.app([]), file);
+        });
+    }
+
+    @test
+    func failedConnectionNamesTheConnectionAndTheMaskedUrl(): void {
+        string missing = this.dir + "/missing/app.db";
+        let cases = {
+            "postgres://app:s3cret-pw@127.0.0.1:1/app": "postgres://app:xxxxx@127.0.0.1:1/app",
+            "mysql://app:s3cret-pw@127.0.0.1:1/app": "mysql://app:xxxxx@127.0.0.1:1/app",
+            "postgres://app:s3cret-pw@[bad/app": "postgres://app:xxxxx@[bad/app",
+            "postgres://127.0.0.1:1/app?user=app&password=s3cret-pw": "postgres://127.0.0.1:1/app?user=app&password=xxxxx",
+            "postgres://app:s3cret?pw@127.0.0.1:1/app": "postgres://app:xxxxx@127.0.0.1:1/app",
+            "sqlite:" + missing: "sqlite:" + missing,
+        };
+        for (url, masked in cases) {
+            let app = this.configured("database:\n  url: \"" + (url as string) + "\"\n");
+            string failure = "";
+            try {
+                gebweb.TestClient(app);
+            } catch (Error error) {
+                failure = error.message;
+            }
+            this.assertContains(failure, "gebweb: database connection 'default' (" + (masked as string) + ") failed to open: ");
+            this.assertFalse(failure.contains("s3cret"));
+        }
+    }
+
+    @test
+    func failedRawConnectionStringIsNotEchoed(): void {
+        sys.setenv("DB_DRIVER", "postgres");
+        let app = this.configured(
+            "database:\n  url: \"host=127.0.0.1 port=1 user=app password=s3cret-pw dbname=app\"\n"
+        );
+        this.assertThrows(func(): void {
+            gebweb.TestClient(app);
+        }, "gebweb: database connection 'default' (xxxxx) failed to open: ");
+        string failure = "";
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            failure = error.message;
+        }
+        this.assertFalse(failure.contains("s3cret"));
+    }
+}

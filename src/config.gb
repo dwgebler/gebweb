@@ -8,11 +8,12 @@
  * import with that module.
  */
 module gebweb.config;
-
 import yaml;
+import dotenv;
 import sys;
 import io;
 import path as natpath;
+import url;
 
 let ENV_VAR_NAME = "GEBWEB_ENV";
 let DEFAULT_ENV = "prod";
@@ -39,21 +40,50 @@ func rawEnv(): string {
 }
 
 /**
+ * Applies `--dev` from `args`, then loads `.env.local` (`.env.test` under GEBWEB_ENV=test)
+ * and `.env` from `dir` without replacing set variables. Returns the files loaded.
+ */
+export func loadEnvironment(string dir = ".", list<string> args = []): list<string> {
+    if (args.contains("--dev") && !isDevEnv()) {
+        sys.setenv(ENV_VAR_NAME, "dev");
+    }
+    list<string> names = currentEnv() == "test" ? [".env.test", ".env"] : [".env.local", ".env"];
+    list<string> loaded = [];
+    for (name in names) {
+        string file = natpath.join(dir, name);
+        if (!io.exists(file)) {
+            continue;
+        }
+        dict<string, string> values;
+        try {
+            values = dotenv.load(file);
+        } catch (Error e) {
+            throw RuntimeError("gebweb: cannot load environment file " + file + ": " + e.message);
+        }
+        dotenv.apply(values);
+        loaded.push(file);
+    }
+    return loaded;
+}
+
+/**
  * Loads `configPath`, recursively pulls in any `imports:`, then
  * merges the sibling overlay `<stem>_${GEBWEB_ENV}.<ext>` on top
  * if present. Returns the combined dict; the caller decides what
  * to do with the parameters / services / bindings sections.
+ * `sources`, when given, receives the file that last set each section.
  */
-export func loadConfigDict(string configPath = "config/services.yaml"): dict<string, any> {
+export func loadConfigDict(string configPath = "config/services.yaml", ?dict<string, string> sources = null): dict<string, any> {
+    dict<string, string> seen = sources ?? {};
     set<string> loaded = [] as set<string>;
-    dict<string, any> merged = loadFile(configPath, loaded);
+    dict<string, any> merged = loadFile(configPath, loaded, seen);
     /* Overlay files keep the name exactly as configured, so existing services_<env> files still load. */
     string overlayPath = overlayPathFor(configPath, rawEnv().isEmpty() ? DEFAULT_ENV : rawEnv());
     if (io.exists(overlayPath)) {
         /* Overlay is a separate import root: a file legitimately
          * imported by both base and overlay is not a cycle. */
         loaded = [] as set<string>;
-        dict<string, any> overlay = loadFile(overlayPath, loaded);
+        dict<string, any> overlay = loadFile(overlayPath, loaded, seen);
         merged = mergeDicts(merged, overlay);
     }
     return merged;
@@ -67,21 +97,64 @@ func overlayPathFor(string baseFile, string env): string {
     return natpath.join(dir, stem + "_" + env + ext);
 }
 
-func loadFile(string filePath, set<string> loaded): dict<string, any> {
+func loadFile(string filePath, set<string> loaded, dict<string, string> sources): dict<string, any> {
     let abs = natpath.abs(filePath);
     if (loaded.contains(abs)) {
         throw RuntimeError("gebweb config: cyclic import detected at " + abs);
     }
     loaded = loaded.add(abs);
 
-    let text = io.readText(filePath);
-    let parsed = yaml.parse(text) as dict<string, any>;
-    let sections = ["imports", "parameters", "services", "bindings", "session", "features", "locks", "broadcast", "httpClients", "auth_flows"];
+    let document = yaml.parse(io.readText(filePath));
+    if (document != null && !(document instanceof dict)) {
+        throw ValueError("gebweb config: ${filePath} must be a mapping of sections at the top level (got ${typeof(document)})");
+    }
+    dict<string, any> parsed = (document ?? {}) as dict<string, any>;
+    list<string> sections = [
+        "imports",
+        "parameters",
+        "services",
+        "bindings",
+        "httpClients",
+        "database",
+        "redis",
+        "messaging",
+        "securitySchemes",
+    ];
+    let schemas = featureSectionSchemas();
+    for (name in schemas.keys()) {
+        sections.push(name as string);
+    }
     for (key in parsed.keys()) {
         if (!sections.contains(key)) {
-            throw ValueError("gebweb config: unknown section '" + key + "' in " + filePath
-                + "; use parameters for application-specific values (known: " + sections.join(", ") + ")");
+            throw ValueError("gebweb config: unknown section '"
+                + key
+                + "' in "
+                + filePath
+                + "; use parameters for application-specific values (known: "
+                + sections.join(", ")
+                + ")");
         }
+        if (schemas.contains(key)) {
+            validateFeatureSection(
+                key as string,
+                parsed[key],
+                schemas[key] as dict<string, string>,
+                filePath
+            );
+            validateSectionValues(key as string, parsed[key], filePath);
+        }
+    }
+    if (parsed.contains("database")) {
+        validateDatabaseSection(parsed["database"], filePath);
+    }
+    if (parsed.contains("redis")) {
+        validateRedisSection(parsed["redis"], filePath);
+    }
+    if (parsed.contains("messaging")) {
+        validateMessagingSection(parsed["messaging"], filePath);
+    }
+    if (parsed.contains("securitySchemes")) {
+        validateSecuritySchemesSection(parsed["securitySchemes"], filePath);
     }
 
     dict<string, any> result = {};
@@ -110,27 +183,517 @@ func loadFile(string filePath, set<string> loaded): dict<string, any> {
             }
             string importPath = natpath.join(dir, resource);
             if (!io.exists(importPath)) {
-                if (optional) { continue; }
+                if (optional) {
+                    continue;
+                }
                 throw RuntimeError("gebweb config: required import not found: " + importPath);
             }
-            let imported = loadFile(importPath, loaded);
+            let imported = loadFile(importPath, loaded, sources);
             result = mergeDicts(result, imported);
         }
     }
 
     dict<string, any> ownSections = {};
+    string shown = natpath.rel(natpath.abs("."), abs);
+    if (shown.startsWith("..")) {
+        shown = abs;
+    }
     for (key, value in parsed.items()) {
-        if (key == "imports") { continue; }
+        if (key == "imports") {
+            continue;
+        }
         ownSections[key] = value;
+        sources[key as string] = shown;
     }
     return mergeDicts(result, ownSections);
 }
 
+/**
+ * Masks the password in a database URL or connection string as `xxxxx`, with
+ * the rule of the engine's database URL redaction: the userinfo password,
+ * even with unescaped `@ : / ? #`, and a `password` query parameter. Text that
+ * does not parse is masked, never echoed.
+ */
+export func maskDatabaseUrl(string raw): string {
+    int sep = raw.indexOf("://");
+    if (sep < 0) {
+        return maskBareDatabaseUrl(raw);
+    }
+    string scheme = raw.substring(0, sep);
+    string rest = raw.substring(sep + 3, raw.length());
+    int at = userinfoEnd(rest);
+    if (at >= 0) {
+        int colon = rest.substring(0, at).indexOf(":");
+        if (colon >= 0) {
+            rest = rest.substring(0, colon) + ":xxxxx" + rest.substring(at, rest.length());
+        }
+    } else {
+        let user = portlessUser(rest);
+        if (user != null) {
+            return scheme + "://" + (user as string) + ":xxxxx";
+        }
+    }
+    return scheme + "://" + maskPasswordParameter(rest);
+}
+
+let HOST_PORT_PATH = "^(\\[[^\\]]*\\]|[^:/?#\\[\\]]*)(:[0-9]*)?(/[^?#]*)?$";
+
+/* Only an "@" in a key=value query parameter after a well-formed host[:port][/path] is data. */
+func userinfoEnd(string rest): int {
+    int at = rest.lastIndexOf("@");
+    while (at >= 0) {
+        string before = rest.substring(0, at);
+        int query = before.lastIndexOf("?");
+        if (query < 0) {
+            return at;
+        }
+        string head = rest.substring(0, query);
+        int prior = head.lastIndexOf("@");
+        if (prior >= 0) {
+            head = head.substring(prior + 1, head.length());
+        }
+        string param = rest.substring(query + 1, at);
+        int amp = param.lastIndexOf("&");
+        if (amp >= 0) {
+            param = param.substring(amp + 1, param.length());
+        }
+        if (!head.matchesRegex(HOST_PORT_PATH) || !param.contains("=")) {
+            return at;
+        }
+        at = before.lastIndexOf("@");
+    }
+    return -1;
+}
+
+/* With no "@", a non-numeric port can only be a password. */
+func portlessUser(string rest): ?string {
+    int end = rest.length();
+    for (mark in ["/", "?", "#"]) {
+        int found = rest.indexOf(mark as string);
+        if (found >= 0 && found < end) {
+            end = found;
+        }
+    }
+    string authority = rest.substring(0, end);
+    int colon = authority.indexOf(":");
+    if (colon < 0 || authority.startsWith("[")) {
+        return null;
+    }
+    string port = authority.substring(colon + 1, authority.length());
+    if (port.isEmpty() || port.isDigits()) {
+        return null;
+    }
+    return authority.substring(0, colon);
+}
+
+func maskBareDatabaseUrl(string raw): string {
+    if (raw.startsWith("sqlite:")) {
+        return maskPasswordParameter(raw);
+    }
+    if (raw.containsIgnoreCase("password")) {
+        return "xxxxx";
+    }
+    int at = raw.lastIndexOf("@");
+    return at < 0 ? raw : "xxxxx" + raw.substring(at, raw.length());
+}
+
+func maskPasswordParameter(string text): string {
+    int query = text.indexOf("?");
+    if (query < 0) {
+        return text;
+    }
+    list<string> params = [];
+    for (param in text.substring(query + 1, text.length()).split("&")) {
+        string key = param.split("=")[0];
+        string decoded = key;
+        try {
+            decoded = url.decode(key);
+        } catch (Error e) {}
+        params.push(decoded.equalsIgnoreCase("password") ? key + "=xxxxx" : param);
+    }
+    return text.substring(0, query + 1) + params.join("&");
+}
+
+/** Database connection keys besides `url`: pool options, then SQLite options. */
+export func databaseOptionKeys(): list<string> {
+    return [
+        "maxOpenConns",
+        "maxIdleConns",
+        "connMaxLifetimeMs",
+        "connMaxIdleTimeMs",
+        "busyTimeoutMs",
+        "wal",
+        "synchronous",
+        "foreignKeys",
+        "cacheSizeKb",
+        "mmapSizeMb",
+        "tempStoreMemory",
+        "txLock",
+    ];
+}
+
+func validateDatabaseSection(any section, string filePath): void {
+    if (section == null) {
+        return;
+    }
+    if (!(section instanceof dict)) {
+        throw ValueError("gebweb config: the database section must be a mapping in " + filePath);
+    }
+    for (key, value in section as dict<string, any>) {
+        if (key != "connections") {
+            validateConnectionKey(key as string, "database", filePath);
+            continue;
+        }
+        if (value == null) {
+            continue;
+        }
+        if (!(value instanceof dict)) {
+            throw ValueError("gebweb config: database.connections must map connection names to options in " + filePath);
+        }
+        for (name, entry in value as dict<string, any>) {
+            string where = "database.connections." + (name as string);
+            if (name == "default") {
+                throw ValueError("gebweb config: " + where + " in " + filePath + " is reserved; configure the default connection at the top of the database section");
+            }
+            if (entry == null) {
+                continue;
+            }
+            if (!(entry instanceof dict)) {
+                throw ValueError("gebweb config: " + where + " must be a mapping in " + filePath);
+            }
+            for (entryKey in (entry as dict<string, any>).keys()) {
+                validateConnectionKey(entryKey as string, where, filePath);
+            }
+        }
+    }
+}
+
+func validateConnectionKey(string key, string where, string filePath): void {
+    if (key != "url" && !databaseOptionKeys().contains(key)) {
+        throw ValueError("gebweb config: unknown key '"
+            + key
+            + "' in section "
+            + where
+            + " of "
+            + filePath
+            + " (known: url, "
+            + databaseOptionKeys().join(", ")
+            + ")");
+    }
+}
+
+/**
+ * Feature sections by name: each key with its YAML type (`int`, `bool`, `string`,
+ * `list`, `dict`, `any`, or alternatives joined by `|`). Every section also
+ * accepts `enabled`.
+ */
+export func featureSectionSchemas(): dict<string, dict<string, string>> {
+    dict<string, string> storeClient = {
+        "client": "string",
+        "pool": "any",
+        "address": "string",
+        "password": "string",
+        "db": "int",
+        "poolSize": "int",
+        "tls": "bool|dict",
+    };
+    dict<string, string> features = {
+        "driver": "string",
+        "cacheTtl": "int",
+        "flags": "dict",
+        "connection": "string",
+        "table": "string",
+        "install": "bool",
+        "key": "string",
+    };
+    dict<string, string> locks = {
+        "driver": "string",
+        "pollMs": "int",
+        "connection": "string",
+        "table": "string",
+        "install": "bool",
+        "prefix": "string",
+    };
+    for (key, kind in storeClient) {
+        features[key] = kind;
+        locks[key] = kind;
+    }
+    return {
+        "session": {
+            "driver": "string",
+            "ttl": "int",
+            "cookieName": "string",
+            "directory": "string",
+            "maxSessions": "int",
+            "sweepIntervalSeconds": "int",
+            "client": "string",
+            "address": "string",
+            "prefix": "string",
+            "connection": "string",
+            "table": "string",
+            "install": "bool",
+            "keys": "string|list",
+            "maxBytes": "int",
+            "cookie": "dict",
+            "identityKeys": "list",
+            "tls": "bool|dict",
+            "timeoutMs": "int",
+        },
+        "features": features,
+        "locks": locks,
+        "broadcast": {
+            "backplane": "string",
+            "topic": "string|dict",
+            "redis": "string|dict",
+            "channel": "string",
+            "instanceId": "string",
+            "queueSize": "int",
+            "restartDelayMs": "int",
+            "client": "string",
+        },
+        "jobs": {
+            "connection": "string",
+            "pollIntervalMs": "int",
+            "maxAttempts": "int",
+            "backoffMs": "list",
+            "reclaimAfterMs": "int",
+            "namespace": "string",
+            "tablePrefix": "string",
+            "maxPayloadBytes": "int",
+            "autoCreate": "bool",
+            "inProcessWorker": "bool|dict",
+        },
+        "scheduler": {
+            "connection": "string",
+            "tickIntervalMs": "int",
+            "leaseSec": "int",
+            "workerId": "string",
+            "execution": "string",
+        },
+        "events": {},
+        "transactions": {
+            "connection": "string",
+            "all": "bool",
+            "methods": "list",
+            "timeoutMs": "int",
+            "isolation": "string",
+        },
+        "security": {
+            "csp": "dict",
+            "cspReportOnly": "bool",
+            "hsts": "dict",
+            "frameOptions": "string",
+            "referrerPolicy": "string",
+            "contentTypeOptions": "bool",
+        },
+        "requestContext": {},
+        "admissionControl": {"maxConcurrent": "int"},
+        "maxBodyBytes": {"maxBytes": "int"},
+        "etag": {"minBytes": "int", "maxBytes": "int", "weak": "bool"},
+        "serverTiming": {},
+        "i18n": {
+            "locales": "list",
+            "default": "string",
+            "sources": "list",
+            "cookieName": "string",
+            "urlPrefix": "bool",
+            "urlStrip": "bool",
+            "defaultZone": "string",
+            "messages": "string",
+            "catalogs": "dict",
+        },
+        "health": {"livenessPath": "string", "readinessPath": "string", "checks": "list"},
+        "auth": {
+            "user": "string",
+            "authenticators": "list",
+            "apiKey": "dict",
+            "session": "dict",
+            "jwt": "dict",
+            "challenge": "string",
+            "defaultScheme": "string",
+        },
+        "permissions": {"extractor": "string"},
+        "roleExtractor": {"extractor": "string"},
+        "userScope": {"extractor": "string"},
+        "tenant": {"resolver": "string", "required": "bool"},
+        "docsAuth": {"guard": "string"},
+        "oidc": {
+            "stateSecret": "string",
+            "userResolver": "string",
+            "providers": "dict",
+            "callbackPathPrefix": "string",
+            "successRedirect": "string",
+            "failureRedirect": "string",
+            "publicBaseUrl": "string",
+        },
+        "auth_flows": {
+            "provider": "string",
+            "routes": "bool|dict",
+            "connection": "string",
+            "secret": "string",
+            "issuer": "string",
+            "passwordMinLength": "int",
+            "verifyTtl": "int",
+            "resetTtl": "int",
+            "rememberTtl": "int",
+            "rememberCookie": "string",
+            "pendingTtl": "int",
+            "lockoutMaxFailures": "int",
+            "lockoutWindow": "int",
+            "lockoutSeconds": "int",
+            "ipMaxFailures": "int",
+            "totpAlgorithm": "string",
+            "totpDigits": "int",
+            "totpPeriod": "int",
+            "totpWindow": "int",
+            "recoveryCodeCount": "int",
+            "mailFrom": "string",
+            "verifySubject": "string",
+            "resetSubject": "string",
+            "verifyMailTemplate": "string",
+            "resetMailTemplate": "string",
+        },
+        "ops": {"livenessPath": "string", "readinessPath": "string", "path": "string"},
+        "metrics": {"path": "string"},
+        "views": {"dir": "string", "reload": "bool"},
+        "staticAssets": {
+            "dir": "string",
+            "urlPrefix": "string",
+            "cacheControl": "string",
+            "fingerprint": "bool",
+            "dev": "bool",
+            "middleware": "bool",
+            "precompressed": "bool",
+        },
+        "csrf": {
+            "secret": "string",
+            "cookieName": "string",
+            "cookieOptions": "dict",
+            "ttlSeconds": "int",
+        },
+        "profilerBar": {},
+        "jwks": {"keys": "list|dict", "path": "string"},
+        "signedUrls": {"keys": "string|list", "publicBaseUrl": "string"},
+        "webhooks": {
+            "httpClient": "string",
+            "signatureHeader": "string",
+            "timestampHeader": "string",
+            "timestampSkewSeconds": "int",
+            "maxAttempts": "int",
+        },
+        "secrets": {"file": "string", "keyFile": "string"},
+        "logger": {"level": "string", "format": "string"},
+        "cache": {"driver": "string", "ttl": "int", "capacity": "int", "client": "string"},
+        "idempotency": {
+            "driver": "string",
+            "client": "string",
+            "connection": "string",
+            "table": "string",
+            "install": "bool",
+        },
+        "storage": {
+            "url": "string",
+            "driver": "string",
+            "dir": "string",
+            "urlPrefix": "string",
+            "bucket": "string",
+            "region": "string",
+            "endpoint": "string",
+            "accessKey": "string",
+            "secretKey": "string",
+            "sessionToken": "string",
+            "timeoutMs": "int",
+        },
+        "mailer": {
+            "url": "string",
+            "driver": "string",
+            "from": "string",
+            "host": "string",
+            "port": "int",
+            "username": "string",
+            "password": "string",
+            "startTLS": "bool",
+            "tls": "bool",
+            "requireTLS": "bool",
+            "region": "string",
+            "endpoint": "string",
+            "accessKey": "string",
+            "secretKey": "string",
+            "sessionToken": "string",
+        },
+        "llm": {
+            "provider": "string",
+            "apiKey": "string",
+            "endpoint": "string",
+            "apiVersion": "string",
+            "organization": "string",
+            "timeoutMs": "int",
+            "region": "string",
+            "accessKey": "string",
+            "secretKey": "string",
+            "sessionToken": "string",
+            "controlEndpoint": "string",
+        },
+    };
+}
+
+func validateFeatureSection(string name, any section, dict<string, string> schema, string filePath): void {
+    if (section == null) {
+        return;
+    }
+    if (!(section instanceof dict)) {
+        throw ValueError("gebweb config: the " + name + " section must be a mapping in " + filePath);
+    }
+    for (key, value in section as dict<string, any>) {
+        string kind = key == "enabled" ? "bool" : (schema[key] ?? "") as string;
+        if (kind.isEmpty()) {
+            list<string> known = ["enabled"];
+            for (k in schema.keys()) {
+                known.push(k as string);
+            }
+            throw ValueError("gebweb config: unknown key '" + (key as string) + "' in section " + name + " of " + filePath + " (known: " + known.join(", ") + ")");
+        }
+        if (!valueHasKind(value, kind)) {
+            throw ValueError("gebweb config: key '" + (key as string) + "' in section " + name + " of " + filePath + " must be " + kind.replace("|", " or "));
+        }
+        if (key == "tls" && value instanceof dict) {
+            try {
+                clientTlsOptions(value as dict<string, any>);
+            } catch (ValueError error) {
+                throw ValueError("gebweb config: " + error.message + " in section " + name + " of " + filePath);
+            }
+        }
+    }
+}
+
+/* A string with a % marker resolves later, so its type is checked when the feature applies. */
+func valueHasKind(any value, string kind): bool {
+    if (kind == "any" || (value instanceof string && (value as string).contains("%"))) {
+        return true;
+    }
+    for (part in kind.split("|")) {
+        if ((part == "int" && value instanceof int)
+            || (part == "bool" && value instanceof bool)
+            || (part == "string" && value instanceof string)
+            || (part == "list" && value instanceof list)
+            || (part == "dict" && value instanceof dict)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 func mergeDicts(dict<string, any> base, dict<string, any> overlay): dict<string, any> {
-    if (overlay.keys().length() == 0) { return base; }
-    if (base.keys().length() == 0) { return overlay; }
+    if (overlay.keys().length() == 0) {
+        return base;
+    }
+    if (base.keys().length() == 0) {
+        return overlay;
+    }
     dict<string, any> out = {};
-    for (k, v in base.items()) { out[k] = v; }
+    for (k, v in base.items()) {
+        out[k] = v;
+    }
     for (k, v in overlay.items()) {
         if (out.contains(k) && out[k] instanceof dict && v instanceof dict) {
             out[k] = mergeDicts(out[k] as dict<string, any>, v as dict<string, any>);
@@ -139,4 +702,717 @@ func mergeDicts(dict<string, any> base, dict<string, any> overlay): dict<string,
         }
     }
     return out;
+}
+
+/** The variable that overrides a configured URL: `PREFIX_URL` for "default", else `PREFIX_NAME_URL` with `-` and `.` as `_`. */
+export func urlEnvName(string prefix, string name): string {
+    if (name == "default") {
+        return prefix + "_URL";
+    }
+    return prefix + "_" + name.upper().replace("-", "_").replace(".", "_") + "_URL";
+}
+
+func validateRedisSection(any section, string filePath): void {
+    if (section == null) {
+        return;
+    }
+    if (!(section instanceof dict)) {
+        throw ValueError("gebweb config: the redis section must be a mapping in " + filePath);
+    }
+    for (key, value in section as dict<string, any>) {
+        if (key != "clients") {
+            validateRedisKey(key as string, value, "redis", filePath);
+            continue;
+        }
+        if (value == null) {
+            continue;
+        }
+        if (!(value instanceof dict)) {
+            throw ValueError("gebweb config: redis.clients must map client names to options in " + filePath);
+        }
+        for (name, entry in value as dict<string, any>) {
+            string where = "redis.clients." + (name as string);
+            if (name == "default") {
+                throw ValueError("gebweb config: " + where + " in " + filePath + " is reserved; configure the default client at the top of the redis section");
+            }
+            if (entry == null) {
+                continue;
+            }
+            if (!(entry instanceof dict)) {
+                throw ValueError("gebweb config: " + where + " must be a mapping in " + filePath);
+            }
+            for (entryKey, entryValue in entry as dict<string, any>) {
+                validateRedisKey(entryKey as string, entryValue, where, filePath);
+            }
+        }
+    }
+}
+
+func validateRedisKey(string key, any value, string where, string filePath): void {
+    dict<string, string> kinds = {"url": "string", "poolSize": "int", "tls": "bool|dict"};
+    if (!kinds.contains(key)) {
+        throw ValueError("gebweb config: unknown key '" + key + "' in section " + where + " of " + filePath + " (known: url, poolSize, tls" + (where == "redis" ? ", clients" : "") + ")");
+    }
+    string kind = kinds[key];
+    if (!valueHasKind(value, kind)) {
+        throw ValueError("gebweb config: key '" + key + "' in section " + where + " of " + filePath + " must be " + kind.replace("|", " or "));
+    }
+    if (key == "tls" && value instanceof dict) {
+        try {
+            clientTlsOptions(value as dict<string, any>);
+        } catch (ValueError error) {
+            throw ValueError("gebweb config: " + error.message + " in section " + where + " of " + filePath);
+        }
+    }
+    if (key == "url" && !(value as string).contains("%")) {
+        try {
+            redisUrlOptions(value as string);
+        } catch (ValueError error) {
+            throw ValueError("gebweb config: " + error.message + " (section " + where + " of " + filePath + ")");
+        }
+    }
+}
+
+/** Mailer drivers: the keys each accepts and those a URL supplies. */
+export func mailerDrivers(): dict<string, dict<string, list<string>>> {
+    list<string> smtpKeys = [
+        "host",
+        "port",
+        "username",
+        "password",
+        "startTLS",
+        "tls",
+        "requireTLS",
+    ];
+    return {
+        "smtp": {"keys": smtpKeys, "url": smtpKeys},
+        "ses": {
+            "keys": ["region", "endpoint", "accessKey", "secretKey", "sessionToken"],
+            "url": ["region", "endpoint"],
+        },
+        "log": {"keys": [], "url": []},
+        "memory": {"keys": [], "url": []},
+    };
+}
+
+/** Storage drivers: the keys each accepts and those a URL supplies. */
+export func storageDrivers(): dict<string, dict<string, list<string>>> {
+    return {
+        "file": {"keys": ["dir", "urlPrefix"], "url": ["dir"]},
+        "s3": {
+            "keys": [
+                "bucket",
+                "region",
+                "endpoint",
+                "accessKey",
+                "secretKey",
+                "sessionToken",
+                "timeoutMs",
+            ],
+            "url": ["bucket", "region", "endpoint"],
+        },
+        "memory": {"keys": [], "url": []},
+    };
+}
+
+/** Messaging drivers: the keys each accepts and those a URL supplies. */
+export func messagingDrivers(): dict<string, dict<string, list<string>>> {
+    return {
+        "rabbitmq": {"keys": ["queue", "exchange", "routingKey", "durable", "topic"], "url": []},
+        "stomp": {
+            "keys": [
+                "host",
+                "port",
+                "login",
+                "passcode",
+                "virtualHost",
+                "destination",
+                "ackMode",
+                "tls",
+            ],
+            "url": ["host", "port", "login", "passcode"],
+        },
+        "kafka": {"keys": ["brokers", "topic", "groupId", "autoCreateTopic"], "url": ["brokers"]},
+        "sqs": {"keys": ["queueUrl", "region", "accessKey", "secretKey", "sessionToken"], "url": []},
+        "sns": {
+            "keys": [
+                "topicArn",
+                "region",
+                "accessKey",
+                "secretKey",
+                "sessionToken",
+                "queueUrl",
+                "endpoint",
+            ],
+            "url": [],
+        },
+    };
+}
+
+/** Driver options from `envUrl`, else the spec's `url` or `driver`, plus that driver's keys; under `envUrl` other keys are ignored. */
+export func backendOptions(string where, dict<string, any> spec, string envUrl, string kind, list<string> common): dict<string, any> {
+    let drivers = kind == "mailer" ? mailerDrivers() : (kind == "storage" ? storageDrivers() : messagingDrivers());
+    let raw = envUrl.isEmpty() ? spec.get("url") : envUrl;
+    string url = raw == null ? "" : raw as string;
+    dict<string, any> out = {};
+    if (!url.isEmpty()) {
+        if (envUrl.isEmpty() && spec.contains("driver")) {
+            throw ValueError(where + " sets both url and driver; use one");
+        }
+        try {
+            out = kind == "mailer" ? mailerUrlOptions(url) : (kind == "storage" ? storageUrlOptions(url) : messagingUrlOptions(url));
+        } catch (ValueError error) {
+            throw ValueError(where + ": " + error.message);
+        }
+    } else {
+        let driver = spec.get("driver");
+        if (!(driver instanceof string)) {
+            throw ValueError(where + " needs url or driver");
+        }
+        if (!drivers.contains(driver as string)) {
+            throw ValueError(where + ": unknown driver '" + (driver as string) + "' (supported: " + keyList(drivers) + ")");
+        }
+        out = {"driver": driver};
+    }
+    string driver = out["driver"] as string;
+    let table = drivers[driver];
+    list<string> supplied = url.isEmpty() ? [] : table["url"];
+    for (key, value in spec) {
+        if (key == "url" || key == "driver" || key == "enabled") {
+            continue;
+        }
+        if (common.contains(key) || (table["keys"].contains(key) && !supplied.contains(key))) {
+            out[key as string] = value;
+            continue;
+        }
+        if (!envUrl.isEmpty()) {
+            continue;
+        }
+        throw ValueError(where + ": key '" + (key as string) + "' does not apply to the " + driver + " driver" + (url.isEmpty() ? "" : " given by url"));
+    }
+    if (out.contains("tls")) {
+        checkTlsKey(where, out["tls"], urlScheme(url) == "stomp+ssl");
+    }
+    return out;
+}
+
+func checkTlsKey(string where, any value, bool urlWantsTls): void {
+    if (value instanceof string && (value as string).contains("%")) {
+        return;
+    }
+    if (value == false && urlWantsTls) {
+        throw ValueError(where + ": tls is false but the url is stomp+ssl://");
+    }
+    tlsOption(where, value);
+}
+
+/** A `tls` value checked as true, false or a mapping of the TLS keys; false gives null. */
+export func tlsOption(string where, any value): any {
+    if (value instanceof dict) {
+        try {
+            return clientTlsOptions(value as dict<string, any>);
+        } catch (ValueError error) {
+            throw ValueError(where + ": " + error.message);
+        }
+    }
+    if (!(value instanceof bool)) {
+        throw ValueError(where + ": tls must be a bool or a mapping");
+    }
+    return (value as bool) ? true : null;
+}
+
+func keyList(dict<string, any> entries): string {
+    list<string> names = [];
+    for (name in entries.keys()) {
+        names.push(name as string);
+    }
+    return names.join(", ");
+}
+
+func validateMessagingSection(any section, string filePath): void {
+    if (section == null) {
+        return;
+    }
+    if (!(section instanceof dict)) {
+        throw ValueError("gebweb config: the messaging section must map handle names to options in " + filePath);
+    }
+    for (name, entry in section as dict<string, any>) {
+        string where = "section messaging." + (name as string) + " of " + filePath;
+        if (!(entry instanceof dict)) {
+            throw ValueError("gebweb config: " + where + " must be a mapping");
+        }
+        let spec = entry as dict<string, any>;
+        if (containsMarker(spec) || !(spec.contains("url") || spec.contains("driver"))) {
+            continue;
+        }
+        let options = backendOptions("gebweb config: " + where, spec, "", "messaging", ["kind"]);
+        messagingKind("gebweb config: " + where, options);
+    }
+}
+
+/** The handle kind of messaging options: `queue` (default) or `topic`, checked against the driver. */
+export func messagingKind(string where, dict<string, any> options): string {
+    let kind = options.get("kind") ?? "queue";
+    if (kind != "queue" && kind != "topic") {
+        throw ValueError(where + ": kind must be queue or topic");
+    }
+    if (kind == "topic" && options["driver"] == "sqs") {
+        throw ValueError(where + ": the sqs driver has no topics; use sns");
+    }
+    if (kind == "queue" && options["driver"] == "sns") {
+        throw ValueError(where + ": the sns driver is a topic; set kind: topic");
+    }
+    return kind as string;
+}
+
+func containsMarker(dict<string, any> spec): bool {
+    for (key, value in spec) {
+        if (value instanceof string && (value as string).contains("%")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Load-time checks beyond key types, skipped where a % marker defers the value. */
+func validateSectionValues(string name, any section, string filePath): void {
+    if (!(section instanceof dict)) {
+        return;
+    }
+    let spec = section as dict<string, any>;
+    string where = "gebweb config: section " + name + " of " + filePath;
+    if (name == "logger") {
+        checkChoice(where, spec, "level", ["debug", "info", "warn", "error"]);
+        checkChoice(where, spec, "format", ["text", "json"]);
+    } else if (name == "cache") {
+        checkDriverKeys(where, spec, {"memory": ["capacity"], "redis": ["client"]}, "memory");
+    } else if (name == "idempotency") {
+        checkDriverKeys(
+            where,
+            spec,
+            {"memory": [], "redis": ["client"], "database": ["connection", "table", "install"]},
+            "memory"
+        );
+    } else if (name == "llm") {
+        checkChoice(where, spec, "provider", ["openai", "anthropic", "bedrock"]);
+    } else if ((name == "mailer" || name == "storage") && (spec.contains("url") || spec.contains("driver")) && !containsMarker(spec)) {
+        backendOptions(where, spec, "", name, name == "mailer" ? ["from"] : []);
+    } else if (name == "auth") {
+        validateNested(
+            "auth.apiKey",
+            spec.get("apiKey"),
+            {"resolver": "string", "header": "string", "bearer": "bool"},
+            filePath
+        );
+        validateNested("auth.session", spec.get("session"), {"loader": "string"}, filePath);
+        validateNested(
+            "auth.jwt",
+            spec.get("jwt"),
+            {
+                "resolver": "string",
+                "key": "string|dict",
+                "alg": "string",
+                "allowedAlgs": "list",
+                "issuer": "string",
+                "audience": "string",
+                "requireExp": "bool",
+                "maxAgeSeconds": "int",
+                "requiredClaims": "list",
+                "leewaySeconds": "int",
+            },
+            filePath
+        );
+    } else if (name == "oidc" && spec.get("providers") instanceof dict) {
+        for (provider, options in spec["providers"] as dict<string, any>) {
+            validateNested(
+                "oidc.providers." + (provider as string),
+                options ?? {},
+                oidcProviderKeys(provider as string),
+                filePath
+            );
+        }
+    } else if (name == "auth_flows" && spec.get("routes") instanceof dict) {
+        validateNested(
+            "auth_flows.routes",
+            spec["routes"],
+            {"views": "dict", "homePath": "string"},
+            filePath
+        );
+    }
+}
+
+/** The keys of a provider in the `oidc` section: google and github take their preset's, any other name a generic provider's. */
+export func oidcProviderKeys(string provider): dict<string, string> {
+    if (provider == "google" || provider == "github") {
+        return {
+            "clientId": "string",
+            "clientSecret": "string",
+            "scopes": "list",
+            "httpClient": "string",
+        };
+    }
+    return {
+        "issuer": "string",
+        "clientId": "string",
+        "clientSecret": "string",
+        "authEndpoint": "string",
+        "tokenEndpoint": "string",
+        "userinfoEndpoint": "string",
+        "jwksUri": "string",
+        "scopes": "list",
+        "flavor": "string",
+        "httpClient": "string",
+    };
+}
+
+func validateNested(string name, any section, dict<string, string> schema, string filePath): void {
+    if (section instanceof dict && (section as dict<string, any>).contains("enabled")) {
+        throw ValueError("gebweb config: unknown key 'enabled' in section " + name + " of " + filePath);
+    }
+    validateFeatureSection(name, section, schema, filePath);
+}
+
+func validateSecuritySchemesSection(any section, string filePath): void {
+    if (section == null) {
+        return;
+    }
+    if (!(section instanceof dict)) {
+        throw ValueError("gebweb config: the securitySchemes section must map scheme names to OpenAPI definitions in " + filePath);
+    }
+    for (name, definition in section as dict<string, any>) {
+        if (name == "enabled") {
+            if (!valueHasKind(definition, "bool")) {
+                throw ValueError("gebweb config: key 'enabled' in section securitySchemes of " + filePath + " must be bool");
+            }
+            continue;
+        }
+        if (!(definition instanceof dict)) {
+            throw ValueError("gebweb config: securitySchemes entry '" + (name as string) + "' in " + filePath + " must be a mapping");
+        }
+        let isDefault = (definition as dict<string, any>).get("default");
+        if (isDefault != null && !valueHasKind(isDefault, "bool")) {
+            throw ValueError("gebweb config: securitySchemes entry '" + (name as string) + "' in " + filePath + ": default must be bool");
+        }
+    }
+}
+
+func checkChoice(string where, dict<string, any> spec, string key, list<string> choices): void {
+    let value = spec.get(key);
+    if (value instanceof string && !(value as string).contains("%") && !choices.contains(value as string)) {
+        throw ValueError(where + ": " + key + " must be one of " + choices.join(", ") + ", not '" + (value as string) + "'");
+    }
+}
+
+/** Checks a `driver` plus driver-only keys; `fallback` is the driver when none is set. */
+export func checkDriverKeys(string where, dict<string, any> spec, dict<string, list<string>> drivers, string fallback): string {
+    let driver = spec.get("driver") ?? fallback;
+    if (!(driver instanceof string) || (driver as string).contains("%")) {
+        return fallback;
+    }
+    if (!drivers.contains(driver as string)) {
+        throw ValueError(where + ": unknown driver '" + (driver as string) + "' (supported: " + keyList(drivers) + ")");
+    }
+    for (other, keys in drivers) {
+        if (other == driver) {
+            continue;
+        }
+        for (key in keys) {
+            if (spec.contains(key as string) && !drivers[driver as string].contains(key as string)) {
+                throw ValueError(where + ": key '" + (key as string) + "' does not apply to the " + (driver as string) + " driver");
+            }
+        }
+    }
+    return driver as string;
+}
+
+func urlScheme(string raw): string {
+    int colon = raw.indexOf(":");
+    if (colon < 1 || !raw.substring(0, colon).matchesRegex("^[A-Za-z][A-Za-z0-9+.-]*$")) {
+        return "";
+    }
+    return raw.substring(0, colon).lower();
+}
+
+/* Splits `scheme://userinfo@host/path?query`; the last "@" ends the userinfo so unescaped password bytes stay in it. */
+func splitUrl(string raw): dict<string, string> {
+    int sep = raw.indexOf("://");
+    string rest = sep < 0 ? "" : raw.substring(sep + 3, raw.length());
+    string userinfo = "";
+    int at = rest.lastIndexOf("@");
+    if (at >= 0) {
+        userinfo = rest.substring(0, at);
+        rest = rest.substring(at + 1, rest.length());
+    }
+    string query = "";
+    int q = rest.indexOf("?");
+    if (q >= 0) {
+        query = rest.substring(q + 1, rest.length());
+        rest = rest.substring(0, q);
+    }
+    string path = "";
+    int slash = rest.indexOf("/");
+    if (slash >= 0) {
+        path = rest.substring(slash, rest.length());
+        rest = rest.substring(0, slash);
+    }
+    return {"userinfo": userinfo, "host": rest, "path": path, "query": query};
+}
+
+func decoded(string text, string shown): string {
+    try {
+        return url.decode(text);
+    } catch (Error error) {
+        throw ValueError("URL " + shown + " has a bad percent-escape");
+    }
+}
+
+func credentials(string userinfo, string shown): list<string> {
+    int colon = userinfo.indexOf(":");
+    if (colon < 0) {
+        return [decoded(userinfo, shown), ""];
+    }
+    return [
+        decoded(userinfo.substring(0, colon), shown),
+        decoded(userinfo.substring(colon + 1, userinfo.length()), shown),
+    ];
+}
+
+func queryParams(string query, list<string> allowed, string shown): dict<string, string> {
+    dict<string, string> out = {};
+    if (query.isEmpty()) {
+        return out;
+    }
+    for (pair in query.split("&")) {
+        int eq = (pair as string).indexOf("=");
+        string key = eq < 0 ? pair as string : (pair as string).substring(0, eq);
+        if (!allowed.contains(key)) {
+            string known = allowed.isEmpty() ? "none" : allowed.join(", ");
+            throw ValueError("URL " + shown + " has unknown parameter '" + key + "' (known: " + known + ")");
+        }
+        out[key] = eq < 0 ? "" : decoded((pair as string).substring(eq + 1, (pair as string).length()), shown);
+    }
+    return out;
+}
+
+func boolParam(dict<string, string> params, string key, string shown): bool {
+    string value = params[key].lower();
+    if (value != "true" && value != "false") {
+        throw ValueError("URL " + shown + " parameter '" + key + "' must be true or false");
+    }
+    return value == "true";
+}
+
+func hostPort(string host, int fallback, string shown): list<any> {
+    if (host.isEmpty()) {
+        throw ValueError("URL " + shown + " has no host");
+    }
+    int colon = host.lastIndexOf(":");
+    if (colon < 0 || host.endsWith("]")) {
+        return [host, fallback];
+    }
+    string port = host.substring(colon + 1, host.length());
+    if (!port.isDigits()) {
+        throw ValueError("URL " + shown + " has a bad port");
+    }
+    return [host.substring(0, colon), port as int];
+}
+
+func unsupportedScheme(string what, string scheme, string shown, list<string> supported): string {
+    string named = scheme.isEmpty() ? "no scheme" : "scheme '" + scheme + "'";
+    return what + " URL " + shown + " has unsupported " + named + " (supported: " + supported.join(", ") + ")";
+}
+
+func rejectCredentials(dict<string, string> parts, string shown, string variables): void {
+    if (!parts["userinfo"].isEmpty()) {
+        throw ValueError("URL " + shown + " must not carry credentials; set accessKey and secretKey, or " + variables);
+    }
+}
+
+/** Checks a `tls` mapping: the keys of the stdlib redis and stomp clients' `tls` option. */
+export func clientTlsOptions(dict<string, any> tls): dict<string, any> {
+    dict<string, string> kinds = {
+        "verify": "bool",
+        "caCerts": "string",
+        "caCertsOnly": "bool",
+        "clientCert": "string",
+        "clientKey": "string",
+        "serverName": "string",
+    };
+    for (key, value in tls) {
+        if (!kinds.contains(key as string)) {
+            throw ValueError("unknown tls key '" + (key as string) + "' (known: " + kinds.keys().join(", ") + ")");
+        }
+        if (!valueHasKind(value, kinds[key as string])) {
+            throw ValueError("tls key '" + (key as string) + "' must be " + kinds[key as string]);
+        }
+    }
+    return tls;
+}
+
+/** Client options (`address`, `password`, `db`, and `tls` for rediss://) from `redis[s]://[:password@]host[:port][/db]`. */
+export func redisUrlOptions(string raw): dict<string, any> {
+    string shown = maskDatabaseUrl(raw);
+    string scheme = urlScheme(raw);
+    if ((scheme != "redis" && scheme != "rediss") || !raw.contains("://")) {
+        throw ValueError(unsupportedScheme("redis", scheme, shown, ["redis://", "rediss://"]));
+    }
+    let parts = splitUrl(raw);
+    queryParams(parts["query"], [], shown);
+    let address = hostPort(parts["host"], 6379, shown);
+    dict<string, any> out = {
+        "address": (address[0] as string) + ":" + (address[1] as string),
+        "db": 0,
+    };
+    if (scheme == "rediss") {
+        out["tls"] = true;
+    }
+    let creds = credentials(parts["userinfo"], shown);
+    if (!creds[0].isEmpty() && creds[0] != "default") {
+        throw ValueError("redis URL " + shown + " names a user; the redis client authenticates with a password only");
+    }
+    if (!creds[1].isEmpty()) {
+        out["password"] = creds[1];
+    }
+    string db = parts["path"].startsWith("/") ? parts["path"].substring(1, parts["path"].length()) : parts["path"];
+    if (!db.isEmpty()) {
+        if (!db.isDigits()) {
+            throw ValueError("redis URL " + shown + " has a bad database number");
+        }
+        out["db"] = db as int;
+    }
+    return out;
+}
+
+/** Mailer options from `smtp://`, `smtps://`, `ses://REGION`, `log:` or `memory:`. */
+export func mailerUrlOptions(string raw): dict<string, any> {
+    string shown = maskDatabaseUrl(raw);
+    string scheme = urlScheme(raw);
+    if (scheme == "log" || scheme == "memory") {
+        string rest = raw.substring(scheme.length() + 1, raw.length());
+        if (!rest.isEmpty() && rest != "//") {
+            throw ValueError("mailer URL " + shown + " takes nothing after " + scheme + ":");
+        }
+        return {"driver": scheme};
+    }
+    if ((scheme == "smtp" || scheme == "smtps") && raw.contains("://")) {
+        let parts = splitUrl(raw);
+        if (!parts["path"].isEmpty() && parts["path"] != "/") {
+            throw ValueError("mailer URL " + shown + " takes no path");
+        }
+        let params = queryParams(parts["query"], ["startTLS", "tls", "requireTLS"], shown);
+        let address = hostPort(parts["host"], scheme == "smtps" ? 465 : 587, shown);
+        let creds = credentials(parts["userinfo"], shown);
+        dict<string, any> out = {
+            "driver": "smtp",
+            "host": address[0],
+            "port": address[1],
+            "username": creds[0],
+            "password": creds[1],
+        };
+        if (scheme == "smtps") {
+            out["tls"] = true;
+        }
+        for (key in params.keys()) {
+            out[key as string] = boolParam(params, key as string, shown);
+        }
+        return out;
+    }
+    if (scheme == "ses" && raw.contains("://")) {
+        let parts = splitUrl(raw);
+        rejectCredentials(parts, shown, "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
+        if (parts["host"].isEmpty() || !(parts["path"].isEmpty() || parts["path"] == "/")) {
+            throw ValueError("mailer URL " + shown + " must be ses://REGION");
+        }
+        dict<string, any> out = {"driver": "ses", "region": parts["host"]};
+        for (key, value in queryParams(parts["query"], ["endpoint"], shown)) {
+            out[key as string] = value;
+        }
+        return out;
+    }
+    throw ValueError(unsupportedScheme("mailer", scheme, shown, ["smtp://", "smtps://", "ses://", "log:", "memory:"]));
+}
+
+/** Storage options from `file:DIR`, `s3://BUCKET?region=&endpoint=` or `memory:`. */
+export func storageUrlOptions(string raw): dict<string, any> {
+    string shown = maskDatabaseUrl(raw);
+    string scheme = urlScheme(raw);
+    if (scheme == "memory") {
+        string rest = raw.substring(7, raw.length());
+        if (!rest.isEmpty() && rest != "//") {
+            throw ValueError("storage URL " + shown + " takes nothing after memory:");
+        }
+        return {"driver": "memory"};
+    }
+    if (scheme == "file") {
+        string dir = raw.substring(5, raw.length());
+        if (dir.startsWith("//")) {
+            dir = dir.substring(2, dir.length());
+        }
+        if (dir.isEmpty()) {
+            throw ValueError("storage URL " + shown + " has no directory");
+        }
+        return {"driver": "file", "dir": dir};
+    }
+    if (scheme == "s3" && raw.contains("://")) {
+        let parts = splitUrl(raw);
+        rejectCredentials(parts, shown, "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
+        if (parts["host"].isEmpty() || !(parts["path"].isEmpty() || parts["path"] == "/")) {
+            throw ValueError("storage URL " + shown + " must be s3://BUCKET");
+        }
+        let params = queryParams(parts["query"], ["region", "endpoint"], shown);
+        if (!params.contains("region") || params["region"].isEmpty()) {
+            throw ValueError("storage URL " + shown + " needs ?region=");
+        }
+        dict<string, any> out = {"driver": "s3", "bucket": parts["host"]};
+        for (key, value in params) {
+            out[key as string] = value;
+        }
+        return out;
+    }
+    throw ValueError(unsupportedScheme("storage", scheme, shown, ["file:", "s3://", "memory:"]));
+}
+
+/** Messaging options from `amqp://`, `amqps://`, `stomp://`, `stomp+ssl://` or `kafka://BROKER1,BROKER2`. */
+export func messagingUrlOptions(string raw): dict<string, any> {
+    string shown = maskDatabaseUrl(raw);
+    string scheme = urlScheme(raw);
+    bool hierarchical = raw.contains("://");
+    if ((scheme == "amqp" || scheme == "amqps") && hierarchical) {
+        return {"driver": "rabbitmq", "url": raw};
+    }
+    if ((scheme == "stomp" || scheme == "stomp+ssl") && hierarchical) {
+        let parts = splitUrl(raw);
+        if (!parts["path"].isEmpty() && parts["path"] != "/") {
+            throw ValueError("messaging URL " + shown + " takes no path; set virtualHost");
+        }
+        queryParams(parts["query"], [], shown);
+        let address = hostPort(parts["host"], scheme == "stomp+ssl" ? 61614 : 61613, shown);
+        let creds = credentials(parts["userinfo"], shown);
+        dict<string, any> out = {"driver": "stomp", "host": address[0], "port": address[1]};
+        if (scheme == "stomp+ssl") {
+            out["tls"] = true;
+        }
+        if (!creds[0].isEmpty()) {
+            out["login"] = creds[0];
+            out["passcode"] = creds[1];
+        }
+        return out;
+    }
+    if (scheme == "kafka" && hierarchical) {
+        let parts = splitUrl(raw);
+        if (!parts["userinfo"].isEmpty()) {
+            throw ValueError("messaging URL " + shown + " must not carry credentials; the kafka driver has no authentication");
+        }
+        if (!parts["path"].isEmpty() && parts["path"] != "/") {
+            throw ValueError("messaging URL " + shown + " takes no path; set topic");
+        }
+        queryParams(parts["query"], [], shown);
+        list<string> brokers = [];
+        for (broker in parts["host"].split(",")) {
+            let address = hostPort((broker as string).trim(), 9092, shown);
+            brokers.push((address[0] as string) + ":" + (address[1] as string));
+        }
+        return {"driver": "kafka", "brokers": brokers};
+    }
+    throw ValueError(unsupportedScheme("messaging", scheme, shown, ["amqp://", "amqps://", "stomp://", "stomp+ssl://", "kafka://"]));
 }

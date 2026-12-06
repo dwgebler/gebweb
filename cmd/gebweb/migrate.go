@@ -131,6 +131,11 @@ func newMigrationFile(name string, now time.Time) (string, string) {
 }
 
 func runMigrateUp(args []string) int {
+	connection, args, err := connectionFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb migrate up: %v\n", err)
+		return 2
+	}
 	target := ""
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--target" && i+1 < len(args) {
@@ -138,7 +143,7 @@ func runMigrateUp(args []string) int {
 			i++
 		}
 	}
-	db, err := openMigrationDB()
+	db, _, err := openMigrationDB(connection)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb migrate up: %v\n", err)
 		return 1
@@ -184,6 +189,11 @@ func runMigrateUp(args []string) int {
 }
 
 func runMigrateDown(args []string) int {
+	connection, args, err := connectionFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb migrate down: %v\n", err)
+		return 2
+	}
 	steps := 1
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--steps" && i+1 < len(args) {
@@ -196,7 +206,7 @@ func runMigrateDown(args []string) int {
 			i++
 		}
 	}
-	db, err := openMigrationDB()
+	db, _, err := openMigrationDB(connection)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb migrate down: %v\n", err)
 		return 1
@@ -240,8 +250,13 @@ func runMigrateDown(args []string) int {
 	return 0
 }
 
-func runMigrateStatus(_ []string) int {
-	db, err := openMigrationDB()
+func runMigrateStatus(args []string) int {
+	connection, _, err := connectionFlag(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb migrate status: %v\n", err)
+		return 2
+	}
+	db, _, err := openMigrationDB(connection)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb migrate status: %v\n", err)
 		return 1
@@ -274,27 +289,25 @@ func runMigrateStatus(_ []string) int {
 	return 0
 }
 
-// openMigrationDB opens the database from $DATABASE_URL. The URL
-// scheme picks the driver: sqlite, postgres, mysql.
-func openMigrationDB() (*sql.DB, error) {
+// openMigrationDB opens the default database, or the named one, the way the app resolves it.
+func openMigrationDB(connection string) (*sql.DB, string, error) {
 	values, err := projectEnvironment(".", os.Environ())
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	driver, connStr, err := migrationConnection(values)
+	driver, connStr, err := resolveDatabase(".", values, connection)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-
 	db, err := sql.Open(driver, connStr)
 	if err != nil {
-		return nil, err
+		return nil, "", scrubDBError(err, connStr)
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("db ping failed: %w", err)
+		return nil, "", fmt.Errorf("db ping failed: %w", scrubDBError(err, connStr))
 	}
-	return db, nil
+	return db, driver, nil
 }
 
 // splitDSN translates a scheme-prefixed DATABASE_URL into a Go SQL driver name and connection string.
@@ -307,6 +320,31 @@ func splitDSN(dsn string) (string, string, error) {
 		return "", "", fmt.Errorf("DATABASE_URL: %w", err)
 	}
 	return sqlDriverName(spec.Driver), dsn, nil
+}
+
+// connectionFlag removes --connection NAME (or --connection=NAME) from args.
+func connectionFlag(args []string) (string, []string, error) {
+	name := ""
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		value, inline := strings.CutPrefix(args[i], "--connection=")
+		switch {
+		case inline:
+		case args[i] == "--connection" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--"):
+			i++
+			value = args[i]
+		case args[i] == "--connection":
+			return "", nil, fmt.Errorf("--connection needs a connection name")
+		default:
+			rest = append(rest, args[i])
+			continue
+		}
+		if value == "" || name != "" {
+			return "", nil, fmt.Errorf("--connection needs one connection name")
+		}
+		name = value
+	}
+	return name, rest, nil
 }
 
 func ensureSchemaTable(db *sql.DB) error {

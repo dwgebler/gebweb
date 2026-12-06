@@ -1,0 +1,287 @@
+/**
+ * @title Feature sections: infrastructure and request pipeline
+ * @summary Each infrastructure and request-pipeline section enables its
+ * feature at startup like the bare use* call, `enabled: false` leaves it off,
+ * keys are validated at load and a use* call with options replaces the
+ * section; handlers from another module bind to section-enabled jobs and events.
+ */
+import test;
+import io;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.i18n as i18nmod;
+import gebweb.transactions as txmod;
+import gebweb.jobs as jobsmod;
+import gebweb.scheduler as schedmod;
+import gebweb.testclient as testclientmod;
+import config_sections_features_donor as donor;
+
+let BASE = "database:\n  url: \"sqlite::memory:\"\n";
+
+class Pages {
+    @Get("/ping")
+    func ping(dict<string, any> request): dict<string, any> {
+        gebweb.recordTiming(request, "work", 3);
+        return {"ok": true};
+    }
+
+    @Post("/echo")
+    func echo(dict<string, any> body): dict<string, any> {
+        return body;
+    }
+}
+
+func header(testclientmod.TestResponse response, string name): string {
+    for (key, value in response.headers) {
+        if ((key as string).lower() == name.lower()) {
+            return "${value}";
+        }
+    }
+    return "";
+}
+
+func get(gebweb.GebwebApp app, string path): testclientmod.TestResponse {
+    return gebweb.TestClient(app).get(path);
+}
+
+func admissionMax(gebweb.GebwebApp app): int {
+    let state = app.opsStore.get("admission");
+    return state == null ? 0 : (state as dict<string, any>)["max"] as int;
+}
+
+/* Each case: the section body, the bare call, a code call with other options, and probes for both. */
+func cases(): list<dict<string, any>> {
+    return [
+        {
+            "section": "jobs", "body": "  pollIntervalMs: 250\n", "wrong": "  maxAttempts: lots\n", "wrongKey": "maxAttempts",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useJobs(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useJobs(app, opts: {"pollIntervalMs": 900}); },
+            "on": func(gebweb.GebwebApp app): bool { return appmod.jobs(app) != null && (appmod.jobs(app) as jobsmod.JobConfig).pollIntervalMs == 250; },
+            "off": func(gebweb.GebwebApp app): bool { return appmod.jobs(app) == null; },
+            "own": func(gebweb.GebwebApp app): bool { return (appmod.jobs(app) as jobsmod.JobConfig).pollIntervalMs == 900; },
+        },
+        {
+            "section": "scheduler", "body": "  tickIntervalMs: 2500\n", "wrong": "  leaseSec: \"long\"\n", "wrongKey": "leaseSec",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useScheduler(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useScheduler(app, {"tickIntervalMs": 7000}); },
+            "on": func(gebweb.GebwebApp app): bool { return appmod.scheduler(app) != null && (appmod.scheduler(app) as schedmod.ScheduleConfig).tickIntervalMs == 2500; },
+            "off": func(gebweb.GebwebApp app): bool { return appmod.scheduler(app) == null; },
+            "own": func(gebweb.GebwebApp app): bool { return (appmod.scheduler(app) as schedmod.ScheduleConfig).tickIntervalMs == 7000; },
+        },
+        {
+            "section": "events", "body": "", "wrong": "  async: true\n", "wrongKey": "",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useEvents(app); },
+            "on": func(gebweb.GebwebApp app): bool { return appmod.events(app) != null; },
+            "off": func(gebweb.GebwebApp app): bool { return appmod.events(app) == null; },
+        },
+        {
+            "section": "transactions", "body": "  all: true\n", "wrong": "  all: \"yes\"\n", "wrongKey": "all",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useTransactions(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useTransactions(app, opts: {"timeoutMs": 500}); },
+            "on": func(gebweb.GebwebApp app): bool { return app.transactionConfig != null && (app.transactionConfig as txmod.TransactionConfig).all; },
+            "off": func(gebweb.GebwebApp app): bool { return app.transactionConfig == null; },
+            "own": func(gebweb.GebwebApp app): bool { return !(app.transactionConfig as txmod.TransactionConfig).all && (app.transactionConfig as txmod.TransactionConfig).timeoutMs == 500; },
+        },
+        {
+            "section": "security", "body": "  frameOptions: SAMEORIGIN\n", "wrong": "  hsts: 5\n", "wrongKey": "hsts",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useSecurity(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useSecurity(app, {"referrerPolicy": "no-referrer"}); },
+            "on": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "X-Frame-Options") == "SAMEORIGIN"; },
+            "off": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "X-Frame-Options") == ""; },
+            "own": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "X-Frame-Options") == "DENY"; },
+        },
+        {
+            "section": "requestContext", "body": "", "wrong": "  header: X-Trace\n", "wrongKey": "",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useRequestContext(app); },
+            "on": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "X-Request-Id") != ""; },
+            "off": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "X-Request-Id") == ""; },
+        },
+        {
+            "section": "admissionControl", "body": "  maxConcurrent: 3\n", "wrong": "  maxConcurrent: many\n", "wrongKey": "maxConcurrent",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useAdmissionControl(app, {}); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useAdmissionControl(app, {"maxConcurrent": 5}); },
+            "on": func(gebweb.GebwebApp app): bool { return admissionMax(app) == 3; },
+            "off": func(gebweb.GebwebApp app): bool { return admissionMax(app) == 0; },
+            "own": func(gebweb.GebwebApp app): bool { return admissionMax(app) == 5; },
+        },
+        {
+            "section": "maxBodyBytes", "body": "  maxBytes: 8\n", "wrong": "  maxBytes: \"8\"\n", "wrongKey": "maxBytes",
+            "code": func(gebweb.GebwebApp app): void { gebweb.useMaxBodyBytes(app, 4096); },
+            "on": func(gebweb.GebwebApp app): bool { return gebweb.TestClient(app).post("/echo", {"text": "far too long"}).status == 413; },
+            "off": func(gebweb.GebwebApp app): bool { return gebweb.TestClient(app).post("/echo", {"text": "far too long"}).status == 200; },
+            "own": func(gebweb.GebwebApp app): bool { return app.maxBodyBytes == 4096; },
+        },
+        {
+            "section": "etag", "body": "  weak: false\n", "wrong": "  minBytes: [1]\n", "wrongKey": "minBytes",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useEtag(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useEtag(app, {"minBytes": 1}); },
+            "on": func(gebweb.GebwebApp app): bool { string tag = header(get(app, "/ping"), "ETag"); return tag != "" && !tag.startsWith("W/"); },
+            "off": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "ETag") == ""; },
+            "own": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "ETag").startsWith("W/"); },
+        },
+        {
+            "section": "serverTiming", "body": "", "wrong": "  precision: 2\n", "wrongKey": "",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useServerTiming(app); },
+            "on": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "Server-Timing").contains("work"); },
+            "off": func(gebweb.GebwebApp app): bool { return header(get(app, "/ping"), "Server-Timing") == ""; },
+        },
+        {
+            "section": "i18n", "body": "  locales: [en, fr]\n  default: fr\n", "wrong": "  locales: en\n", "wrongKey": "locales",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useI18n(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useI18n(app, {"locales": ["de"], "default": "de"}); },
+            "on": func(gebweb.GebwebApp app): bool { return app.i18nConfig != null && (app.i18nConfig as i18nmod.I18nConfig).defaultTag == "fr"; },
+            "off": func(gebweb.GebwebApp app): bool { return app.i18nConfig == null; },
+            "own": func(gebweb.GebwebApp app): bool { return (app.i18nConfig as i18nmod.I18nConfig).defaultTag == "de"; },
+        },
+        {
+            "section": "metrics", "body": "  path: /stats\n", "wrong": "  path: 9\n", "wrongKey": "path",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useMetrics(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useMetrics(app, {"path": "/own-metrics"}); },
+            "on": func(gebweb.GebwebApp app): bool { return get(app, "/stats").status == 200; },
+            "off": func(gebweb.GebwebApp app): bool { return get(app, "/stats").status == 404; },
+            "own": func(gebweb.GebwebApp app): bool { return get(app, "/own-metrics").status == 200 && get(app, "/stats").status == 404; },
+        },
+        {
+            "section": "health", "body": "  livenessPath: /live\n", "wrong": "  readinessPath: [x]\n", "wrongKey": "readinessPath",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useHealth(app, []); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useHealth(app, [], {"livenessPath": "/alive"}); },
+            "on": func(gebweb.GebwebApp app): bool { return get(app, "/live").status == 200 && get(app, "/readyz").status == 200; },
+            "off": func(gebweb.GebwebApp app): bool { return get(app, "/live").status == 404; },
+            "own": func(gebweb.GebwebApp app): bool { return get(app, "/alive").status == 200 && get(app, "/live").status == 404; },
+        },
+        {
+            "section": "ops", "body": "  livenessPath: /op-live\n  path: /op-metrics\n", "wrong": "  path: false\n", "wrongKey": "path",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useOps(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useOps(app, [], {"path": "/own-ops"}); },
+            "on": func(gebweb.GebwebApp app): bool { return get(app, "/op-live").status == 200 && get(app, "/op-metrics").status == 200; },
+            "off": func(gebweb.GebwebApp app): bool { return get(app, "/op-live").status == 404; },
+            "own": func(gebweb.GebwebApp app): bool { return get(app, "/own-ops").status == 200 && get(app, "/healthz").status == 200 && get(app, "/op-live").status == 404; },
+        },
+    ];
+}
+
+class FeatureSectionsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-feature-sections-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func file(): string {
+        return this.dir + "/services.yaml";
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.file(), BASE + yaml);
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.loadConfig(app, this.file());
+        return app;
+    }
+
+    func section(dict<string, any> c, string extra = ""): string {
+        return (c["section"] as string) + ":\n" + extra + (c["body"] as string);
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func probe(dict<string, any> c, string name, gebweb.GebwebApp app): void {
+        bool ok = (c[name] as callable)(app) as bool;
+        if (!ok) {
+            this.fail((c["section"] as string) + ": " + name + " probe failed");
+        }
+    }
+
+    @test
+    func eachSectionAloneMatchesItsBareCall(): void {
+        for (entry in cases()) {
+            let c = entry as dict<string, any>;
+            let fromSection = this.configured(this.section(c));
+            gebweb.TestClient(fromSection);
+            this.probe(c, "on", fromSection);
+            this.assertEquals("section", fromSection.featureOwners[c["section"] as string]);
+            if (c.contains("bare")) {
+                let fromCall = this.configured(this.section(c));
+                (c["bare"] as callable)(fromCall);
+                gebweb.TestClient(fromCall);
+                this.probe(c, "on", fromCall);
+            }
+        }
+    }
+
+    @test
+    func enabledFalseLeavesEachFeatureOff(): void {
+        for (entry in cases()) {
+            let c = entry as dict<string, any>;
+            let app = this.configured(this.section(c, "  enabled: false\n"));
+            gebweb.TestClient(app);
+            this.probe(c, "off", app);
+            this.assertFalse(app.featureOwners.contains(c["section"] as string));
+        }
+    }
+
+    @test
+    func codeOptionsReplaceEachSection(): void {
+        for (entry in cases()) {
+            let c = entry as dict<string, any>;
+            if (!c.contains("code")) {
+                continue;
+            }
+            let app = this.configured(this.section(c));
+            (c["code"] as callable)(app);
+            gebweb.TestClient(app);
+            this.probe(c, "own", app);
+            this.assertEquals("code", app.featureOwners[c["section"] as string]);
+        }
+    }
+
+    @test
+    func unknownKeysAndWrongTypesFailAtLoad(): void {
+        for (entry in cases()) {
+            let c = entry as dict<string, any>;
+            string name = c["section"] as string;
+            this.assertContains(this.loadError(name + ":\n  bogus: 1\n"), "unknown key 'bogus' in section " + name + " of " + this.file());
+            string message = this.loadError(name + ":\n" + (c["wrong"] as string));
+            string key = c["wrongKey"] as string;
+            if (key.isEmpty()) {
+                this.assertContains(message, "in section " + name + " of " + this.file());
+            } else {
+                this.assertContains(message, "key '" + key + "' in section " + name + " of " + this.file() + " must be");
+            }
+        }
+    }
+
+    @test
+    func maxBodyBytesNeedsMaxBytes(): void {
+        let app = this.configured("maxBodyBytes: {}\n");
+        string message = "";
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            message = error.message;
+        }
+        this.assertContains(message, "the maxBodyBytes section needs maxBytes");
+    }
+
+    @test
+    func handlersFromAnotherModuleBindToSectionJobsAndEvents(): void {
+        let app = this.configured("jobs: {}\nevents: {}\n");
+        gebweb.registerEventSubscribers(app, [donor.Audit()]);
+        gebweb.registerJobHandlers(app, [donor.Mailer()]);
+        gebweb.TestClient(app);
+        gebweb.publish(app, "user.created", {"id": 7});
+        gebweb.enqueue(app, "welcome", {"id": 7});
+        gebweb.runWorker(app, {"drainOnce": true});
+        this.assertEquals(["created 7", "welcomed 7"], donor.seen);
+    }
+}

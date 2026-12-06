@@ -1,0 +1,386 @@
+/**
+ * @title Hook sections: auth, permissions, roles and user scope
+ * @summary The auth section builds the API-key, JWT and session schemes and
+ * listed Authenticator classes through DI and behaves like useAuth with the
+ * same authenticators; permissions, roleExtractor and userScope attach
+ * extractor classes; each use* call also takes an interface instance; a code
+ * call wins over its section; unknown or non-implementing classes fail at load.
+ */
+import test;
+import io;
+import sys;
+import gebweb;
+import gebweb.auth as authmod;
+import web.session as wsess;
+import config_hooks_donor as donor;
+
+class LocalScope implements gebweb.UserScopeExtractor {
+    func scope(any user): ?string {
+        return "local:" + (user as donor.Member).id;
+    }
+}
+
+/* A subclass declared in another module than its hook parent. */
+class LocalKeys extends donor.KeyLookup {
+    func LocalKeys(donor.MemberRepository members) {
+        parent(members);
+    }
+}
+
+class ConfigHooksAuthTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-hooks-auth-");
+        sys.setenv("HOOK_TEST_JWT_SECRET", donor.JWT_SECRET);
+    }
+
+    func tearDown(): void {
+        sys.unsetenv("HOOK_TEST_JWT_SECRET");
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"sqlite:" + this.dir + "/app.db\"\n" + yaml);
+        let app = gebweb.app([donor.Pages], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func client(gebweb.GebwebApp app): gebweb.TestClient {
+        let client = gebweb.TestClient(app);
+        donor.seed(gebweb.connection(app));
+        return client;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func startupError(gebweb.GebwebApp app): string {
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func status(gebweb.TestClient client, string path, dict<string, any> headers = {}): int {
+        return client.request("GET", path, null, headers).status;
+    }
+
+    func apiKeyStatuses(gebweb.TestClient client): list<int> {
+        return [
+            this.status(client, "/me"),
+            this.status(client, "/me", {"X-API-Key": "key-ada"}),
+            this.status(client, "/me", {"X-API-Key": "nope"}),
+            this.status(client, "/reports", {"X-API-Key": "key-ada"}),
+            this.status(client, "/reports", {"X-API-Key": "key-lin"}),
+        ];
+    }
+
+    @test
+    func apiKeySectionMatchesTheCodeCall(): void {
+        let fromSection = this.client(
+            this.configured(
+                "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\npermissions:\n  extractor: GrantColumn\n"
+            )
+        );
+        this.assertEquals([401, 200, 401, 200, 403], this.apiKeyStatuses(fromSection));
+        this.assertEquals(
+            "ada",
+            fromSection.request("GET", "/me", null, {"X-API-Key": "key-ada"}).json()["id"]
+        );
+
+        let viaCallable = this.configured("");
+        gebweb.useAuth(viaCallable, donor.Member, [gebweb.apiKeyAuthenticator(func(string key): ?any {
+            return donor.KeyLookup(donor.MemberRepository(gebweb.connection(viaCallable))).findByKey(
+                key
+            );
+        })]);
+        gebweb.usePermissions(
+            viaCallable,
+            func(any user): list<string> { return (user as donor.Member).grants; }
+        );
+        this.assertEquals([401, 200, 401, 200, 403], this.apiKeyStatuses(this.client(viaCallable)));
+
+        let viaInstance = this.configured("");
+        let repository = donor.MemberRepository(gebweb.connection(viaInstance));
+        gebweb.useAuth(viaInstance, donor.Member, [
+            gebweb.apiKeyAuthenticator(donor.KeyLookup(repository)),
+        ]);
+        gebweb.usePermissions(viaInstance, donor.GrantColumn());
+        this.assertEquals([401, 200, 401, 200, 403], this.apiKeyStatuses(this.client(viaInstance)));
+
+        let legacy = this.configured("");
+        gebweb.useApiKeyAuth(
+            legacy,
+            donor.Member,
+            donor.KeyLookup(donor.MemberRepository(gebweb.connection(legacy)))
+        );
+        gebweb.usePermissions(legacy, donor.GrantColumn());
+        this.assertEquals([401, 200, 401, 200, 403], this.apiKeyStatuses(this.client(legacy)));
+    }
+
+    @test
+    func apiKeyOptionsPassThrough(): void {
+        let client = this.client(
+            this.configured(
+                "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\n    header: X-Key\n    bearer: true\n"
+            )
+        );
+        this.assertEquals(401, this.status(client, "/me", {"X-API-Key": "key-ada"}));
+        this.assertEquals(200, this.status(client, "/me", {"X-Key": "key-ada"}));
+        this.assertEquals(200, this.status(client, "/me", {"Authorization": "Bearer key-lin"}));
+    }
+
+    @test
+    func subclassesOfAHookClassAreAccepted(): void {
+        let sameModule = this.client(
+            this.configured("auth:\n  user: Member\n  apiKey:\n    resolver: AuditedKeyLookup\n")
+        );
+        this.assertEquals(200, this.status(sameModule, "/me", {"X-API-Key": "key-lin"}));
+        let otherModule = this.client(
+            this.configured("auth:\n  user: Member\n  apiKey:\n    resolver: LocalKeys\n")
+        );
+        this.assertEquals(200, this.status(otherModule, "/me", {"X-API-Key": "key-lin"}));
+        this.assertEquals(401, this.status(otherModule, "/me", {"X-API-Key": "nope"}));
+    }
+
+    @test
+    func jwtSectionMatchesTheCodeCall(): void {
+        string good = gebweb.jwtIssue(donor.JWT_SECRET, {"sub": "ada"}, 300);
+        string forged = gebweb.jwtIssue(
+            "another-secret-another-secret-0123456789",
+            {"sub": "ada"},
+            300
+        );
+        string stranger = gebweb.jwtIssue(donor.JWT_SECRET, {"sub": "nobody"}, 300);
+        let fromSection = this.client(
+            this.configured(
+                "auth:\n  user: Member\n  jwt:\n    key: \"%env(HOOK_TEST_JWT_SECRET)%\"\n    alg: HS256\n    resolver: ClaimsUsers\n"
+            )
+        );
+        let inCode = this.configured("");
+        gebweb.useAuth(inCode, donor.Member, [
+            gebweb.jwtAuthenticator(
+                donor.JWT_SECRET,
+                donor.ClaimsUsers(donor.MemberRepository(gebweb.connection(inCode))),
+                {"allowedAlgs": ["HS256"]}
+            ),
+        ]);
+        let viaCode = this.client(inCode);
+        for (client in [fromSection, viaCode]) {
+            this.assertEquals(200, this.status(client, "/me", {"Authorization": "Bearer " + good}));
+            this.assertEquals(
+                401,
+                this.status(client, "/me", {"Authorization": "Bearer " + forged})
+            );
+            this.assertEquals(
+                401,
+                this.status(client, "/me", {"Authorization": "Bearer " + stranger})
+            );
+            this.assertEquals(401, this.status(client, "/me"));
+        }
+    }
+
+    @test
+    func sessionSectionUsesTheSessionStore(): void {
+        let app = this.configured(
+            "session:\n  driver: file\n  directory: \"" + this.dir + "/sessions\"\nauth:\n  user: Member\n  session:\n    loader: SessionMembers\n"
+        );
+        let client = this.client(app);
+        let saved = app.sessionStore.save({}, {"member": "ada"}, {"path": "/", "maxAge": 3600}) as dict<string, any>;
+        string cookie = ((saved["headers"] as dict<string, any>)["Set-Cookie"] as string).split(";")[0] as string;
+        this.assertEquals(200, this.status(client, "/admin", {"Cookie": cookie}));
+        this.assertEquals(401, this.status(client, "/me", {"Cookie": "geb_sid=missing"}));
+        this.assertEquals(401, this.status(client, "/me"));
+
+        let inCode = this.configured("");
+        let store = wsess.fileSessionStore(this.dir + "/code-sessions", 3600);
+        gebweb.useSessionAuth(inCode, store, donor.Member, donor.SessionMembers());
+        let codeClient = this.client(inCode);
+        let codeSaved = store.save({}, {"member": "ada"}, {"path": "/", "maxAge": 3600}) as dict<string, any>;
+        string codeCookie = ((codeSaved["headers"] as dict<string, any>)["Set-Cookie"] as string).split(";")[0] as string;
+        this.assertEquals(200, this.status(codeClient, "/admin", {"Cookie": codeCookie}));
+        this.assertEquals(401, this.status(codeClient, "/me"));
+    }
+
+    @test
+    func sessionSchemeNeedsASessionStore(): void {
+        let app = this.configured("auth:\n  user: Member\n  session:\n    loader: SessionMembers\n");
+        this.assertContains(this.startupError(app), "auth.session needs a session store");
+    }
+
+    @test
+    func listedAuthenticatorsRunBeforeTheBuiltInSchemes(): void {
+        let client = this.client(
+            this.configured(
+                "auth:\n  user: Member\n  authenticators: [PartnerHeader]\n  apiKey:\n    resolver: KeyLookup\n"
+            )
+        );
+        this.assertEquals(
+            "acme",
+            client.request("GET", "/me", null, {"X-Partner": "acme"}).json()["id"]
+        );
+        this.assertEquals(
+            "ada",
+            client.request("GET", "/me", null, {"X-API-Key": "key-ada"}).json()["id"]
+        );
+        this.assertEquals(
+            "acme",
+            client.request("GET", "/me", null, {"X-Partner": "acme", "X-API-Key": "key-ada"}).json()["id"]
+        );
+        this.assertEquals(
+            200,
+            this.status(client, "/me", {"X-Partner": "evil", "X-API-Key": "key-ada"})
+        );
+        this.assertEquals(401, this.status(client, "/me", {"X-Partner": "evil"}));
+    }
+
+    @test
+    func roleAndScopeExtractorsAttach(): void {
+        let withRoles = this.client(
+            this.configured(
+                "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\nroleExtractor:\n  extractor: AdminEveryone\nuserScope:\n  extractor: ScopeById\n"
+            )
+        );
+        this.assertEquals(200, this.status(withRoles, "/admin", {"X-API-Key": "key-lin"}));
+        let withoutRoles = this.client(
+            this.configured("auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\n")
+        );
+        this.assertEquals(403, this.status(withoutRoles, "/admin", {"X-API-Key": "key-lin"}));
+
+        let scoped = this.configured(
+            "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\nuserScope:\n  extractor: ScopeById\n"
+        );
+        this.client(scoped);
+        this.assertEquals(
+            "user=10:member:ada",
+            authmod.userScope(scoped.auth as authmod.AuthConfig, donor.Member("ada"))
+        );
+
+        let inCode = this.configured("auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\n");
+        gebweb.useRoleExtractor(inCode, donor.AdminEveryone());
+        gebweb.useUserScope(inCode, LocalScope());
+        let codeClient = this.client(inCode);
+        this.assertEquals(200, this.status(codeClient, "/admin", {"X-API-Key": "key-lin"}));
+        this.assertEquals(
+            "user=9:local:ada",
+            authmod.userScope(inCode.auth as authmod.AuthConfig, donor.Member("ada"))
+        );
+    }
+
+    @test
+    func codeCallsWinOverTheirSections(): void {
+        let app = this.configured(
+            "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\npermissions:\n  extractor: GrantColumn\n"
+        );
+        gebweb.useAuthenticator(
+            app,
+            donor.Member,
+            func(gebweb.Request request): ?any {
+                return donor.Member("code", [], ["reports.read"]);
+            }
+        );
+        gebweb.usePermissions(app, func(any user): list<string> { return ["reports.read"]; });
+        let client = this.client(app);
+        this.assertEquals("code", client.get("/me").json()["id"]);
+        this.assertEquals(200, this.status(client, "/reports"));
+        this.assertEquals("code", app.featureOwners["auth"]);
+        this.assertEquals("code", app.featureOwners["permissions"]);
+    }
+
+    @test
+    func disabledSectionsAreSkipped(): void {
+        let app = this.configured(
+            "auth:\n  enabled: false\n  user: Member\n  apiKey:\n    resolver: KeyLookup\npermissions:\n  enabled: false\n"
+        );
+        this.client(app);
+        this.assertTrue(app.auth == null);
+        this.assertFalse(app.featureOwners.contains("permissions"));
+    }
+
+    @test
+    func extractorsNeedAnAuthenticator(): void {
+        let app = this.configured("permissions:\n  extractor: GrantColumn\n");
+        this.assertContains(this.startupError(app), "usePermissions need an authenticator");
+    }
+
+    @test
+    func classProblemsFailAtLoad(): void {
+        this.assertContains(
+            this.loadError("permissions:\n  extractor: Missing\n"),
+            "permissions.extractor names unknown class 'Missing'"
+        );
+        this.assertContains(
+            this.loadError("permissions:\n  extractor: NotAHook\n"),
+            "permissions.extractor names class 'NotAHook', which does not implement PermissionExtractor"
+        );
+        this.assertContains(
+            this.loadError("roleExtractor:\n  extractor: GrantColumn\n"),
+            "does not implement RoleExtractor"
+        );
+        this.assertContains(
+            this.loadError("userScope: {}\n"),
+            "the userScope section needs extractor"
+        );
+        this.assertContains(
+            this.loadError("auth:\n  apiKey:\n    resolver: KeyLookup\n"),
+            "the auth section needs user"
+        );
+        this.assertContains(
+            this.startupError(this.configured("auth:\n  user: Member\n")),
+            "needs at least one of authenticators, apiKey, session or jwt"
+        );
+        this.assertContains(
+            this.loadError("auth:\n  user: Member\n  apiKey:\n    resolver: ClaimsUsers\n"),
+            "auth.apiKey.resolver names class 'ClaimsUsers', which does not implement ApiKeyResolver"
+        );
+        this.assertContains(
+            this.loadError("auth:\n  user: Member\n  apiKey: {}\n"),
+            "auth.apiKey.resolver is required"
+        );
+        this.assertContains(
+            this.loadError("auth:\n  user: Member\n  authenticators: [KeyLookup]\n"),
+            "auth.authenticators[0] names class 'KeyLookup', which does not implement Authenticator"
+        );
+        this.assertContains(
+            this.loadError("auth:\n  user: Member\n  jwt:\n    key: k\n    resolver: ClaimsUsers\n"),
+            "auth.jwt needs alg or allowedAlgs"
+        );
+        this.assertContains(
+            this.loadError(
+                "auth:\n  user: Member\n  jwt:\n    alg: HS256\n    resolver: ClaimsUsers\n"
+            ),
+            "auth.jwt.key is required"
+        );
+        this.assertContains(
+            this.loadError(
+                "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\n    query: k\n"
+            ),
+            "unknown key 'query' in section auth.apiKey"
+        );
+        this.assertContains(
+            this.loadError("auth:\n  user: Nobody\n  apiKey:\n    resolver: KeyLookup\n"),
+            "auth.user names unknown class 'Nobody'"
+        );
+        this.assertContains(this.loadError("permissions:\n  extractor: Missing\n"), "services.yaml");
+    }
+
+    @test
+    func constructorInjectionFailuresNameTheKey(): void {
+        let app = gebweb.app([donor.Pages], {"docs": false});
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\n");
+        gebweb.loadConfig(app, file);
+        this.assertContains(this.startupError(app), "auth.apiKey.resolver: cannot build KeyLookup");
+    }
+}

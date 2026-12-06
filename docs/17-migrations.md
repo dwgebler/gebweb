@@ -114,8 +114,9 @@ separate process opens a different database.
 ## CLI quickstart
 
 The CLI runner reads SQL files from `./migrations/` and records their versions
-in `gebweb_schema_migrations`. Run it from the project directory, with
-`DATABASE_URL` in the process environment:
+in `gebweb_schema_migrations`. Run it from the project directory. It connects
+to the app's database: `DATABASE_URL`, or the `database` section of
+`config/services.yaml` (see [Database configuration](#database-configuration)):
 
 ```sh
 export DATABASE_URL='sqlite:./app.db'
@@ -193,7 +194,8 @@ rules still apply; do not assume every driver can undo schema changes.
 | `down --steps N` | `1` | Roll back up to `N` applied files; `N` must be a positive integer. |
 | `gebweb migrate status` | All local migration files | Print each file as `applied` or `pending`. |
 | `gebweb migrate diff` | Name `schema_diff`, entry `src/main.gb` | Write a migration from `@Entity` changes; see below. Takes `--name NAME`, `--entry PATH` and repeatable `--ignore-table GLOB`. |
-| `DATABASE_URL` | Required except for `create` and help | Select the database connection. |
+| `--connection NAME` | The default connection | For `up`, `down`, `status` and `diff`: use the connection `NAME` declared under `database.connections`. |
+| `DATABASE_URL` | Required for the default connection unless the `database` section sets `url` | Select the database connection. |
 
 `create` lowercases the name, changes spaces and hyphens to underscores and
 drops other characters outside ASCII letters, digits and underscores. For
@@ -214,7 +216,7 @@ file and its rollback SQL. Preserve those files in the deployed migration set.
 
 `gebweb migrate diff` compares the app's `@Entity` classes (see
 [Entities and repositories](06d-entities.md)) with the live schema of the
-database in `DATABASE_URL` and writes a new migration in the format above. It
+database (the default connection, or `--connection NAME`) and writes a new migration in the format above. It
 never applies it: read the file, then run `gebweb migrate up` yourself.
 
 ```sh
@@ -370,10 +372,29 @@ proposed for `DROP TABLE`, and the `search_vector` column is never proposed for
 
 ## Database configuration
 
-The CLI and generated app share `DB_DRIVER` and `DATABASE_URL`. Existing
-process values win, followed by `.env.local`, then `.env`; file values never
-overwrite an existing process variable, including an empty one. The CLI does
-not run `services.yaml` or the app factory to obtain its connection.
+The CLI finds the database the way the app does. Existing process values win,
+followed by `.env.local` (`.env.test` when `GEBWEB_ENV` is `test`), then
+`.env`; file values never overwrite an existing process variable, including an
+empty one, and a malformed line is an error naming the file and line. The CLI
+does not run the app factory to obtain its connection; it reads only the
+`database` section of `config/services.yaml`, with that file's imports and the
+`services_<GEBWEB_ENV>.yaml` overlay. Unlike the app, which creates connections
+only when the section exists, the CLI also works without it: `DATABASE_URL`
+alone is enough for `gebweb migrate`.
+
+| Source | Used for |
+|--------|----------|
+| `DATABASE_URL` | The default connection; wins over the section's `url`. |
+| `DATABASE_<NAME>_URL` | The named connection (`--connection NAME`); wins over its `url`. |
+| `database.url`, `database.connections.NAME.url` | The URL when the variable is not set. |
+| Pool and SQLite keys of the section | Applied like the same URL options below. |
+| `DB_DRIVER` | The driver for a URL without a scheme: `sqlite`, `postgres` (or `postgresql`), `mysql`. |
+
+`%env(...)%` markers in the section resolve as in the app, including typed
+markers and defaults, against the same environment. `%secret()%` and
+`%parameter%` markers need the running app, so the CLI rejects them with an
+error asking for an environment variable instead. `gebweb worker dlq` (without
+`--entry`) uses the same connection, and takes `--connection NAME` too.
 
 | URL form | CLI driver / interpretation |
 |----------|-----------------------------|
@@ -409,7 +430,7 @@ either a driver and DSN or one of the scheme-prefixed URLs above.
 
 Use SQL for the chosen database. The runner does not translate SQLite
 `AUTOINCREMENT`, PostgreSQL types, MySQL DDL or SQL dialect differences.
-`gebweb migrate diff` writes its SQL for the database in `DATABASE_URL`.
+`gebweb migrate diff` writes its SQL for the database it connects to.
 
 ## Deployment and recovery
 

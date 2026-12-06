@@ -1,0 +1,164 @@
+/**
+ * @title Feature sections: endpoints at load and framework middleware order
+ * @summary Endpoint sections mount their routes when the configuration loads,
+ * so the route table and OpenAPI list them without startup; a later use* call
+ * replaces them without duplicates; section middleware runs ahead of all app
+ * middleware, and admission control sheds before any middleware runs.
+ */
+import test;
+import io;
+import sys;
+import store;
+import gebweb;
+import gebweb.openapi as openapi;
+import gebweb.testclient as testclientmod;
+
+let BAD_URL = "postgres://app:secret@127.0.0.1:1/app";
+
+const nested = store.Store();
+
+class Pages {
+    @Get("/ping")
+    func ping(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/nested")
+    func inner(): dict<string, any> {
+        let dispatch = nested.get("dispatch") as callable;
+        return dispatch({"method": "GET", "path": "/ping", "headers": {}, "body": ""}) as dict<string, any>;
+    }
+}
+
+func header(testclientmod.TestResponse response, string name): string {
+    for (key, value in response.headers) {
+        if ((key as string).lower() == name.lower()) {
+            return "${value}";
+        }
+    }
+    return "";
+}
+
+func pathCount(gebweb.GebwebApp app, string path): int {
+    int count = 0;
+    for (entry in gebweb.routes(app)) {
+        if (entry["path"] == path) {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+class EndpointSectionsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-endpoint-sections-");
+    }
+
+    func tearDown(): void {
+        sys.unsetenv("GEBWEB_PRINT_ROUTES");
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml, string url = "sqlite::memory:"): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"" + url + "\"\n" + yaml);
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func endpoints(string extra = ""): string {
+        return "health:\n" + extra + "metrics:\n" + extra + "jwks:\n" + extra + "  keys:\n    keys: []\n";
+    }
+
+    @test
+    func routeListingIncludesEndpointsWithoutOpeningConnections(): void {
+        let app = this.configured(this.endpoints(), BAD_URL);
+        sys.setenv("GEBWEB_PRINT_ROUTES", "1");
+        gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        this.assertEquals(0, app.ownedResources.length());
+        string table = gebweb.formatRouteTable(gebweb.routes(app));
+        for (path in ["/healthz", "/readyz", "/metrics", "/.well-known/jwks.json"]) {
+            this.assertContains(table, path);
+        }
+        this.assertContains(table, "gebweb.health");
+    }
+
+    @test
+    func openApiDocumentsEndpointsWithoutStartup(): void {
+        let app = this.configured(this.endpoints(), BAD_URL);
+        let spec = openapi.build(app.info, gebweb.routes(app), app.auth);
+        let paths = spec["paths"] as dict<string, any>;
+        let readiness = (paths["/readyz"] as dict<string, any>)["get"] as dict<string, any>;
+        this.assertEquals(["200", "503"], (readiness["responses"] as dict<string, any>).keys().sorted());
+        this.assertTrue(paths.contains("/metrics"));
+        this.assertTrue(paths.contains("/.well-known/jwks.json"));
+        this.assertEquals(0, app.ownedResources.length());
+    }
+
+    @test
+    func laterCallsReplaceSectionRoutesWithoutDuplicates(): void {
+        let app = this.configured("health:\n  livenessPath: /live\nmetrics: {}\njwks:\n  keys:\n    keys: []\n");
+        gebweb.useHealth(app, [], {"livenessPath": "/alive"});
+        gebweb.useMetrics(app);
+        gebweb.useJwks(app, {"keys": []}, {"path": "/keys.json"});
+        this.assertEquals(0, pathCount(app, "/live"));
+        this.assertEquals(1, pathCount(app, "/alive"));
+        this.assertEquals(1, pathCount(app, "/readyz"));
+        this.assertEquals(1, pathCount(app, "/metrics"));
+        this.assertEquals(0, pathCount(app, "/.well-known/jwks.json"));
+        let client = gebweb.TestClient(app);
+        this.assertEquals(200, client.get("/alive").status);
+        this.assertEquals(404, client.get("/live").status);
+        this.assertEquals(200, client.get("/metrics").status);
+        this.assertEquals(404, client.get("/.well-known/jwks.json").status);
+        this.assertEquals("{\"keys\":[]}", client.get("/keys.json").body);
+    }
+
+    @test
+    func enabledFalseMountsNothing(): void {
+        let app = this.configured(this.endpoints("  enabled: false\n") + "ops:\n  enabled: false\n");
+        for (entry in gebweb.routes(app)) {
+            this.assertNotEquals("gebweb", entry["controller"]);
+        }
+        let client = gebweb.TestClient(app);
+        this.assertEquals(404, client.get("/healthz").status);
+        this.assertEquals(404, client.get("/metrics").status);
+    }
+
+    @test
+    func sectionRequestContextRunsAheadOfEarlierAppMiddleware(): void {
+        let app = this.configured("requestContext: {}\netag: {}\n");
+        list<string> seen = [];
+        gebweb.before(app, func(any request): any {
+            seen.push(request.requestId());
+            return null;
+        });
+        gebweb.use(app, func(any request, any response): any {
+            seen.push((response.header("X-Request-Id") ?? "none") as string);
+            seen.push((response.header("ETag") ?? "none") as string);
+            return response;
+        });
+        let response = gebweb.TestClient(app).get("/ping");
+        string id = header(response, "X-Request-Id");
+        this.assertEquals(32, id.length());
+        this.assertEquals([id, "none", "none"], seen);
+        this.assertNotEquals("", header(response, "ETag"));
+    }
+
+    @test
+    func admissionControlShedsBeforeAppMiddleware(): void {
+        let app = this.configured("admissionControl:\n  maxConcurrent: 1\n");
+        list<string> ran = [];
+        gebweb.before(app, func(any request): any {
+            ran.push(request.path());
+            return null;
+        });
+        nested.set("dispatch", gebweb.dispatcher(app));
+        let response = gebweb.TestClient(app).get("/nested");
+        this.assertEquals(503, response.status);
+        this.assertEquals(["/nested"], ran);
+    }
+}

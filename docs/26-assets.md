@@ -2,8 +2,9 @@
 
 <!-- doctest:strict -->
 
-`gebweb.useStaticAssets` serves a public directory and registers the template
-`asset` filter. By default, setup hashes each file and indexes its URL once.
+A `staticAssets` section in `config/services.yaml` (or
+`gebweb.useStaticAssets` in code) serves a public directory and registers the
+template `asset` filter. By default, setup hashes each file and indexes its URL once.
 A changed file gets a new URL after the application is rebuilt or restarted,
 so browsers can cache the old URL without checking it again.
 
@@ -24,7 +25,19 @@ Create `templates/page.html`. Use the filter rather than hard-coding a hash:
 <h1>Assets</h1>
 ```
 
-This complete program renders the page and fetches its stylesheet in process:
+Turn on views and the asset pipeline in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+views:
+  dir: templates
+staticAssets:
+  dir: public
+```
+
+This complete program renders the page and fetches its stylesheet in process.
+The section mounts the pipeline when the app starts, here when the
+`TestClient` is built:
 
 <!-- doctest:run -->
 ```gb
@@ -41,8 +54,6 @@ class AssetPage extends gebweb.Controller {
 }
 
 let app = gebweb.app();
-gebweb.useViews(app, "templates");
-gebweb.useStaticAssets(app, "public");
 let client = gebweb.TestClient(app);
 string url = assets.assetUrl(app.assetConfig as assets.AssetConfig, "app.css");
 let response = client.get(url);
@@ -71,18 +82,21 @@ including its trailing newline. Subdirectories are preserved:
 to `/assets/<name>`; it does not add a file to the production manifest. In the
 normal fingerprinted mode, an unhashed name returns 404.
 
-In a real application, place setup in `build(conn)` and use the
-[standard application entry point](01-getting-started.md). Create the asset
-directory before calling `useStaticAssets`.
+In code, `gebweb.useViews(app, "templates")` and
+`gebweb.useStaticAssets(app, "public")` do the same. A call wins over the
+section, and `gebweb doctor` reports the section it overrides. Create the asset
+directory before the app starts. The later examples call `useStaticAssets` so
+each is complete on its own.
 
 ## Options
 
-The optional third argument is a dictionary:
+The options are the `staticAssets` section's keys besides `dir`, or the
+optional third argument of `useStaticAssets`:
 
 | Option | Default | Behavior |
 |--------|---------|----------|
 | `urlPrefix` | `"/assets"` | Owns requests beneath this URL prefix, including missing files. Do not put controller routes there. |
-| `cacheControl` | `"public, max-age=31536000, immutable"` | Header string or `func(string relativePath): string`, called after successful file resolution. |
+| `cacheControl` | `"public, max-age=31536000, immutable"` | Header string, or in code a `func(string relativePath): string` called after successful file resolution. |
 | `fingerprint` | `true` | Index content-hashed URLs at setup. Set false if another build tool supplies versioned names. |
 | `dev` | `false` | Use logical URLs and read current files without rebuilding a manifest. |
 | `precompressed` | `false` | Negotiate existing neighboring gzip sidecars. |
@@ -93,6 +107,15 @@ as `app-b697f407.css`, including its hash when that URL was requested.
 
 `dev` and `fingerprint: false` do not change the cache header. For editable,
 unversioned files, set an appropriate policy explicitly:
+
+```yaml
+staticAssets:
+  dir: public
+  dev: true
+  cacheControl: no-cache
+```
+
+The same in code:
 
 <!-- doctest:run -->
 ```gb
@@ -272,6 +295,15 @@ directories can still be embedded.
 
 Serve the compiled output, not the source directory:
 
+```yaml
+views:
+  dir: templates
+staticAssets:
+  dir: build/assets
+```
+
+The same in code:
+
 <!-- doctest:fragment context=app -->
 ```gb
 gebweb.useViews(app, "templates");
@@ -283,6 +315,23 @@ resolves embedded resources through `sys.bundleDir()`. `gebweb dev` compiles
 entry points once, unminified; restart it after editing asset sources. Its
 source watcher does not rebuild CSS/TypeScript when those files change. See
 [CLI](15-cli.md) and [Configuration and deployment](37-deployment.md).
+
+## Configuration
+
+The `staticAssets` section mounts the pipeline at startup; `dir` is required
+and the other keys are the [options](#options) above, except a `cacheControl`
+callable, which is code-only:
+
+```yaml
+staticAssets:
+  dir: public
+  urlPrefix: /assets
+```
+
+A `useStaticAssets` call replaces the section, and `gebweb doctor` reports the
+overridden section. Assets and views may be set up
+in either order: `useViews` after `useStaticAssets` keeps the `asset()` helper.
+See [Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference
 

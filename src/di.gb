@@ -26,6 +26,7 @@ module gebweb.di;
  * closure at registration time.
  */
 
+import db;
 import reflect;
 import sys;
 import async.sync as sync;
@@ -97,6 +98,7 @@ export class Container {
     dict<string, callable> genericFactories;
     /* Called with the genericKey of an unregistered parameterised type; returns a value or null. */
     ?callable genericFallback;
+    ?callable connectionResolver;
 
     func Container() {
         this.factories = {};
@@ -115,6 +117,7 @@ export class Container {
         this.interfaceBindings = {};
         this.genericFactories = {};
         this.genericFallback = null;
+        this.connectionResolver = null;
     }
 }
 
@@ -675,6 +678,10 @@ export func resolveWith(Container c, any classRef, callable parameterResolver): 
 export func resolveDependency(Container c, dict<string, any> param, callable parameterResolver, string parentName = ""): any {
     string pname = param["name"] as string;
     string ptype = stripNullable(param["type"] as string);
+    let connectionName = connectionDecoratorName(param);
+    if (connectionName != null) {
+        return resolveConnectionParameter(c, param, connectionName as string, parentName);
+    }
     let paramKey = paramDecoratorKey(param);
     if (paramKey != null) {
         return parameterResolver(paramKey as string);
@@ -867,4 +874,35 @@ func paramDecoratorKey(dict<string, any> param): ?any {
         return args[0];
     }
     return null;
+}
+
+/* An argument-less `@Connection` means the default connection. */
+func connectionDecoratorName(dict<string, any> param): ?string {
+    for (d in (param["decorators"] ?? []) as list<any>) {
+        let dd = d as dict<string, any>;
+        if ((dd["name"] as string) != "Connection") {
+            continue;
+        }
+        let args = dd["args"] as list<any>;
+        if (args.isEmpty()) {
+            return "default";
+        }
+        if (!(args[0] instanceof string)) {
+            throw RuntimeError("@Connection on parameter '" + (param["name"] as string) + "' takes a connection name string");
+        }
+        return args[0] as string;
+    }
+    return null;
+}
+
+func resolveConnectionParameter(Container c, dict<string, any> param, string name, string parentName): any {
+    string where = (parentName.isEmpty() ? "" : parentName + ": ") + "parameter '" + (param["name"] as string) + "'";
+    if (param["class"] != db.Connection) {
+        throw RuntimeError("cannot resolve " + where + ": @Connection(\"" + name + "\") needs the type db.Connection, not " + (param["type"] as string));
+    }
+    if (c.connectionResolver == null) {
+        throw RuntimeError("cannot resolve " + where + ": @Connection needs a container created by gebweb.app");
+    }
+    callable resolveConnection = c.connectionResolver as callable;
+    return resolveConnection(name);
 }

@@ -16,13 +16,18 @@ engine's `http` client with the usual defences:
 - **Events, logs and metrics** for each attempt.
 
 Each client has a name, a base URL, default headers and its own breaker and
-bulkhead.
+bulkhead. Declare clients in the `httpClients` section of
+`config/services.yaml` (see
+[Configuring clients in services.yaml](#configuring-clients-in-servicesyaml)),
+or register them in code.
 
 ## A first client
 
 `gebweb.registerHttpClient(app, name, opts)` creates a client and registers it
-with the app. Here a local upstream fails twice before answering, and the
-client's retries hide that from the caller:
+with the app; its options are the keys of an `httpClients` entry. This example
+registers one in code because its upstream listens on a port chosen at run
+time. The local upstream fails twice before answering, and the client's
+retries hide that from the caller:
 
 <!-- doctest:run -->
 ```gb
@@ -308,8 +313,8 @@ the rest. `useWebhooks(app, {"httpClient": "name"})` uses a registered client
 instead (for example, one with a proxy or mutual TLS); deliveries still make a
 single attempt each.
 
-Both log and record metrics through the app once `useOidc` or `useWebhooks`
-has run.
+Both log and record metrics through the app once OIDC or webhooks are set
+up, from their section or a `use*` call.
 
 ## Reference
 
@@ -321,4 +326,4 @@ has run.
 - `gebweb.CircuitOpenError` (`client`, `retryAfterMs`) and
   `gebweb.BulkheadFullError` (`client`).
 - `httpClients:` in `config/services.yaml`; see
-  [services.yaml](29-services-yaml.md).
+  [Configuration](29-services-yaml.md).

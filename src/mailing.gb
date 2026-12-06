@@ -103,10 +103,12 @@ export class MemoryMailer implements MailerContract {
     /* Guards the sent list so concurrent deliveries cannot race the
      * shared instance field. */
     sync.Mutex _lock;
+    string defaultFrom;
 
-    func MemoryMailer() {
+    func MemoryMailer(string defaultFrom = "") {
         this.sent = [];
         this._lock = sync.Mutex();
+        this.defaultFrom = defaultFrom;
     }
 
     func deliver(string to, string subject, string htmlBody, string fromOverride): void {
@@ -116,7 +118,7 @@ export class MemoryMailer implements MailerContract {
                 "to": to,
                 "subject": subject,
                 "body": htmlBody,
-                "from": fromOverride,
+                "from": fromOverride.isEmpty() ? this.defaultFrom : fromOverride,
             });
         } finally {
             this._lock.unlock();
@@ -137,10 +139,17 @@ export class MemoryMailer implements MailerContract {
  *  dev when you don't want to spin up an SMTP server but still
  *  want to see what the templating produced. */
 export class LogMailer implements MailerContract {
+    string defaultFrom;
+
+    func LogMailer(string defaultFrom = "") {
+        this.defaultFrom = defaultFrom;
+    }
+
     func deliver(string to, string subject, string htmlBody, string fromOverride): void {
+        string from = fromOverride.isEmpty() ? this.defaultFrom : fromOverride;
         io.println("=== email ===");
-        if (!fromOverride.isEmpty()) {
-            io.println("from: " + fromOverride);
+        if (!from.isEmpty()) {
+            io.println("from: " + from);
         }
         io.println("to: " + to);
         io.println("subject: " + subject);
@@ -202,6 +211,7 @@ export class SesMailer implements MailerContract {
     string secretKey;
     string defaultFrom;
     string endpoint;
+    string sessionToken;
 
     func SesMailer(string region, string accessKey, string secretKey, string defaultFrom, string endpoint) {
         this.region = region;
@@ -209,6 +219,7 @@ export class SesMailer implements MailerContract {
         this.secretKey = secretKey;
         this.defaultFrom = defaultFrom;
         this.endpoint = endpoint;
+        this.sessionToken = "";
     }
 
     func deliver(string to, string subject, string htmlBody, string fromOverride): void {
@@ -250,6 +261,15 @@ export class SesMailer implements MailerContract {
             "x-amz-content-sha256": payloadHash,
             "x-amz-date": amzDate,
         };
+        dict<string, any> headers = {
+            "Content-Type": "application/json",
+            "X-Amz-Content-Sha256": payloadHash,
+            "X-Amz-Date": amzDate,
+        };
+        if (!this.sessionToken.isEmpty()) {
+            signedHeaders["x-amz-security-token"] = this.sessionToken;
+            headers["X-Amz-Security-Token"] = this.sessionToken;
+        }
 
         let canonical = storagemod.canonicalRequest(method, path, "", signedHeaders, payloadHash);
         let stringToSign = storagemod.stringToSignForSigv4(
@@ -269,19 +289,15 @@ export class SesMailer implements MailerContract {
             + "/"
             + this.region
             + "/ses/aws4_request"
-            + ", SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"
+            + ", SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date" + (this.sessionToken.isEmpty() ? "" : ";x-amz-security-token")
             + ", Signature="
             + signature;
+        headers["Authorization"] = auth;
 
         return http.requestWithOptions({
             "method": method,
             "url": this.endpoint + path,
-            "headers": {
-                "Authorization": auth,
-                "Content-Type": "application/json",
-                "X-Amz-Content-Sha256": payloadHash,
-                "X-Amz-Date": amzDate,
-            },
+            "headers": headers,
             "body": body,
         });
     }
@@ -305,7 +321,9 @@ export func sesMailer(dict<string, any> opts): SesMailer {
     string secretKey = opts["secretKey"] as string;
     string from = opts.contains("from") ? (opts["from"] as string) : "";
     string endpoint = opts.contains("endpoint") ? (opts["endpoint"] as string) : ("https://email." + region + ".amazonaws.com");
-    return SesMailer(region, accessKey, secretKey, from, endpoint);
+    let mailer = SesMailer(region, accessKey, secretKey, from, endpoint);
+    mailer.sessionToken = (opts["sessionToken"] ?? "") as string;
+    return mailer;
 }
 
 func hostFromEndpoint(string url): string {

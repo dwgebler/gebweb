@@ -5,12 +5,14 @@ module gebweb.idempotency;
  * @summary @Idempotent decorator flow: in-memory store, fingerprint, claim/replay/release.
  */
 import crypt;
+import db;
 import json;
 import store;
 import time;
 import secrets;
 import web;
 import gebweb.decorators as gwdec;
+import gebweb.transactions as txmod;
 
 export class MemoryIdempotencyStore {
     any s; /* store.Store */
@@ -57,6 +59,76 @@ export class MemoryIdempotencyStore {
 
 export func memoryIdempotencyStore(): MemoryIdempotencyStore {
     return MemoryIdempotencyStore();
+}
+
+/** Records in a table keyed by the SHA-256 of the record key, so any key length fits; expiry uses the app clock. */
+export class DatabaseIdempotencyStore {
+    db.Connection conn;
+    string table;
+    txmod.StoreConnection sql;
+
+    func DatabaseIdempotencyStore(db.Connection conn, string table = "gebweb_idempotency", bool install = true) {
+        if (!table.matchesRegex("^[A-Za-z_][A-Za-z0-9_]*$")) {
+            throw ValueError("gebweb idempotency: table must be a plain SQL identifier");
+        }
+        this.conn = conn;
+        this.table = table;
+        this.sql = txmod.StoreConnection(conn);
+        if (install) {
+            this.install();
+        }
+    }
+
+    func install(): void {
+        this.conn.exec("CREATE TABLE IF NOT EXISTS " + this.table + " (record_key CHAR(64) NOT NULL PRIMARY KEY, record TEXT NOT NULL, expires_at BIGINT NOT NULL)");
+    }
+
+    func putIfAbsent(string key, any value, int ttl): bool {
+        string id = crypt.sha256(key);
+        int now = time.now();
+        string payload = json.stringify(value);
+        string insert = "INSERT INTO " + this.table + " (record_key, record, expires_at) VALUES (?, ?, ?)";
+        if (this.conn.driver() == "mysql") {
+            insert += " ON DUPLICATE KEY UPDATE record_key = record_key";
+        } else {
+            insert += " ON CONFLICT DO NOTHING";
+        }
+        if (affectedRows(this.sql.exec(insert, id, payload, now + ttl * 1000)) > 0) {
+            return true;
+        }
+        return affectedRows(this.sql.exec(
+            "UPDATE " + this.table + " SET record = ?, expires_at = ? WHERE record_key = ? AND expires_at <= ?",
+            payload,
+            now + ttl * 1000,
+            id,
+            now
+        )) > 0;
+    }
+
+    func set(string key, any value, int ttl): void {
+        string id = crypt.sha256(key);
+        string payload = json.stringify(value);
+        int expires = time.now() + ttl * 1000;
+        if (affectedRows(this.sql.exec("UPDATE " + this.table + " SET record = ?, expires_at = ? WHERE record_key = ?", payload, expires, id)) == 0) {
+            this.putIfAbsent(key, value, ttl);
+        }
+    }
+
+    func get(string key): any {
+        let row = this.sql.queryOne("SELECT record FROM " + this.table + " WHERE record_key = ? AND expires_at > ?", crypt.sha256(key), time.now());
+        if (row == null) {
+            return null;
+        }
+        return json.parse((row as dict<string, any>)["record"] as string);
+    }
+
+    func delete(string key): void {
+        this.sql.exec("DELETE FROM " + this.table + " WHERE record_key = ?", crypt.sha256(key));
+    }
+}
+
+func affectedRows(any result): int {
+    return ((result as dict<string, any>)["rowsAffected"] ?? 0) as int;
 }
 
 /** Returns the @Idempotent decorator dict on the handler, or null. */

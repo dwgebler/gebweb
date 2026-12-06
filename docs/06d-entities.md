@@ -293,9 +293,16 @@ is needed and shares it after that. It fails with a clear error when no
 such as `BookRepository` also needs no registration: it is built like any
 other class and gets `gebweb.Database` injected.
 `gebweb.repositoryFor(app, Entity)` returns the app's repository for an
-entity. Repositories use the app's `gebweb.Database`, so register a
-`db.Connection` (with `gebweb.registerInstance` or in `config/services.yaml`)
-before adding controllers that ask for one.
+entity. Repositories use the app's `gebweb.Database`, so the app needs a
+default connection: a `database` section in `config/services.yaml`, or a
+`db.Connection` registered with `gebweb.registerInstance` before adding
+controllers that ask for one.
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
 
 Repositories run every statement through `gebweb.Database`, so their writes
 join a `@Transactional` request and roll back with it:
@@ -303,7 +310,6 @@ join a `@Transactional` request and roll back with it:
 <!-- doctest:file library_app.gb -->
 ```gb
 module library_app;
-import db;
 import gebweb;
 import library;
 
@@ -347,12 +353,10 @@ class AuthorController extends gebweb.Controller {
     }
 }
 
-export func build(db.Connection conn): gebweb.GebwebApp {
-    let app = gebweb.app([], {"docs": false});
-    gebweb.registerInstance(app, db.Connection, conn);
+export func build(): gebweb.GebwebApp {
+    let app = gebweb.app([AuthorController], {"docs": false});
     library.schema(gebweb.database(app));
     gebweb.database(app).exec("insert into authors (name) values ('Ada')");
-    gebweb.addControllers(app, [AuthorController]);
     return app;
 }
 ```
@@ -365,12 +369,11 @@ The book for a missing author is written and then rolled back with the 404:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import library_app;
 
-let client = gebweb.TestClient(library_app.build(db.Connection("sqlite", ":memory:")));
+let client = gebweb.TestClient(library_app.build());
 io.println(client.post("/authors/1/books", {"title": "Notes"}).status);
 io.println(client.post("/authors/7/books", {"title": "Lost"}).status);
 io.println(client.get("/authors").text());
@@ -392,7 +395,6 @@ app's `SqlRepository` for the entity, with nothing else to write:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 
@@ -415,12 +417,10 @@ class Product {
     }
 }
 
-let conn = db.Connection("sqlite", ":memory:");
-conn.exec(
+let app = gebweb.app([Product], {"docs": false});
+gebweb.connection(app).exec(
     "create table products (id integer primary key autoincrement, name text not null, price_cents integer not null)"
 );
-let app = gebweb.app([Product], {"docs": false});
-gebweb.registerInstance(app, db.Connection, conn);
 let client = gebweb.TestClient(app);
 client.post("/products", {"name": "Kettle", "priceCents": 2999});
 client.post("/products", {"name": "Teapot", "priceCents": 1500});

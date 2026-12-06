@@ -1,0 +1,59 @@
+/**
+ * @title Database idempotency records inside request transactions
+ * @summary A database idempotency store on the request's connection joins a
+ * request transaction: a committed request's record replays, and a
+ * rolled-back request leaves no record, so a retry runs again.
+ */
+import test;
+import io;
+import gebweb;
+import idempotency_tx_donor as donor;
+
+class IdempotencyTransactionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-idem-tx-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func client(string url): gebweb.TestClient {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"" + url + "\"\nidempotency:\n  driver: database\n");
+        let app = gebweb.app([donor.Orders], {"docs": false, "env": false});
+        gebweb.loadConfig(app, file);
+        return gebweb.TestClient(app);
+    }
+
+    func post(gebweb.TestClient client, string key, int status): any {
+        return client.request("POST", "/orders", {"item": "lamp", "status": status}, {"Idempotency-Key": key});
+    }
+
+    @test
+    func aCommittedRequestReplays(): void {
+        for (url in ["sqlite::memory:", "sqlite:" + this.dir + "/app.db"]) {
+            let client = this.client(url);
+            this.assertEquals(201, this.post(client, "k-1", 201).status);
+            let again = this.post(client, "k-1", 201);
+            this.assertEquals(201, again.status);
+            this.assertEquals("true", again.headers["Idempotent-Replayed"]);
+            this.assertEquals(1, client.get("/orders").json());
+        }
+    }
+
+    @test
+    func aRolledBackRequestCanBeRetried(): void {
+        for (url in ["sqlite::memory:", "sqlite:" + this.dir + "/app.db"]) {
+            let client = this.client(url);
+            this.assertEquals(422, this.post(client, "k-2", 422).status);
+            this.assertEquals(0, client.get("/orders").json());
+            let retry = this.post(client, "k-2", 201);
+            this.assertEquals(201, retry.status);
+            this.assertFalse(retry.headers.contains("Idempotent-Replayed"));
+            this.assertEquals(1, client.get("/orders").json());
+        }
+    }
+}

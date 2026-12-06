@@ -7,12 +7,21 @@ is committed or none of it is: an order row, its line items and the
 confirmation email job either all exist after the request or none do.
 
 Transactions are opt-in. Mark a controller method or a whole controller with
-`@Transactional`, or turn them on for every request with
-`gebweb.useTransactions(app, conn, {"all": true})`. Code that should join the
-transaction reaches the database through `gebweb.Database`. Registering a
-`db.Connection` with the app is the only setup a `@Transactional` route needs.
+`@Transactional`, or turn them on for every request with a `transactions`
+section (`all: true`) in `config/services.yaml`. Code that should join the
+transaction reaches the database through `gebweb.Database`. A default
+database connection, from the `database` section or registered in code, is
+the only setup a `@Transactional` route needs.
 
 ## A complete example
+
+Declare the database in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
 
 Put this application in `src/orders_app.gb`. The repository takes
 `gebweb.Database` instead of `db.Connection`, so its statements run in the
@@ -20,7 +29,6 @@ request's transaction:
 
 <!-- doctest:file orders_app.gb -->
 ```gb
-import db;
 import gebweb;
 
 class OrderInput {
@@ -74,11 +82,11 @@ class OrderController extends gebweb.Controller {
     }
 }
 
-export func build(db.Connection conn): gebweb.GebwebApp {
-    conn.exec("create table if not exists orders (item text not null, quantity integer not null)");
-    let app = gebweb.app([], {"docs": false});
-    gebweb.registerInstance(app, db.Connection, conn);
-    gebweb.addControllers(app, [OrderController]);
+export func build(): gebweb.GebwebApp {
+    let app = gebweb.app([OrderController], {"docs": false});
+    gebweb.connection(app).exec(
+        "create table if not exists orders (item text not null, quantity integer not null)"
+    );
     return app;
 }
 ```
@@ -88,12 +96,11 @@ rolls that write back:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import orders_app;
 
-let client = gebweb.TestClient(orders_app.build(db.Connection("sqlite", ":memory:")));
+let client = gebweb.TestClient(orders_app.build());
 io.println(client.post("/orders", {"item": "lamp", "quantity": 2}).status);
 io.println(client.post("/orders", {"item": "desk", "quantity": 0}).status);
 io.println(client.get("/orders/count").json()["orders"]);
@@ -105,9 +112,11 @@ io.println(client.get("/orders/count").json()["orders"]);
 1
 ```
 
-Register the connection before `gebweb.addControllers` or discovery, so that
-controllers and repositories asking for `gebweb.Database` can be built. A
-connection registered in `config/services.yaml` is ready before then.
+To supply the connection in code instead, register it with
+`gebweb.registerInstance(app, db.Connection, conn)` before
+`gebweb.addControllers` or discovery, so that controllers and repositories
+asking for `gebweb.Database` can be built. A registered connection replaces
+the configured default.
 
 ## Commit and rollback
 
@@ -123,15 +132,34 @@ passed, the request fails with the commit error and nothing is written.
 
 ## Choosing the connection
 
-Transactions use the `db.Connection` registered with
-`gebweb.registerInstance(app, db.Connection, conn)` or in
-`config/services.yaml`, set up the first time they are needed. Call
-`gebweb.useTransactions(app, conn, opts)` to use a different connection or any
-of the options below. When `conn` is omitted, the registered connection is
-used; with neither, `useTransactions` raises an error.
+Transactions use the default connection, from the `database` section or
+registered with `gebweb.registerInstance(app, db.Connection, conn)`, set up
+the first time they are needed. A `transactions` section chooses a different
+connection or any of the options below:
+
+```yaml
+transactions:
+  connection: default
+  all: true
+```
+
+In code, `gebweb.useTransactions(app, conn = null, opts = {})` takes the same
+options; a call given a connection or options wins over the section, and
+`gebweb doctor` reports the section it overrides. The connection is `conn`, else
+`opts.connection` (a `db.Connection` or the name of a connection declared in
+the [database section](29-services-yaml.md#databases)), else the registered
+default. A name or the default resolves at startup, so `useTransactions` may
+come before or after the configuration or `registerInstance` call; an unknown
+name or a missing default fails startup with a message naming it.
+
+<!-- doctest:fragment context=app -->
+```gb
+gebweb.useTransactions(app, opts: {"connection": "default", "all": true});
+```
 
 | Option | Default | Effect |
 |--------|---------|--------|
+| `connection` | the registered default | A `db.Connection` or a declared connection name. |
 | `all` | `false` | Run every routed request in a transaction, not only `@Transactional` routes. |
 | `methods` | all methods | With `all`, only these HTTP methods, such as `["POST", "PUT", "PATCH", "DELETE"]`. |
 | `timeoutMs` | none | A deadline for the whole transaction, passed to `conn.begin`. |
@@ -161,8 +189,23 @@ works with `db.Transaction` directly.
 Code that uses the `db.Connection` itself does not join. Its statements run on
 another pooled connection, outside the request's transaction, and do not see
 the request's uncommitted writes. On SQLite a write from another connection
-also waits for the request transaction to finish, so keep such code, and a
-`DatabaseSessionStore`, off the database the request is writing to.
+also waits for the request transaction to finish, so keep such code off the
+database the request is writing to.
+
+### Framework stores
+
+Gebweb's own stores on the request's connection join its transaction, so they
+never wait for it. Some writes belong to the response rather than to the
+request's data, and are kept when the request rolls back:
+
+| Store | Kept when the request rolls back | Rolls back with the request |
+|-------|----------------------------------|-----------------------------|
+| Database session store | Every session write, so the store matches the response's cookie | Nothing |
+| Account flows | Failed sign-in counts, issued and rotated tokens, spent two-factor codes | `invalidateSessions`, `unlock` and the other changes your code asks for |
+| Database idempotency store | Nothing: a rolled-back request leaves no record, so a retry runs again | The record of the request |
+| Database feature flag store | Nothing | Flag changes |
+| Database lock store | On SQLite, leases as the route left them; on other databases leases use their own connection, so other workers see them at once | Nothing |
+| A `web.cache` database store given to `useCacheStore` | Nothing | Cached entries |
 
 ### Background jobs
 
@@ -218,13 +261,12 @@ fails still undoes only its own writes:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import orders_app;
 
-let conn = db.Connection("sqlite", ":memory:");
-let app = orders_app.build(conn);
+let app = orders_app.build();
+let conn = gebweb.connection(app);
 let client = gebweb.TestClient(app, {"transaction": true});
 client.post("/orders", {"item": "lamp", "quantity": 2});
 client.post("/orders", {"item": "desk", "quantity": 0});
@@ -248,3 +290,18 @@ test transaction is open, read through `gebweb.Database`: with an in-memory
 SQLite database the transaction holds the only connection, so a direct
 `conn.query` waits for it. The job queue's own statistics and worker queries
 also run outside the test transaction.
+
+## Configuration
+
+A `transactions:` section in `config/services.yaml` configures request
+transactions at startup with the options of `useTransactions`:
+
+```yaml
+transactions:
+  all: true
+  methods: [POST, PUT, PATCH, DELETE]
+  connection: reports
+```
+
+`gebweb.useTransactions(app)` with no arguments reads the section; a call with
+a connection or options replaces it. See [Feature sections](29-services-yaml.md#feature-sections).

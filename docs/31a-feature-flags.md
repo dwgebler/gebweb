@@ -4,14 +4,15 @@
 
 Feature flags turn code paths on and off without a deploy: hide an unfinished
 page, roll a change out to a share of users, or open it to named users,
-tenants or roles first. `gebweb.useFeatures(app)` turns them on, `@Feature`
-gates routes, `gebweb.flags(app)` answers in code, and `feature(name)` answers
+tenants or roles first. A `features:` section in `config/services.yaml` (or
+`gebweb.useFeatures(app)`) turns them on, `@Feature` gates routes, `gebweb.flags(app)` answers in code, and `feature(name)` answers
 in templates.
 
 ## A first flag
 
-Flags are defined in the `features:` section of `config/services.yaml`. A flag
-is `true`, `false` or a mapping of rules:
+Flags are defined in the `features:` section of `config/services.yaml`, which
+also turns flags on when the app starts. A flag is `true`, `false` or a
+mapping of rules:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
@@ -50,7 +51,6 @@ class ReportsController {
 }
 
 let app = gebweb.app([SearchController(), ReportsController()], {"docs": false});
-gebweb.useFeatures(app);
 let client = gebweb.TestClient(app);
 io.println(client.get("/search").status);
 io.println(client.get("/reports").status);
@@ -71,7 +71,7 @@ generated routes.
 
 The flag is checked before authentication, so a signed-out caller also gets
 `404` from a disabled route rather than `401`. A route with `@Feature` in an
-app that never called `useFeatures` answers `500`.
+app with neither a `features` section nor a `useFeatures` call answers `500`.
 
 ## Rules
 
@@ -99,10 +99,12 @@ same user in different buckets. A request without a user only passes
 ## Checking flags in code
 
 `gebweb.flags(app).enabled(name, user, context)` takes the user as an object,
-a dictionary or an id. The id is the user's `id` field, or what
-`gebweb.useUserScope` returns; roles come from the user's `roles` field, or
-from `gebweb.useRoleExtractor`. `context` may give a `tenant` (a
-`gebweb.Tenant` or an id) and `roles`, which replace the user's:
+a dictionary or an id. The id is the user's `id` field, or what the
+`userScope` extractor returns; roles come from the user's `roles` field, or
+from the `roleExtractor` (see [Hook sections](29-services-yaml.md#hook-sections)).
+`context` may give a `tenant` (a `gebweb.Tenant` or an id) and `roles`, which
+replace the user's. The first `gebweb.flags(app)` applies the `features`
+section, so no setup call is needed:
 
 <!-- doctest:run -->
 ```gb
@@ -120,7 +122,6 @@ class Member {
 }
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useFeatures(app);
 let flags = gebweb.flags(app);
 io.println(flags.enabled("new-checkout", Member("ada", [])));
 io.println(flags.enabled("new-checkout", Member("lin", ["staff"])));
@@ -139,8 +140,8 @@ false
 
 `flags.enabledFor(request, name)` checks for the request's user, tenant and
 roles. The user is the authenticated user when the app has an authenticator
-(see [Authentication](08-auth.md)), and the tenant is the one `useTenant`
-resolved (see [Multi-tenancy](31-multi-tenancy.md)). `@Feature` and the view
+(see [Authentication](08-auth.md)), and the tenant is the one the `tenant`
+section or `useTenant` resolved (see [Multi-tenancy](31-multi-tenancy.md)). `@Feature` and the view
 helper use the same check:
 
 <!-- doctest:fragment context=script -->
@@ -162,7 +163,7 @@ class CheckoutController {
 
 ## Templates
 
-`useFeatures` adds a `feature(name)` helper to every view rendered with the
+Flags add a `feature(name)` helper to every view rendered with the
 request, such as through `this.view` or `gebweb.htmlView`:
 
 ```html
@@ -186,7 +187,6 @@ import io;
 import sys;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useFeatures(app);
 sys.setenv("GEBWEB_FEATURE_REPORTS", "on");
 io.println(gebweb.flags(app).enabled("reports"));
 ```
@@ -203,7 +203,7 @@ The `driver` key of the `features:` section chooses where definitions live:
 |--------|---------|
 | `config` (default) | `flags`: the definitions above |
 | `database` | `connection` (`@service-id`; defaults to the registered `db.Connection`), `table` (`gebweb_feature_flags`), `install` (`true`) |
-| `redis` | `client` (`@service-id` of a Redis client), `address` (`host:port`) with `password`, `db` and `poolSize`, and `key` (`gebweb:features`) |
+| `redis` | `client` (a client of the [`redis` section](29-services-yaml.md#redis-clients), or `@service-id` of a Redis client), `address` (`host:port`) with `password`, `db`, `poolSize` and `tls`, and `key` (`gebweb:features`); with no `client` or `address`, the default client of the `redis` section |
 
 ```yaml
 features:
@@ -255,8 +255,12 @@ true
 gebweb feature 'beta-search': percentage must be an int from 0 to 100
 ```
 
-Pass a store to `useFeatures` to choose it in code; `opts.cacheTtl` overrides
-the configured TTL. `gebweb.featureStoreFromConfig(app, config)` builds a store
+Pass a store or options to `useFeatures` to configure flags in code instead:
+`useFeatures(app, store, {"cacheTtl": 10})` or
+`useFeatures(app, null, {"driver": "database"})`. Code that passes a store or
+options replaces the section entirely, and `gebweb doctor` reports the
+section it overrides; `useFeatures(app)` with neither reads the section. `enabled: false` in the section leaves flags off unless code calls
+`useFeatures`. `gebweb.featureStoreFromConfig(app, config)` builds a store
 from a dictionary shaped like the section.
 
 ### Custom stores

@@ -38,7 +38,7 @@ func postgresMigrationProject(t *testing.T) *sql.DB {
 	u.RawQuery = query.Encode()
 	t.Setenv("DATABASE_URL", u.String())
 	chdir(t, t.TempDir())
-	conn, err := openMigrationDB()
+	conn, _, err := openMigrationDB("")
 	if err != nil {
 		t.Fatal(err)
 	}

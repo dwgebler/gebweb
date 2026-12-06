@@ -121,17 +121,18 @@ class AuthFlowsHtmlTest extends test.Test {
     }
 
     @test
-    func configurationSectionSuppliesDefaults(): void {
+    func codeConfigurationIgnoresTheSection(): void {
         let dir = io.tempDir("gebweb-authflows-");
         defer io.remove(dir);
         let p = path.join(dir, "services.yaml");
         io.writeText(p, "parameters:\n  min_password: 12\nauth_flows:\n  passwordMinLength: \"%min_password%\"\n  lockoutMaxFailures: 2\n");
         let h = donor.Harness({}, {}, false, p);
-        this.assertEquals("Password must be at least 12 characters.", h.flows.passwordProblem("eleven char"));
+        this.assertEquals(null, h.flows.passwordProblem("eleven char"));
         h.addAccount("ada@example.test", "correct horse");
         h.client.post("/auth/login", {"email": "ada@example.test", "password": "x"});
         h.client.post("/auth/login", {"email": "ada@example.test", "password": "x"});
-        this.assertEquals(429, h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"}).status);
+        this.assertEquals(200, h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"}).status);
+        this.assertEquals("code", h.app.featureOwners["auth_flows"]);
         h.close();
     }
 
@@ -149,7 +150,11 @@ class AuthFlowsHtmlTest extends test.Test {
         let provider = donor.AccountProvider(donor.AccountRepository(conn));
         this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([]), provider, {"connection": conn}); });
         this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([]), provider, {"connection": conn, "secret": "short"}); });
-        this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([]), provider, {"secret": "auth-flow-secret-for-tests-0123456789abcdef"}); });
+        this.assertThrows(func(): void {
+            let bare = gebweb.app([]);
+            gebweb.authFlows(bare, provider, {"secret": "auth-flow-secret-for-tests-0123456789abcdef"});
+            gebweb.TestClient(bare);
+        }, "gebweb.authFlows: no default database connection");
         this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([]), provider, {"connection": conn, "secret": "auth-flow-secret-for-tests-0123456789abcdef", "lockout": 3}); });
         this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([])); });
         this.assertThrows(func(): void { gebweb.useAuthFlows(gebweb.app([])); });

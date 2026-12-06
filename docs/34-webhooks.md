@@ -2,24 +2,36 @@
 
 <!-- doctest:strict -->
 
-`useWebhooks` adds an in-memory subscription registry and a dispatcher backed
-by the [job queue](18-background-jobs.md). Dispatch writes one job per matching
+A `webhooks` section in `config/services.yaml` (or `gebweb.useWebhooks` in
+code) adds an in-memory subscription registry and a dispatcher backed by the
+[job queue](18-background-jobs.md). Dispatch writes one job per matching
 subscription. A worker later signs and POSTs each delivery; the HTTP request
 that enqueues it still pays for the database writes.
 
 ## Wiring
 
-Configure jobs before webhooks, in both the producer and worker bootstrap.
-`useWebhooks` registers `gebweb.webhook.send` automatically. Starting jobs later
-does not retroactively register this handler.
+Webhooks need the job queue, so configure the database, the queue and the
+dispatcher together, in the producer and the worker alike. The
+`gebweb.webhook.send` handler joins the queue automatically:
 
-This complete example uses an in-memory queue and a local receiver. In a real
-application, use a durable database shared by producer and worker processes,
-then run the worker independently with the same handler configuration.
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+jobs:
+  maxAttempts: 5
+webhooks:
+  maxAttempts: 5
+```
+
+This complete example uses that in-memory queue and a local receiver. The
+first `subscribeWebhook` or `dispatchWebhook` applies the sections, so this
+works before the app starts. In a real application, use a durable database
+shared by producer and worker processes, then run the worker independently
+with the same configuration.
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import gebweb.jobs as jobs;
 import http;
@@ -29,11 +41,8 @@ let receiver = http.listen(
     "127.0.0.1:0",
     func(dict<string, any> request): dict<string, any> { return {"status": 204, "body": ""}; }
 );
-let conn = db.connect("sqlite", ":memory:");
+let app = gebweb.app([], {"docs": false});
 try {
-    let app = gebweb.app([], {"docs": false});
-    gebweb.useJobs(app, conn, {"maxAttempts": 5});
-    gebweb.useWebhooks(app, {"maxAttempts": 5});
     gebweb.subscribeWebhook(
         app,
         "user.created",
@@ -45,7 +54,6 @@ try {
     gebweb.runWorker(app, {"drainOnce": true});
     io.println(jobs.stats(app.jobConfig)["completed"]);
 } finally {
-    conn.close();
     http.shutdown(receiver, 1000);
 }
 ```
@@ -55,7 +63,10 @@ try {
 1
 ```
 
-For a continuously running worker, omit `drainOnce`. See the jobs chapter for
+In code, `gebweb.useJobs(app, conn, {"maxAttempts": 5})` and
+`gebweb.useWebhooks(app, {"maxAttempts": 5})` set up the same; a call given
+options wins over its section, and `gebweb doctor` reports the section it
+overrides. For a continuously running worker, omit `drainOnce`. See the jobs chapter for
 worker shutdown, queue migrations, concurrency and operational configuration.
 
 ## Subscriptions
@@ -67,7 +78,8 @@ receivers, and keep subscription management behind application authorization.
 
 The registry is local to the app process. Persist subscriptions in your own
 model and replay them at startup, or pass `seed: list<WebhookSubscription>` to
-`useWebhooks`. There is no built-in persistent subscription store. Configure
+`useWebhooks` (a list of instances has no configuration key). There is no
+built-in persistent subscription store. Configure
 subscriptions before serving concurrent requests, or provide your own
 synchronization for changes.
 
@@ -79,7 +91,8 @@ secret and payload; removing a subscription does not cancel them.
 
 `dispatchWebhook(app, event, payload)` returns the number of enqueued deliveries.
 It returns zero when webhooks are unconfigured or no subscription matches; with
-webhooks configured but no job queue it throws. Fan-out consists of separate
+webhooks configured but no job queue it throws. The delivery handler joins the
+queue whichever of `useWebhooks` and `useJobs` comes first. Fan-out consists of separate
 enqueues: a later failure can leave earlier deliveries queued. Application
 writes and webhook enqueues do not form an automatic transaction or outbox.
 
@@ -212,12 +225,32 @@ threshold can prevent it from running. Keep the callback idempotent and persist
 failure details if operators need to replay deliveries. Callback errors also
 escape through the worker failure path.
 
+## Configuration
+
+The `webhooks` section sets up the dispatcher at startup, or on the first
+`subscribeWebhook`, `unsubscribeWebhook` or `dispatchWebhook` before it, with
+the data options of `useWebhooks`: `httpClient` as a client name,
+`signatureHeader`, `timestampHeader`, `timestampSkewSeconds` and
+`maxAttempts`.
+
+```yaml
+jobs: {}
+webhooks:
+  signatureHeader: X-Shop-Signature
+  maxAttempts: 8
+```
+
+`signer`, `deadLetter` and `seed` take values only code can supply, so pass
+them to `useWebhooks`, which replaces the section.
+
+See [Feature sections](29-services-yaml.md#feature-sections).
+
 ## Reference
 
 | Helper | Behavior |
 |--------|----------|
 | `gebweb.useWebhooks(app, opts = {})` | Store config and register the built-in handler if jobs are already configured. |
-| `gebweb.subscribeWebhook(app, event, url, secret = "")` | Append and return a `WebhookSubscription`; throws without webhook setup. |
+| `gebweb.subscribeWebhook(app, event, url, secret = "")` | Append and return a `WebhookSubscription`, applying the `webhooks` section on first use; throws without webhook setup. |
 | `gebweb.unsubscribeWebhook(app, event, url)` | Remove all matches; false without setup. |
 | `gebweb.dispatchWebhook(app, event, payload)` | Enqueue one delivery per match and return the count. |
 | `gebweb.verifyWebhookSignature(body, secret, headerValue)` | Compare the default HMAC signature. |

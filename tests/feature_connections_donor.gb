@@ -1,0 +1,26 @@
+module feature_connections_donor;
+import db;
+import gebweb;
+import authflows_donor as accounts;
+
+export let SECRET = "auth-flow-secret-for-tests-0123456789abcdef";
+
+export dict<string, any> notes = {"count": 0};
+
+export func provider(): accounts.AccountProvider {
+    return accounts.AccountProvider(accounts.AccountRepository(db.connect("sqlite", ":memory:")));
+}
+
+export class NoteHandler {
+    @Job("note")
+    func run(gebweb.Job job): void {
+        notes["count"] = (notes["count"] as int) + 1;
+    }
+}
+
+export func useReplicaEverywhere(gebweb.GebwebApp app): void {
+    gebweb.useJobs(app, opts: {"connection": "replica"});
+    gebweb.useScheduler(app, {"connection": "replica"});
+    gebweb.authFlows(app, provider(), {"connection": "replica", "secret": SECRET});
+    gebweb.useTransactions(app, opts: {"connection": "replica"});
+}

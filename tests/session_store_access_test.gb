@@ -1,0 +1,85 @@
+/**
+ * @title The configured session store is reachable
+ * @summary gebweb.sessionStore(app) returns the store that useSession set or
+ * the session section builds, and constructors receive it as a
+ * web.session.SessionStore parameter, across a module boundary.
+ */
+import test;
+import io;
+import gebweb;
+import web.session as session;
+import session_store_access_donor as donor;
+
+class LocalReader {
+    session.SessionStore store;
+
+    func LocalReader(session.SessionStore store) {
+        this.store = store;
+    }
+}
+
+class SessionStoreAccessTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-session-access-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, yaml);
+        let app = gebweb.app([donor.SignIn], {"docs": false, "env": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    @test
+    func theSectionStoreIsInjectedAndReturned(): void {
+        let app = this.configured("session:\n  driver: memory\n");
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.assertEquals(204, client.post("/login", {}).status);
+        this.assertEquals("ada", client.get("/whoami").json()["user"]);
+        let store = gebweb.sessionStore(app);
+        this.assertTrue(store is (gebweb.resolve(app, LocalReader) as LocalReader).store);
+        this.assertTrue(store instanceof session.SessionStore);
+    }
+
+    @test
+    func theAccessorAppliesTheSectionBeforeStartup(): void {
+        let app = this.configured("session:\n  driver: memory\n");
+        let store = gebweb.sessionStore(app);
+        gebweb.TestClient(app);
+        this.assertTrue(store is gebweb.sessionStore(app));
+        this.assertEquals("section", app.featureOwners["session"]);
+    }
+
+    @test
+    func aCodeStoreWins(): void {
+        let app = this.configured("session:\n  driver: memory\n");
+        let mine = session.memorySessionStore();
+        gebweb.useSession(app, mine);
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.assertTrue(gebweb.sessionStore(app) is mine);
+        this.assertEquals(204, client.post("/login", {}).status);
+        this.assertEquals("ada", client.get("/whoami").json()["user"]);
+    }
+
+    @test
+    func noStoreIsAClearError(): void {
+        let app = this.configured("parameters: {}\n");
+        this.assertThrows(func(): void {
+            gebweb.sessionStore(app);
+        }, "gebweb.sessionStore: no session store; add a session section or call gebweb.useSession(app, store)");
+        string message = "";
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            message = error.message;
+        }
+        this.assertContains(message, "no session store");
+    }
+}

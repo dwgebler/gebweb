@@ -1,0 +1,40 @@
+module locks_tx_donor;
+
+/* Transactional routes that take and release database leases. */
+import gebweb;
+
+@Controller("")
+export class Leases extends gebweb.Controller {
+    gebweb.GebwebApp app;
+
+    func Leases(gebweb.GebwebApp app) {
+        parent();
+        this.app = app;
+    }
+
+    @Post("/leases/{key}/{status}")
+    @Transactional
+    func take(string key, int status): gebweb.Response {
+        bool held = gebweb.locks(this.app).acquire(key, 60) != null;
+        return this.json({"held": held}, status);
+    }
+
+    @Post("/leases/{key}/release/{status}")
+    @Transactional
+    func takeAndRelease(string key, int status): gebweb.Response {
+        let lock = gebweb.locks(this.app).acquire(key, 60);
+        bool released = lock != null && lock.release();
+        return this.json({"released": released}, status);
+    }
+
+    @Get("/leases/{key}")
+    @Transactional
+    func free(string key): bool {
+        let lock = gebweb.locks(this.app).acquire(key, 60);
+        if (lock == null) {
+            return false;
+        }
+        lock.release();
+        return true;
+    }
+}

@@ -14,7 +14,7 @@ module gebweb.scheduler;
  *         }
  *     }
  *
- *     gebweb.useJobs(app, conn);
+ *     gebweb.useJobs(app);
  *     gebweb.useScheduler(app);
  *     gebweb.registerScheduledTasks(app, [Cleanup()]);
  *
@@ -115,6 +115,22 @@ export class CronExpr {
  *  the jobs queue but it doesn't have to be. */
 export func newConfig(any conn, dict<string, any> opts): ScheduleConfig {
     let cfg = ScheduleConfig(conn);
+    string execution = applyOptions(cfg, opts);
+    if (execution == "queued") {
+        cfg.jobConfig = opts["jobConfig"] as jobsmod.JobConfig;
+        let jobs = cfg.jobConfig as jobsmod.JobConfig;
+        jobsmod.open(jobs);
+        if (!(conn is jobs.conn)) {
+            throw ValueError("gebweb: queued scheduler must use the job queue connection");
+        }
+        cfg.publisher = core.Scheduler(jobs.engine, {"tickIntervalMs": cfg.tickIntervalMs});
+    } else {
+        ensureSchema(cfg.conn);
+    }
+    return cfg;
+}
+
+func applyOptions(ScheduleConfig cfg, dict<string, any> opts): string {
     if (opts.contains("tickIntervalMs")) {
         cfg.tickIntervalMs = opts["tickIntervalMs"] as int;
     }
@@ -128,19 +144,15 @@ export func newConfig(any conn, dict<string, any> opts): ScheduleConfig {
         throw ValueError("gebweb: scheduler intervals must be positive");
     }
     string execution = (opts["execution"] ?? "direct") as string;
-    if (execution == "queued") {
-        cfg.jobConfig = opts["jobConfig"] as jobsmod.JobConfig;
-        let jobs = cfg.jobConfig as jobsmod.JobConfig;
-        if (!(conn is jobs.conn)) {
-            throw ValueError("gebweb: queued scheduler must use the job queue connection");
-        }
-        cfg.publisher = core.Scheduler(jobs.engine, {"tickIntervalMs": cfg.tickIntervalMs});
-    } else if (execution == "direct") {
-        ensureSchema(cfg.conn);
-    } else {
+    if (execution != "direct" && execution != "queued") {
         throw ValueError("gebweb: scheduler execution must be direct or queued");
     }
-    return cfg;
+    return execution;
+}
+
+/** Rejects invalid scheduler options before any connection is opened. */
+export func checkOptions(dict<string, any> opts): void {
+    applyOptions(ScheduleConfig(null), opts);
 }
 
 /**

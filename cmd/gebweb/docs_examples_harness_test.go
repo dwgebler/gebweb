@@ -169,3 +169,19 @@ func TestOutputBelowAllowsOneLeadInParagraph(t *testing.T) {
 		t.Fatal("two lead-in paragraphs were accepted")
 	}
 }
+
+func TestManualExampleHarnessBundlesScriptFiles(t *testing.T) {
+	var tc docToolchain
+	good := onlyExample(t, "<!-- doctest:file assets/app.ts -->\n```ts\nconst greet = (name: string): string => `hi ${name}`;\ndocument.title = greet(\"ada\");\n```\n")
+	broken := onlyExample(t, "<!-- doctest:file assets/app.ts -->\n```ts\nconst greet = (name: string => name;\n```\n")
+
+	goodErr := tc.verify(t, good)
+	brokenErr := tc.verify(t, broken)
+
+	if goodErr != nil {
+		t.Fatalf("want the script to bundle, got %v", goodErr)
+	}
+	if brokenErr == nil || !strings.Contains(brokenErr.Error(), "esbuild") {
+		t.Fatalf("want an esbuild failure, got %v", brokenErr)
+	}
+}

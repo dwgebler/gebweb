@@ -1,0 +1,48 @@
+/**
+ * @title Inherited cache store tags
+ * @summary A cache store whose `supportsTags` is inherited from a parent
+ * class, in the same module or another one, gets distributed tag
+ * invalidation.
+ */
+import test;
+import gebweb;
+import inherited_methods_donor as donor;
+
+class LocalTaggedStore extends donor.TaggedStore {}
+
+class BaseLocalStore extends donor.TaggedStore {
+    func supportsTags(): bool {
+        return true;
+    }
+}
+
+class SameModuleTaggedStore extends BaseLocalStore {}
+
+class InheritedCacheStoreTest extends test.Test {
+    func invalidated(donor.TaggedStore store): int {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useCacheStore(app, store);
+        return gebweb.cacheInvalidate(app, "user:1");
+    }
+
+    @test
+    func sameModuleParentSupportsTags(): void {
+        let store = SameModuleTaggedStore();
+        this.assertEquals(7, this.invalidated(store));
+        this.assertEquals(["user:1"], store.bumped);
+    }
+
+    @test
+    func crossModuleParentSupportsTags(): void {
+        let store = LocalTaggedStore();
+        this.assertEquals(7, this.invalidated(store));
+        this.assertEquals(["user:1"], store.bumped);
+    }
+
+    @test
+    func donorModuleSubclassSupportsTags(): void {
+        let store = donor.DonorTaggedStore();
+        this.assertEquals(7, this.invalidated(store));
+        this.assertEquals(["user:1"], store.bumped);
+    }
+}

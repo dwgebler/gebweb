@@ -1,0 +1,422 @@
+/**
+ * @title Configuration sections: mailer, storage, cache, idempotency and llm
+ * @summary Each backend section builds what its bare use* call builds: a
+ * mailer that delivers mail sent by a job handler from another module, a
+ * storage backend that writes files, a response cache, an idempotency store
+ * that replays, an llm client with the section's options. URLs come from the
+ * section or MAILER_URL / STORAGE_URL, AWS credentials from the environment
+ * unless the section sets them, and errors mask credentials.
+ */
+import test;
+import io;
+import sys;
+import store;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.mailing as mailingmod;
+import gebweb.storage as storagemod;
+import gebweb.idempotency as idemmod;
+import gebweb.redisbackend as redisbk;
+import web.cache as webcache;
+import llm;
+import llm.openai as openai;
+import llm.bedrock as bedrock;
+import config_backends_donor as donor;
+
+const hits = store.Store();
+
+let ENV_NAMES = ["MAILER_URL", "STORAGE_URL", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "LLM_TEST_KEY"];
+
+class Pages {
+    @Get("/cached")
+    @Cache(ttl: 60)
+    func cached(): dict<string, any> {
+        return {"run": hits.incr("cached")};
+    }
+
+    @Post("/orders")
+    @Idempotent
+    func order(): dict<string, any> {
+        return {"run": hits.incr("orders")};
+    }
+}
+
+class NoteBody {
+    string text;
+}
+
+class Files {
+    gebweb.GebwebApp app;
+
+    func Files(gebweb.GebwebApp app) {
+        this.app = app;
+    }
+
+    @Post("/files/{name}")
+    func save(string name, NoteBody body): dict<string, any> {
+        gebweb.put(this.app, name, body.text);
+        return {"saved": name};
+    }
+}
+
+class Assistant {
+    llm.Client client;
+
+    func Assistant(llm.Client client) {
+        this.client = client;
+    }
+
+    @Get("/assistant")
+    func show(): dict<string, any> {
+        return {"endpoint": (this.client as openai.OpenaiClient).endpoint};
+    }
+}
+
+class BackendServicesTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-backend-services-");
+        hits.set("cached", 0);
+        hits.set("orders", 0);
+        for (name in ENV_NAMES) {
+            sys.unsetenv(name as string);
+        }
+    }
+
+    func tearDown(): void {
+        for (name in ENV_NAMES) {
+            sys.unsetenv(name as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func file(): string {
+        return this.dir + "/services.yaml";
+    }
+
+    func configured(string yaml, list<any> controllers = [Pages]): gebweb.GebwebApp {
+        io.writeText(this.file(), yaml);
+        let app = gebweb.app(controllers, {"docs": false});
+        gebweb.loadConfig(app, this.file());
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func startError(gebweb.GebwebApp app): string {
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    @test
+    func mailerSectionDeliversMailSentByAJobHandler(): void {
+        let app = this.configured("database:\n  url: \"sqlite::memory:\"\njobs: {}\nmailer:\n  url: \"memory:\"\n  from: noreply@example.com\n");
+        gebweb.registerJobHandlers(app, [donor.Welcomer(app)]);
+        gebweb.TestClient(app);
+        gebweb.enqueue(app, "welcome", {"to": "ada@example.com"});
+        gebweb.runWorker(app, {"drainOnce": true});
+        gebweb.runWorker(app, {"drainOnce": true});
+        let sent = (gebweb.mailer(app) as mailingmod.MemoryMailer).sent;
+        this.assertEquals(1, sent.length());
+        this.assertEquals("ada@example.com", sent[0]["to"]);
+        this.assertEquals("Welcome", sent[0]["subject"]);
+        this.assertEquals("noreply@example.com", sent[0]["from"]);
+        this.assertEquals("section", app.featureOwners["mailer"]);
+    }
+
+    @test
+    func mailerSectionMatchesUseMailerAndCodeWins(): void {
+        let bare = this.configured("mailer:\n  driver: log\n  from: dev@example.com\n");
+        gebweb.useMailer(bare);
+        this.assertEquals("dev@example.com", (gebweb.mailer(bare) as mailingmod.LogMailer).defaultFrom);
+        let out = io.captureStdout();
+        string printed = "";
+        try {
+            (gebweb.mailer(bare) as mailingmod.MailerContract).deliver("ada@example.com", "Hi", "<p>hi</p>", "");
+            printed = io.toString(out);
+        } finally {
+            io.close(out);
+        }
+        this.assertContains(printed, "from: dev@example.com");
+        let coded = this.configured("mailer:\n  driver: log\n");
+        let own = gebweb.memoryMailer();
+        gebweb.useMailer(coded, own);
+        gebweb.TestClient(coded);
+        this.assertTrue(gebweb.mailer(coded) is own);
+        this.assertEquals("code", coded.featureOwners["mailer"]);
+        let off = this.configured("mailer:\n  url: \"memory:\"\n  enabled: false\n");
+        gebweb.TestClient(off);
+        this.assertTrue(gebweb.mailer(off) == null);
+    }
+
+    @test
+    func smtpUrlCarriesDecodedCredentialsAndTlsFlags(): void {
+        let app = this.configured("mailer:\n  url: \"smtp://mailer:p%%40ss%%2Fword@mail.example.com:2525?startTLS=false&requireTLS=false\"\n  from: noreply@example.com\n");
+        let smtpMailer = gebweb.mailer(app) as mailingmod.SmtpMailer;
+        let config = smtpMailer.inner.transport.config;
+        this.assertEquals("mail.example.com", config["host"]);
+        this.assertEquals(2525, config["port"]);
+        this.assertEquals("mailer", config["username"]);
+        this.assertEquals("p@ss/word", config["password"]);
+        this.assertEquals(false, config["startTLS"]);
+        this.assertEquals(false, config["requireTLS"]);
+        this.assertEquals("noreply@example.com", smtpMailer.defaultFrom);
+        let tls = this.configured("mailer:\n  url: \"smtps://relay.example.com\"\n");
+        let tlsConfig = (gebweb.mailer(tls) as mailingmod.SmtpMailer).inner.transport.config;
+        this.assertEquals(465, tlsConfig["port"]);
+        this.assertEquals(true, tlsConfig["tls"]);
+    }
+
+    @test
+    func mailerUrlFromTheEnvironmentReplacesTheSection(): void {
+        sys.setenv("MAILER_URL", "memory:");
+        let app = this.configured("mailer:\n  driver: smtp\n  host: mail.example.com\n  from: noreply@example.com\n");
+        let mail = gebweb.mailer(app) as mailingmod.MemoryMailer;
+        this.assertEquals("noreply@example.com", mail.defaultFrom);
+        let empty = this.configured("mailer: {}\n");
+        this.assertTrue(gebweb.mailer(empty) instanceof mailingmod.MemoryMailer);
+    }
+
+    @test
+    func sesReadsAwsCredentialsFromTheEnvironmentUnlessTheSectionSetsThem(): void {
+        sys.setenv("AWS_ACCESS_KEY_ID", "AKIAENV");
+        sys.setenv("AWS_SECRET_ACCESS_KEY", "env-secret");
+        sys.setenv("AWS_SESSION_TOKEN", "env-token");
+        let fromEnv = gebweb.mailer(this.configured("mailer:\n  url: \"ses://eu-west-1\"\n")) as mailingmod.SesMailer;
+        this.assertEquals("eu-west-1", fromEnv.region);
+        this.assertEquals("AKIAENV", fromEnv.accessKey);
+        this.assertEquals("env-secret", fromEnv.secretKey);
+        this.assertEquals("env-token", fromEnv.sessionToken);
+        this.assertEquals("https://email.eu-west-1.amazonaws.com", fromEnv.endpoint);
+        let explicit = gebweb.mailer(this.configured("mailer:\n  driver: ses\n  region: us-east-1\n  accessKey: AKIAOWN\n  secretKey: own-secret\n")) as mailingmod.SesMailer;
+        this.assertEquals("AKIAOWN", explicit.accessKey);
+        this.assertEquals("own-secret", explicit.secretKey);
+        this.assertEquals("", explicit.sessionToken);
+        sys.unsetenv("AWS_ACCESS_KEY_ID");
+        this.assertThrows(func(): void {
+            gebweb.mailer(this.configured("mailer:\n  url: \"ses://eu-west-1\"\n"));
+        }, "gebweb config: section mailer: no AWS credentials; set accessKey and secretKey, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
+        this.assertThrows(func(): void {
+            gebweb.mailer(this.configured("mailer:\n  url: \"ses://eu-west-1\"\n  accessKey: AKIAONLY\n"));
+        }, "set both accessKey and secretKey");
+        string message = this.loadError("mailer:\n  url: \"ses://AKIA:leaked@eu-west-1\"\n");
+        this.assertContains(message, "section mailer of " + this.file() + ": URL ses://AKIA:xxxxx@eu-west-1 must not carry credentials");
+        this.assertFalse(message.contains("leaked"));
+    }
+
+    @test
+    func mailerErrorsNameTheSectionAndMaskPasswords(): void {
+        string scheme = this.loadError("mailer:\n  url: \"pop3://u:hush@h\"\n");
+        this.assertContains(scheme, "gebweb config: section mailer of " + this.file() + ": mailer URL pop3://u:xxxxx@h has unsupported scheme 'pop3' (supported: smtp://, smtps://, ses://, log:, memory:)");
+        this.assertFalse(scheme.contains("hush"));
+        string param = this.loadError("mailer:\n  url: \"smtp://u:hush@h?tls=maybe\"\n");
+        this.assertContains(param, "URL smtp://u:xxxxx@h?tls=maybe parameter 'tls' must be true or false");
+        this.assertFalse(param.contains("hush"));
+        this.assertContains(this.loadError("mailer:\n  sender: x\n"), "unknown key 'sender' in section mailer of " + this.file());
+        this.assertContains(this.loadError("mailer:\n  driver: fax\n"), "unknown driver 'fax' (supported: smtp, ses, log, memory)");
+        this.assertContains(this.loadError("mailer:\n  url: \"log:\"\n  host: h\n"), "key 'host' does not apply to the log driver given by url");
+        this.assertContains(this.loadError("mailer:\n  url: \"log:\"\n  driver: log\n"), "sets both url and driver");
+        this.assertContains(this.startError(this.configured("mailer:\n  from: a@b\n")), "gebweb config: section mailer needs url or driver");
+        this.assertThrows(func(): void {
+            gebweb.useMailer(gebweb.app([], {"docs": false, "config": false}));
+        }, "no transport given and the configuration has no mailer section");
+    }
+
+    @test
+    func storageSectionWritesFilesThroughTheConfiguredDirectory(): void {
+        let app = this.configured("storage:\n  url: \"file:" + this.dir + "/uploads\"\n  urlPrefix: /files\n", []);
+        gebweb.addControllers(app, [Files(app)]);
+        let client = gebweb.TestClient(app);
+        client.post("/files/notes.txt", {"text": "hello storage"}).assertStatus(200);
+        this.assertEquals("hello storage", io.readText(this.dir + "/uploads/notes.txt"));
+        this.assertEquals("/files/notes.txt", gebweb.storageUrl(app, "notes.txt"));
+        this.assertEquals("section", app.featureOwners["storage"]);
+        let keyed = this.configured("storage:\n  driver: file\n  dir: " + this.dir + "/keyed\n");
+        gebweb.useStorage(keyed);
+        gebweb.put(keyed, "a.txt", "x");
+        this.assertTrue(io.exists(this.dir + "/keyed/a.txt"));
+        let coded = this.configured("storage:\n  driver: file\n  dir: " + this.dir + "/unused\n");
+        let own = gebweb.memoryStorage();
+        gebweb.useStorage(coded, own);
+        gebweb.TestClient(coded);
+        this.assertTrue(gebweb.storageExists(coded, "missing") == false);
+        this.assertTrue(appmod.storage(coded) is own);
+        this.assertFalse(io.exists(this.dir + "/unused"));
+    }
+
+    @test
+    func storageUrlFromTheEnvironmentAndS3Credentials(): void {
+        sys.setenv("STORAGE_URL", "memory:");
+        this.assertTrue(appmod.storage(this.configured("storage:\n  driver: file\n  dir: /nowhere\n")) instanceof storagemod.MemoryStorage);
+        sys.setenv("STORAGE_URL", "s3://media?region=eu-west-2&endpoint=http://127.0.0.1:9000");
+        sys.setenv("AWS_ACCESS_KEY_ID", "AKIAENV");
+        sys.setenv("AWS_SECRET_ACCESS_KEY", "env-secret");
+        sys.setenv("AWS_SESSION_TOKEN", "env-token");
+        let s3 = appmod.storage(this.configured("storage:\n  driver: file\n  dir: /nowhere\n")) as storagemod.S3Storage;
+        this.assertEquals("media", s3.bucket);
+        this.assertEquals("eu-west-2", s3.region);
+        this.assertEquals("http://127.0.0.1:9000", s3.endpoint);
+        this.assertEquals("AKIAENV", s3.accessKey);
+        this.assertEquals("env-token", s3.sessionToken);
+        this.assertEquals(600000, s3.timeoutMs);
+        sys.unsetenv("STORAGE_URL");
+        let own = appmod.storage(this.configured("storage:\n  url: \"s3://media?region=eu-west-2\"\n  accessKey: AKIAOWN\n  secretKey: own-secret\n  timeoutMs: 5000\n")) as storagemod.S3Storage;
+        this.assertEquals("AKIAOWN", own.accessKey);
+        this.assertEquals("", own.sessionToken);
+        this.assertEquals(5000, own.timeoutMs);
+        this.assertEquals("https://s3.eu-west-2.amazonaws.com", own.endpoint);
+        this.assertContains(this.loadError("storage:\n  url: \"s3://media\"\n"), "storage URL s3://media needs ?region=");
+        this.assertContains(this.loadError("storage:\n  url: \"ftp://u:hush@h\"\n"), "storage URL ftp://u:xxxxx@h has unsupported scheme 'ftp' (supported: file:, s3://, memory:)");
+        this.assertContains(this.loadError("storage:\n  url: \"memory:\"\n  bucket: b\n"), "key 'bucket' does not apply to the memory driver given by url");
+    }
+
+    @test
+    func cacheSectionCachesResponses(): void {
+        let app = this.configured("cache:\n  ttl: 120\n  capacity: 50\n");
+        let client = gebweb.TestClient(app);
+        this.assertEquals(1, client.get("/cached").json()["run"]);
+        this.assertEquals(1, client.get("/cached").json()["run"]);
+        this.assertEquals(120, (app.cache.store as webcache.MemoryCacheStore).ttl);
+        this.assertEquals("section", app.featureOwners["cache"]);
+        let bare = this.configured("cache: {}\n");
+        gebweb.useCacheStore(bare);
+        this.assertEquals(300, (bare.cache.store as webcache.MemoryCacheStore).ttl);
+        let off = this.configured("cache:\n  enabled: false\n");
+        let offClient = gebweb.TestClient(off);
+        this.assertEquals(2, offClient.get("/cached").json()["run"]);
+        this.assertEquals(3, offClient.get("/cached").json()["run"]);
+        let coded = this.configured("cache:\n  ttl: 5\n");
+        let own = webcache.memoryCacheStore(9);
+        gebweb.useCacheStore(coded, own);
+        gebweb.TestClient(coded);
+        this.assertTrue(coded.cache.store is own);
+    }
+
+    @test
+    func cacheAndIdempotencyRedisDriversUseTheSharedClients(): void {
+        let app = this.configured("redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    replay:\n      url: \"redis://127.0.0.1:2\"\ncache:\n  driver: redis\n  ttl: 30\nidempotency:\n  driver: redis\n  client: replay\n");
+        appmod.applySection(app, "cache");
+        appmod.applySection(app, "idempotency");
+        let cacheStore = app.cache.store as redisbk.RedisCacheStore;
+        this.assertTrue(cacheStore.pool is gebweb.redisClient(app));
+        this.assertEquals(30, cacheStore.ttl);
+        this.assertTrue((app.idempotencyStore as redisbk.RedisCacheStore).pool is gebweb.redisClient(app, "replay"));
+        this.assertContains(this.loadError("cache:\n  driver: redis\n  capacity: 5\n"), "section cache of " + this.file() + ": key 'capacity' does not apply to the redis driver");
+        this.assertContains(this.loadError("cache:\n  driver: disk\n"), "unknown driver 'disk' (supported: memory, redis)");
+        let noRedis = this.configured("cache:\n  driver: redis\n");
+        this.assertContains(this.startError(noRedis), "section cache: the redis driver needs a redis section or 'client'");
+    }
+
+    @test
+    func liveRedisCacheAndIdempotency(): void {
+        string addr = sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
+        if (addr.isEmpty()) {
+            this.skip("set GEBLANG_REDIS_TEST_ADDR to run against Redis");
+            return;
+        }
+        let app = this.configured("redis:\n  url: \"redis://" + addr + "/2\"\ncache:\n  driver: redis\n  ttl: 30\nidempotency:\n  driver: redis\n");
+        let client = gebweb.TestClient(app);
+        gebweb.redisClient(app).withClient(func(any c): any { return c.command(["FLUSHDB"]); });
+        this.assertEquals(1, client.get("/cached").json()["run"]);
+        this.assertEquals(1, client.get("/cached").json()["run"]);
+        string key = "live-" + (hits.incr("keys") as string);
+        this.assertEquals(1, client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": key}).json()["run"]);
+        this.assertEquals(1, client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": key}).json()["run"]);
+        this.assertTrue(gebweb.shutdown(app));
+    }
+
+    @test
+    func idempotencySectionsReplayFromMemoryAndDatabase(): void {
+        for (yaml in ["idempotency: {}\n", "database:\n  url: \"sqlite::memory:\"\nidempotency:\n  driver: database\n"]) {
+            hits.set("orders", 0);
+            let app = this.configured(yaml as string);
+            let client = gebweb.TestClient(app);
+            let first = client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": "k-1"});
+            let replay = client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": "k-1"});
+            this.assertEquals(1, first.json()["run"]);
+            this.assertEquals(1, replay.json()["run"]);
+            this.assertEquals(422, client.request("POST", "/orders", {"item": 2}, {"Idempotency-Key": "k-1"}).status);
+            this.assertEquals(2, client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": "k-2"}).json()["run"]);
+        }
+        let dbApp = this.configured("database:\n  url: \"sqlite::memory:\"\n  connections:\n    replay:\n      url: \"sqlite::memory:\"\nidempotency:\n  driver: database\n  connection: replay\n  table: replays\n");
+        gebweb.TestClient(dbApp);
+        this.assertTrue(dbApp.idempotencyStore instanceof idemmod.DatabaseIdempotencyStore);
+        this.assertTrue((dbApp.idempotencyStore as idemmod.DatabaseIdempotencyStore).conn is gebweb.connection(dbApp, "replay"));
+        this.assertEquals(0, gebweb.connection(dbApp, "replay").queryOne("SELECT COUNT(*) AS n FROM replays")["n"]);
+        this.assertContains(this.loadError("idempotency:\n  driver: memory\n  table: x\n"), "key 'table' does not apply to the memory driver");
+        let coded = this.configured("idempotency:\n  driver: database\n");
+        let own = gebweb.memoryIdempotencyStore();
+        gebweb.useIdempotencyStore(coded, own);
+        gebweb.TestClient(coded);
+        this.assertTrue(coded.idempotencyStore is own);
+    }
+
+    @test
+    func databaseIdempotencyStoreExpiresAndReclaims(): void {
+        let conn = gebweb.connection(this.configured("database:\n  url: \"sqlite::memory:\"\n"));
+        let records = gebweb.databaseIdempotencyStore(conn);
+        string key = "idem:POST:/orders:" + "k".repeat(300);
+        this.assertTrue(records.putIfAbsent(key, {"state": "in-progress"}, 60));
+        this.assertFalse(records.putIfAbsent(key, {"state": "other"}, 60));
+        records.set(key, {"state": "completed"}, 60);
+        this.assertEquals("completed", records.get(key)["state"]);
+        records.set(key, {"state": "stale"}, -1);
+        this.assertTrue(records.get(key) == null);
+        this.assertTrue(records.putIfAbsent(key, {"state": "again"}, 60));
+        records.delete(key);
+        this.assertTrue(records.get(key) == null);
+    }
+
+    @test
+    func llmSectionBuildsTheClientInjectedIntoControllers(): void {
+        sys.setenv("LLM_TEST_KEY", "sk-test");
+        let app = this.configured("llm:\n  provider: openai\n  apiKey: \"%env(LLM_TEST_KEY)%\"\n  endpoint: \"http://127.0.0.1:1\"\n  timeoutMs: 1234\n  organization: acme\n", [Assistant]);
+        let client = gebweb.TestClient(app);
+        this.assertEquals("http://127.0.0.1:1", client.get("/assistant").json()["endpoint"]);
+        let built = gebweb.llm(app) as openai.OpenaiClient;
+        this.assertEquals("sk-test", built.apiKey);
+        this.assertEquals(1234, built.timeoutMs);
+        this.assertEquals("acme", built.organization);
+        let coded = this.configured("llm:\n  provider: openai\n  apiKey: unused\n");
+        let own = gebweb.llmClient({"provider": "anthropic", "apiKey": "own"});
+        gebweb.useLlm(coded, own);
+        gebweb.TestClient(coded);
+        this.assertTrue(gebweb.llm(coded) is own);
+        this.assertContains(this.loadError("llm:\n  provider: cohere\n"), "provider must be one of openai, anthropic, bedrock");
+        this.assertContains(this.loadError("llm:\n  model: x\n"), "unknown key 'model' in section llm of " + this.file());
+        this.assertContains(this.startError(this.configured("llm:\n  apiKey: k\n")), "section llm needs provider");
+        let off = this.configured("llm:\n  provider: openai\n  apiKey: k\n  enabled: false\n");
+        gebweb.TestClient(off);
+        this.assertTrue(gebweb.llm(off) == null);
+    }
+
+    @test
+    func bedrockSectionTakesSessionTokensFromTheSectionOrEnvironment(): void {
+        sys.setenv("AWS_ACCESS_KEY_ID", "AKIAENV");
+        sys.setenv("AWS_SECRET_ACCESS_KEY", "env-secret");
+        sys.setenv("AWS_SESSION_TOKEN", "env-token");
+        let fromEnv = gebweb.llm(this.configured("llm:\n  provider: bedrock\n  region: eu-west-1\n")) as bedrock.BedrockClient;
+        this.assertEquals("AKIAENV", fromEnv.accessKey);
+        this.assertEquals("env-token", fromEnv.sessionToken);
+        let own = gebweb.llm(this.configured(
+            "llm:\n  provider: bedrock\n  region: eu-west-1\n  accessKey: AKIAOWN\n  secretKey: own-secret\n  sessionToken: own-token\n"
+        )) as bedrock.BedrockClient;
+        this.assertEquals("AKIAOWN", own.accessKey);
+        this.assertEquals("own-token", own.sessionToken);
+        let longTerm = gebweb.llm(this.configured("llm:\n  provider: bedrock\n  region: eu-west-1\n  accessKey: AKIALONG\n  secretKey: long-secret\n")) as bedrock.BedrockClient;
+        this.assertEquals("", longTerm.sessionToken);
+        this.assertContains(this.startError(this.configured("llm:\n  provider: bedrock\n  region: eu-west-1\n  accessKey: AKIAOWN\n")), "section llm: set both accessKey and secretKey");
+    }
+}

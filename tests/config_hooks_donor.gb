@@ -1,0 +1,265 @@
+module config_hooks_donor;
+
+/* Hook classes in their own module, so the tests cover classes named across a module boundary. */
+import crypt;
+import db;
+import gebweb;
+
+export const JWT_SECRET = "jwt-secret-for-config-hook-tests-0123456789";
+
+export class Member {
+    string id;
+    list<string> roles;
+    list<string> grants;
+
+    func Member(string id, list<string> roles = [], list<string> grants = []) {
+        this.id = id;
+        this.roles = roles;
+        this.grants = grants;
+    }
+}
+
+/* The members table the resolvers read through an injected connection. */
+export func seed(db.Connection conn): void {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, api_key TEXT, roles TEXT, grants TEXT)"
+    );
+    conn.exec("DELETE FROM members");
+    conn.exec(
+        "INSERT INTO members (id, api_key, roles, grants) VALUES ('ada', 'key-ada', 'admin', 'reports.read')"
+    );
+    conn.exec("INSERT INTO members (id, api_key, roles, grants) VALUES ('lin', 'key-lin', '', '')");
+}
+
+func split(any value): list<string> {
+    string text = (value ?? "") as string;
+    return text.isEmpty() ? [] : text.split(",");
+}
+
+export class MemberRepository {
+    db.Connection conn;
+
+    func MemberRepository(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    func byColumn(string column, string value): ?Member {
+        let row = this.conn.queryOne(
+            "SELECT id, roles, grants FROM members WHERE " + column + " = ?",
+            [value]
+        );
+        if (row == null) {
+            return null;
+        }
+        let r = row as dict<string, any>;
+        return Member(r["id"] as string, split(r["roles"]), split(r["grants"]));
+    }
+}
+
+export class KeyLookup implements gebweb.ApiKeyResolver {
+    MemberRepository members;
+
+    func KeyLookup(MemberRepository members) {
+        this.members = members;
+    }
+
+    func findByKey(string key): ?any {
+        return this.members.byColumn("api_key", key);
+    }
+}
+
+/* Inherits the interface and the lookup; constructor injection still applies. */
+export class AuditedKeyLookup extends KeyLookup {
+    func AuditedKeyLookup(MemberRepository members) {
+        parent(members);
+    }
+}
+
+export class ClaimsUsers implements gebweb.JwtUserResolver {
+    MemberRepository members;
+
+    func ClaimsUsers(MemberRepository members) {
+        this.members = members;
+    }
+
+    func fromClaims(dict<string, any> claims): ?any {
+        return this.members.byColumn("id", claims["sub"] as string);
+    }
+}
+
+export class SessionMembers implements gebweb.SessionUserLoader {
+    func load(dict<string, any> session): ?any {
+        return session.contains("member") ? Member(session["member"] as string, ["admin"]) : null;
+    }
+}
+
+export class GrantColumn implements gebweb.PermissionExtractor {
+    func permissions(any user): list<string> {
+        return (user as Member).grants;
+    }
+}
+
+export class AdminEveryone implements gebweb.RoleExtractor {
+    func roles(any user): list<string> {
+        return ["admin"];
+    }
+}
+
+export class ScopeById implements gebweb.UserScopeExtractor {
+    func scope(any user): ?string {
+        return "member:" + (user as Member).id;
+    }
+}
+
+export class PartnerHeader implements gebweb.Authenticator {
+    func name(): string {
+        return "partner";
+    }
+
+    func authenticate(gebweb.Request request): gebweb.AuthResult {
+        let value = request.header("X-Partner");
+        if (value == null) {
+            return gebweb.AuthResult("absent");
+        }
+        return value == "acme" ? gebweb.AuthResult("authenticated", Member("acme", ["partner"])) : gebweb.AuthResult("rejected");
+    }
+}
+
+export class HeaderTenant implements gebweb.TenantResolver {
+    func resolve(gebweb.Request request): ?gebweb.Tenant {
+        let id = request.header("X-Tenant");
+        return id == null ? null : gebweb.Tenant(id as string);
+    }
+}
+
+export class TokenDocsGuard implements gebweb.DocsGuard {
+    func deny(gebweb.Request request): ?dict<string, any> {
+        if (request.header("X-Docs-Token") == "let-me-in") {
+            return null;
+        }
+        return {
+            "status": 401,
+            "headers": {"Content-Type": "text/plain"},
+            "body": "docs are private",
+        };
+    }
+}
+
+export class DatabaseProbe {
+    db.Connection conn;
+
+    func DatabaseProbe(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    @HealthCheck(name: "members", kind: "readiness")
+    func members(): gebweb.ProbeResult {
+        let row = this.conn.queryOne("SELECT COUNT(*) AS n FROM members") as dict<string, any>;
+        return (row["n"] as int) > 0 ? gebweb.passing() : gebweb.failing("no members");
+    }
+}
+
+export class ClaimsToSession implements gebweb.OidcUserResolver {
+    func resolve(dict<string, any> claims, gebweb.OidcProvider provider): ?dict<string, any> {
+        return {"member": claims["sub"], "provider": provider.name};
+    }
+}
+
+/* Account-flow users in a table of their own. */
+export class FlowAccounts implements gebweb.UserProvider {
+    db.Connection conn;
+
+    func FlowAccounts(db.Connection conn) {
+        this.conn = conn;
+        conn.exec(
+            "CREATE TABLE IF NOT EXISTS flow_accounts (id TEXT PRIMARY KEY, email TEXT, password_hash TEXT, verified INTEGER)"
+        );
+    }
+
+    func add(string id, string email, string password): void {
+        this.conn.exec(
+            "INSERT INTO flow_accounts (id, email, password_hash, verified) VALUES (?, ?, ?, 1)",
+            [id, email, crypt.passwordHash(password)]
+        );
+    }
+
+    func row(string column, string value): ?any {
+        return this.conn.queryOne(
+            "SELECT id, email, password_hash, verified FROM flow_accounts WHERE " + column + " = ?",
+            [value]
+        );
+    }
+
+    func findByEmail(string email): ?any {
+        return this.row("email", email.lower());
+    }
+
+    func findById(string id): ?any {
+        return this.row("id", id);
+    }
+
+    func idOf(any user): string {
+        return (user as dict<string, any>)["id"] as string;
+    }
+
+    func emailOf(any user): string {
+        return (user as dict<string, any>)["email"] as string;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as dict<string, any>)["password_hash"] as string;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        this.conn.exec("UPDATE flow_accounts SET password_hash = ? WHERE id = ?", [
+            hash,
+            this.idOf(user),
+        ]);
+    }
+
+    func isVerified(any user): bool {
+        return (user as dict<string, any>)["verified"] == 1;
+    }
+
+    func markVerified(any user): void {
+        this.conn.exec("UPDATE flow_accounts SET verified = 1 WHERE id = ?", [this.idOf(user)]);
+    }
+}
+
+export class NotAHook {
+    func permissions(any user): list<string> {
+        return [];
+    }
+}
+
+export class Pages {
+    @Get("/me")
+    @Auth
+    func me(Member user): dict<string, any> {
+        return {"id": user.id};
+    }
+
+    @Get("/reports")
+    @Auth
+    @RequiresPermission("reports.read")
+    func reports(): dict<string, any> {
+        return {"reports": []};
+    }
+
+    @Get("/admin")
+    @Auth
+    @RequiresRole("admin")
+    func admin(): dict<string, any> {
+        return {"admin": true};
+    }
+
+    @Get("/open")
+    func open(): dict<string, any> {
+        return {"open": true};
+    }
+
+    @Get("/tenant")
+    func tenant(gebweb.Tenant tenant): dict<string, any> {
+        return {"tenant": tenant.id};
+    }
+}

@@ -227,6 +227,7 @@ export class S3Storage implements StorageContract {
     string secretKey;
     string endpoint;   /* base URL, no trailing slash, e.g. "https://s3.us-east-1.amazonaws.com" */
     int timeoutMs;
+    string sessionToken;
 
     func S3Storage(string bucket, string region, string accessKey, string secretKey, string endpoint) {
         this.bucket = bucket;
@@ -239,6 +240,7 @@ export class S3Storage implements StorageContract {
             this.endpoint = trimTrailingSlash(endpoint);
         }
         this.timeoutMs = 600000;
+        this.sessionToken = "";
     }
 
     func put(string name, any content): void {
@@ -300,6 +302,9 @@ export class S3Storage implements StorageContract {
             "x-amz-content-sha256": payloadHash,
             "x-amz-date": amzDate
         };
+        if (!this.sessionToken.isEmpty()) {
+            signedHeaders["x-amz-security-token"] = this.sessionToken;
+        }
 
         let canonical = canonicalRequest(method, canonicalUri, "", signedHeaders, payloadHash);
         let stringToSign = stringToSignForSigv4(amzDate, dateStamp, this.region, "s3", canonical);
@@ -317,6 +322,9 @@ export class S3Storage implements StorageContract {
             "x-amz-content-sha256": payloadHash,
             "x-amz-date": amzDate
         };
+        if (!this.sessionToken.isEmpty()) {
+            headers["x-amz-security-token"] = this.sessionToken;
+        }
 
         /* Object size is the application's choice, so the client's response cap does not apply. */
         return http.requestWithOptions({
@@ -357,6 +365,7 @@ export func s3Storage(dict<string, any> opts): S3Storage {
     if (opts.contains("timeoutMs")) {
         storage.timeoutMs = opts["timeoutMs"] as int;
     }
+    storage.sessionToken = (opts["sessionToken"] ?? "") as string;
     return storage;
 }
 

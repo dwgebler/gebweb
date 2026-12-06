@@ -6,4 +6,7 @@ import "github.com/dwgebler/gebweb/internal/dburl"
 var (
 	parseDatabaseURL = dburl.Parse
 	sqlDriverName    = dburl.SQLDriverName
+	scrubDBError     = dburl.ScrubError
 )
+
+type databaseSpec = dburl.Spec

@@ -1,0 +1,28 @@
+module cache_tx_donor;
+
+/* A cached transactional route over a database cache store. */
+import gebweb;
+
+@Controller("")
+export class Prices extends gebweb.Controller {
+    gebweb.Database database;
+
+    func Prices(gebweb.Database database) {
+        parent();
+        this.database = database;
+        database.exec("CREATE TABLE IF NOT EXISTS cache_tx_reads (n INTEGER)");
+    }
+
+    @Get("/price")
+    @Cache(ttl: 60)
+    @Transactional
+    func price(): dict<string, any> {
+        this.database.exec("INSERT INTO cache_tx_reads (n) VALUES (1)");
+        return {"price": 42};
+    }
+
+    @Get("/reads")
+    func reads(): int {
+        return this.database.queryOne("SELECT COUNT(*) AS n FROM cache_tx_reads")["n"] as int;
+    }
+}

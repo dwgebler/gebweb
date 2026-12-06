@@ -14,11 +14,14 @@ import (
 )
 
 func printDoctorHelp(w io.Writer) {
-	fmt.Fprintln(w, "usage: gebweb doctor [--entry PATH] [--static]")
+	fmt.Fprintln(w, "usage: gebweb doctor [--entry PATH] [--static] [--strict]")
 	fmt.Fprintln(w, "Check the manifest, installed toolchain and strict source diagnostics.")
-	fmt.Fprintln(w, "Normally also run application setup and discovery in route-printing mode")
-	fmt.Fprintln(w, "to validate DI, required settings and routes without starting a listener.")
+	fmt.Fprintln(w, "Normally also start the app in route-printing mode (opening configured")
+	fmt.Fprintln(w, "connections and building controllers) to validate DI, required settings")
+	fmt.Fprintln(w, "and routes without starting a listener.")
 	fmt.Fprintln(w, "Setup code still runs; --static skips that bootstrap step.")
+	fmt.Fprintln(w, "Warns about configuration sections that code overrides; --strict makes")
+	fmt.Fprintln(w, "warnings fail the check (exit 1).")
 	fmt.Fprintln(w, "The entry defaults to src/main.gb. GEBLANG_BIN overrides geblang on PATH.")
 }
 
@@ -31,10 +34,13 @@ func doctorTo(output io.Writer, args []string) int {
 	}
 	entry := "src/main.gb"
 	static := false
+	strict := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--static":
 			static = true
+		case "--strict":
+			strict = true
 		case "--entry":
 			if i+1 >= len(args) {
 				fmt.Fprintln(output, "error: --entry needs a path")
@@ -103,12 +109,16 @@ func doctorTo(output io.Writer, args []string) int {
 		fmt.Fprintln(output, "skipped: application setup and discovery (--static)")
 		return 0
 	}
-	result, err := run([]string{"GEBWEB_PRINT_ROUTES=1"}, "run", entry)
+	result, err := run([]string{"GEBWEB_PRINT_ROUTES=1", "GEBWEB_DOCTOR=1"}, "run", entry)
 	if err != nil {
 		fmt.Fprintf(output, "error: application setup/discovery failed; check configuration, migrations and DI registrations\n%s", result)
 		return 1
 	}
 	fmt.Fprintln(output, "ok: application setup and discovery")
+	result, warnings := splitDoctorWarnings(result)
+	for _, warning := range warnings {
+		fmt.Fprintf(output, "warning: %s\n", warning)
+	}
 	fmt.Fprint(output, result)
 	routes := 0
 	for _, line := range strings.Split(result, "\n") {
@@ -127,5 +137,24 @@ func doctorTo(output io.Writer, args []string) int {
 		}
 		fmt.Fprintln(output, "note: no application routes registered; discovery only sees imported modules")
 	}
+	if strict && len(warnings) > 0 {
+		fmt.Fprintf(output, "error: %d configuration warning(s) with --strict\n", len(warnings))
+		return 1
+	}
 	return 0
+}
+
+const doctorWarningPrefix = "gebweb-doctor-warning: "
+
+func splitDoctorWarnings(output string) (string, []string) {
+	var kept []string
+	var warnings []string
+	for _, line := range strings.SplitAfter(output, "\n") {
+		if strings.HasPrefix(line, doctorWarningPrefix) {
+			warnings = append(warnings, strings.TrimSpace(strings.TrimPrefix(line, doctorWarningPrefix)))
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, ""), warnings
 }

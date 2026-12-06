@@ -10,6 +10,14 @@ banner, `--help`, `--version`, and a graceful drain on SIGINT / SIGTERM.
 
 ## Start with a server
 
+Turn on the health, readiness and metrics endpoints in
+`config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+ops: {}
+```
+
 Put this complete entry point in `src/main.gb`. It has one route and no
 external resources to open or close:
 
@@ -30,26 +38,28 @@ class HomeController {
 export func main(list<string> args): int {
     let defaults = {"name": "myapp", "port": 8080};
     cli.checkArgs(args, defaults);
-    let app = gebweb.app();
-    gebweb.useOps(app);
-    gebweb.cli(app, defaults);
+    gebweb.cli(gebweb.app(), defaults);
     return 0;
 }
 ```
 
 `gebweb routes` runs this entry point with route printing enabled. At
-`gebweb.cli` it discovers the routes, prints them and returns without
-starting a server:
+`gebweb.cli` it discovers the routes, prints them, including the endpoints
+the `ops` section mounts, and returns without starting a server:
 
 ```text
 METHOD  PATH                          HANDLER
+GET     /healthz                      gebweb.health
+GET     /readyz                       gebweb.health
+GET     /metrics                      gebweb.metrics
 GET     /                             HomeController.index
 ```
 
 For normal execution, `gebweb.cli` discovers imported controllers and
 services, opens the configured listeners and waits until the server stops.
-It installs SIGINT and SIGTERM handlers for graceful shutdown.
-`useOps` adds health and readiness endpoints; see [health checks](32-health-checks.md).
+It installs SIGINT and SIGTERM handlers for graceful shutdown. The `ops`
+section, or `gebweb.useOps(app)` in code, adds health and readiness
+endpoints; see [health checks](32-health-checks.md).
 
 ## Running the app and passing arguments
 
@@ -95,15 +105,71 @@ flags are `--geblang-help`, `--geblang-version` and `--geblang-notices`
 
 ## Setup and resource ownership
 
-Ordinary setup is code that runs before `gebweb.cli`: register dependencies,
-configure features and add lifecycle listeners there. You do not need a
-startup hook for each service. Imported `@Controller` classes are discovered
-automatically. Discovery does not open database connections for your app.
+Configuration declares the resources and features the app needs; setup code
+that runs before `gebweb.cli` registers anything else and adds lifecycle
+listeners. You do not need a startup hook for each service. Imported
+`@Controller` classes are discovered automatically.
 
-Here is a replacement `src/main.gb` that uses a database. The entry point
-opens the connection, registers it for constructor injection and owns its
-cleanup. The controller borrows it. Framework logs go to stderr so stdout
-remains available for command output:
+A database declared in `config/services.yaml` is owned by the framework: the
+startup phase opens it, so a bad URL fails before serving, and
+`gebweb.shutdown` closes it after the shutdown hooks. `DATABASE_URL`
+overrides the `url`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:myapp.db"
+ops: {}
+```
+
+The default connection injects as `db.Connection`, so this replacement
+`src/main.gb` has no resource code at all:
+
+<!-- doctest:run file=main.gb -->
+```gb
+module main;
+import db;
+import gebweb;
+import gebweb.cli as cli;
+
+@Controller("/")
+class HomeController {
+    db.Connection conn;
+
+    func HomeController(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    @Get("")
+    func index(): dict<string, any> {
+        return this.conn.query("SELECT 1 AS alive").all()[0] as dict<string, any>;
+    }
+}
+
+export func main(list<string> args): int {
+    let defaults = {"name": "myapp", "port": 8080};
+    cli.checkArgs(args, defaults);
+    gebweb.cli(gebweb.app(), defaults);
+    return 0;
+}
+```
+
+```text
+METHOD  PATH                          HANDLER
+GET     /healthz                      gebweb.health
+GET     /readyz                       gebweb.health
+GET     /metrics                      gebweb.metrics
+GET     /                             HomeController.index
+```
+
+See [Database connections](06b-database-connections.md) and
+[Configuration](29-services-yaml.md#databases).
+
+An entry point can instead open a resource itself, register it for
+constructor injection and own its cleanup; a `db.Connection` registered in
+code replaces the configured default, which the framework then never opens.
+The controller borrows it. Framework logs go to stderr so stdout remains
+available for command output:
 
 <!-- doctest:run file=main.gb -->
 ```gb
@@ -150,6 +216,9 @@ export func main(list<string> args): int {
 
 ```text
 METHOD  PATH                          HANDLER
+GET     /healthz                      gebweb.health
+GET     /readyz                       gebweb.health
+GET     /metrics                      gebweb.metrics
 GET     /                             HomeController.index
 ```
 
@@ -166,11 +235,12 @@ A failed CLI startup ends that app's lifecycle; create a new app to retry.
 | Responsibility | Who handles it? |
 |----------------|-----------------|
 | Validate application arguments before acquiring resources | Your entry point calls `cli.checkArgs`. |
-| Register dependencies and configure features | Your setup code, before discovery or serving. |
+| Declare resources and features | `config/services.yaml`, or your setup code before discovery or serving. |
+| Open and close configured connections, clients and backends | Gebweb: the startup phase opens them, `gebweb.shutdown` closes them after the shutdown hooks. |
 | Discover imported controllers and tagged services | Gebweb, when preparing the app. |
 | Start HTTP/TLS listeners and install signal handlers | `gebweb.cli`. |
 | Stop tracked listeners and drain requests | `gebweb.shutdown`, called by the CLI on a termination signal. |
-| Start and drain an enabled in-process job worker | Gebweb, when configured with `useJobs(..., {"inProcessWorker": true})`. |
+| Start and drain an enabled in-process job worker | Gebweb, when the `jobs` section sets `inProcessWorker: true` (or `useJobs(..., {"inProcessWorker": true})` does). |
 | Close a database, cache client or other resource you supplied | Your named `onShutdown` hook. DI registration does not transfer ownership. |
 | Stop your own background tasks | Your task's shutdown contract; observe `isDraining` and join the task before closing resources it uses. |
 
@@ -183,7 +253,7 @@ it again. It is not an after-listen notification. `app.stopping` and
 
 A reusable `build(conn)` factory is useful when tests and production share
 configuration. It should register or use the supplied connection and leave
-ownership with the caller, as in the [bookmarks application](38-building-bookmarks.md).
+ownership with the caller, as in the [bookmarks application](examples/bookmarks/index.html).
 The minimal server above needs no factory or connection.
 
 ## Development mode
@@ -359,8 +429,8 @@ requests and the in-process job worker get the rest of the 10-second
 budget, then the shutdown hooks run. The process exits 0 when every phase
 finished in time, and 1 when a phase timed out or a hook failed (the last
 line then reads `stopped with N problem(s)`). A second Ctrl+C or SIGTERM
-during shutdown exits immediately with code 130. Pair with
-`gebweb.useOps(app)` so the orchestrator actually polls `/readyz`.
+during shutdown exits immediately with code 130. Pair with the `ops` section
+(or `gebweb.useOps(app)`) so the orchestrator actually polls `/readyz`.
 
 ### Shutdown hooks
 
@@ -399,8 +469,8 @@ shutdown and `onShutdown` to release resources.
 
 Long-running loops the entrypoint does not own (job workers,
 scheduler ticks) should poll `gebweb.isDraining(app)` and exit when
-it flips. The in-process job worker
-(`useJobs(app, conn, {"inProcessWorker": true})`) does this itself, and
+it flips. The in-process job worker (`jobs: { inProcessWorker: true }`, or
+`useJobs(app, conn, {"inProcessWorker": true})`) does this itself, and
 shutdown waits up to the same deadline for its in-flight jobs.
 
 ## Logging
@@ -416,7 +486,12 @@ and errors to stderr. Set `GEBWEB_LOG_FORMAT=json` for one JSON object per
 line on stdout, with structured fields such as `durationMs`, `status` and
 `hook`.
 
-Supply your own destination with `gebweb.useLogger(app, handle)`, for
+A `logger` section sets the lowest level written and the format:
+`logger: { level: warn, format: json }` (see
+[Configuration](29-services-yaml.md#secrets-and-logging)).
+
+The section cannot choose a destination. Supply your own with
+`gebweb.useLogger(app, handle)`, which replaces the section, for
 example `log.file("/var/log/myapp.log")`, and log your own messages through
 the same handle with `gebweb.logger(app)`:
 

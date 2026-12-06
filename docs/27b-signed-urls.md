@@ -10,6 +10,15 @@ reset, unsubscribe links and temporary downloads.
 
 ## A complete example
 
+Configure the signing key in `config/services.yaml`. The fallback in the
+marker is only for the example; set `LINK_KEY` in deployment:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+signedUrls:
+  keys: ["%env(LINK_KEY:-example-signing-key-0123456789abcdef)%"]
+```
+
 Put this application in `src/downloads_app.gb`. `@ValidSignature` guards the
 download route, and the `share` route hands out a link valid for ten minutes:
 
@@ -37,11 +46,8 @@ class ReportController extends gebweb.Controller {
     }
 }
 
-export func build(string signingKey): gebweb.GebwebApp {
-    let app = gebweb.app([], {"docs": false});
-    gebweb.useSignedUrls(app, {"keys": [signingKey]});
-    gebweb.addControllers(app, [ReportController]);
-    return app;
+export func build(): gebweb.GebwebApp {
+    return gebweb.app([ReportController], {"docs": false});
 }
 ```
 
@@ -54,7 +60,7 @@ import downloads_app;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(downloads_app.build("example-signing-key-0123456789abcdef"));
+let client = gebweb.TestClient(downloads_app.build());
 string url = client.get("/reports/7/share").json()["url"] as string;
 io.println(url.startsWith("/reports/7/download?expires="));
 io.println(client.get(url).text());
@@ -91,27 +97,35 @@ parameter names.
 
 ## Configuration
 
-`gebweb.useSignedUrls(app, opts)` sets the keys and the base URL:
+The `signedUrls` section sets the keys and the base URL. In code,
+`gebweb.useSignedUrls(app, opts)` takes the same options; a call given options
+wins over the section, and `gebweb doctor` reports the section it overrides:
+
+```yaml
+signedUrls:
+  keys: ["%secret(links.key)%"]
+  publicBaseUrl: "https://app.example.com"
+```
 
 | Option | Effect |
 |--------|--------|
 | `keys` | One key or a list of keys, each at least 32 characters. The first key signs; every key is accepted when verifying. |
 | `publicBaseUrl` | The scheme and host for absolute links, such as `https://app.example.com`. Defaults to the `publicBaseUrl` given to `useOidc`. |
-| `clock` | A callable returning the current time in Unix milliseconds, used to set and check `expires`. Defaults to the system clock; tests pass a controllable one to check expiry without waiting. |
+| `clock` | Code only: a callable returning the current time in Unix milliseconds, used to set and check `expires`. Defaults to the system clock; tests pass a controllable one to check expiry without waiting. |
 
-Without `keys`, and on an app that never called `useSignedUrls`, Gebweb derives
-a signing key from the [CSRF](23-csrf.md) secret, so an app with `useCsrf` can
-sign links with no further setup. The derived key differs from the CSRF secret
-itself. Configure `keys` explicitly when the CSRF secret might change
+Without `keys`, and on an app with neither the section nor a `useSignedUrls`
+call, Gebweb derives a signing key from the [CSRF](23-csrf.md) secret, so an
+app with CSRF protection can sign links with no further setup. The derived key
+differs from the CSRF secret itself. Configure `keys` explicitly when the CSRF secret might change
 independently of outstanding links. With neither keys nor CSRF configured,
 `signedUrl` raises an error.
 
-Keep keys with your other secrets, for example as a `%secret(...)%` parameter
-(see [services.yaml](29-services-yaml.md)).
+Keep keys with your other secrets, in the environment or as a `%secret(...)%`
+marker (see [Configuration](29-services-yaml.md#secrets)).
 
 ### Rotating keys
 
-1. Add the new key at the front: `{"keys": [newKey, oldKey]}`. New links are
+1. Add the new key at the front: `keys: [newKey, oldKey]`. New links are
    signed with `newKey`; links signed with `oldKey` keep working.
 2. Once the longest-lived link signed with the old key has expired, remove
    `oldKey`.

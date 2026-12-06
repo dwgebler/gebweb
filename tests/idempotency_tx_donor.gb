@@ -1,0 +1,33 @@
+module idempotency_tx_donor;
+
+/* An idempotent transactional route whose outcome the request body chooses. */
+import gebweb;
+
+class Order {
+    string item;
+    int status = 201;
+}
+
+@Controller("")
+export class Orders extends gebweb.Controller {
+    gebweb.Database database;
+
+    func Orders(gebweb.Database database) {
+        parent();
+        this.database = database;
+        database.exec("CREATE TABLE IF NOT EXISTS idem_tx_orders (item TEXT)");
+    }
+
+    @Post("/orders")
+    @Idempotent
+    @Transactional
+    func create(Order body): gebweb.Response {
+        this.database.exec("INSERT INTO idem_tx_orders (item) VALUES (?)", body.item);
+        return this.json({"orders": this.count()}, body.status);
+    }
+
+    @Get("/orders")
+    func count(): int {
+        return this.database.queryOne("SELECT COUNT(*) AS n FROM idem_tx_orders")["n"] as int;
+    }
+}

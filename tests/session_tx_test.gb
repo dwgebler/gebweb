@@ -1,0 +1,134 @@
+/**
+ * @title Database sessions inside request transactions
+ * @summary A database session store on the request's connection joins a
+ * request transaction instead of waiting for it, on an in-memory or a file
+ * SQLite database. Session writes are kept when the request rolls back, so
+ * the store matches the cookie the response sends.
+ */
+import db;
+import test;
+import io;
+import gebweb;
+import web.session as session;
+import session_tx_donor as donor;
+import authflows_tx_donor as flows;
+
+class SessionTransactionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-session-tx-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func databases(): list<string> {
+        return ["sqlite::memory:", "sqlite:" + this.dir + "/app.db"];
+    }
+
+    func configured(string url, string extra = ""): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"" + url + "\"\nsession:\n  driver: database\n  install: true\n" + extra);
+        let app = gebweb.app([donor.Entries], {"docs": false, "env": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func flashes(gebweb.TestClient client, string category): list<any> {
+        let page = client.get("/entries").json();
+        return ((page["flashes"] as dict<string, any>)[category] ?? []) as list<any>;
+    }
+
+    @test
+    func aCommittedRequestSavesItsFlash(): void {
+        for (url in this.databases()) {
+            let client = gebweb.TestClient(this.configured(url), {"cookieJar": true});
+            this.assertEquals(303, client.post("/entries", {"body": "lamp"}).status);
+            this.assertEquals(1, client.get("/entries").json()["count"]);
+            this.assertEquals(["Saved lamp."], this.flashes(client, "success"));
+        }
+    }
+
+    @test
+    func aRolledBackRequestKeepsItsFlash(): void {
+        for (url in this.databases()) {
+            let client = gebweb.TestClient(this.configured(url), {"cookieJar": true});
+            this.assertEquals(422, client.post("/entries/rejected", {"body": "desk"}).status);
+            this.assertEquals(0, client.get("/entries").json()["count"]);
+            this.assertEquals(["Could not save desk."], this.flashes(client, "error"));
+        }
+    }
+
+    @test
+    func aFailingHandlerStillReportsItsError(): void {
+        for (url in this.databases()) {
+            let client = gebweb.TestClient(this.configured(url), {"cookieJar": true});
+            string message = "";
+            try {
+                client.post("/entries/broken", {"body": "chair"});
+            } catch (RuntimeError e) {
+                message = e.message;
+            }
+            this.assertEquals("handler failed", message);
+            this.assertEquals(0, client.get("/entries").json()["count"]);
+        }
+    }
+
+    @test
+    func everyRequestInATransactionUsesTheSession(): void {
+        for (url in this.databases()) {
+            let client = gebweb.TestClient(this.configured(url, "transactions:\n  all: true\n"), {"cookieJar": true});
+            this.assertEquals(303, client.post("/entries", {"body": "lamp"}).status);
+            this.assertEquals(422, client.post("/entries/rejected", {"body": "desk"}).status);
+            this.assertEquals(1, client.get("/entries").json()["count"]);
+            this.assertEquals(["Saved lamp."], this.flashes(client, "success"));
+            this.assertEquals(["Could not save desk."], this.flashes(client, "error"));
+        }
+    }
+
+    @test
+    func signInRotatesTheDatabaseSessionInsideATransaction(): void {
+        for (url in this.databases()) {
+            string file = this.dir + "/flows.yaml";
+            io.writeText(
+                file,
+                "database:\n  url: \"" + url + "\"\nsession:\n  driver: database\n  install: true\ntransactions:\n  all: true\nauth:\n  user: Member\nauth_flows:\n  provider: Members\n  secret: " + flows.TX_SECRET + "\n"
+            );
+            let app = gebweb.app([flows.TxPages], {"docs": false, "env": false});
+            gebweb.loadConfig(app, file);
+            let client = gebweb.TestClient(app, {"cookieJar": true});
+            (gebweb.authFlows(app).provider as flows.Members).add("ada", "ada@example.test", "correct horse");
+            this.assertEquals(401, client.post("/auth/login", {"email": "ada@example.test", "password": "wrong horse"}).status);
+            this.assertEquals(200, client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"}).status);
+            this.assertEquals(201, client.post("/notes", {"body": "signed in"}).status);
+            this.assertEquals(200, client.post("/auth/logout", {}).status);
+            this.assertEquals(401, client.get("/notes").status);
+        }
+    }
+
+    @test
+    func aCodeStoreOnTheConnectionJoinsToo(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        let app = gebweb.app([], {"docs": false, "env": false});
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.addControllers(app, [donor.Entries]);
+        let store = session.databaseSessionStore(conn, "sessions", 3600).install();
+        gebweb.useSession(app, store);
+        this.assertTrue(gebweb.sessionStore(app) instanceof session.DatabaseSessionStore);
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.assertEquals(303, client.post("/entries", {"body": "lamp"}).status);
+        this.assertEquals(["Saved lamp."], this.flashes(client, "success"));
+    }
+
+    @test
+    func aTestTransactionDiscardsSessionRows(): void {
+        let app = this.configured("sqlite::memory:");
+        let client = gebweb.TestClient(app, {"cookieJar": true, "transaction": true});
+        this.assertEquals(422, client.post("/entries/rejected", {"body": "desk"}).status);
+        this.assertEquals(["Could not save desk."], this.flashes(client, "error"));
+        client.rollback();
+        this.assertEquals(0, gebweb.database(app).queryOne("SELECT COUNT(*) AS n FROM sessions")["n"]);
+    }
+}

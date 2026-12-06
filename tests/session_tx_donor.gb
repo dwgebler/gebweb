@@ -1,0 +1,53 @@
+module session_tx_donor;
+
+/* Routes that write flash messages from inside request transactions. */
+import gebweb;
+import gebweb.flash as flashmod;
+
+class Entry {
+    string body;
+}
+
+@Controller("")
+export class Entries extends gebweb.Controller {
+    gebweb.GebwebApp app;
+    gebweb.Database database;
+
+    func Entries(gebweb.GebwebApp app, gebweb.Database database) {
+        parent();
+        this.app = app;
+        this.database = database;
+        database.exec("CREATE TABLE IF NOT EXISTS session_tx_entries (body TEXT)");
+    }
+
+    @Post("/entries")
+    @Transactional
+    func add(gebweb.Request request, Entry body): dict<string, any> {
+        this.database.exec("INSERT INTO session_tx_entries (body) VALUES (?)", body.body);
+        return this.redirectWithFlash(request, "/entries", "success", "Saved " + body.body + ".");
+    }
+
+    @Post("/entries/rejected")
+    @Transactional
+    func reject(gebweb.Request request, Entry body): dict<string, any> {
+        this.database.exec("INSERT INTO session_tx_entries (body) VALUES (?)", body.body);
+        dict<string, any> response = {"status": 422, "headers": {}, "body": "rejected"};
+        return this.flash(request, response, "error", "Could not save " + body.body + ".");
+    }
+
+    @Post("/entries/broken")
+    @Transactional
+    func broken(gebweb.Request request, Entry body): dict<string, any> {
+        this.database.exec("INSERT INTO session_tx_entries (body) VALUES (?)", body.body);
+        this.flash(request, {"status": 200, "headers": {}, "body": ""}, "error", "Broken " + body.body + ".");
+        throw RuntimeError("handler failed");
+    }
+
+    @Get("/entries")
+    func list(gebweb.Request request): dict<string, any> {
+        return {
+            "count": this.database.queryOne("SELECT COUNT(*) AS n FROM session_tx_entries")["n"],
+            "flashes": flashmod.currentFlashes(gebweb.sessionStore(this.app), request.toDict()),
+        };
+    }
+}

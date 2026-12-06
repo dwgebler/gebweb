@@ -1,0 +1,187 @@
+/**
+ * @title Setup order independence
+ * @summary The mailer and webhook job handlers bind to a queue configured
+ * after them, OIDC callbacks save into a session store configured after
+ * useOidc, permission, role and scope extractors registered before the
+ * authenticator apply at startup, and static assets survive a later useViews.
+ */
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.auth as authmod;
+import gebweb.jobs as jobsmod;
+import gebweb.oidc as oidc;
+import http;
+import io;
+import json;
+import test;
+import web.session as session;
+
+class Member {
+    string id;
+    string tenant;
+    list<string> roles;
+    list<string> permissions;
+
+    func Member(string id) {
+        this.id = id;
+        this.tenant = "t1";
+        this.roles = [];
+        this.permissions = [];
+    }
+}
+
+class GuardedPages {
+    @Get("/reports")
+    @Auth
+    @RequiresPermission("reports.read")
+    func reports(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/admin")
+    @Auth
+    @RequiresRole("admin")
+    func admin(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+class Welcome extends gebweb.Mailable {
+    func Welcome() {
+        parent();
+        this.to = "ada@example.com";
+    }
+
+    func subject(): string {
+        return "hello";
+    }
+
+    func html(): string {
+        return "<p>hi</p>";
+    }
+}
+
+func memberFrom(any request): ?Member {
+    let headers = (request["headers"] ?? {}) as dict<string, any>;
+    return (headers["X-User"] ?? "") == "ada" ? Member("ada") : null;
+}
+
+class OrderingTrapsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-order-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func withDatabase(gebweb.GebwebApp app): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"sqlite::memory:\"\n");
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    @test
+    func mailerBeforeJobsStillDeliversThroughTheQueue(): void {
+        let app = this.withDatabase(gebweb.app([], {"docs": false}));
+        let mailer = gebweb.memoryMailer();
+        gebweb.useMailer(app, mailer);
+        gebweb.useJobs(app);
+        gebweb.TestClient(app);
+        gebweb.send(app, Welcome());
+        gebweb.runWorker(app, {"drainOnce": true});
+        this.assertEquals(1, mailer.sent.length());
+    }
+
+    @test
+    func webhooksBeforeJobsBindTheDeliveryHandler(): void {
+        let app = this.withDatabase(gebweb.app([], {"docs": false}));
+        gebweb.useWebhooks(app);
+        gebweb.useJobs(app);
+        gebweb.TestClient(app);
+        this.assertTrue((appmod.jobs(app) as jobsmod.JobConfig).handlers.contains("gebweb.webhook.send"));
+    }
+
+    @test
+    func extractorsBeforeTheAuthenticatorApplyAtStartup(): void {
+        let app = gebweb.app([GuardedPages], {"docs": false});
+        gebweb.usePermissions(app, func(any user): list<string> { return ["reports.read"]; });
+        gebweb.useRoleExtractor(app, func(any user): list<string> { return ["admin"]; });
+        gebweb.useUserScope(app, func(any user): string { return "scope-" + (user as Member).id; });
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(200, client.request("GET", "/reports", null, {"X-User": "ada"}).status);
+        this.assertEquals(200, client.request("GET", "/admin", null, {"X-User": "ada"}).status);
+        this.assertTrue(authmod.userScope(app.auth as authmod.AuthConfig, Member("ada")).endsWith(":scope-ada"));
+    }
+
+    @test
+    func extractorsWithoutAnAuthenticatorFailStartup(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.usePermissions(app, func(any user): list<string> { return []; });
+        string message = "";
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            message = error.message;
+        }
+        this.assertContains(message, "usePermissions need an authenticator");
+    }
+
+    @test
+    func staticAssetsSurviveALaterUseViews(): void {
+        io.mkdir(this.dir + "/public", 0o755);
+        io.mkdir(this.dir + "/templates", 0o755);
+        io.writeText(this.dir + "/public/app.css", "body {}");
+        io.writeText(this.dir + "/templates/page.html", "{{ asset(\"app.css\") }}");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useStaticAssets(app, this.dir + "/public");
+        gebweb.useViews(app, this.dir + "/templates");
+        this.assertTrue(gebweb.view(app, "page.html").startsWith("/assets/app-"));
+    }
+
+    @test
+    func oidcBeforeUseSessionSavesTheSession(): void {
+        let server = http.listen("127.0.0.1:0", func(dict<string, any> request): dict<string, any> {
+            if (request["path"] == "/token") {
+                return {"status": 200, "body": "{\"access_token\":\"example-token\"}"};
+            }
+            return {"status": 200, "body": json.stringify({"id": 5, "login": "ada"})};
+        });
+        defer http.shutdown(server, 1000);
+        let provider = oidc.github("example-client", "example-secret");
+        string base = "http://" + http.serverAddr(server);
+        provider.tokenEndpoint = base + "/token";
+        provider.userinfoEndpoint = base + "/user";
+        let sessions = session.fileSessionStore(this.dir, 3600);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useOidc(app, {
+            "providers": [provider],
+            "stateSecret": "example-state-secret",
+            "userResolver": func(dict<string, any> claims, gebweb.OidcProvider p): dict<string, any> {
+                return {"id": claims["sub"]};
+            },
+        });
+        gebweb.useSession(app, sessions);
+        let login = oidc.loginUrl(provider, "http://localhost/auth/github/callback", "example-state-secret");
+        string cookie = login["stateCookie"] as string;
+        let response = gebweb.TestClient(app).request(
+            "GET",
+            "/auth/github/callback?code=example-code&state=" + cookie.split(".")[0],
+            null,
+            {"Cookie": "geb_oidc=" + cookie}
+        );
+        let raw = response.headers["Set-Cookie"];
+        let entries = raw instanceof list ? raw as list<any> : [raw];
+        bool saved = false;
+        for (entry in entries) {
+            if ((entry as string).startsWith("geb_sid=")) {
+                saved = true;
+            }
+        }
+        this.assertTrue(saved);
+    }
+}

@@ -358,6 +358,9 @@ func (tc docToolchain) verify(t *testing.T, ex docExample) error {
 	case "run":
 		return tc.verifyRun(t, ex)
 	case "file":
+		if isScriptAsset(ex.arg) {
+			return bundleDocScript(t.TempDir(), ex.arg, ex.code)
+		}
 		if !ex.geblang {
 			return nil
 		}
@@ -368,6 +371,23 @@ func (tc docToolchain) verify(t *testing.T, ex docExample) error {
 		return tc.verifyExcerpt(ex)
 	}
 	return nil
+}
+
+func isScriptAsset(name string) bool {
+	switch filepath.Ext(name) {
+	case ".ts", ".tsx", ".js", ".jsx":
+		return true
+	}
+	return false
+}
+
+// esbuild strips TypeScript types without checking them, so this catches syntax errors only.
+func bundleDocScript(dir, name, code string) error {
+	src := filepath.Join(dir, filepath.Base(name))
+	if err := os.WriteFile(src, []byte(code), 0o644); err != nil {
+		return err
+	}
+	return bundleWithEsbuild(src, filepath.Join(dir, "out.js"), true)
 }
 
 func (tc docToolchain) verifyChapter(t *testing.T, path string) {

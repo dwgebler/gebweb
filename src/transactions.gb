@@ -35,13 +35,15 @@ export class TransactionContext {
         return found;
     }
 
-    func push(db.Transaction tx, string kind): void {
+    func push(db.Transaction tx, string kind): dict<string, any> {
         int gid = sys.goroutineId();
+        dict<string, any> frame = {"tx": tx, "kind": kind, "redo": []};
         this._lock.lock();
         list<dict<string, any>> stack = this._frames.contains(gid) ? this._frames[gid] : [];
-        stack.push({"tx": tx, "kind": kind});
+        stack.push(frame);
         this._frames[gid] = stack;
         this._lock.unlock();
+        return frame;
     }
 
     func pop(): void {
@@ -114,6 +116,114 @@ export class Database {
     }
 }
 
+/** A framework store's database: statements join a transaction open on its connection, else use the connection. */
+export class StoreConnection {
+    db.Connection conn;
+    ?callable contextLookup;
+
+    func StoreConnection(db.Connection conn, ?callable contextLookup = null) {
+        this.conn = conn;
+        this.contextLookup = contextLookup;
+    }
+
+    func connection(): db.Connection {
+        return this.conn;
+    }
+
+    func frame(): ?dict<string, any> {
+        if (this.contextLookup == null) {
+            return null;
+        }
+        let context = (this.contextLookup as callable)();
+        if (context == null) {
+            return null;
+        }
+        let found = (context as TransactionContext).current();
+        if (found == null || !((found["tx"] as db.Transaction)._connection is this.conn)) {
+            return null;
+        }
+        return found;
+    }
+
+    func exec(string sql, any ... args): dict<string, any> {
+        let found = this.frame();
+        if (found != null) {
+            return (found["tx"] as db.Transaction).exec(sql, ...args) as dict<string, any>;
+        }
+        return this.conn.exec(sql, ...args) as dict<string, any>;
+    }
+
+    func query(string sql, any ... args): db.Rows {
+        let found = this.frame();
+        if (found != null) {
+            return (found["tx"] as db.Transaction).query(sql, ...args);
+        }
+        return this.conn.query(sql, ...args);
+    }
+
+    func queryOne(string sql, any ... args): ?dict<string, any> {
+        return this.query(sql, ...args).first();
+    }
+
+    /** Runs a statement that may fail, such as an insert racing another; false when it fails. */
+    func tryExec(string sql, any ... args): bool {
+        let found = this.frame();
+        if (found == null) {
+            try {
+                this.conn.exec(sql, ...args);
+                return true;
+            } catch (Error e) {
+                return false;
+            }
+        }
+        /* A failed statement would abort a Postgres transaction without the savepoint. */
+        let tx = found["tx"] as db.Transaction;
+        tx.exec("SAVEPOINT gebweb_store");
+        try {
+            tx.exec(sql, ...args);
+        } catch (Error e) {
+            tx.exec("ROLLBACK TO SAVEPOINT gebweb_store");
+            tx.exec("RELEASE SAVEPOINT gebweb_store");
+            return false;
+        }
+        tx.exec("RELEASE SAVEPOINT gebweb_store");
+        return true;
+    }
+
+    /** Runs `work(this)` for writes that outlive the request's outcome: a rolled-back request transaction runs it again. */
+    func durable(callable work): any {
+        let result = work(this);
+        this.redoOnRollback(work);
+        return result;
+    }
+
+    /** Runs `work(this)` again if the request transaction open on this connection rolls back. */
+    func redoOnRollback(callable work): void {
+        let found = this.frame();
+        if (found == null || found["kind"] != "request") {
+            return;
+        }
+        let store = this;
+        (found["redo"] as list<any>).push(func(): void { work(store); });
+    }
+}
+
+/** Rejects unknown or invalid useTransactions options. */
+export func checkOptions(dict<string, any> opts): void {
+    for (key in opts.keys()) {
+        if (!["all", "methods", "timeoutMs", "isolation"].contains(key)) {
+            throw ValueError("gebweb.useTransactions: unknown option '" + (key as string) + "' (allowed: all, methods, timeoutMs, isolation)");
+        }
+    }
+    if (!((opts["all"] ?? false) instanceof bool)) {
+        throw ValueError("gebweb.useTransactions: 'all' must be a boolean");
+    }
+    let timeout = opts["timeoutMs"] ?? null;
+    if (timeout != null && (!(timeout instanceof int) || (timeout as int) <= 0)) {
+        throw ValueError("gebweb.useTransactions: 'timeoutMs' must be a positive integer");
+    }
+}
+
 export class TransactionConfig {
     db.Connection conn;
     bool all;
@@ -124,25 +234,13 @@ export class TransactionConfig {
     Database database;
 
     func TransactionConfig(db.Connection conn, dict<string, any> opts) {
-        for (key in opts.keys()) {
-            if (!["all", "methods", "timeoutMs", "isolation"].contains(key)) {
-                throw ValueError("gebweb.useTransactions: unknown option '" + (key as string) + "' (allowed: all, methods, timeoutMs, isolation)");
-            }
-        }
-        let all = opts["all"] ?? false;
-        if (!(all instanceof bool)) {
-            throw ValueError("gebweb.useTransactions: 'all' must be a boolean");
-        }
-        this.all = all as bool;
+        checkOptions(opts);
+        this.all = (opts["all"] ?? false) as bool;
         this.methods = [];
         for (m in (opts["methods"] ?? []) as list<any>) {
             this.methods.push((m as string).upper());
         }
-        let timeout = opts["timeoutMs"] ?? null;
-        if (timeout != null && (!(timeout instanceof int) || (timeout as int) <= 0)) {
-            throw ValueError("gebweb.useTransactions: 'timeoutMs' must be a positive integer");
-        }
-        this.timeoutMs = timeout as ?int;
+        this.timeoutMs = (opts["timeoutMs"] ?? null) as ?int;
         this.isolation = (opts["isolation"] ?? "") as string;
         this.conn = conn;
         this.context = TransactionContext();
@@ -184,27 +282,42 @@ export func runInTransaction(TransactionConfig cfg, callable run): dict<string, 
         return runInSavepoint(cfg, frame["tx"] as db.Transaction, run);
     }
     let tx = cfg.begin();
-    cfg.context.push(tx, "request");
+    let pushed = cfg.context.push(tx, "request");
     dict<string, any> response = {};
     try {
         response = run() as dict<string, any>;
     } catch (Error e) {
         cfg.context.pop();
         tx.rollback();
-        throw e;
+        redoAfterFailure(pushed, e);
     }
     cfg.context.pop();
     if (responseStatus(response) < 400) {
         tx.commit();
     } else {
         tx.rollback();
+        redo(pushed);
     }
     return response;
 }
 
+func redo(dict<string, any> frame): void {
+    for (work in frame["redo"] as list<any>) {
+        (work as callable)();
+    }
+}
+
+/* The request's own error outranks one from redoing durable writes. */
+func redoAfterFailure(dict<string, any> frame, Error cause): void {
+    try {
+        redo(frame);
+    } catch (Error ignored) {}
+    throw cause;
+}
+
 func runInSavepoint(TransactionConfig cfg, db.Transaction tx, callable run): dict<string, any> {
     tx.exec("SAVEPOINT gebweb_request");
-    cfg.context.push(tx, "request");
+    let pushed = cfg.context.push(tx, "request");
     dict<string, any> response = {};
     try {
         response = run() as dict<string, any>;
@@ -212,13 +325,17 @@ func runInSavepoint(TransactionConfig cfg, db.Transaction tx, callable run): dic
         cfg.context.pop();
         tx.exec("ROLLBACK TO SAVEPOINT gebweb_request");
         tx.exec("RELEASE SAVEPOINT gebweb_request");
-        throw e;
+        redoAfterFailure(pushed, e);
     }
     cfg.context.pop();
-    if (responseStatus(response) >= 400) {
+    bool failed = responseStatus(response) >= 400;
+    if (failed) {
         tx.exec("ROLLBACK TO SAVEPOINT gebweb_request");
     }
     tx.exec("RELEASE SAVEPOINT gebweb_request");
+    if (failed) {
+        redo(pushed);
+    }
     return response;
 }
 
@@ -229,13 +346,13 @@ export func runWork(TransactionConfig cfg, callable work): void {
         return;
     }
     let tx = cfg.begin();
-    cfg.context.push(tx, "request");
+    let pushed = cfg.context.push(tx, "request");
     try {
         work();
     } catch (Error e) {
         cfg.context.pop();
         tx.rollback();
-        throw e;
+        redoAfterFailure(pushed, e);
     }
     cfg.context.pop();
     tx.commit();

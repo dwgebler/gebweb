@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.49.0 or later with Gebweb 1.12.1.
+Use Geblang 1.49.0 or later with Gebweb 1.13.0.
 
 Authentication has several steps: verify a credential, identify the account,
 check that it is still active, then enforce access rules. A JWT handles only
@@ -37,6 +37,24 @@ flow visible. A real application supplies a user repository instead.
 The factory's complete implementation is below. It registers its configured
 controller instance before discovery and returns a fresh user object from each
 successful subject lookup. The password hash and signing key stay on the server.
+
+The example sets up authentication in code, so its tests can pass credentials
+straight to the factory. In an application configured through
+`config/services.yaml`, the same JWT setup is an `auth` section, with a class
+implementing `gebweb.JwtUserResolver` in place of the resolver function and
+the secret read from the environment; see [Configuration](#configuration):
+
+```yaml
+auth:
+  user: CurrentUser
+  jwt:
+    key: "%env(JWT_SECRET)%"
+    alg: HS256
+    issuer: example-auth
+    audience: example-api
+    resolver: AccountClaims
+security: {}
+```
 
 ### `src/security_app.gb`
 
@@ -349,7 +367,7 @@ session identifiers at login with `session.regenerate` (Gebweb also rotates a
 plain save that changes the signed-in user), invalidate server-side
 sessions at logout with `store.clear`, and
 validate CSRF tokens on state-changing requests. See [CSRF](23-csrf.md) and
-[Building bookmarks](38-building-bookmarks.md).
+the [event-booking tutorial](38-tutorial-event-booking.md).
 
 A signed JWT is readable, not encrypted. Keep passwords, secrets and unnecessary
 personal data out of it. Avoid putting tokens in URLs, logs or JavaScript-accessible
@@ -387,6 +405,49 @@ the request, so indiscriminate logging would expose credentials.
 Middleware controls request admission and response transformation. Lifecycle
 events provide shared extension points for plugins and application listeners.
 For event names, ordering and failure behavior, see [Events](19-events.md#framework-lifecycle-events).
+
+## Configuration
+
+The `auth` section of `config/services.yaml` composes authenticators as
+`useAuth` does, with each built-in scheme configured by a lookup class:
+
+```yaml
+auth:
+  user: Account
+  authenticators: [PartnerSignature]
+  apiKey:
+    resolver: ApiKeyLookup
+    header: X-API-Key
+  jwt:
+    key: "%env(JWT_SECRET)%"
+    alg: HS256
+    resolver: ClaimsAccounts
+    issuer: "https://app.example"
+  session:
+    loader: SessionAccounts
+```
+
+| Key | Built as | Class interface |
+|-----|----------|-----------------|
+| `user` | the user class handlers receive | - |
+| `authenticators` | each class, in order | `Authenticator` |
+| `apiKey` | `apiKeyAuthenticator(resolver, {header, bearer})` | `ApiKeyResolver`: `findByKey(string key): ?any` |
+| `jwt` | `jwtAuthenticator(key, resolver, opts)`; `alg` becomes `allowedAlgs: [alg]`, and `allowedAlgs`, `issuer`, `audience`, `requireExp`, `maxAgeSeconds`, `requiredClaims`, `leewaySeconds` pass through | `JwtUserResolver`: `fromClaims(dict<string, any> claims): ?any` |
+| `session` | `sessionAuthenticator(store, loader)` over the store of the `session` section or `useSession` | `SessionUserLoader`: `load(dict<string, any> session): ?any` |
+| `challenge`, `defaultScheme` | the `useAuth` options | - |
+
+The chain runs the listed `authenticators` first, then `apiKey`, `jwt` and
+`session`. `user` and at least one authenticator are required. Each class is
+built through DI at startup, so a lookup class can take a repository or a
+`db.Connection`. The `permissions`, `roleExtractor` and `userScope` sections
+attach a `PermissionExtractor`, `RoleExtractor` or `UserScopeExtractor`
+class the same way.
+
+`useAuth`, `useAuthenticator`, `useApiKeyAuth` and `useSessionAuth` replace
+the section, and `gebweb doctor` reports the section they override. `apiKeyAuthenticator`, `jwtAuthenticator`,
+`sessionAuthenticator`, `useApiKeyAuth` and `useSessionAuth` also take an
+instance of the interface in place of the callable. See
+[Hook sections](29-services-yaml.md#hook-sections).
 
 ## Verify and extend the application
 

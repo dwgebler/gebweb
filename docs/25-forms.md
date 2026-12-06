@@ -26,6 +26,21 @@ that escaping when rendering submitted input:
 </form>
 ```
 
+Old input and errors need a session store, and the form a CSRF token. Turn on
+views, a file session store and CSRF protection in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+views:
+  dir: templates
+session:
+  driver: file
+  directory: var/sessions
+  ttl: 3600
+csrf:
+  secret: "%env(CSRF_SECRET:-example-only-contact-csrf-secret)%"
+```
+
 The application acknowledges a valid submission. Its reserved-address branch
 will demonstrate an explicit business-rule error later. Put it in
 `src/contact_app.gb`:
@@ -35,7 +50,6 @@ will demonstrate an explicit business-rule error later. Put it in
 import gebweb;
 import gebweb.app as appmod;
 import gebweb.forms as forms;
-import web.session as session;
 
 class ContactInput {
     @Assert.notBlank
@@ -73,21 +87,18 @@ class ContactController extends gebweb.Controller {
     }
 }
 
-export func build(string sessionDirectory): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.useViews(app, "templates");
-    gebweb.useSession(app, session.fileSessionStore(sessionDirectory, 3600));
-    gebweb.useCsrf(app, {"secret": "example-only-contact-csrf-secret"});
-    return app;
+export func build(): gebweb.GebwebApp {
+    return gebweb.app();
 }
 ```
 
-Use an application-owned persistent session location, a dedicated configured
-CSRF secret and a consistent cookie policy in deployment. The temporary store
-and literal secret are for these tests. See [Flash messages](24-flash.md) for a
-store wrapper applying cookie policy on every save, and [CSRF](23-csrf.md) for
-production token configuration. Put application setup in the app factory and serve
-through the [standard entry point](01-getting-started.md).
+In deployment, use an application-owned persistent session directory and set
+`CSRF_SECRET`; the fallback secret is only for these tests. See
+[Session stores](24a-session-stores.md#choosing-the-store-in-configuration) for
+the session cookie policy and [CSRF](23-csrf.md) for token configuration. In
+code, `gebweb.useViews`, `gebweb.useSession(app, store)` and
+`gebweb.useCsrf(app, opts)` do the same; a call given a store or options wins
+over its section, and `gebweb doctor` reports the section it overrides.
 
 Enable `TestClient`'s browser cookie jar for form tests. It carries CSRF and
 session cookies, including updates and deletion, across requests. Redirects
@@ -97,7 +108,7 @@ when a test only needs the final page. See [Testing](14-testing.md).
 Submitted values are kept only for a visitor who already has a session (with
 data in it), such as a signed-in user, so an anonymous request cannot make the
 server store an arbitrary body. The test stands in for a sign-in by saving a
-session in the same store directory, then loads the form to obtain its CSRF
+session through the app's store (`gebweb.sessionStore(app)`), then loads the form to obtain its CSRF
 cookie, submits invalid data and follows the redirect with the updated cookies:
 
 <!-- doctest:run -->
@@ -106,11 +117,10 @@ import contact_app;
 import encoding;
 import gebweb;
 import io;
-import web.session as session;
 
-string directory = io.tempDir("contact-form-");
-let client = gebweb.TestClient(contact_app.build(directory), {"cookieJar": true});
-let signedIn = session.fileSessionStore(directory, 3600).save({}, {"user": "mara"}, {});
+let app = contact_app.build();
+let client = gebweb.TestClient(app, {"cookieJar": true});
+let signedIn = gebweb.sessionStore(app).save({}, {"user": "mara"}, {});
 client.cookieJar().receiveCookies("http://localhost/", signedIn["headers"] as dict<string, any>);
 client.get("/contact");
 let failed = client.request(
@@ -159,9 +169,7 @@ import encoding;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-anonymous-")), {
-    "cookieJar": true,
-});
+let client = gebweb.TestClient(contact_app.build(), {"cookieJar": true});
 client.get("/contact");
 let failed = client.request(
     "POST",
@@ -231,7 +239,7 @@ import contact_app;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-json-")), {"cookieJar": true});
+let client = gebweb.TestClient(contact_app.build(), {"cookieJar": true});
 client.get("/contact");
 let response = client.request("POST", "/contact", {"name": "", "email": "invalid-email"}, {
     "Accept": "application/json",
@@ -298,9 +306,7 @@ import contact_app;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(contact_app.build(io.tempDir("contact-business-")), {
-    "cookieJar": true,
-});
+let client = gebweb.TestClient(contact_app.build(), {"cookieJar": true});
 client.get("/contact");
 let redirect = client.request(
     "POST",
@@ -351,11 +357,10 @@ import bytes;
 import contact_app;
 import gebweb;
 import io;
-import web.session as session;
 
-string directory = io.tempDir("contact-multipart-");
-let client = gebweb.TestClient(contact_app.build(directory), {"cookieJar": true});
-let signedIn = session.fileSessionStore(directory, 3600).save({}, {"user": "upload"}, {});
+let app = contact_app.build();
+let client = gebweb.TestClient(app, {"cookieJar": true});
+let signedIn = gebweb.sessionStore(app).save({}, {"user": "upload"}, {});
 client.cookieJar().receiveCookies("http://localhost/", signedIn["headers"] as dict<string, any>);
 client.get("/contact");
 let redirect = client.multipart(
@@ -408,10 +413,10 @@ sign-out change the id (see [Flash messages](24-flash.md)).
 
 There is no form options dictionary or wizard state machine. The configured
 session store supplies persistence, expiry and cookie behavior. Set up sessions
-before accepting requests; the route adapter reads the active store when a
-validation failure occurs. `useSessionAuth` also installs these view-state hooks;
-composed session authentication still needs explicit `useSession` when using
-form/flash views.
+(the `session` section or `useSession`) before accepting requests; the route
+adapter reads the active store when a validation failure occurs.
+`useSessionAuth` also installs these view-state hooks; composed session
+authentication still needs a session store when using form/flash views.
 
 For a multi-step form, use application-owned persistent state with an explicit
 completion/expiry policy. One-shot old input is not a durable draft, a transaction
@@ -422,7 +427,7 @@ or the source of truth for an accepted submission.
 | Surface | Purpose |
 |---------|---------|
 | Typed body DTO + `@Assert.*` | Server-side binding and validation. |
-| `gebweb.useSession(app, store)` | Enable session-backed old input/errors and their view injectors. |
+| `session` section, `gebweb.useSession(app, store)` | Enable session-backed old input/errors and their view injectors. |
 | `old`, `errors` | One-shot context for a request-aware view render. |
 | `gebweb.forms` helpers | Explicit preservation, error assignment and consumption. |
 | `Controller.redirectWithFlash` | Success or business-error notice through a redirect. |

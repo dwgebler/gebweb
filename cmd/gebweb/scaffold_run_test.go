@@ -1,11 +1,19 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // scaffoldToolchain returns the geblang binary and framework directory to run generated projects against, or skips.
@@ -33,62 +41,257 @@ func scaffoldToolchain(t *testing.T) (string, string) {
 	return bin, framework
 }
 
+func clearScaffoldEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"DATABASE_URL", "DB_DRIVER", "GEBWEB_ENV", "CSRF_SECRET", "GEBWEB_PORT"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// uncommentExamples turns the commented example sections on; "## " lines stay prose.
+func uncommentExamples(yaml string) string {
+	lines := strings.Split(yaml, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, "# ") {
+			lines[i] = strings.TrimPrefix(line, "# ")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func TestScaffoldedProjectsPassTheirOwnTests(t *testing.T) {
 	bin, framework := scaffoldToolchain(t)
+	clearScaffoldEnv(t)
 	for _, typ := range []string{"app", "api"} {
-		t.Run(typ, func(t *testing.T) {
-			dir := t.TempDir()
-			chdir(t, dir)
-			if code := runNew([]string{"proj", "--type", typ, "--db", "sqlite", "--yes"}); code != 0 {
-				t.Fatalf("runNew exit code: %d", code)
-			}
-			project := filepath.Join(dir, "proj")
-			manifestPath := filepath.Join(project, "geblang.yaml")
-			manifest := readFile(t, manifestPath)
-			pinned := "    git: https://github.com/dwgebler/gebweb\n    version: v" + version + "\n"
-			if !strings.Contains(manifest, pinned) {
-				t.Fatalf("manifest does not pin gebweb:\n%s", manifest)
-			}
-			local := strings.Replace(manifest, pinned, "    path: "+framework+"\n", 1)
-			if err := os.WriteFile(manifestPath, []byte(local), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			sources, err := filepath.Glob(filepath.Join(project, "src", "*.gb"))
-			if err != nil || len(sources) == 0 {
-				t.Fatalf("no generated sources: %v", err)
-			}
-			for _, src := range sources {
-				body, err := os.ReadFile(src)
-				if err != nil {
-					t.Fatal(err)
+		for _, database := range []string{"sqlite", "postgres", "pgvector", "mysql"} {
+			t.Run(typ+"-"+database, func(t *testing.T) {
+				project := scaffoldLocalProject(t, framework, typ, database)
+				generateIntoScaffold(t, project)
+				checkScaffoldSources(t, bin, project)
+				run := func(env []string, args ...string) (string, error) {
+					cmd := exec.Command(bin, args...)
+					cmd.Dir = project
+					cmd.Env = append(os.Environ(), env...)
+					out, err := cmd.CombinedOutput()
+					return string(out), err
 				}
-				fmtCmd := exec.Command(bin, "fmt", "--stdin")
-				fmtCmd.Stdin = strings.NewReader(string(body))
-				formatted, err := fmtCmd.Output()
-				if err != nil || string(formatted) != string(body) {
-					t.Errorf("%s is not geblang fmt formatted (%v); want:\n%s", filepath.Base(src), err, formatted)
+				for _, flag := range []string{"--help", "--version"} {
+					out, err := run(nil, "run", "src/main.gb", flag)
+					want := map[string]string{"--help": "proj server options", "--version": "proj 0.1.0\n  geblang "}[flag]
+					if err != nil || !strings.Contains(out, want) {
+						t.Fatalf("main %s: %v\n%s", flag, err, out)
+					}
 				}
-			}
-			for _, flag := range []string{"--help", "--version"} {
-				cmd := exec.Command(bin, "run", "src/main.gb", flag)
-				cmd.Dir = project
-				out, err := cmd.CombinedOutput()
-				want := map[string]string{"--help": "proj server options", "--version": "proj 0.1.0\n  geblang "}[flag]
-				if err != nil || !strings.Contains(string(out), want) {
-					t.Fatalf("main %s: %v\n%s", flag, err, out)
+				routes := []string{
+					"GET     /healthz                      gebweb.health\n",
+					"GET     /readyz                       gebweb.health\n",
+					"GET     /invoices                     InvoiceController.list\n",
+					"GET     /productlines/{id}            ",
+					"POST    /productlines                 ",
+				}
+				if typ == "app" {
+					routes = append(routes, "GET     /                             HomeController.index\n")
+				} else {
+					routes = append(routes, "POST    /widgets                      WidgetController.create\n")
+				}
+				printsRoutes := func(out string) bool {
+					for _, route := range routes {
+						if !strings.Contains(out, route) {
+							return false
+						}
+					}
+					return true
+				}
+				if out, err := run([]string{"GEBWEB_PRINT_ROUTES=1"}, "run", "src/main.gb"); err != nil || !printsRoutes(out) {
+					t.Fatalf("route printing: %v\n%s", err, out)
+				}
+				total := map[string]string{"app": "tests: total=8 failed=0", "api": "tests: total=10 failed=0"}[typ]
+				for _, runtime := range []string{"vm", "evaluator"} {
+					out, err := run(nil, "test", "--runtime="+runtime, "src/")
+					if err != nil || !strings.Contains(out, total) {
+						t.Fatalf("%s tests failed: %v\n%s", runtime, err, out)
+					}
+					if strings.Contains(out, "shutting down") {
+						t.Fatalf("%s test output carries framework info logs:\n%s", runtime, out)
+					}
 				}
 				if _, err := os.Stat(filepath.Join(project, "app.db")); err == nil {
-					t.Fatalf("main %s opened the database before answering", flag)
+					t.Fatal("--help, route printing or the tests opened the development database")
 				}
-			}
-			for _, runtime := range []string{"vm", "evaluator"} {
-				cmd := exec.Command(bin, "test", "--runtime="+runtime, "src/")
-				cmd.Dir = project
-				out, err := cmd.CombinedOutput()
-				if err != nil || !strings.Contains(string(out), "failed=0") {
-					t.Fatalf("%s tests failed: %v\n%s", runtime, err, out)
+
+				services := filepath.Join(project, "config", "services.yaml")
+				original := readFile(t, services)
+				if err := os.WriteFile(services, []byte(uncommentExamples(original)), 0o644); err != nil {
+					t.Fatal(err)
 				}
+				if out, err := run([]string{"GEBWEB_PRINT_ROUTES=1"}, "run", "src/main.gb"); err != nil || !printsRoutes(out) {
+					t.Fatalf("uncommented examples do not load: %v\n%s", err, out)
+				}
+				if err := os.WriteFile(services, []byte(original), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				if database == "sqlite" {
+					serveScaffold(t, bin, project, typ)
+				}
+			})
+		}
+	}
+}
+
+// generateIntoScaffold adds a generated controller, its test and a resource, imported as the generator advises.
+func generateIntoScaffold(t *testing.T, project string) {
+	t.Helper()
+	chdir(t, project)
+	for _, target := range [][]string{{"controller", "Invoice"}, {"test", "Invoice"}, {"resource", "ProductLine"}} {
+		if code := runGenerate(target); code != 0 {
+			t.Fatalf("generate %v exit %d", target, code)
+		}
+	}
+	app := readFile(t, "src/app.gb")
+	app = strings.Replace(app, "import gebweb;\n", "import gebweb;\nimport invoice_controller;\nimport product_line;\n", 1)
+	if err := os.WriteFile("src/app.gb", []byte(app), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func scaffoldLocalProject(t *testing.T, framework, typ, database string) string {
+	t.Helper()
+	dir := t.TempDir()
+	chdir(t, dir)
+	if code := runNew([]string{"proj", "--type", typ, "--db", database, "--yes"}); code != 0 {
+		t.Fatalf("runNew exit code: %d", code)
+	}
+	project := filepath.Join(dir, "proj")
+	manifestPath := filepath.Join(project, "geblang.yaml")
+	manifest := readFile(t, manifestPath)
+	pinned := "    git: https://github.com/dwgebler/gebweb\n    version: v" + version + "\n"
+	if !strings.Contains(manifest, pinned) {
+		t.Fatalf("manifest does not pin gebweb:\n%s", manifest)
+	}
+	local := strings.Replace(manifest, pinned, "    path: "+framework+"\n", 1)
+	if err := os.WriteFile(manifestPath, []byte(local), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return project
+}
+
+func checkScaffoldSources(t *testing.T, bin, project string) {
+	t.Helper()
+	sources, err := filepath.Glob(filepath.Join(project, "src", "*.gb"))
+	if err != nil || len(sources) == 0 {
+		t.Fatalf("no generated sources: %v", err)
+	}
+	for _, src := range sources {
+		body := readFile(t, src)
+		fmtCmd := exec.Command(bin, "fmt", "--stdin")
+		fmtCmd.Stdin = strings.NewReader(body)
+		formatted, err := fmtCmd.Output()
+		if err != nil || string(formatted) != body {
+			t.Errorf("%s is not geblang fmt formatted (%v); want:\n%s", filepath.Base(src), err, formatted)
+		}
+		check := exec.Command(bin, "check", "--strict", src)
+		check.Dir = project
+		if out, err := check.CombinedOutput(); err != nil || strings.Contains(string(out), "warning") {
+			t.Errorf("check --strict %s: %v\n%s", filepath.Base(src), err, out)
+		}
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+func serveScaffold(t *testing.T, bin, project, typ string) {
+	t.Helper()
+	chdir(t, project)
+	if code := runMigrateUp(nil); code != 0 {
+		t.Fatalf("migrate exit %d", code)
+	}
+	port := strconv.Itoa(freePort(t))
+	cmd := exec.Command(bin, "run", "src/main.gb", "--port", port)
+	cmd.Dir = project
+	cmd.Env = append(os.Environ(), "GEBWEB_LOG_FORMAT=")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reader := bufio.NewReader(stdout)
+		signalled := false
+		for {
+			line, err := reader.ReadString('\n')
+			out.WriteString(line)
+			if !signalled && strings.Contains(line, "serving http://") {
+				signalled = true
+				close(ready)
 			}
-		})
+			if err != nil {
+				if err != io.EOF {
+					t.Errorf("read: %v", err)
+				}
+				return
+			}
+		}
+	}()
+	select {
+	case <-ready:
+	case <-done:
+		_ = cmd.Wait()
+		t.Fatalf("server exited before serving:\n%s\n%s", out.String(), stderr.String())
+	case <-time.After(60 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("server never started:\n%s\n%s", out.String(), stderr.String())
+	}
+	home := "/widgets"
+	if typ == "app" {
+		home = "/"
+	}
+	for _, path := range []string{"/healthz", home} {
+		response, err := http.Get("http://127.0.0.1:" + port + path)
+		if err != nil {
+			_ = cmd.Process.Kill()
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		response.Body.Close()
+		if response.StatusCode != 200 {
+			_ = cmd.Process.Kill()
+			t.Fatalf("GET %s: status %d\n%s\n%s", path, response.StatusCode, out.String(), stderr.String())
+		}
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	waitErr := cmd.Wait()
+	<-done
+	if waitErr != nil {
+		t.Fatalf("server exit: %v\n%s\n%s", waitErr, out.String(), stderr.String())
+	}
+	all := out.String() + stderr.String()
+	for _, want := range []string{"proj: received SIGTERM", "proj: closed database connection 'default'", "proj: stopped cleanly in "} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("missing %q in:\n%s", want, all)
+		}
 	}
 }

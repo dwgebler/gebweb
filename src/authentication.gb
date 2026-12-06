@@ -2,6 +2,7 @@ module gebweb.authentication;
 import reflect;
 import gebweb.request as reqmod;
 import gebweb.jwt as jwtmod;
+import gebweb.hooks as hooks;
 
 export class AuthResult {
     string status;
@@ -93,6 +94,18 @@ export func jwtAuthenticator(any key, callable resolveUser, dict<string, any> op
     }, {"bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}});
 }
 
+export func jwtAuthenticator(any key, hooks.JwtUserResolver resolver, dict<string, any> opts): Authenticator {
+    return jwtAuthenticator(
+        key,
+        func(dict<string, any> claims): ?any { return resolver.fromClaims(claims); },
+        opts
+    );
+}
+
+export func apiKeyAuthenticator(hooks.ApiKeyResolver resolver, dict<string, any> opts = {}): Authenticator {
+    return apiKeyAuthenticator(func(string key): ?any { return resolver.findByKey(key); }, opts);
+}
+
 export func apiKeyAuthenticator(callable resolveByKey, dict<string, any> opts = {}): Authenticator {
     string header = (opts["header"] ?? "X-API-Key") as string;
     bool bearer = (opts["bearer"] ?? false) as bool;
@@ -135,4 +148,11 @@ export func sessionAuthenticator(any store, callable fromSession): Authenticator
         let user = fromSession(data);
         return user == null ? AuthResult("rejected") : AuthResult("authenticated", user);
     }, {"cookieAuth": {"type": "apiKey", "in": "cookie", "name": cookieName}});
+}
+
+export func sessionAuthenticator(any store, hooks.SessionUserLoader loader): Authenticator {
+    return sessionAuthenticator(
+        store,
+        func(dict<string, any> session): ?any { return loader.load(session); }
+    );
 }

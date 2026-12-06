@@ -2,13 +2,23 @@
 
 <!-- doctest:strict -->
 
-`gebweb.useOidc` mounts authorization-code callbacks with PKCE. The callback
+An `oidc` section in `config/services.yaml`, or `gebweb.useOidc` in code,
+mounts authorization-code callbacks with PKCE. The callback
 exchanges a code, resolves provider claims, calls your user resolver and saves
-its dictionary through the configured session store. Register session handling
-before OIDC; OIDC sign-in and session-backed route authentication are separate
-pieces of setup.
+its dictionary through the session store the app has when the callback runs,
+so `useSession` (or the `session` section) may come before or after `useOidc`.
+OIDC sign-in and session-backed route authentication are separate pieces of
+setup.
 
 ## Wiring
+
+In configuration, the `oidc` section names the providers, the state secret
+and a resolver class, and the `session` and `auth` sections supply the session
+store and the signed-in user; see [Configuration](#configuration). This
+chapter's example sets up the same pieces in code, because its programs build
+providers with placeholder credentials and wrap the session store in a
+cookie policy. A `useOidc` call wins over the section, and `gebweb doctor`
+reports the section it overrides.
 
 Put this application in `src/oidc_app.gb`. It owns the app reference used by
 the login controller, applies a session cookie policy on every save, and
@@ -132,9 +142,9 @@ address whose verification you have not established.
 
 The resolver must return a session-data dictionary or null to reject the user.
 `useSessionAuth` reconstructs the typed local user on later requests. OIDC does
-not register an authenticator automatically. Its callbacks capture the session
-store present at `useOidc` time; configure the store first. Without one, a
-successful callback redirects but does not persist sign-in.
+not register an authenticator automatically. Its callbacks use the session
+store the app has when they run. Without one, a successful callback redirects
+but does not persist sign-in.
 
 ## Starting the flow
 
@@ -207,11 +217,11 @@ actual public callback URI, session store and proxy setup.
 
 ## Options
 
-| `useOidc` option | Default | Meaning |
+| `oidc` key / `useOidc` option | Default | Meaning |
 |------------------|---------|---------|
-| `providers` | Required | List of provider values; use distinct stable names. |
+| `providers` | Required | In the section, a mapping of provider names to settings (see [Configuration](#configuration)); in code, a list of provider values. Use distinct stable names. |
 | `stateSecret` | Required | Server-owned HMAC secret for state cookies. Load a strong nonempty value from secrets configuration. |
-| `userResolver` | Required | `func(dict<string, any> claims, gebweb.OidcProvider provider): ?dict<string, any>`. |
+| `userResolver` | Required | In the section, a class implementing `gebweb.OidcUserResolver`; in code, also `func(dict<string, any> claims, gebweb.OidcProvider provider): ?dict<string, any>`. |
 | `callbackPathPrefix` | `"/auth"` | Prefix for mounted GET callback routes. |
 | `publicBaseUrl` | `""` | Absolute `http(s)://host[:port]` origin used for `redirect_uri` instead of the request Host; a trailing `/` is ignored. |
 | `successRedirect` | `"/"` | Application-controlled post-login location. |
@@ -223,9 +233,11 @@ allow the unauthenticated sign-in flow. Set success/failure destinations in
 application configuration rather than accepting arbitrary redirect targets
 from request input.
 
-For production, construct providers using configured credentials before calling
-the example builder from your normal `build(conn)` function. For example, this
-module is checked without reading real secrets or contacting a provider:
+For production, the `oidc` section reads credentials through `%env()%`
+markers (see [Configuration](#configuration)). In code, construct providers
+using configured credentials before calling the example builder from your
+normal `build(conn)` function. This module is checked without reading real
+secrets or contacting a provider:
 
 <!-- doctest:file live_oidc.gb -->
 ```gb
@@ -251,6 +263,50 @@ export func build(db.Connection conn): gebweb.GebwebApp {
 Use the [standard entry point](01-getting-started.md), persistent
 application-owned session storage and appropriate shutdown/resource ownership.
 See [Session cookie policy](24-flash.md) and [Authentication](40-authentication.md).
+
+## Configuration
+
+The `oidc` section of `config/services.yaml` takes the options above, with
+`userResolver` naming a class that implements `gebweb.OidcUserResolver`
+(`resolve(dict<string, any> claims, OidcProvider provider): ?dict<string, any>`)
+and `providers` mapping provider names to their settings:
+
+```yaml
+oidc:
+  stateSecret: "%env(OIDC_STATE_SECRET)%"
+  userResolver: AccountsFromClaims
+  successRedirect: /home
+  providers:
+    google:
+      clientId: "%env(GOOGLE_CLIENT_ID)%"
+      clientSecret: "%env(GOOGLE_CLIENT_SECRET)%"
+    corp:
+      issuer: "https://login.corp.example"
+      clientId: app
+      clientSecret: "%env(CORP_CLIENT_SECRET)%"
+      authEndpoint: "https://login.corp.example/authorize"
+      tokenEndpoint: "https://login.corp.example/token"
+      jwksUri: "https://login.corp.example/keys"
+```
+
+`google` and `github` build their presets and take `clientId`,
+`clientSecret`, `scopes` and `httpClient`. Any other name builds a generic
+provider, which needs `issuer`, `clientId`, `authEndpoint` and
+`tokenEndpoint` and takes `clientSecret`, `userinfoEndpoint`, `jwksUri`,
+`scopes`, `flavor` and `httpClient`; endpoints are not discovered from the
+issuer. `httpClient` names a client of the `httpClients` section.
+
+The callbacks save sign-in through the `session` section's store (see
+[Session stores](24a-session-stores.md#choosing-the-store-in-configuration)),
+and `auth.session.loader` names a `gebweb.SessionUserLoader` class that
+rebuilds the signed-in user on later requests, as `useSessionAuth` does in
+code.
+
+The callback routes mount when the file loads, so the route table lists
+them without starting the app; the providers and the resolver class are
+built at startup, through DI. A `useOidc` call replaces the section and its
+routes (`gebweb doctor` reports the overridden section), and `opts.userResolver` there may also be an `OidcUserResolver`
+instance. See [Hook sections](29-services-yaml.md#hook-sections).
 
 ## Failed sign-in
 

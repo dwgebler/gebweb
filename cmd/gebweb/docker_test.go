@@ -109,3 +109,37 @@ func TestGenerateDockerRejectsUnknownDB(t *testing.T) {
 		t.Error("expected error for unknown --db")
 	}
 }
+
+func TestGenerateDockerShipsConfigurationWhenPresent(t *testing.T) {
+	cases := map[string]string{
+		"sqlite":   `DATABASE_URL: "sqlite:///data/app.db"`,
+		"mysql":    `DATABASE_URL: "mysql://${MYSQL_USER:-app}:${MYSQL_PASSWORD:-app}@db:3306/${MYSQL_DATABASE:-app}"`,
+		"pgvector": `DATABASE_URL: "postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-app}?sslmode=disable"`,
+	}
+	for db, wantURL := range cases {
+		t.Run(db, func(t *testing.T) {
+			chdir(t, t.TempDir())
+			if err := generateDocker(dockerOptions{db: db, port: 8080, binary: "build/app"}); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(readFile(t, "Dockerfile"), "COPY config") || strings.Contains(readFile(t, "compose.yaml"), "DATABASE_URL") {
+				t.Fatal("a project without config/services.yaml gets configuration wiring")
+			}
+			if err := os.MkdirAll("config", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(servicesConfigPath, []byte("database: {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := generateDocker(dockerOptions{db: db, port: 8080, binary: "build/app", force: true}); err != nil {
+				t.Fatal(err)
+			}
+			if df := readFile(t, "Dockerfile"); !strings.Contains(df, "COPY config /config\n") {
+				t.Errorf("Dockerfile:\n%s", df)
+			}
+			if cm := readFile(t, "compose.yaml"); !strings.Contains(cm, "    environment:\n      "+wantURL+"\n") {
+				t.Errorf("compose.yaml:\n%s", cm)
+			}
+		})
+	}
+}

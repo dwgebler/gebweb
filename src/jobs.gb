@@ -10,6 +10,7 @@ import gebweb.logging as loggingmod;
 import crypt;
 import reflect;
 import gebweb.decorators as gwdec;
+import async.sync as sync;
 
 func optionInt(dict<string, any> opts, string key, int fallback, int minimum = 0): int {
     any value = opts[key] ?? fallback;
@@ -32,45 +33,36 @@ func tablePrefix(string value): string {
 }
 
 export class JobConfig {
-    db.Connection conn;
+    ?db.Connection conn;
     int pollIntervalMs;
     int maxAttempts;
     list<int> backoffMs;
     int reclaimAfterMs;
     dict<string, dict<string, any>> handlers;
-    core.Queue engine;
+    ?core.Queue engine;
     bool _registered;
     callable logSink;
+    callable connect;
+    string namespace;
+    dict<string, any> queueOptions;
+    bool opened;
+    sync.Mutex openLock;
 
-    func JobConfig(db.Connection conn, dict<string, any> opts = {}) {
+    func JobConfig(callable connect, dict<string, any> opts = {}) {
         this.logSink = loggingmod.stderrSink();
-        this.conn = conn;
+        this.connect = connect;
+        this.conn = null;
+        this.engine = null;
+        this.opened = false;
+        this.openLock = sync.Mutex();
         this.pollIntervalMs = optionInt(opts, "pollIntervalMs", 1000, 1);
         this.maxAttempts = optionInt(opts, "maxAttempts", 5, 1);
         this.backoffMs = (opts["backoffMs"] ?? [1000, 5000, 30000, 120000, 600000]) as list<int>;
         this.reclaimAfterMs = optionInt(opts, "reclaimAfterMs", 900000);
         this.handlers = {};
         this._registered = false;
-        string namespace = (opts["namespace"] ?? "gebweb") as string;
+        this.namespace = (opts["namespace"] ?? "gebweb") as string;
         string prefix = tablePrefix((opts["tablePrefix"] ?? "geblang_jobs") as string);
-        if (legacyExists(conn)) {
-            bool migrated = false;
-            string sql = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?";
-            if (conn.driver() == "postgres") {
-                sql = "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?";
-            }
-            if (conn.driver() == "mysql") {
-                sql = "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?";
-            }
-            if (conn.query(sql, prefix + "_meta").all().length() > 0) {
-                string marker = "migration_" + crypt.sha256(namespace).substring(0, 40);
-                let rows = conn.query("SELECT version FROM " + prefix + "_meta WHERE component = ?", marker).all();
-                migrated = rows.length() == 1 && rows[0]["version"] == 1;
-            }
-            if (!migrated && (conn.query("SELECT COUNT(*) AS n FROM gebweb_jobs").all()[0]["n"] as int) > 0) {
-                throw ValueError("gebweb: existing job table requires explicit migrateJobs dry-run and maintenance-window migration");
-            }
-        }
         int operationMs = 5000;
         if (this.reclaimAfterMs > 0 && this.reclaimAfterMs < 20000) {
             operationMs = this.reclaimAfterMs // 4;
@@ -78,14 +70,48 @@ export class JobConfig {
         if (operationMs < 1) {
             operationMs = 1;
         }
-        this.engine = core.Queue(conn, {
-            "namespace": namespace,
+        this.queueOptions = {
+            "namespace": this.namespace,
             "tablePrefix": prefix,
             "maxPayloadBytes": opts["maxPayloadBytes"] ?? 0,
             "autoCreate": opts["autoCreate"] ?? true,
             "operationTimeoutMs": operationMs,
-        });
+        };
     }
+}
+
+/** Resolves the queue's connection and creates its tables, once; enqueue, workers and startup call it. */
+export func open(JobConfig config): void {
+    config.openLock.lock();
+    defer config.openLock.unlock();
+    if (config.opened) {
+        return;
+    }
+    let conn = (config.connect)() as db.Connection;
+    string prefix = config.queueOptions["tablePrefix"] as string;
+    if (legacyExists(conn)) {
+        bool migrated = false;
+        string sql = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?";
+        if (conn.driver() == "postgres") {
+            sql = "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?";
+        }
+        if (conn.driver() == "mysql") {
+            sql = "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?";
+        }
+        if (conn.query(sql, prefix + "_meta").all().length() > 0) {
+            string marker = "migration_" + crypt.sha256(config.namespace).substring(0, 40);
+            let rows = conn.query("SELECT version FROM " + prefix + "_meta WHERE component = ?", marker).all();
+            migrated = rows.length() == 1 && rows[0]["version"] == 1;
+        }
+        if (!migrated && (conn.query("SELECT COUNT(*) AS n FROM gebweb_jobs").all()[0]["n"] as int) > 0) {
+            throw ValueError("gebweb: existing job table requires explicit migrateJobs dry-run and maintenance-window migration");
+        }
+    }
+    if (config.engine == null) {
+        config.engine = core.Queue(conn, config.queueOptions);
+    }
+    config.conn = conn;
+    config.opened = true;
 }
 
 export class Job {
@@ -137,8 +163,8 @@ export func migrate(db.Connection conn, dict<string, any> opts = {}): core.Migra
     return core.migrateLegacy(conn, effective);
 }
 
-export func newConfig(db.Connection conn, dict<string, any> opts): JobConfig {
-    return JobConfig(conn, opts);
+export func newConfig(callable connect, dict<string, any> opts): JobConfig {
+    return JobConfig(connect, opts);
 }
 
 export func registerHandlers(JobConfig config, list<any> instances): void {
@@ -203,6 +229,7 @@ func computeDedupeKey(JobConfig config, string name, dict<string, any> payload, 
 
 /** With `tx` open on the queue's connection the job is written in that transaction. */
 export func enqueue(JobConfig config, string name, dict<string, any> payload, dict<string, any> opts, ?db.Transaction tx = null): string {
+    open(config);
     string priority = "default";
     if (config.handlers.contains(name)) {
         priority = config.handlers[name]["priority"] as string;
@@ -290,6 +317,7 @@ func prepare(any app, JobConfig config): void {
 }
 
 export func worker(any app, JobConfig config, dict<string, any> opts = {}): core.Worker {
+    open(config);
     prepare(app, config);
     let effective = opts.copy();
     int lease = config.reclaimAfterMs > 0 ? config.reclaimAfterMs : 60000;
@@ -359,6 +387,7 @@ export func runWorker(any app, JobConfig config, dict<string, any> opts): void {
 }
 
 export func get(JobConfig config, string id): ?dict<string, any> {
+    open(config);
     let rows = config.conn.query("SELECT * FROM " + config.engine.prefix + "_items WHERE namespace = ? AND id = ?", config.engine.namespace, id).all();
     if (rows.length() == 0) {
         return null;
@@ -380,6 +409,7 @@ export func get(JobConfig config, string id): ?dict<string, any> {
 }
 
 export func stats(JobConfig config): dict<string, int> {
+    open(config);
     let value = config.engine.stats();
     return {
         "pending": value.pending,

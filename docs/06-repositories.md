@@ -165,6 +165,54 @@ Output:
 - The repository is a shared singleton holding only the connection pool, so
   concurrent requests can use it safely.
 
+### Listing the resource or letting discovery mount it
+
+A resource is mounted in either of two ways, as a controller is. Listing it in
+`gebweb.app([product.Product])`, as above, or in `gebweb.addControllers`,
+mounts exactly the listed classes. Called with no list, `gebweb.app()`
+discovers every loaded `@ApiResource` class along with the `@Controller`
+classes, so importing the resource's module from the module that builds the
+app is enough:
+
+<!-- doctest:run -->
+```gb
+import db;
+import gebweb;
+import io;
+import product;
+
+let conn = db.connect("sqlite", ":memory:");
+defer conn.close();
+conn.exec(
+    "CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price_cents INTEGER NOT NULL)"
+);
+
+let app = gebweb.app([], {"docs": false});
+gebweb.registerInstance(app, product.ProductRepository, product.ProductRepository(conn));
+io.print(gebweb.formatRouteTable(gebweb.routes(app)));
+let client = gebweb.TestClient(app);
+io.println(client.post("/products", {"name": "Kettle", "priceCents": 2999}).status);
+```
+
+```text
+METHOD  PATH                          HANDLER
+GET     /products                     Product.listProduct
+POST    /products                     Product.createProduct
+GET     /products/{id}                Product.getProduct
+PUT     /products/{id}                Product.replaceProduct
+PATCH   /products/{id}                Product.patchProduct
+DELETE  /products/{id}                Product.deleteProduct
+201
+```
+
+Discovery registers the routes without building anything: the repository is
+resolved through the container on the first request, so `gebweb routes`, the
+route table and the OpenAPI document list a discovered resource without
+opening a database. A resource that is both listed (or added) and discovered
+is mounted once. A nonempty list is still the complete set: discovery then
+mounts no resource or controller. A subclass of a resource is a separate
+resource only when it carries its own `@ApiResource`.
+
 ## The generated routes
 
 | Operation | Name in `operations` | Route | Repository call |

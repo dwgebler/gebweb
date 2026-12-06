@@ -117,7 +117,11 @@ run. Register them during startup.
 | `gebweb.waf(opts)` | `before` | Block injection and traversal payloads |
 | `gebweb.useAdmissionControl(app, opts)` | around dispatch | Shed load above a concurrency limit |
 
-The factories are also available from `gebweb.middleware`.
+The factories are also available from `gebweb.middleware`. The four `use*`
+entries also have a section in `config/services.yaml` (`requestContext`,
+`etag`, `serverTiming`, `admissionControl`), which is the usual way to turn
+them on; see [Configuration](#configuration). The factories are registered in
+code.
 
 ### CORS
 
@@ -192,8 +196,13 @@ per-request nonces and HSTS, use `gebweb.useSecurity` from
 ### Request ids and correlation
 
 `gebweb.requestId()` echoes an incoming `X-Request-ID`, or generates one, on
-every response. `gebweb.useRequestContext(app)` goes further: the id is also
+every response. A `requestContext` section goes further: the id is also
 available to handlers and attached to their log entries:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+requestContext: {}
+```
 
 <!-- doctest:run -->
 ```gb
@@ -209,7 +218,6 @@ class OrderController {
 }
 
 let app = gebweb.app();
-gebweb.useRequestContext(app);
 let r = gebweb.TestClient(app).request("GET", "/orders/7", null, {"X-Request-Id": "trace-abc"});
 io.println("${r.text()} ${r.headers["X-Request-Id"]}");
 ```
@@ -220,7 +228,8 @@ Output:
 {"order":7,"requestId":"trace-abc"} trace-abc
 ```
 
-`gebweb.requestLogger(req)` returns a logger whose entries carry the id. Pass
+In code, `gebweb.useRequestContext(app)` does the same. `gebweb.requestLogger(req)`
+returns a logger whose entries carry the id. Pass
 the id on to outbound calls and job payloads yourself, for example with
 `http.request(url).withHeader("X-Request-Id", req.requestId())`.
 
@@ -243,8 +252,9 @@ and not compressed; precompress static assets instead
 
 ### ETags
 
-`gebweb.useEtag(app, opts)` tags 2xx responses with a SHA-256 ETag and answers
-a GET or HEAD whose `If-None-Match` matches with an empty 304. Options:
+An `etag` section, or `gebweb.useEtag(app, opts)` in code, tags 2xx responses
+with a SHA-256 ETag and answers a GET or HEAD whose `If-None-Match` matches
+with an empty 304. Keys and options:
 `minBytes` (default 0) and `maxBytes` (default 1048576) bound which bodies are
 hashed, and `weak` (default `true`) chooses weak or strong tags. Responses
 that already carry an ETag are left alone. `gebweb.etag(opts)` is the same as
@@ -252,8 +262,9 @@ a middleware to register with `gebweb.use`.
 
 ### Server timing
 
-`gebweb.useServerTiming(app)` adds a `Server-Timing` header that browser
-developer tools show as a request waterfall. Handlers add entries through the
+A `serverTiming` section, or `gebweb.useServerTiming(app)` in code, adds a
+`Server-Timing` header that browser developer tools show as a request
+waterfall. Handlers add entries through the
 raw request:
 
 <!-- doctest:fragment context=controller -->
@@ -402,11 +413,19 @@ leave the set after `banSeconds`.
 
 ### Admission control
 
-`gebweb.useAdmissionControl(app, {"maxConcurrent": 200})` answers 503 with
-`Retry-After: 1`, before any middleware or handler, while 200 requests are
-already in progress. Unlike `rateLimit` it is one shared limit, protecting the
-process rather than limiting a client. `onOverload`, a function returning a
-response, replaces the 503:
+An `admissionControl` section answers 503 with `Retry-After: 1`, before any
+middleware or handler, while `maxConcurrent` requests are already in
+progress:
+
+```yaml
+admissionControl:
+  maxConcurrent: 200
+```
+
+Unlike `rateLimit` it is one shared limit, protecting the process rather than
+limiting a client. `onOverload`, a function returning a response, replaces
+the 503; it is a callable, so it needs the code form,
+`gebweb.useAdmissionControl(app, opts)`, which replaces the section:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -578,6 +597,26 @@ Middleware that needs the user can call `gebweb.authenticate(app, request)`.
 The decision is shared with the route's gates and policies, so authentication
 runs once per request. The result alone enforces nothing: answer with a
 response, or rely on route gates, to require a user.
+
+## Configuration
+
+Several built-in middleware have a section in `config/services.yaml` that
+installs them at startup, with the options of the `use*` call as keys:
+
+```yaml
+requestContext: {}
+serverTiming: {}
+etag: { weak: true, minBytes: 256 }
+admissionControl: { maxConcurrent: 200 }
+```
+
+`requestContext` and `serverTiming` take no keys; `admissionControl` takes
+`maxConcurrent` (`onOverload` is a callable, so it stays in code). Middleware
+installed by a section runs ahead of all application middleware, in the
+[framework order](29-services-yaml.md#middleware-order); a `use*` call in code
+installs its middleware where the call is. A `use*` call with options replaces
+its section, and `gebweb doctor` reports the section it overrides. See
+[Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference
 

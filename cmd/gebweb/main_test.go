@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -19,7 +20,9 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 	for _, rel := range []string{
 		"myapp/geblang.yaml",
 		"myapp/.env",
+		"myapp/.env.test",
 		"myapp/.gitignore",
+		"myapp/config/services.yaml",
 		"myapp/README.md",
 		"myapp/src/main.gb",
 		"myapp/src/main_test.gb",
@@ -35,11 +38,27 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 		}
 	}
 	main := readFile(t, filepath.Join(dir, "myapp/src/main.gb"))
-	if !strings.Contains(main, "module main;") || !strings.Contains(main, "export func main(") {
-		t.Errorf("main.gb is not a buildable entry module:\n%s", main)
+	if !strings.Contains(main, "module main;") || !strings.Contains(main, `gebweb.cli(application.build(), {"name": "myapp", "port": 8080});`) {
+		t.Errorf("main.gb is not a configuration-driven entry module:\n%s", main)
 	}
-	if !strings.Contains(readFile(t, filepath.Join(dir, "myapp/src/app.gb")), "gebweb.useViews") {
-		t.Errorf("app factory should wire views")
+	for _, manual := range []string{"dotenv", "db.connect", "onShutdown", "gebweb.shutdown"} {
+		if strings.Contains(main, manual) {
+			t.Errorf("main.gb still does what the framework does (%s):\n%s", manual, main)
+		}
+	}
+	app := readFile(t, filepath.Join(dir, "myapp/src/app.gb"))
+	if !strings.Contains(app, "export func build(dict<string, any> opts = {}): gebweb.GebwebApp {") || strings.Contains(app, "db.Connection") {
+		t.Errorf("app factory should take options, not a connection:\n%s", app)
+	}
+	services := readFile(t, filepath.Join(dir, "myapp/config/services.yaml"))
+	for _, section := range []string{"database: {}\n", "requestContext: {}\n", "security: {}\n", "health: {}\n",
+		"session:\n  driver: database\n", "csrf:\n  secret: \"%env(CSRF_SECRET)%\"\n", "views:\n  dir: templates\n", "staticAssets:\n  dir: build/assets\n"} {
+		if !strings.Contains(services, section) {
+			t.Errorf("services.yaml missing %q:\n%s", section, services)
+		}
+	}
+	if strings.Contains(services, "securitySchemes") {
+		t.Errorf("app services.yaml should not carry the API securitySchemes example:\n%s", services)
 	}
 	manifest := readFile(t, filepath.Join(dir, "myapp/geblang.yaml"))
 	if !strings.Contains(manifest, "assets:") {
@@ -61,8 +80,44 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 		t.Errorf("README should tell the user to run geblang install")
 	}
 	env := readFile(t, filepath.Join(dir, "myapp/.env"))
-	if !strings.Contains(env, "GEBWEB_PORT=8080") || !strings.Contains(env, "DB_DRIVER=sqlite") {
+	secret := regexp.MustCompile(`(?m)^CSRF_SECRET=([0-9a-f]{64})$`).FindStringSubmatch(env)
+	if !strings.Contains(env, "GEBWEB_PORT=8080\nDATABASE_URL=sqlite:./app.db\n") || strings.Contains(env, "DB_DRIVER") || secret == nil {
 		t.Errorf(".env not wired: %s", env)
+	}
+	if got := readFile(t, filepath.Join(dir, "myapp/.env.test")); got != "DATABASE_URL=sqlite:./app_test.db\n" {
+		t.Errorf(".env.test: %q", got)
+	}
+	if got := readFile(t, filepath.Join(dir, "myapp/.gitignore")); got != "/build/\n*.db\n.env\n.env.local\n" {
+		t.Errorf(".gitignore: %q", got)
+	}
+	chdir(t, t.TempDir())
+	if code := runNew([]string{"other"}); code != 0 {
+		t.Fatalf("runNew exit code: %d", code)
+	}
+	if strings.Contains(readFile(t, "other/.env"), secret[1]) {
+		t.Error("two scaffolds share a CSRF secret")
+	}
+}
+
+func TestRunNewDatabaseURLs(t *testing.T) {
+	for db, want := range map[string][2]string{
+		"sqlite":   {"sqlite:./app.db", "sqlite:./app_test.db"},
+		"postgres": {"postgres://app:app@localhost:5432/app?sslmode=disable", "postgres://app:app@localhost:5432/app_test?sslmode=disable"},
+		"pgvector": {"postgres://app:app@localhost:5432/app?sslmode=disable", "postgres://app:app@localhost:5432/app_test?sslmode=disable"},
+		"mysql":    {"mysql://app:app@localhost:3306/app", "mysql://app:app@localhost:3306/app_test"},
+	} {
+		t.Run(db, func(t *testing.T) {
+			chdir(t, t.TempDir())
+			if code := runNew([]string{"svc", "--type", "api", "--db", db, "--yes"}); code != 0 {
+				t.Fatalf("runNew exit code: %d", code)
+			}
+			if got := readFile(t, "svc/.env"); got != "GEBWEB_PORT=8080\nDATABASE_URL="+want[0]+"\n" {
+				t.Errorf(".env: %q", got)
+			}
+			if got := readFile(t, "svc/.env.test"); got != "DATABASE_URL="+want[1]+"\n" {
+				t.Errorf(".env.test: %q", got)
+			}
+		})
 	}
 }
 
@@ -86,15 +141,24 @@ func TestRunNewApiPostgresDocker(t *testing.T) {
 		t.Errorf("api manifest should not declare assets")
 	}
 	env := readFile(t, filepath.Join(dir, "svc/.env"))
-	if !strings.Contains(env, "GEBWEB_PORT=9000") || !strings.Contains(env, "DB_DRIVER=postgres") {
+	if env != "GEBWEB_PORT=9000\nDATABASE_URL=postgres://app:app@localhost:5432/app?sslmode=disable\n" {
 		t.Errorf(".env not wired for postgres/9000: %s", env)
 	}
-	compose := readFile(t, filepath.Join(dir, "svc/compose.yaml"))
-	if !strings.Contains(compose, "postgres:16") {
-		t.Errorf("compose missing postgres service:\n%s", compose)
+	if main := readFile(t, filepath.Join(dir, "svc/src/main.gb")); !strings.Contains(main, `{"name": "svc", "port": 9000}`) {
+		t.Errorf("main.gb not wired for port 9000:\n%s", main)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "svc/Dockerfile")); err != nil {
-		t.Errorf("Dockerfile missing: %v", err)
+	services := readFile(t, filepath.Join(dir, "svc/config/services.yaml"))
+	if !strings.HasPrefix(services, "## ") || strings.Contains(services, "\nsession:") || strings.Contains(services, "csrf") ||
+		!strings.Contains(services, "\n# securitySchemes:\n#   apiKey:\n") || strings.Contains(services, "\nsecuritySchemes:") {
+		t.Errorf("api services.yaml:\n%s", services)
+	}
+	compose := readFile(t, filepath.Join(dir, "svc/compose.yaml"))
+	if !strings.Contains(compose, "postgres:16") ||
+		!strings.Contains(compose, `DATABASE_URL: "postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-app}?sslmode=disable"`) {
+		t.Errorf("compose missing postgres service or URL:\n%s", compose)
+	}
+	if dockerfile := readFile(t, filepath.Join(dir, "svc/Dockerfile")); !strings.Contains(dockerfile, "COPY config /config\n") {
+		t.Errorf("Dockerfile does not ship the configuration:\n%s", dockerfile)
 	}
 }
 
@@ -233,5 +297,36 @@ func TestRunWorkerRejectsUnknownFlag(t *testing.T) {
 	}
 	if code := runWorker([]string{"--nonsense"}); code != 2 {
 		t.Errorf("expected exit 2 on unknown flag, got %d", code)
+	}
+}
+
+func TestCLIManualShowsCurrentScaffold(t *testing.T) {
+	_, framework := scaffoldToolchain(t)
+	manual := readFile(t, filepath.Join(framework, "docs", "15-cli.md"))
+	opts := newOptions{name: "myapp", typ: "app", db: "sqlite", port: 8080}
+	for _, block := range []string{
+		"```gb\n" + mainContent(opts) + "```",
+		"```gb\n" + appContent(opts) + "```",
+		"```yaml\n" + servicesContent(opts) + "```",
+	} {
+		if !strings.Contains(manual, block) {
+			t.Errorf("15-cli.md does not show the current scaffold output:\n%s", block)
+		}
+	}
+	start := strings.Index(manual, "```gb\nfunc setUp(): void {\n")
+	if start < 0 {
+		t.Fatal("15-cli.md does not show the generated setUp")
+	}
+	shown := manual[start+len("```gb\n"):]
+	shown = shown[:strings.Index(shown, "```")]
+	indented := ""
+	for _, line := range strings.SplitAfter(shown, "\n") {
+		if strings.TrimSpace(line) != "" {
+			line = "    " + line
+		}
+		indented += line
+	}
+	if !strings.Contains(testContent(opts), indented) {
+		t.Errorf("15-cli.md setUp/tearDown differ from the generated test:\n%s", indented)
 	}
 }

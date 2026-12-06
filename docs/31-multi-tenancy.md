@@ -9,7 +9,24 @@ and storage boundaries.
 
 ## Wiring
 
-Put this application in `src/tenant_app.gb`. The resolver maps known hosts to
+The `tenant` section of `config/services.yaml` names the class that resolves
+each request's tenant. This configuration also names the authenticator and
+the user-scope extractor; each is a class implementing a framework interface,
+built by DI at startup:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+tenant:
+  resolver: HostTenants
+  required: true
+auth:
+  user: Member
+  authenticators: [ExampleKeys]
+userScope:
+  extractor: MemberScope
+```
+
+Put the classes in `src/tenant_app.gb`. The resolver maps known hosts to
 internal tenant IDs; an arbitrary subdomain does not create a tenant. The
 fixed example API keys stand in for a real authenticator and membership store:
 
@@ -46,9 +63,8 @@ class TenantController extends gebweb.Controller {
     }
 }
 
-export func build(bool required = true): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.useTenant(app, func(gebweb.Request request): ?gebweb.Tenant {
+export class HostTenants implements gebweb.TenantResolver {
+    func resolve(gebweb.Request request): ?gebweb.Tenant {
         string host = (request.header("Host") ?? request.host()).lower();
         if (host == "acme.example.test") {
             return gebweb.Tenant("acme", "Acme", {"plan": "standard"});
@@ -57,25 +73,48 @@ export func build(bool required = true): gebweb.GebwebApp {
             return gebweb.Tenant("beta", "Beta", {"plan": "standard"});
         }
         return null;
-    }, {"required": required});
-    gebweb.useAuthenticator(app, Member, func(gebweb.Request request): ?any {
+    }
+}
+
+export class ExampleKeys implements gebweb.Authenticator {
+    func name(): string {
+        return "exampleKeys";
+    }
+
+    func authenticate(gebweb.Request request): gebweb.AuthResult {
         string tenantId = gebweb.currentTenantId(request.toDict());
         string key = request.header("X-API-Key") ?? "";
         if (key == "example-acme-key") {
-            return Member("ada", ["acme"], tenantId);
+            return gebweb.AuthResult("authenticated", Member("ada", ["acme"], tenantId));
         }
         if (key == "example-both-key") {
-            return Member("lin", ["acme", "beta"], tenantId);
+            return gebweb.AuthResult("authenticated", Member("lin", ["acme", "beta"], tenantId));
         }
-        return null;
-    });
-    gebweb.useUserScope(app, func(any user): string {
+        return gebweb.AuthResult("absent");
+    }
+}
+
+export class MemberScope implements gebweb.UserScopeExtractor {
+    func scope(any user): ?string {
         let member = user as Member;
         return member.id + "|" + member.activeTenant;
-    });
+    }
+}
+
+export func build(bool required = true): gebweb.GebwebApp {
+    let app = gebweb.app();
+    if (!required) {
+        gebweb.useTenant(app, HostTenants(), {"required": false});
+    }
     return app;
 }
 ```
+
+In code, `gebweb.useTenant(app, resolver, opts)` takes a `TenantResolver`
+instance or a function of the request; `build(false)` uses it to turn
+`required` off. A call wins over the whole section, and `gebweb doctor`
+reports the section it overrides. `gebweb.useAuth` and `gebweb.useUserScope`
+are the code forms of the other two sections.
 
 Use the normal [application entry point](01-getting-started.md) in production.
 Resolve host names through application-owned configuration/database records;
@@ -113,15 +152,16 @@ Selecting a tenant and authenticating a user are separate decisions. A known
 host with a valid credential for another tenant still gets 403 from the
 membership check. No protected data is cached in this example.
 
-| `useTenant` option | Default | Meaning |
+| `tenant` key / `useTenant` option | Default | Meaning |
 |--------------------|---------|---------|
 | `required` | `true` | A resolver result of null returns 400 Problem Details before routing. False continues without a tenant. |
 
 The resolver receives a rich `gebweb.Request`, not a raw dictionary. Use its
 case-insensitive `header` accessor and `toDict()` when calling helpers that
 accept dictionaries. Configure one resolver during startup, before requests.
-It runs as application before-middleware, in registration order; a preceding
-gate can short-circuit before it runs.
+From the section it runs ahead of every application middleware, after `i18n`;
+from a `useTenant` call it runs as application before-middleware, in
+registration order, so a preceding gate can short-circuit before it runs.
 
 ## Tenant injection
 
@@ -360,6 +400,16 @@ Jobs and event handlers do not inherit an HTTP request's `_tenant`. Put the
 stable tenant ID in their data, resolve it from trusted records when handling
 work, and pass it into scoped storage operations. Do not serialize a database
 connection or rely on a process-global current tenant.
+
+## Configuration
+
+The `tenant` section takes `resolver`, a class implementing
+`gebweb.TenantResolver` (`resolve(Request request): ?Tenant`), and
+`required`, as in [Wiring](#wiring). DI builds the class at startup, so it
+can take a repository or a `db.Connection` in its constructor.
+`gebweb.useTenant(app, resolver, opts)` with a callable or a `TenantResolver`
+instance replaces the section. See
+[Hook sections](29-services-yaml.md#hook-sections).
 
 ## Per-tenant DB connections
 

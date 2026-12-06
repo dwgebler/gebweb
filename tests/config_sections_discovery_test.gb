@@ -1,0 +1,25 @@
+/**
+ * @title Feature sections and discovery
+ * @summary Subscribers and job handlers discovered in another module bind to
+ * the event bus and job queue that the events and jobs sections enable.
+ */
+import test;
+import io;
+import gebweb;
+import config_sections_discovery_donor as donor;
+
+class SectionDiscoveryTest extends test.Test {
+    @test
+    func discoveredHandlersBindToSectionFeatures(): void {
+        string dir = io.tempDir("gebweb-section-discovery-");
+        defer io.remove(dir);
+        io.writeText(dir + "/services.yaml", "database:\n  url: \"sqlite::memory:\"\njobs: {}\nevents: {}\n");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, dir + "/services.yaml");
+        gebweb.TestClient(app);
+        gebweb.publish(app, "user.created", {"id": 3});
+        gebweb.enqueue(app, "welcome", {"id": 3});
+        gebweb.runWorker(app, {"drainOnce": true});
+        this.assertEquals(["created 3", "welcomed 3"], donor.seen);
+    }
+}

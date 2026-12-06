@@ -40,6 +40,15 @@ in the `templates/` directory of the project:
 {% endblock %}
 ```
 
+A `views` section in `config/services.yaml` attaches the template engine when
+the app starts:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+views:
+  dir: templates
+```
+
 The controller passes the data, and the request so the framework can add
 its per-request values:
 
@@ -68,7 +77,6 @@ class BookPages extends gebweb.Controller {
 }
 
 let app = gebweb.app();
-gebweb.useViews(app, "templates");
 let page = gebweb.TestClient(app).get("/books");
 io.println(page.headers["Content-Type"]);
 io.println(page.text().trim());
@@ -95,9 +103,12 @@ text/html; charset=utf-8
 </html>
 ```
 
-`gebweb.useViews(app, "templates")` registers the template engine; the
-directory is relative to the working directory, so start the app from the
-project root. A child template's blocks replace the layout's blocks of the
+The `dir` is relative to the working directory, so start the app from the
+project root. In code, `gebweb.useViews(app, "templates")` registers the
+engine at once; a call given a directory or options wins over the section,
+and `gebweb doctor` reports the section it overrides. The later examples call
+it so each is complete on its own, and because `gebweb.view` renders without
+starting the app. A child template's blocks replace the layout's blocks of the
 same name, and blocks it leaves out keep the layout's content.
 
 ## Template syntax
@@ -268,7 +279,7 @@ Library: signed in as ada
 
 A key passed in the context wins over an injector of the same name. The
 framework registers injectors itself when you turn features on: `csrf` with
-`useCsrf`, `flashes` with sessions, `errors` and `oldInput` for
+`useCsrf`, `flashes` with sessions, `errors` and `old` for
 [form rehydration](25-forms.md), `cspNonce` with
 [security headers](27-security.md), and `asset` with the
 [asset pipeline](26-assets.md). Injectors run only when the render has the
@@ -429,9 +440,10 @@ replaces its detail.
 The engine compiles each template on first use and keeps the compiled form.
 When running from source, it checks the file's modification time on each
 render and recompiles a changed template, so edits show up without a restart.
-A built binary keeps compiled templates for the life of the process. Pass
-`{"reload": false}` or `{"reload": true}` as the third argument of `useViews`
-to choose explicitly; any other value is a `ValueError`. This cache is separate
+A built binary keeps compiled templates for the life of the process. Set
+`reload: false` or `reload: true` in the `views` section, or pass
+`{"reload": false}` as the third argument of `useViews`, to choose
+explicitly; any other value is a `ValueError`. This cache is separate
 from HTTP response caching: every request still renders with its own context.
 
 To find a broken template at startup instead of on its first request, preload
@@ -449,6 +461,20 @@ reloading on, preload is skipped and templates still compile on first use.
 Inheritance and include chains are limited to 128 templates and may not form
 a cycle; a template that breaks a rule fails its own render without affecting
 others.
+
+## Configuration
+
+A `views:` section in `config/services.yaml` attaches the view engine at
+startup, with `dir` (default `templates`) and `reload`:
+
+```yaml
+views:
+  dir: templates
+  reload: false
+```
+
+`gebweb.useViews(app)` with no arguments reads the section; a call with a
+directory or options replaces it. See [Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference
 

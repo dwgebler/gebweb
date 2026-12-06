@@ -11,6 +11,7 @@ import http;
 import io;
 import json;
 import gebweb.waf as wafmod;
+import gebweb.config as configmod;
 
 let SET_NX_PX = "if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return 1 else return 0 end";
 
@@ -20,18 +21,38 @@ export class RedisPool {
     string address;
     any password;   /* ?string */
     int db;
+    int size;
+    bool closed;
+    any tls;        /* bool or the redis.connect tls dict; null = plain TCP */
 
     func RedisPool(dict<string, any> opts) {
         this.address = opts["address"] as string;
+        this.tls = opts.contains("tls") ? configmod.tlsOption("gebweb redis", opts["tls"]) : null;
         this.password = opts.contains("password") ? opts["password"] : null;
         this.db = opts.contains("db") ? (opts["db"] as int) : 0;
         int size = opts.contains("poolSize") ? (opts["poolSize"] as int) : 8;
+        if (size < 1) {
+            throw ValueError("gebweb redis: poolSize must be at least 1");
+        }
+        this.size = size;
+        this.closed = false;
         this.free = ch.Channel<any>(size);
         for (i in zrange(0, size)) { (this.free as ch.Channel<any>).send(null); }
     }
 
+    /* Closes idle connections now; one in use closes when it is returned. */
+    func close(): void {
+        this.closed = true;
+        for (i in zrange(0, this.size)) {
+            let slot = (this.free as ch.Channel<any>).tryRecv();
+            if (slot != null) {
+                try { slot.close(); } catch (Error e) { }
+            }
+        }
+    }
+
     func connectOne(): any {
-        let c = redis.connect(this.address);
+        let c = this.tls == null ? redis.connect(this.address) : redis.connect(this.address, {"tls": this.tls});
         if (this.password != null) { c.auth(this.password as string); }
         if (this.db != 0) { c.select(this.db); }
         return c;
@@ -39,11 +60,19 @@ export class RedisPool {
 
     /* On error: close bad client, return empty slot (preserves count), rethrow. trySend returns slots even from a cancelled task. */
     func withClient(callable fn): any {
+        if (this.closed) {
+            throw RuntimeError("gebweb redis: the pool for " + this.address + " is closed");
+        }
         let slot = (this.free as ch.Channel<any>).recv();
         bool returned = false;
         try {
             if (slot == null) { slot = this.connectOne(); }
             let result = fn(slot);
+            if (this.closed) {
+                slot.close();
+                returned = true;
+                return result;
+            }
             (this.free as ch.Channel<any>).trySend(slot);
             returned = true;
             return result;
@@ -74,10 +103,49 @@ export class SharedClientPool {
     }
 }
 
-/** The pool a store should use: opts `pool` (a RedisPool), `client` (one redis client), or `address` with password/db/poolSize. */
+/** The single-client commands a session store uses, each run on a pooled connection. */
+export class PooledClient {
+    RedisPool pool;
+
+    func PooledClient(RedisPool pool) {
+        this.pool = pool;
+    }
+
+    func get(string key): any {
+        return this.pool.withClient(func(any c): any { return c.get(key); });
+    }
+
+    func set(string key, string value): bool {
+        return this.pool.withClient(func(any c): any { return c.set(key, value); }) as bool;
+    }
+
+    func del(string key): int {
+        return this.pool.withClient(func(any c): any { return c.del(key); }) as int;
+    }
+
+    func expire(string key, int seconds): bool {
+        return this.pool.withClient(func(any c): any { return c.expire(key, seconds); }) as bool;
+    }
+
+    func setex(string key, int seconds, string value): bool {
+        return this.pool.withClient(func(any c): any { return c.setex(key, seconds, value); }) as bool;
+    }
+
+    func eval(string script, list<string> keys, list<string> args): any {
+        return this.pool.withClient(func(any c): any { return c.eval(script, keys, args); });
+    }
+}
+
+/** The pool a store should use: opts `pool` (a RedisPool), `client` (one redis client), or `address` with password/db/poolSize/tls. */
 export func clientPool(dict<string, any> opts): any {
+    if (opts.contains("tls") && (opts.contains("pool") || opts.contains("client"))) {
+        throw ValueError("gebweb redis: tls applies only with 'address'; configure TLS on the client or pool instead");
+    }
     if (opts.contains("pool")) {
         return opts["pool"] as RedisPool;
+    }
+    if (opts["client"] instanceof RedisPool) {
+        return opts["client"] as RedisPool;
     }
     if (opts.contains("client")) {
         return SharedClientPool(opts["client"]);

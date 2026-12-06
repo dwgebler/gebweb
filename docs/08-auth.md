@@ -14,7 +14,10 @@ caller may do. Gebweb separates the two:
 
 Choose the credential to fit the client: sessions for a browser app, JWT
 bearer tokens for an API whose tokens come from an issuer, API keys for
-service accounts. For a complete password-login application, see
+service accounts. An application declares its authenticators in the `auth`
+section of `config/services.yaml` ([Authenticators](#authenticators)); the
+examples here also build them in code so that each runs on its own. For a
+complete password-login application, see
 [Building authentication](40-authentication.md); for verification, password
 reset, remember-me and two-factor sign-in, see [Account flows](40a-account-flows.md).
 
@@ -164,8 +167,19 @@ to accept a token.
 
 ### Publishing keys: JWKS
 
-`gebweb.useJwks(app, keys)` serves public keys as a JSON Web Key Set at
-`/.well-known/jwks.json`, so other services can verify your tokens:
+A `jwks` section in `config/services.yaml` serves public keys as a JSON Web
+Key Set at `/.well-known/jwks.json`, so other services can verify your
+tokens. `keys` is a list of `{pem, kid}` entries or a key-set dictionary:
+
+```yaml
+jwks:
+  keys:
+    - pem: "%env(JWT_PUBLIC_KEY)%"
+      kid: key-1
+```
+
+In code, `gebweb.useJwks(app, keys)` does the same and replaces the section;
+see [Feature sections](29-services-yaml.md#feature-sections):
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -183,9 +197,56 @@ private key. The `path` option changes the URL.
 
 ## Authenticators
 
-`gebweb.useAuth(app, UserClass, authenticators, opts = {})` registers your user
-class and an ordered list of authenticators. Each one reports one of three
-outcomes for a request:
+The `auth` section of `config/services.yaml` names your user class and the
+authenticators. Each built-in scheme takes a lookup class by name, which DI
+builds at startup, so it can take a repository or a `db.Connection`. This is
+the JWT chain of the first example, with the public key from the environment:
+
+```yaml
+parameters:
+  jwt.public_key: "%env(JWT_PUBLIC_KEY)%"
+auth:
+  user: CurrentUser
+  jwt:
+    key: "%jwt.public_key%"
+    alg: RS256
+    issuer: "https://auth.example"
+    audience: orders-api
+    resolver: ClaimsUsers
+```
+
+The resolver implements `gebweb.JwtUserResolver`, and its module must be
+imported before the app is built:
+
+<!-- doctest:fragment context=script -->
+```gb
+class CurrentUser {
+    string id;
+    list<string> roles;
+
+    func CurrentUser(string id, list<string> roles) {
+        this.id = id;
+        this.roles = roles;
+    }
+}
+
+class ClaimsUsers implements gebweb.JwtUserResolver {
+    func fromClaims(dict<string, any> claims): ?any {
+        return claims["sub"] == "user-42" ? CurrentUser("user-42", ["editor"]) : null;
+    }
+}
+```
+
+`apiKey` (a `resolver` implementing `ApiKeyResolver`), `session` (a `loader`
+implementing `SessionUserLoader`) and a list of custom `authenticators`
+classes complete the chain; [Building authentication](40-authentication.md#configuration)
+lists every key.
+
+In code, `gebweb.useAuth(app, UserClass, authenticators, opts = {})` registers
+the user class and an ordered list of authenticator values, as the examples in
+this chapter do. A `useAuth` call replaces the `auth` section, and
+`gebweb doctor` reports the section it overrides. Each authenticator reports
+one of three outcomes for a request:
 
 | Outcome | Meaning | Chain |
 |---------|---------|-------|
@@ -241,6 +302,13 @@ gebweb.useAuth(app, CurrentUser, [
 Each resolver returns your user class or `null`, loads the account itself, and
 rejects disabled or deleted accounts. Never log the raw credentials it
 receives.
+
+[Account flows](40a-account-flows.md) add their own authenticator, which reads
+the session they sign users into and the remember-me cookie. Once the flows
+are configured it joins the chain without being listed: after the listed
+authenticators of an `auth` section, appended to a `useAuth` list that does
+not include `flows.authenticator()`, or on its own when the app configures no
+other authentication.
 
 Authentication runs when a protected route needs it. On a public route, call
 `gebweb.authenticate(app, request)` to resolve an optional user;
@@ -306,7 +374,8 @@ func toLogin(gebweb.Request request, auth.AuthResult result): any {
 gebweb.useAuth(gebweb.app(), CurrentUser, [], {"onFailure": toLogin});
 ```
 
-`onFailure` handles failed authentication only. A signed-in user who lacks a
+`onFailure` is a callable, so it is set in code only; the `auth` section takes
+`challenge`. `onFailure` handles failed authentication only. A signed-in user who lacks a
 role or fails a policy still gets 403, never a login redirect. Redirect only
 to fixed or validated local paths.
 
@@ -371,7 +440,19 @@ This route needs an authenticated user who has `editor` **or** `admin`, has
 ### Roles and permissions
 
 Roles are read from the user's `roles` field and permissions from its
-`permissions` field, each a `list<string>`. Change that with an extractor:
+`permissions` field, each a `list<string>`. Change that with an extractor
+class named in the `permissions` or `roleExtractor` section, implementing
+`gebweb.PermissionExtractor` or `gebweb.RoleExtractor`:
+
+```yaml
+permissions:
+  extractor: DocPermissions
+roleExtractor:
+  extractor: UserRoles
+```
+
+In code, `usePermissions` and `useRoleExtractor` take the extractor as a
+function or an instance:
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -394,7 +475,10 @@ gebweb.useRoleExtractor(app, func(any value): list<string> { return (value as Cu
 ```
 
 A user without a `permissions` field and no extractor has no permissions, so
-every permission gate denies.
+every permission gate denies. `usePermissions`, `useRoleExtractor` and
+`useUserScope` may come before or after the authenticator: the startup phase
+attaches them to whichever authenticator the app has, and fails, naming the
+calls, when it has none.
 
 | Situation | Response |
 |-----------|----------|
@@ -604,15 +688,26 @@ session to a new id; see
 automatically, every state-changing request authenticated by a cookie needs
 [CSRF protection](23-csrf.md), even when the cookie holds a JWT.
 [Building authentication](40-authentication.md) walks through a complete
-login, and the [bookmarks tutorial](38-building-bookmarks.md) shows sessions
-with forms.
+login, and the [event-booking tutorial](38-tutorial-event-booking.md) shows
+sessions with forms.
 
 ## OpenAPI security schemes
 
 The generated OpenAPI document lists security schemes for the built-in
 authenticators in the chain (bearer JWT, API key with its header name, session
 cookie with its cookie name) and marks protected operations. For custom
-credentials, describe the scheme yourself:
+credentials, describe the scheme yourself in a `securitySchemes` section:
+
+```yaml
+securitySchemes:
+  deviceToken:
+    type: apiKey
+    in: header
+    name: X-Device-Token
+    default: true
+```
+
+or in code:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -624,7 +719,8 @@ gebweb.useSecurityScheme(
 );
 ```
 
-The last argument makes it the default for protected operations. Without any
+`default: true`, or the last argument, makes it the default for protected
+operations. Without any
 scheme, protected operations carry `x-authentication-required: true`. See
 [OpenAPI and SwaggerUI](13-openapi.md).
 

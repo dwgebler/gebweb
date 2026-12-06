@@ -1,0 +1,237 @@
+/**
+ * @title Feature sections: views, assets, CSRF and endpoints
+ * @summary The views, staticAssets, csrf, profilerBar, jwks, signedUrls and
+ * webhooks sections enable their feature at startup like the use* call,
+ * `enabled: false` leaves it off, keys are validated at load, and a use* call
+ * with options replaces the section.
+ */
+import test;
+import io;
+import sys;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.assets as assetsmod;
+import gebweb.csrf as csrfmod;
+import gebweb.signedurl as signedmod;
+import gebweb.webhooks as webhooksmod;
+
+class Pages {
+    @Get("/page")
+    func page(): dict<string, any> {
+        return gebweb.html("<html><body><h1>Hi</h1></body></html>");
+    }
+
+    @Post("/echo")
+    func echo(dict<string, any> body): dict<string, any> {
+        return body;
+    }
+}
+
+func render(gebweb.GebwebApp app): string {
+    return appmod.views(app) == null ? "" : gebweb.view(app, "page.html");
+}
+
+func prefix(gebweb.GebwebApp app): string {
+    let cfg = appmod.assets(app);
+    return cfg == null ? "" : (cfg as assetsmod.AssetConfig).urlPrefix;
+}
+
+func cases(string root): list<dict<string, any>> {
+    return [
+        {
+            "section": "views", "body": "  dir: \"" + root + "/one\"\n", "wrong": "  reload: sometimes\n", "wrongKey": "reload",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useViews(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useViews(app, root + "/two"); },
+            "on": func(gebweb.GebwebApp app): bool { return render(app) == "one"; },
+            "off": func(gebweb.GebwebApp app): bool { return appmod.views(app) == null; },
+            "own": func(gebweb.GebwebApp app): bool { return render(app) == "two"; },
+        },
+        {
+            "section": "staticAssets", "body": "  dir: \"" + root + "/public\"\n  urlPrefix: /static\n", "wrong": "  fingerprint: \"no\"\n", "wrongKey": "fingerprint",
+            "code": func(gebweb.GebwebApp app): void { gebweb.useStaticAssets(app, root + "/public", {"urlPrefix": "/own"}); },
+            "on": func(gebweb.GebwebApp app): bool { return prefix(app) == "/static"; },
+            "off": func(gebweb.GebwebApp app): bool { return prefix(app) == ""; },
+            "own": func(gebweb.GebwebApp app): bool { return prefix(app) == "/own"; },
+        },
+        {
+            "section": "csrf", "body": "  secret: section-secret-0123456789abcdef0123456789\n", "wrong": "  ttlSeconds: soon\n", "wrongKey": "ttlSeconds",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useCsrf(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useCsrf(app, {"secret": "code-secret-0123456789abcdef", "cookieName": "own_csrf"}); },
+            "on": func(gebweb.GebwebApp app): bool { return gebweb.TestClient(app).post("/echo", {"a": 1}).status == 403 && (app.csrfConfig as csrfmod.CsrfConfig).cookieName == "geb_csrf"; },
+            "off": func(gebweb.GebwebApp app): bool { return gebweb.TestClient(app).post("/echo", {"a": 1}).status == 200; },
+            "own": func(gebweb.GebwebApp app): bool { return (app.csrfConfig as csrfmod.CsrfConfig).secret.startsWith("code-") && (app.csrfConfig as csrfmod.CsrfConfig).cookieName == "own_csrf"; },
+        },
+        {
+            "section": "profilerBar", "body": "  enabled: true\n", "wrong": "  enabled: 1\n", "wrongKey": "enabled",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useProfilerBar(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useProfilerBar(app, {"enabled": false}); },
+            "on": func(gebweb.GebwebApp app): bool { return gebweb.TestClient(app).get("/page").text().contains("gebweb-profiler-bar"); },
+            "off": func(gebweb.GebwebApp app): bool { return !gebweb.TestClient(app).get("/page").text().contains("gebweb-profiler-bar"); },
+            "own": func(gebweb.GebwebApp app): bool { return !gebweb.TestClient(app).get("/page").text().contains("gebweb-profiler-bar"); },
+        },
+        {
+            "section": "jwks", "body": "  keys: {keys: []}\n  path: /keys.json\n", "wrong": "  keys: abc\n", "wrongKey": "keys",
+            "code": func(gebweb.GebwebApp app): void { gebweb.useJwks(app, {"keys": []}, {"path": "/own-keys.json"}); },
+            "on": func(gebweb.GebwebApp app): bool { return gebweb.TestClient(app).get("/keys.json").status == 200; },
+            "off": func(gebweb.GebwebApp app): bool { return gebweb.TestClient(app).get("/keys.json").status == 404; },
+            "own": func(gebweb.GebwebApp app): bool { return gebweb.TestClient(app).get("/own-keys.json").status == 200 && gebweb.TestClient(app).get("/keys.json").status == 404; },
+        },
+        {
+            "section": "signedUrls", "body": "  keys: [section-key-0123456789abcdef0123456789]\n", "wrong": "  publicBaseUrl: [x]\n", "wrongKey": "publicBaseUrl",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useSignedUrls(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useSignedUrls(app, {"keys": ["code-key-0123456789abcdef0123456789abcd"]}); },
+            "on": func(gebweb.GebwebApp app): bool { return app.signedUrlConfig != null && (app.signedUrlConfig as signedmod.SignedUrlConfig).keys == ["section-key-0123456789abcdef0123456789"]; },
+            "off": func(gebweb.GebwebApp app): bool { return app.signedUrlConfig == null; },
+            "own": func(gebweb.GebwebApp app): bool { return (app.signedUrlConfig as signedmod.SignedUrlConfig).keys == ["code-key-0123456789abcdef0123456789abcd"]; },
+        },
+        {
+            "section": "webhooks", "body": "  signatureHeader: X-Section-Sig\n", "wrong": "  maxAttempts: often\n", "wrongKey": "maxAttempts",
+            "bare": func(gebweb.GebwebApp app): void { gebweb.useWebhooks(app); },
+            "code": func(gebweb.GebwebApp app): void { gebweb.useWebhooks(app, {"maxAttempts": 2}); },
+            "on": func(gebweb.GebwebApp app): bool { return app.webhookConfig != null && (app.webhookConfig as webhooksmod.WebhookConfig).signatureHeader == "X-Section-Sig"; },
+            "off": func(gebweb.GebwebApp app): bool { return app.webhookConfig == null; },
+            "own": func(gebweb.GebwebApp app): bool { return (app.webhookConfig as webhooksmod.WebhookConfig).signatureHeader == "X-Gebweb-Signature"; },
+        },
+    ];
+}
+
+class ViewSectionsTest extends test.Test {
+    string dir = "";
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-view-sections-");
+        for (name in ["one", "two", "public"]) {
+            io.mkdir(this.dir + "/" + (name as string), 0o755);
+        }
+        io.writeText(this.dir + "/one/page.html", "one");
+        io.writeText(this.dir + "/two/page.html", "two");
+        io.writeText(this.dir + "/public/app.css", "body {}");
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "prod");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func file(): string {
+        return this.dir + "/services.yaml";
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.file(), yaml);
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.loadConfig(app, this.file());
+        return app;
+    }
+
+    func section(dict<string, any> c, string extra = ""): string {
+        return (c["section"] as string) + ":\n" + extra + (c["body"] as string);
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func probe(dict<string, any> c, string name, gebweb.GebwebApp app): void {
+        if (!((c[name] as callable)(app) as bool)) {
+            this.fail((c["section"] as string) + ": " + name + " probe failed");
+        }
+    }
+
+    @test
+    func eachSectionAloneMatchesItsBareCall(): void {
+        for (entry in cases(this.dir)) {
+            let c = entry as dict<string, any>;
+            let fromSection = this.configured(this.section(c));
+            gebweb.TestClient(fromSection);
+            this.probe(c, "on", fromSection);
+            this.assertEquals("section", fromSection.featureOwners[c["section"] as string]);
+            if (c.contains("bare")) {
+                let fromCall = this.configured(this.section(c));
+                (c["bare"] as callable)(fromCall);
+                gebweb.TestClient(fromCall);
+                this.probe(c, "on", fromCall);
+            }
+        }
+    }
+
+    @test
+    func enabledFalseLeavesEachFeatureOff(): void {
+        for (entry in cases(this.dir)) {
+            let c = entry as dict<string, any>;
+            string body = (c["body"] as string).replace("  enabled: true\n", "");
+            let app = this.configured((c["section"] as string) + ":\n  enabled: false\n" + body);
+            gebweb.TestClient(app);
+            this.probe(c, "off", app);
+        }
+    }
+
+    @test
+    func codeOptionsReplaceEachSection(): void {
+        for (entry in cases(this.dir)) {
+            let c = entry as dict<string, any>;
+            let app = this.configured(this.section(c));
+            (c["code"] as callable)(app);
+            gebweb.TestClient(app);
+            this.probe(c, "own", app);
+            this.assertEquals("code", app.featureOwners[c["section"] as string]);
+        }
+    }
+
+    @test
+    func unknownKeysAndWrongTypesFailAtLoad(): void {
+        for (entry in cases(this.dir)) {
+            let c = entry as dict<string, any>;
+            string name = c["section"] as string;
+            this.assertContains(this.loadError(name + ":\n  bogus: 1\n"), "unknown key 'bogus' in section " + name + " of " + this.file());
+            this.assertContains(this.loadError(name + ":\n" + (c["wrong"] as string)), "key '" + (c["wrongKey"] as string) + "' in section " + name + " of " + this.file() + " must be");
+        }
+    }
+
+    @test
+    func profilerBarSectionFollowsTheEnvironmentWithoutEnabled(): void {
+        this.assertFalse(gebweb.TestClient(this.configured("profilerBar: {}\n")).get("/page").text().contains("gebweb-profiler-bar"));
+        sys.setenv("GEBWEB_ENV", "dev");
+        this.assertTrue(gebweb.TestClient(this.configured("profilerBar: {}\n")).get("/page").text().contains("gebweb-profiler-bar"));
+    }
+
+    @test
+    func requiredSectionKeysFailStartup(): void {
+        for (yaml in ["staticAssets: {}\n", "jwks: {}\n"]) {
+            string message = "";
+            try {
+                gebweb.TestClient(this.configured(yaml as string));
+            } catch (Error error) {
+                message = error.message;
+            }
+            this.assertContains(message, "gebweb config: the " + (yaml as string).split(":")[0] + " section needs");
+        }
+    }
+
+    @test
+    func assetsAndViewsFromSectionsWorkTogether(): void {
+        io.writeText(this.dir + "/one/page.html", "{{ asset(\"app.css\") }}");
+        let app = this.configured("views:\n  dir: \"" + this.dir + "/one\"\nstaticAssets:\n  dir: \"" + this.dir + "/public\"\n");
+        gebweb.TestClient(app);
+        this.assertTrue(gebweb.view(app, "page.html").startsWith("/assets/app-"));
+    }
+
+    @test
+    func signedUrlsFallBackToTheCsrfSectionSecret(): void {
+        let app = this.configured("csrf:\n  secret: section-secret-0123456789abcdef0123456789\nsignedUrls: {}\n");
+        gebweb.TestClient(app);
+        this.assertTrue(gebweb.signedUrl(app, "/page").contains("signature="));
+    }
+}

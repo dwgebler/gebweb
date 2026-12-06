@@ -8,10 +8,23 @@ normally returns 403 Problem Details before the controller runs. Use it alongsid
 parameterized SQL, output escaping and [browser security headers](27-security.md).
 Signatures catch known patterns; they cannot establish that input is safe.
 
+The WAF has no configuration section: its options include callables (block
+hooks, loggers, custom checks), so it is installed in code with
+`gebweb.before`. The security headers come from the `security` section.
+
 ## Start with observable rules
 
-This application installs security headers before the WAF, logs matched rule
-names and verifies that ordinary requests still reach the controller:
+Turn on the security headers in `config/services.yaml`. Section middleware
+runs ahead of every gate the application registers, so blocked responses get
+the headers too:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+security: {}
+```
+
+This application installs the WAF, logs matched rule names and verifies that
+ordinary requests still reach the controller:
 
 <!-- doctest:file waf_app.gb -->
 ```gb
@@ -27,7 +40,6 @@ class WafSearch {
 
 export func build(dict<string, any> opts): gebweb.GebwebApp {
     let app = gebweb.app();
-    gebweb.useSecurity(app);
     gebweb.before(app, gebweb.waf(opts));
     return app;
 }

@@ -1,0 +1,70 @@
+/**
+ * @title Inherited health checks
+ * @summary `@HealthCheck` methods a probe class inherits run like its own, for
+ * a parent in the same module or another one, through useHealth, useOps and
+ * the health section's checks.
+ */
+import test;
+import io;
+import json;
+import gebweb;
+import health_inherited_donor as donor;
+
+class LocalBase {
+    @HealthCheck(name: "local", kind: "readiness")
+    func local(): bool {
+        return true;
+    }
+}
+
+class LocalSub extends LocalBase {
+    @HealthCheck(name: "own", kind: "readiness")
+    func own(): bool {
+        return true;
+    }
+}
+
+class RemoteSub extends donor.SharedProbes {}
+
+func checkNames(gebweb.TestClient client, string path): list<string> {
+    let checks = json.parse(client.get(path).body as string)["checks"] as dict<string, any>;
+    list<string> names = [];
+    for (name in checks.keys()) {
+        names.push(name as string);
+    }
+    return names.sorted();
+}
+
+class InheritedHealthTest extends test.Test {
+    @test
+    func useHealthRunsInheritedProbes(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useHealth(app, [LocalSub(), RemoteSub(), donor.DonorProbes()]);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(["local", "own", "shared"], checkNames(client, "/readyz"));
+        this.assertEquals(["pulse"], checkNames(client, "/healthz"));
+        this.assertEquals(200, client.get("/readyz").status);
+    }
+
+    @test
+    func useOpsRunsInheritedProbes(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useOps(app, [LocalSub(), RemoteSub()]);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(["local", "own", "shared"], checkNames(client, "/readyz"));
+        this.assertEquals(["pulse"], checkNames(client, "/healthz"));
+    }
+
+    @test
+    func healthSectionChecksRunInheritedProbes(): void {
+        let dir = io.tempDir("gebweb-health-inherited-");
+        defer io.remove(dir);
+        string file = dir + "/services.yaml";
+        io.writeText(file, "health:\n  checks: [LocalSub, RemoteSub, DonorProbes]\n");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, file);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(["local", "own", "shared"], checkNames(client, "/readyz"));
+        this.assertEquals(["pulse"], checkNames(client, "/healthz"));
+    }
+}

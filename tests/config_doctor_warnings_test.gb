@@ -1,0 +1,126 @@
+/**
+ * @title Configuration warnings for gebweb doctor
+ * @summary A section that a code call overrides yields a warning naming the
+ * section, the file it came from and the call; disabled sections, bare calls
+ * and sections code leaves alone yield none.
+ */
+import test;
+import io;
+import db;
+import gebweb;
+import gebweb.app as appmod;
+import web.session as wsess;
+
+class TokenGuard implements gebweb.DocsGuard {
+    func deny(gebweb.Request request): ?dict<string, any> {
+        return null;
+    }
+}
+
+class Queue {
+    func publish(any payload): void {}
+
+    func consume(callable handler): void {}
+
+    func close(): void {}
+}
+
+class ConfigDoctorWarningsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-doctor-warnings-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func file(): string {
+        return this.dir + "/services.yaml";
+    }
+
+    @test
+    func featureSectionOverriddenByCode(): void {
+        let app = this.configured("session:\n  driver: memory\ncsrf:\n  secret: section-secret-AAAAAAAAAAAAAAAA\n");
+        gebweb.useSession(app, wsess.memorySessionStore(600));
+        this.assertEquals(
+            ["session section in " + this.file() + " is ignored: useSession(app, ...) in code configures session"],
+            appmod.configurationWarnings(app)
+        );
+    }
+
+    @test
+    func hookSectionOverriddenByCode(): void {
+        let app = this.configured("docsAuth:\n  guard: TokenGuard\n");
+        gebweb.useDocsAuth(app, gebweb.bearerTokenGuard("docs-token"));
+        this.assertEquals(
+            ["docsAuth section in " + this.file() + " is ignored: useDocsAuth(app, ...) in code configures docsAuth"],
+            appmod.configurationWarnings(app)
+        );
+    }
+
+    @test
+    func databaseDefaultReplacedByCodeRegistration(): void {
+        let app = this.configured("database:\n  url: \"sqlite:" + this.dir + "/app.db\"\n");
+        gebweb.registerInstance(app, db.Connection, db.connect("sqlite::memory:"));
+        this.assertEquals(
+            ["database section in " + this.file() + " is ignored for the default connection: registerInstance(app, db.Connection, ...) in code registers it"],
+            appmod.configurationWarnings(app)
+        );
+    }
+
+    @test
+    func databaseWithOnlyNamedConnectionsIsNotWarned(): void {
+        let app = this.configured("database:\n  connections:\n    reports:\n      url: \"sqlite:" + this.dir + "/reports.db\"\n");
+        gebweb.register(app, db.Connection, func(): db.Connection { return db.connect("sqlite::memory:"); });
+        this.assertEquals([], appmod.configurationWarnings(app));
+    }
+
+    @test
+    func messagingSectionReplacedByCodeHandle(): void {
+        let app = this.configured("messaging:\n  orders:\n    url: \"amqp://guest:hush@127.0.0.1:1/\"\n    queue: orders\n");
+        gebweb.useMessageQueue(app, "orders", Queue());
+        this.assertEquals(
+            ["messaging section in " + this.file() + " is ignored: useMessageQueue(app, ...) in code configures messaging"],
+            appmod.configurationWarnings(app)
+        );
+    }
+
+    @test
+    func disabledBareAndUntouchedSectionsAreNotWarned(): void {
+        let app = this.configured("etag:\n  enabled: false\nsession:\n  driver: memory\ncsrf:\n  secret: section-secret-AAAAAAAAAAAAAAAA\n");
+        gebweb.useEtag(app, {"weak": true});
+        gebweb.useSession(app);
+        this.assertEquals([], appmod.configurationWarnings(app));
+    }
+
+    @test
+    func importedSectionNamesItsOwnFile(): void {
+        io.writeText(this.dir + "/sessions.yaml", "session:\n  driver: memory\n");
+        let app = this.configured("imports:\n  - sessions.yaml\n");
+        gebweb.useSession(app, wsess.memorySessionStore(600));
+        this.assertEquals(
+            ["session section in " + this.dir + "/sessions.yaml is ignored: useSession(app, ...) in code configures session"],
+            appmod.configurationWarnings(app)
+        );
+    }
+
+    @test
+    func warningsAreSortedBySection(): void {
+        let app = this.configured("session:\n  driver: memory\nbroadcast:\n  queueSize: 5\n");
+        gebweb.useSession(app, wsess.memorySessionStore(600));
+        gebweb.useBroadcast(app, {"queueSize": 9});
+        let warnings = appmod.configurationWarnings(app);
+        this.assertEquals(2, warnings.length());
+        this.assertTrue(warnings[0].startsWith("broadcast section"));
+        this.assertTrue(warnings[1].startsWith("session section"));
+    }
+}

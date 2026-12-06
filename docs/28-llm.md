@@ -10,7 +10,21 @@ model interchangeable; the supported combinations are listed below.
 
 ## Wiring
 
-The factory selects an adapter and stores its configuration. Constructing it
+An `llm` section in `config/services.yaml` builds the client without code;
+its keys are the options of `gebweb.llmClient`:
+
+```yaml
+llm:
+  provider: openai
+  apiKey: "%env(OPENAI_API_KEY)%"
+```
+
+`gebweb.useLlm(app, client)` replaces the section, and `gebweb doctor`
+reports the section it overrides; with no client it reads the section. See
+[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
+
+In code, `gebweb.llmClient(opts)` builds the client and `gebweb.useLlm`
+registers it. The factory selects an adapter and stores its configuration. Constructing it
 does not contact the provider or verify credentials/model access. This
 complete example makes no network calls:
 
@@ -36,11 +50,10 @@ true
 true
 ```
 
-Register the client before constructing consumers. `gebweb.app()` discovers
-loaded controllers lazily, so registration before the first request works.
-An explicit `gebweb.app([ControllerClass])` list or `addControllers` constructs
-controllers immediately: configure the app first, then add them. Replacing a
-client later does not update a client already held by a constructed service.
+Register the client before constructing consumers. Controllers, listed or
+discovered, are built when the app starts, so registration before the first
+request works. Replacing a client later does not update a client already held
+by a constructed service.
 
 ## Using the client in handlers
 
@@ -214,7 +227,8 @@ The facade forwards other options to the selected stdlib adapter:
 |--------|------------|-----------------------|
 | `apiKey` | OpenAI, Anthropic | Required; load from application secrets. |
 | `region` | Bedrock | Required. |
-| `accessKey`, `secretKey` | Bedrock | Both required explicitly. |
+| `accessKey`, `secretKey` | Bedrock | Both required in code; the `llm` section falls back to `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. |
+| `sessionToken` | Bedrock | Omitted; set it for temporary credentials. The `llm` section reads `AWS_SESSION_TOKEN` when it reads the key pair from the environment. |
 | `timeoutMs` | All | `600000` (ten minutes) for non-streaming HTTP calls; choose a deadline suited to the application. `0` disables that deadline. |
 | `endpoint` | OpenAI | `https://api.openai.com` |
 | `endpoint` | Anthropic | `https://api.anthropic.com` |
@@ -225,11 +239,25 @@ The facade forwards other options to the selected stdlib adapter:
 
 Endpoints are base URLs; adapters append their API paths. An arbitrary
 compatible-looking service may use different paths, authentication or request
-fields. The Bedrock adapter takes explicit signing credentials; it does not
-load an AWS credential chain or accept a session-token option.
+fields. The Bedrock adapter takes explicit signing credentials and an optional
+session token; it does not load an AWS credential chain or refresh temporary
+credentials.
 
-For production, load credentials and an account-enabled model during setup.
-This module can supply the `build(conn)` function used by the
+For production, configure the client and an account-enabled model from the
+environment:
+
+```yaml
+llm:
+  provider: anthropic
+  apiKey: "%env(ANTHROPIC_API_KEY)%"
+  timeoutMs: 15000
+parameters:
+  llm.model: "%env(LLM_MODEL)%"
+```
+
+A missing `ANTHROPIC_API_KEY` fails startup, naming the variable; the
+`llm.model` parameter resolves when it is read. The same setup in code loads
+the credentials during construction. This module can supply the `build(conn)` function used by the
 [standard entry point](01-getting-started.md); it is type-checked without
 reading environment variables or contacting a provider during these examples:
 
@@ -339,7 +367,7 @@ use as executable instructions.
 | Framework API | Behavior |
 |---------------|----------|
 | `gebweb.llmClient(opts)` | Thin wrapper around `llm.client(opts)`; returns `llm.Client`. |
-| `gebweb.useLlm(app, client)` | Registers an implementation for DI and stores it on the app; returns the app. |
+| `gebweb.useLlm(app, client = null)` | Registers an implementation for DI and stores it on the app, or with none the `llm` section's; returns the app. |
 | `gebweb.llm(app)` | Returns that client or null before registration. |
 
 The underlying interface is `llm.Client`, an alias of `llm.contract.Client`.

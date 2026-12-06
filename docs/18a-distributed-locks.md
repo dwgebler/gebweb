@@ -4,14 +4,23 @@
 
 A distributed lock lets one process, out of every instance of the app, do a
 piece of work at a time: rebuild a report, charge a subscription, or run a
-scheduled task. `gebweb.useLocks(app)` chooses where locks live and
-`gebweb.locks(app)` hands them out.
+scheduled task. A `locks` section in `config/services.yaml` chooses where
+locks live (see [Configuration](#configuration)) and `gebweb.locks(app)` hands
+them out.
 
 A lock is a lease: it has an owner token and an expiry. Only the owner can
 release or extend it, and once it expires anyone can take it, so a crashed
 holder never blocks the work for longer than the lease.
 
 ## Acquiring a lock
+
+The examples keep locks in process memory:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+locks:
+  driver: memory
+```
 
 `acquire(key, ttlSeconds)` returns a `gebweb.Lock`, or null when another owner
 holds the key. `release()` and `extend(ttlSeconds)` return false once the lock
@@ -23,7 +32,6 @@ import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useLocks(app, gebweb.MemoryLockStore());
 let locks = gebweb.locks(app);
 
 let lock = locks.acquire("invoice:42", 30);
@@ -62,7 +70,6 @@ import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useLocks(app, gebweb.MemoryLockStore());
 let locks = gebweb.locks(app);
 
 io.println(locks.withLock("report", 60, func(): string { return "built"; }));
@@ -137,44 +144,48 @@ CREATE TABLE gebweb_locks (
 The Redis store sets `<prefix><key>` (prefix `gebweb:lock:`) to the owner
 token with a millisecond expiry, and releases and extends with a script that
 first checks the token, so expiry follows the Redis server clock. It takes
-`address` with optional `password`, `db` and `poolSize`, or `client` (one
+`address` with optional `password`, `db`, `poolSize` and `tls`, or `client` (one
 Redis client, used by one caller at a time), or `pool`. Unlike the Redis cache
 store it does not fail open: a Redis error is raised to the caller.
 
 ## Configuration
 
-With no store argument, `useLocks` builds the store from the `locks:` section
-of `config/services.yaml`:
+A `locks:` section in `config/services.yaml` turns locks on when the app
+starts, or at the first `gebweb.locks(app)` before that; `enabled: false`
+leaves them off:
 
 ```yaml
 locks:
   driver: redis
-  address: "%env(REDIS_ADDR)%"
+  client: locking
   prefix: "myapp:lock:"
   pollMs: 50
 ```
 
 | Driver | Options |
 |--------|---------|
-| `database` (default) | `connection` (`@service-id`; defaults to the registered `db.Connection`), `table` (`gebweb_locks`), `install` (`true`) |
-| `redis` | `client` (`@service-id` of a Redis client) or `address` with `password`, `db` and `poolSize`; `prefix` (`gebweb:lock:`) |
+| `database` (default) | `connection` (a declared connection name or `@service-id`; defaults to the default connection), `table` (`gebweb_locks`), `install` (`true`) |
+| `redis` | `client` (a client of the [`redis` section](29-services-yaml.md#redis-clients), or `@service-id` of a Redis client) or `address` with `password`, `db`, `poolSize` and `tls`; `prefix` (`gebweb:lock:`); with neither, the default client of the `redis` section |
 | `memory` | none |
 
-`pollMs` applies to every driver, and `opts.pollMs` on `useLocks` overrides
-it. With no section the database driver is used on the registered
-`db.Connection`:
+`pollMs` applies to every driver. With no `driver` the database driver is
+used on the default connection:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+locks: {}
+```
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-let conn = db.connect("sqlite", ":memory:");
-gebweb.registerInstance(app, db.Connection, conn);
-gebweb.useLocks(app);
 gebweb.locks(app).acquire("nightly", 60);
+let conn = gebweb.connection(app);
 io.println(conn.query("SELECT lock_key FROM gebweb_locks").all()[0]["lock_key"]);
 ```
 
@@ -182,8 +193,12 @@ io.println(conn.query("SELECT lock_key FROM gebweb_locks").all()[0]["lock_key"])
 nightly
 ```
 
-An unknown driver or an option the driver does not accept raises an error
-naming it. `gebweb.lockStoreFromConfig(app, config)` builds a store from a
+In code, `gebweb.useLocks(app, store)` or `gebweb.useLocks(app, options)`
+replaces the section entirely, and `gebweb doctor` reports the section it
+overrides; `gebweb.useLocks(app)` with neither reads the section, and with no
+section uses the database driver on the default connection. Without a section
+or a call, `gebweb.locks(app)` fails. An unknown driver or an option the driver does not
+accept raises an error naming it. `gebweb.lockStoreFromConfig(app, config)` builds a store from a
 dictionary shaped like the section without registering it.
 
 ## Custom stores
@@ -193,7 +208,8 @@ owner's token and, where relevant, a TTL in milliseconds:
 `acquire(key, token, ttlMs)`, `release(key, token)` and
 `extend(key, token, ttlMs)`, each returning whether it succeeded. Acquire must
 succeed only when the key is free or its lease has expired, and release and
-extend only for the token that holds an unexpired lease. This one, in
+extend only for the token that holds an unexpired lease. A store instance has
+no configuration key, so register it in code. This one, in
 `src/audited_locks.gb`, logs each lock taken:
 
 <!-- doctest:file audited_locks.gb -->

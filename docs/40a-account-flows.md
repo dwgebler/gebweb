@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.49.0 or later with Gebweb 1.12.1.
+Use Geblang 1.49.0 or later with Gebweb 1.13.0.
 
 Most applications with password sign-in need the same account flows. Gebweb's
 auth flows kit supplies them as services over your own user store:
@@ -13,7 +13,8 @@ auth flows kit supplies them as services over your own user store:
 - TOTP two-factor sign-in (RFC 6238) with recovery codes;
 - lockout after repeated failed sign-ins, per account and per client address.
 
-`gebweb.useAuthFlows` can also mount ready-made `/auth/...` routes that answer
+An `auth_flows` section in `config/services.yaml`, or `gebweb.authFlows` in
+code, configures them, and they can also mount ready-made `/auth/...` routes that answer
 JSON to API clients and HTML forms to browsers. Read
 [Building authentication](40-authentication.md) and [Authentication and roles](08-auth.md)
 first; this chapter builds on sessions, [signed URLs](27b-signed-urls.md),
@@ -36,15 +37,38 @@ them in the provider if your ids are integers.
 | `isVerified(user)` / `markVerified(user)` | Read and set the verified flag. |
 
 The application below keeps its accounts in an `@Entity` table with a
-`SqlRepository`, implements the provider, and wires the flows. Put it in
-`src/accounts_app.gb`:
+`SqlRepository` and implements the provider. Configuration wires the rest:
+the database, sessions, signed links, the mailer, the user class and the
+flows, named by the provider class:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:accounts.db"
+session:
+  driver: memory
+signedUrls:
+  keys: "%env(AUTH_SECRET:-example-only-secret-of-at-least-32-chars)%"
+mailer:
+  url: "memory:"
+  from: "Example <accounts@example.test>"
+auth:
+  user: User
+auth_flows:
+  provider: Users
+  secret: "%env(AUTH_SECRET:-example-only-secret-of-at-least-32-chars)%"
+  issuer: Example
+```
+
+The `memory:` mailer keeps sent mail for the check below; in production,
+`MAILER_URL` replaces it, and `AUTH_SECRET` replaces the example secret. Put
+the application in `src/accounts_app.gb`:
 
 <!-- doctest:file accounts_app.gb -->
 ```gb
 module accounts_app;
 import db;
 import gebweb;
-import web.session as session;
 
 @Entity("users")
 export class User {
@@ -59,8 +83,8 @@ export class User {
 }
 
 export class UserRepository extends gebweb.SqlRepository<User> {
-    func UserRepository(any database) {
-        parent(database, User);
+    func UserRepository(db.Connection conn) {
+        parent(conn, User);
     }
 }
 
@@ -127,37 +151,55 @@ class AccountController {
     }
 }
 
-export func build(db.Connection conn, string secret, any mailer): gebweb.GebwebApp {
+export func migrate(db.Connection conn): void {
     conn.migrate([
         {
             "id": "001_users",
             "sql": "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)",
         },
     ]);
-    gebweb.migrateAuthFlows(conn);
+}
+```
+
+DI builds `Users` at startup with its repository, and the section mounts the
+[routes](#routes). The flows' authenticator reads the flow's session and
+remember-me cookie, and joins the app's authentication by itself; the `auth`
+section's `user` makes user injection work alongside `@Auth` and
+`@RequiresVerified`. The `secret` derives the keys that seal TOTP secrets and
+hash recovery codes; keep it out of source control, and keep it stable,
+because changing it invalidates enrolled authenticators. Without it, the CSRF
+secret is used.
+
+The same setup in code is a `build` function, here in `src/accounts_code.gb`:
+
+<!-- doctest:file accounts_code.gb -->
+```gb
+module accounts_code;
+import accounts_app;
+import db;
+import gebweb;
+import web.session as session;
+
+export func build(db.Connection conn, string secret, any mailer): gebweb.GebwebApp {
     let app = gebweb.app();
     gebweb.useSession(app, session.memorySessionStore(3600));
     gebweb.useSignedUrls(app, {"keys": [secret]});
     gebweb.useMailer(app, mailer);
-    let flows = gebweb.authFlows(app, Users(UserRepository(conn)), {
+    let flows = gebweb.authFlows(app, accounts_app.Users(accounts_app.UserRepository(conn)), {
         "connection": conn,
         "secret": secret,
         "issuer": "Example",
     });
-    gebweb.useAuth(app, User, [flows.authenticator()]);
+    gebweb.useAuth(app, accounts_app.User, [flows.authenticator()]);
     gebweb.useAuthFlows(app);
     return app;
 }
 ```
 
-The order matters only in that `authFlows` comes before `useAuthFlows`, and
-the session store must exist before the first request. `flows.authenticator()`
-reads the flow's session and remember-me cookie; give it to `useAuth` with your
-user class so `@Auth`, user injection and `@RequiresVerified` work. The
-`secret` derives the keys that seal TOTP secrets and hash recovery codes; keep
-it out of source control, and keep it stable, because changing it invalidates
-enrolled authenticators. Without `opts.secret`, the CSRF secret from `useCsrf`
-is used.
+`authFlows` comes before `useAuthFlows`, and the session store must exist
+before the first request. A `useAuth` chain that does not list
+`flows.authenticator()` gets it appended. Each call wins over its section,
+and `gebweb doctor` reports the sections code overrides.
 
 This check signs a user in, shows the generic failure, and runs a password
 reset through the in-memory mailer:
@@ -166,19 +208,19 @@ reset through the in-memory mailer:
 ```gb
 import accounts_app;
 import crypt;
-import db;
 import gebweb;
 import io;
 
-let conn = db.connect("sqlite", ":memory:");
-let mailer = gebweb.memoryMailer();
-let app = accounts_app.build(conn, "example-only-secret-of-at-least-32-chars", mailer);
+let app = gebweb.app([], {"docs": false});
+let client = gebweb.TestClient(app);
+let conn = gebweb.connection(app);
+accounts_app.migrate(conn);
 let user = accounts_app.User();
 user.email = "ada@example.test";
 user.passwordHash = crypt.passwordHash("correct horse");
 accounts_app.UserRepository(conn).save(user);
+let mailer = gebweb.mailer(app) as gebweb.MemoryMailer;
 
-let client = gebweb.TestClient(app);
 io.println(client.post("/auth/login", {"email": "ada@example.test", "password": "wrong"}).status);
 io.println(client.post("/auth/login", {"email": "nobody@example.test", "password": "wrong"}).status);
 let login = client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"});
@@ -199,7 +241,6 @@ io.println(
 );
 io.println(client.post("/auth/password/reset", {"token": token, "password": "another one"}).status);
 io.println(client.request("GET", "/me", null, {"Cookie": sid}).status);
-conn.close();
 ```
 
 ```text
@@ -417,36 +458,79 @@ never proposes to drop:
 | `gebweb_auth_totp` | The sealed TOTP secret, whether enrolment is confirmed, and the last accepted step. |
 | `gebweb_auth_recovery_codes` | Hashes of the unused recovery codes. |
 
-Create them in one of two ways:
+The flows create whichever of them are missing on their connection at startup
+(or on first use, if that comes earlier), leaving existing tables untouched, so
+the example above needs no migration step. For explicit control:
 
-- `gebweb.migrateAuthFlows(conn)` creates whatever is missing, like the example
-  above. It is safe to call at every start.
+- `gebweb.migrateAuthFlows(conn)` creates whatever is missing on `conn`, and
+  `gebweb.migrateAuthFlows(app, connection = "default")` does the same on the
+  app's default or a named connection. Both are safe to call at every start.
 - `gebweb migrate create auth_flows --auth-flows` writes a versioned migration
   with the same tables, an index on `gebweb_auth_tokens.user_id` and a `down`
   block; apply it with `gebweb migrate up`. See [migrations](17-migrations.md).
 
-The flows use `opts.connection` directly, never the request transaction from
-`useTransactions`, so a failed sign-in is counted even when the request rolls
-back.
+Inside a request transaction on their connection, such as an `@Auth` route
+marked `@Transactional`, the flows run their statements in that transaction,
+so they never wait for it. What the response already depends on is kept when
+the request rolls back: failed sign-in counts, issued and rotated tokens,
+spent two-factor codes, and the sign-out a copied remember-me token causes.
+Changes your code asks for, such as `invalidateSessions` or `unlock`, roll
+back with the request. See [Transactions](06c-transactions.md).
 
 ## Configuration
 
 `gebweb.authFlows(app, provider, opts)` configures the flows once per app and
 returns them; `gebweb.authFlows(app)` returns them later, and the `AuthFlows`
-type is registered for constructor injection. An `auth_flows:` section in
-`config/services.yaml` supplies defaults for every option except `connection`
-and `clock`, with the usual markers:
+type is registered for constructor injection.
+
+An `auth_flows:` section in `config/services.yaml` takes every option except
+`clock`, with the usual markers; there `connection` takes a connection name.
+With `provider`, the name of a class implementing `gebweb.UserProvider`, the
+section configures the flows itself and mounts the [routes](#routes):
 
 ```yaml
 auth_flows:
+  provider: AccountProvider
   secret: "%secret(auth_flows_secret)%"
   passwordMinLength: 12
   lockoutMaxFailures: 10
+  routes:
+    homePath: /dashboard
 ```
+
+DI builds the provider at startup, so its constructor can take a repository
+or a `db.Connection`; `gebweb.authFlows(app)` before startup builds it then.
+`routes` is `true` (the default), `false` for no routes, or the options of
+`useAuthFlows`. The routes are listed when the file loads and built at
+startup. A section without `provider` fails startup unless code configures
+the flows.
+
+The flows' authenticator joins the app's authentication, so a configuration
+needs no authentication code. With an `auth` section it runs after the
+section's listed `authenticators` and before `apiKey`, `jwt` and `session`,
+and the section may name only `user`:
+
+```yaml
+auth:
+  user: User
+auth_flows:
+  provider: AccountProvider
+```
+
+Without an `auth` section the flows authenticate on their own: `@Auth`,
+`@RequiresRole`, `@RequiresPermission` and `@RequiresVerified` work, but
+handlers cannot receive the user as a typed parameter until `auth` names its
+class. The `auth_flows` section applies before the `auth` section at startup.
+
+A `gebweb.authFlows(app, provider, opts)` call ignores the whole section:
+the flows use only `opts`, and the section mounts no routes. A bare
+`gebweb.authFlows(app)` reads the section. A `gebweb.useAuthFlows(app, opts)`
+call replaces the section's routes. See
+[Hook sections](29-services-yaml.md#hook-sections).
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `connection` | required | The `db.Connection` holding the flow tables. |
+| `connection` | the default connection | The `db.Connection`, or the name of a connection declared in the [database section](29-services-yaml.md#databases), holding the flow tables. An unknown name or a missing default fails startup. |
 | `secret` | the CSRF secret | At least 32 characters; derives the sealing and hashing keys. |
 | `clock` | system time | A callable returning Unix seconds; inject one in tests. |
 | `issuer` | the app title | The issuer shown in authenticator apps. |
@@ -477,9 +561,9 @@ yourself; see [testing](14-testing.md).
 |---------|---------|
 | `gebweb.authFlows(app, provider, opts)` / `gebweb.authFlows(app)` | Configure, then fetch, the `AuthFlows` service. |
 | `gebweb.useAuthFlows(app, opts)` | Mount the `/auth/...` routes. |
-| `gebweb.migrateAuthFlows(conn)` | Create missing flow tables. |
+| `gebweb.migrateAuthFlows(conn)` / `gebweb.migrateAuthFlows(app, connection = "default")` | Create missing flow tables on a connection, or on the app's default or named connection. |
 | `gebweb.UserProvider` | The account-store contract you implement. |
-| `flows.authenticator()` | Session and remember-me authenticator for `useAuth`. |
+| `flows.authenticator()` | Session and remember-me authenticator; joins the app's authentication automatically. |
 | `flows.attempt`, `completeLogin`, `beginTwoFactor`, `logout` | Sign-in building blocks for custom routes. |
 | `flows.sendVerification`, `verifyEmail` | Email verification. |
 | `flows.requestPasswordReset`, `resetPassword`, `changePassword`, `passwordProblem` | Passwords. |

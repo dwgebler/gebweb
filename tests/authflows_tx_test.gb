@@ -1,0 +1,128 @@
+/**
+ * @title Account flows inside request transactions
+ * @summary The flows' statements join a request transaction on their
+ * database, so @Auth on a @Transactional route never waits for it, on an
+ * in-memory or a file SQLite database. Sign-in bookkeeping that the response
+ * depends on (failed sign-in counts, rotated remember-me tokens) survives a
+ * rolled-back request; a session sign-out made by a rolled-back request does not.
+ */
+import test;
+import io;
+import gebweb;
+import authflows_tx_donor as donor;
+
+func dropSession(gebweb.TestClient client): void {
+    client.cookieJar().setCookies("http://localhost/", [{"name": "geb_sid", "value": "", "path": "/"}]);
+}
+
+class AuthFlowsTransactionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-flows-tx-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func databases(): list<string> {
+        return ["sqlite::memory:", "sqlite:" + this.dir + "/app.db"];
+    }
+
+    func configured(string url, string extra = ""): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"" + url + "\"\nsession:\n  driver: memory\nauth:\n  user: Member\nauth_flows:\n  provider: Members\n  secret: " + donor.TX_SECRET + "\n" + extra
+        );
+        let app = gebweb.app([donor.TxPages], {"docs": false, "env": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func seeded(string url, string extra = ""): gebweb.TestClient {
+        let app = this.configured(url, extra);
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        (gebweb.authFlows(app).provider as donor.Members).add("ada", "ada@example.test", "correct horse");
+        return client;
+    }
+
+    func login(gebweb.TestClient client, bool remember = false): int {
+        dict<string, any> form = {"email": "ada@example.test", "password": "correct horse"};
+        if (remember) {
+            form["remember"] = true;
+        }
+        return client.post("/auth/login", form).status;
+    }
+
+    @test
+    func authOnATransactionalRouteCommits(): void {
+        for (url in this.databases()) {
+            let client = this.seeded(url);
+            this.assertEquals(200, this.login(client));
+            this.assertEquals(201, client.post("/notes", {"body": "first"}).status);
+            this.assertEquals(1, client.get("/notes").json());
+            this.assertEquals(401, gebweb.TestClient(client.app).post("/notes", {"body": "anon"}).status);
+        }
+    }
+
+    @test
+    func aRolledBackRequestKeepsTheSession(): void {
+        for (url in this.databases()) {
+            let client = this.seeded(url);
+            this.login(client);
+            this.assertEquals(422, client.post("/notes", {"body": "kept out", "status": 422}).status);
+            this.assertEquals(0, client.get("/notes").json());
+            this.assertEquals(201, client.post("/notes", {"body": "second"}).status);
+        }
+    }
+
+    @test
+    func aSignOutEverywhereRollsBackWithItsRequest(): void {
+        for (url in this.databases()) {
+            let client = this.seeded(url);
+            this.login(client);
+            this.assertEquals(500, client.post("/sign-out-everywhere/500", {}).status);
+            this.assertEquals(200, client.get("/notes").status);
+            this.assertEquals(200, client.post("/sign-out-everywhere/200", {}).status);
+            this.assertEquals(401, client.get("/notes").status);
+        }
+    }
+
+    @test
+    func failedSignInsCountThroughRolledBackRequests(): void {
+        for (url in this.databases()) {
+            let client = this.seeded(url, "transactions:\n  all: true\n");
+            for (attempt in range(1, 5)) {
+                this.assertEquals("invalid", client.post("/check-password", {"body": "wrong"}).json()["result"]);
+            }
+            this.assertEquals("locked", client.post("/check-password", {"body": "correct horse"}).json()["result"]);
+            this.assertEquals(429, this.login(client));
+        }
+    }
+
+    @test
+    func aRotatedRememberTokenSurvivesARolledBackRequest(): void {
+        for (url in this.databases()) {
+            let client = this.seeded(url);
+            this.assertEquals(200, this.login(client, true));
+            dropSession(client);
+            this.assertEquals(422, client.post("/notes", {"body": "rolled back", "status": 422}).status);
+            dropSession(client);
+            this.assertEquals(201, client.post("/notes", {"body": "remembered"}).status);
+            this.assertEquals(1, client.get("/notes").json());
+        }
+    }
+
+    @test
+    func aTestTransactionCoversTheFlows(): void {
+        let app = this.configured("sqlite::memory:");
+        (gebweb.authFlows(app).provider as donor.Members).add("ada", "ada@example.test", "correct horse");
+        let client = gebweb.TestClient(app, {"cookieJar": true, "transaction": true});
+        this.assertEquals(200, this.login(client));
+        this.assertEquals(201, client.post("/notes", {"body": "in test"}).status);
+        client.rollback();
+        this.assertEquals(0, gebweb.database(app).queryOne("SELECT COUNT(*) AS n FROM tx_notes")["n"]);
+    }
+}

@@ -8,21 +8,22 @@ import (
 	"text/tabwriter"
 )
 
-// runDlq operates on failed gebweb_jobs rows directly via $DATABASE_URL, like migrate.
+// runDlq operates on failed gebweb_jobs rows directly, on the database migrate resolves.
 func runDlq(args []string) int {
 	if hasHelpFlag(args) || len(args) == 0 {
 		printDlqHelp(os.Stdout)
 		return 0
 	}
 	op := args[0]
-	fmt.Fprintln(os.Stderr, "gebweb worker dlq: legacy DATABASE_URL mode; use --entry app.worker for the configured queue")
-	ids, all := dlqTargets(args[1:])
-	driver, _, derr := splitDSN(os.Getenv("DATABASE_URL"))
-	db, err := openMigrationDB()
-	if err != nil || derr != nil {
-		if derr != nil {
-			err = derr
-		}
+	fmt.Fprintln(os.Stderr, "gebweb worker dlq: legacy database mode; use --entry app.worker for the configured queue")
+	connection, rest, err := connectionFlag(args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb worker dlq: %v\n", err)
+		return 2
+	}
+	ids, all := dlqTargets(rest)
+	db, driver, err := openMigrationDB(connection)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb worker dlq: %v\n", err)
 		return 1
 	}
@@ -141,10 +142,12 @@ func dlqMutate(db *sql.DB, driver, baseSQL string, ids []string, all bool) (int,
 }
 
 func printDlqHelp(w io.Writer) {
-	fmt.Fprintln(w, "Usage: gebweb worker dlq <list|retry|purge> [job-id ...] [--all]")
+	fmt.Fprintln(w, "Usage: gebweb worker dlq <list|retry|purge> [job-id ...] [--all] [--connection NAME]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Inspect and recover jobs that exhausted their retries (status 'failed').")
-	fmt.Fprintln(w, "Without --entry: legacy $DATABASE_URL mode, like `gebweb migrate`.")
+	fmt.Fprintln(w, "Without --entry: legacy mode on the database `gebweb migrate` uses")
+	fmt.Fprintln(w, "(DATABASE_URL or the database section of config/services.yaml;")
+	fmt.Fprintln(w, "--connection NAME picks a named connection).")
 	fmt.Fprintln(w, "Use --entry app.worker for the application's configured queue.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  list                    show failed jobs")

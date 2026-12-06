@@ -10,16 +10,28 @@ Two features keep repeated requests cheap and safe:
   client sent twice after a timeout, replay the first response instead of
   running twice.
 
+Each needs a store. The `cache` and `idempotency` sections of
+`config/services.yaml` build them at startup; code can register a store
+instead.
+
 ## Caching responses
 
-Register a cache store, then mark the routes to cache:
+Turn on the stores in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+cache:
+  ttl: 3600
+idempotency: {}
+```
+
+Then mark the routes to cache:
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
 import store;
-import web.cache as cache;
 
 let calls = store.Store();
 
@@ -32,9 +44,7 @@ class CatalogController {
     }
 }
 
-let app = gebweb.app();
-gebweb.useCacheStore(app, cache.memoryCacheStore(3600));
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app());
 io.println(client.get("/catalog").text());
 io.println(client.get("/catalog").text());
 io.println(client.get("/catalog?category=tools").text());
@@ -69,9 +79,26 @@ lifetime for one route, so one store can serve routes with different TTLs.
 `@Cache(ttl: 0)` uses the store's TTL. A store is any object with
 `get(key)` and `set(key, value)`.
 
+The `cache` section builds the store: `driver: memory` (the default, with
+`ttl`, default 300, and `capacity`) or `driver: redis` (with `ttl`, on the
+default or named client of the `redis` section):
+
+```yaml
+cache:
+  driver: redis
+  ttl: 600
+```
+
+In code, `gebweb.useCacheStore(app, store)` registers any store and replaces
+the section; `gebweb.useCacheStore(app)` with no store reads it.
+`gebweb doctor` reports a section that code replaces. See
+[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
+
 `gebweb.redisCacheStore` takes `address`, `ttl` (default 300), `poolSize`,
-`password`, `db`, `prefix`, an existing `pool` from `gebweb.redisPool(opts)`
-to share connections with `redisRateLimit`, and `logger`. With Redis, an entry
+`password`, `db`, `tls` (the `tls` option of the stdlib `redis.connect`),
+`prefix`, an existing `pool` from `gebweb.redisPool(opts)` (which takes the
+same connection options) to share connections with `redisRateLimit`, and
+`logger`. With Redis, an entry
 cached by one instance is served by all of them.
 
 ### What is cached
@@ -95,7 +122,6 @@ one user's response is never served to another:
 ```gb
 import gebweb;
 import io;
-import web.cache as cache;
 
 class Account {
     string id;
@@ -120,7 +146,6 @@ func accountForKey(string key): ?Account {
 }
 
 let app = gebweb.app();
-gebweb.useCacheStore(app, cache.memoryCacheStore(3600));
 gebweb.useAuth(app, Account, [gebweb.apiKeyAuthenticator(accountForKey)]);
 let client = gebweb.TestClient(app);
 io.println(client.request("GET", "/me/feed", null, {"X-API-Key": "key-ada"}).text());
@@ -138,7 +163,13 @@ Output:
 
 Entries are partitioned by the user's `id` field. A user without one is never
 cached. When the id alone does not describe what a user can see, for example
-when the same user belongs to several tenants, set the scope:
+when the same user belongs to several tenants, set the scope with a class
+that implements `gebweb.UserScopeExtractor`, named in the `userScope` section:
+
+```yaml
+userScope:
+  extractor: TenantScope
+```
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -147,12 +178,17 @@ class Member {
     string tenantId;
 }
 
-let app = gebweb.app();
-gebweb.useUserScope(app, func(any user): string {
-    let m = user as Member;
-    return "${m.tenantId}|${m.id}";
-});
+class TenantScope implements gebweb.UserScopeExtractor {
+    func scope(any user): ?string {
+        let m = user as Member;
+        return "${m.tenantId}|${m.id}";
+    }
+}
 ```
+
+The section needs an authenticator, from the `auth` section or code. In code,
+`gebweb.useUserScope(app, TenantScope())` or a function taking the user does
+the same and replaces the section.
 
 Returning an empty string leaves that user uncached. Two users with the same
 scope share entries, so the scope must change wherever the response does.
@@ -166,7 +202,6 @@ Tag cached responses, then invalidate the tag when the data changes:
 import gebweb;
 import io;
 import store;
-import web.cache as cache;
 
 let prices = store.Store();
 
@@ -193,9 +228,7 @@ class ProductController extends gebweb.Controller {
     }
 }
 
-let app = gebweb.app();
-gebweb.useCacheStore(app, cache.memoryCacheStore(3600));
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app());
 io.println(client.get("/products/p1").text());
 prices.set("p1", 80);
 io.println(client.get("/products/p1").text());
@@ -251,9 +284,7 @@ class PaymentController extends gebweb.Controller {
     }
 }
 
-let app = gebweb.app();
-gebweb.useIdempotencyStore(app, gebweb.memoryIdempotencyStore());
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app());
 let key = {"Idempotency-Key": "order-1001"};
 
 let first = client.request("POST", "/payments", {"amount": 500}, key);
@@ -293,9 +324,25 @@ Keys are scoped to the route and method. On a route that requires a user they
 are also scoped to that user, so another user's identical key is a separate
 request; on public routes all clients share keys, so clients must use random,
 unguessable values such as UUIDs. Use `gebweb.memoryIdempotencyStore()` for
-one process and `gebweb.redisCacheStore(opts)` for several: both claim a key
+one process, and `gebweb.redisCacheStore(opts)` or
+`gebweb.databaseIdempotencyStore(conn)` for several: each claims a key
 atomically, so two concurrent duplicates never both run. A file cache store
-cannot guarantee that.
+cannot guarantee that. The database store keeps records in
+`gebweb_idempotency` (created unless `install` is false), keyed by a hash of
+the record key.
+
+The `idempotency` section from the start of this chapter builds the store:
+`driver: memory` (the default), `redis` (with `client`) or `database` (with
+`connection`, `table` and `install`):
+
+```yaml
+idempotency:
+  driver: database
+  connection: default
+```
+
+In code, `gebweb.useIdempotencyStore(app, store)` registers a store and
+replaces the section.
 
 Idempotency guarantees the handler runs once per key, not that its effects
 are applied once if it fails halfway; keep writes inside a transaction as in
@@ -305,12 +352,13 @@ are applied once if it fails halfway; keep writes inside a transaction as in
 
 | API | Purpose |
 |-----|---------|
-| `gebweb.useCacheStore(app, store)` | Register the response cache store. |
+| `gebweb.useCacheStore(app, store = null)` | Register the response cache store, or with none the `cache` section's. |
 | `@Cache(ttl: N, vary: [...], tags: [...])` | Cache a route or a controller's routes. |
 | `gebweb.cacheInvalidate(app, tag)` | Drop every entry with this tag. |
 | `gebweb.useUserScope(app, fn)` | Partition cached entries and idempotency keys per user. |
 | `gebweb.redisCacheStore(opts)` / `gebweb.redisPool(opts)` | Redis-backed store and shared connection pool. |
-| `gebweb.useIdempotencyStore(app, store)` | Register the idempotency store. |
+| `gebweb.useIdempotencyStore(app, store = null)` | Register the idempotency store, or with none the `idempotency` section's. |
+| `gebweb.databaseIdempotencyStore(conn, table = "gebweb_idempotency", install = true)` | Idempotency records in a database table. |
 | `gebweb.memoryIdempotencyStore()` | In-process idempotency store. |
 | `@Idempotent(required, ttl, header, methods)` | Replay retried writes by key. |
 | `import gebweb.cache` | Helpers for custom stores: `cacheKey`, `envelope`, `openEnvelope` and the decorator readers. |

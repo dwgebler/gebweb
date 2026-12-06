@@ -248,10 +248,11 @@ of a dropped WebSocket raises and its `finally` runs. A subscriber whose send
 fails is dropped the same way. `leave` and `hub.close()` (which leaves every
 subscriber) wait for messages already queued to be delivered.
 
-Set the queue length with `gebweb.newHub({"queueSize": n})`, registered as the
-shared service, for example in a `gebweb.register` factory. `queueSize: 0`
-sends directly on the broadcasting task, one subscriber at a time, with no
-queue.
+Set the queue length with `queueSize` in the `broadcast` section (see
+[Configuring the shared hub](#configuring-the-shared-hub)), or in code with
+`gebweb.newHub({"queueSize": n})` registered as the shared service.
+`queueSize: 0` sends directly on the broadcasting task, one subscriber at a
+time, with no queue.
 
 ## Broadcasting across instances
 
@@ -311,10 +312,10 @@ A failed publish is logged as a warning; local delivery is unaffected.
 
 ### Configuring the shared hub
 
-`gebweb.useBroadcast(app)` registers the hub that controllers receive when
-they ask for a `gebweb.Hub`, configured from the `broadcast:` section of
-`config/services.yaml`. To fan out through a broker topic from the
-`messaging` module:
+A `broadcast:` section in `config/services.yaml` registers, when the app
+starts, the hub that controllers receive when they ask for a `gebweb.Hub`; no
+setup code is needed. To fan out through a broker topic from the `messaging`
+module:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
@@ -328,7 +329,8 @@ broadcast:
   instanceId: "%env(HOSTNAME)%"
 ```
 
-Then, during setup:
+In code, a bare `gebweb.useBroadcast(app)` reads the section and registers
+the hub at once, before startup:
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -336,15 +338,17 @@ let app = gebweb.app();
 gebweb.useBroadcast(app);
 ```
 
-Options passed to `useBroadcast(app, opts)` override the section, so code can
-configure the hub without YAML, for example
-`gebweb.useBroadcast(app, {"backplane": gebweb.messagingBackplane(topic)})`.
+Options passed to `useBroadcast(app, opts)` replace the section entirely, so
+code can configure the hub without YAML, for example
+`gebweb.useBroadcast(app, {"backplane": gebweb.messagingBackplane(topic)})`;
+`gebweb doctor` reports the section such a call overrides.
 
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `backplane` | `local` | `local` (no backplane), `memory` (hubs in this process), `messaging` (with `topic`), `redis` (with `redis`), a `gebweb.Backplane`, or `"@service-id"`. |
 | `topic` | none | For `messaging`: options for `messaging.topic`, a topic handle, or `"@service-id"`. |
-| `redis` | none | For `redis`: a `host:port` address, `gebweb.redisBackplane` options, or `"@service-id"` of a `gebweb.redisPool`. |
+| `redis` | none | For `redis`: a `host:port` address, `gebweb.redisBackplane` options, or `"@service-id"` of a `gebweb.redisPool`. With neither `redis` nor `client`, the default client of the [`redis` section](29-services-yaml.md#redis-clients). |
+| `client` | none | For `redis`: a client of the `redis` section, instead of `redis`. |
 | `channel` | `gebweb.broadcast` | The backplane channel the hub publishes and listens on. |
 | `instanceId` | random | This instance's id; echoes carrying it are dropped. Keep it unique per instance. |
 | `queueSize` | `64` | Per-subscriber queue length, as for `newHub`. |
@@ -363,11 +367,10 @@ that already share a Redis server need no broker:
 
 <!-- doctest:skip replaces the messaging example's config/services.yaml -->
 ```yaml
+redis:
+  url: "redis://localhost:6379/0"
 broadcast:
   backplane: redis
-  redis:
-    address: "%env(REDIS_ADDR)%"
-    channel: chat.broadcast
   instanceId: "%env(HOSTNAME)%"
 ```
 
@@ -382,8 +385,9 @@ after `restartDelayMs` and resubscribes; messages published while it was
 disconnected are not replayed. When Redis is unreachable at startup, local
 delivery still works, a warning is logged and the backplane keeps retrying.
 
-The `redis` setting takes `address` with `password`, `db` and `poolSize`, or
-`pool`: a `gebweb.redisPool` (also accepted as `"@service-id"`) shared with
+With a `redis` section the backplane publishes through its default client,
+or the client named by `client`. The `redis` setting instead takes `address`
+with `password`, `db`, `poolSize` and `tls`, or `pool`: a `gebweb.redisPool` (also accepted as `"@service-id"`) shared with
 the Redis cache store and rate limiter. In code, build one with
 `gebweb.redisBackplane({"address": "localhost:6379"})`; `isListening()`
 reports whether its subscription is live, and `close()` stops listening

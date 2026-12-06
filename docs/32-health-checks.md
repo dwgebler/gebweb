@@ -2,7 +2,8 @@
 
 <!-- doctest:strict -->
 
-`gebweb.useHealth` mounts GET endpoints for liveness and readiness. Each
+A `health` section in `config/services.yaml`, or `gebweb.useHealth` in code,
+mounts GET endpoints for liveness and readiness. Each
 request runs the registered probes of that kind and aggregates their results:
 200 when all pass, 503 when any fail. Configure your deployment's monitor paths
 and response policy explicitly; the framework does not configure an
@@ -10,8 +11,21 @@ orchestrator or load balancer.
 
 ## Wiring
 
-Put these probes in `src/site_probes.gb`. Liveness only checks that this code
-can run. Readiness checks a real database and an application-owned queue state:
+List the probe classes in the `health` section. Each is built through DI at
+startup, so its constructor can take the configured `db.Connection`:
+
+```yaml
+database:
+  url: "sqlite:health.db"
+health:
+  checks: [SiteProbes]
+```
+
+[Configuration](#configuration) runs this setup. The examples in this
+chapter register probes in code instead, so each is complete on its own.
+
+Put the probes in `src/site_probes.gb`. Liveness only checks that this code
+can run. Readiness checks the database and an application-owned queue state:
 
 <!-- doctest:file site_probes.gb -->
 ```gb
@@ -19,13 +33,13 @@ import db;
 import gebweb;
 import store;
 
+export const queueState = store.Store();
+
 export class SiteProbes {
     db.Connection conn;
-    store.Store state;
 
-    func SiteProbes(db.Connection conn, store.Store state) {
+    func SiteProbes(db.Connection conn) {
         this.conn = conn;
-        this.state = state;
     }
 
     @HealthCheck(name: "process", kind: "liveness")
@@ -45,13 +59,14 @@ export class SiteProbes {
 
     @HealthCheck(name: "queue", kind: "readiness")
     func queue(): bool {
-        return this.state.get("queueReady") == true;
+        return queueState.get("queueReady") == true;
     }
 }
 ```
 
-Pass already-constructed instances to `useHealth`. It scans their decorated
-methods; it does not discover arbitrary probe classes from source directories:
+In code, `gebweb.useHealth(app, probes)` registers instances you construct.
+It scans their decorated methods; it does not discover probe classes on its
+own:
 
 <!-- doctest:run -->
 ```gb
@@ -59,13 +74,11 @@ import db;
 import gebweb;
 import io;
 import site_probes;
-import store;
 
 let conn = db.connect("sqlite", ":memory:");
 try {
-    let state = store.Store();
     let app = gebweb.app([], {"docs": false});
-    gebweb.useHealth(app, [site_probes.SiteProbes(conn, state)]);
+    gebweb.useHealth(app, [site_probes.SiteProbes(conn)]);
     let client = gebweb.TestClient(app);
     io.println(client.get("/healthz").status);
     let response = client.get("/readyz");
@@ -77,7 +90,7 @@ try {
     io.println(checks["queue"]["status"]);
     io.println(checks["database"]["details"]["dependency"]);
     io.println(checks.contains("process"));
-    state.set("queueReady", true);
+    site_probes.queueState.set("queueReady", true);
     io.println(client.get("/readyz").status);
 } finally {
     conn.close();
@@ -96,11 +109,11 @@ false
 ```
 
 The unset queue state fails readiness without affecting liveness. Setting it
-ready changes the next probe result; health results are not cached. In an
-application, put setup in `build(conn)`, register resource cleanup with
-`onShutdown`, and use the [standard entry point](01-getting-started.md).
+ready changes the next probe result; health results are not cached. A
+`useHealth` call with probes or options wins over the section, and
+`gebweb doctor` reports the section it overrides.
 
-| `useHealth` option | Default | Meaning |
+| `health` key / `useHealth` option | Default | Meaning |
 |--------------------|---------|---------|
 | `livenessPath` | `"/healthz"` | GET route running liveness probes. |
 | `readinessPath` | `"/readyz"` | GET route running readiness probes, or reporting drain state. |
@@ -339,6 +352,54 @@ withdrawal with deployment policy. `gebweb.cli` installs shutdown handling;
 use `onShutdown` for resource cleanup and `isDraining` in application-owned
 worker loops. See [Deployment](37-deployment.md#shutdown-and-drain) and
 [Background jobs](18-background-jobs.md).
+
+## Configuration
+
+The `health:`, `metrics:` and `ops:` sections of `config/services.yaml` mount
+the endpoints at startup with the options of `useHealth`, `useMetrics` and
+`useOps`:
+
+```yaml
+ops:
+  livenessPath: /livez
+  path: /internal/metrics
+```
+
+The `health` section's `checks` key lists probe classes by name. The
+endpoints still mount when the file loads; each class is built through DI at
+startup, so its constructor can take a `db.Connection` or a repository. This
+is the configuration from [Wiring](#wiring), with a custom readiness path:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:health.db"
+health:
+  checks: [SiteProbes]
+  readinessPath: /ready
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import site_probes;
+
+let client = gebweb.TestClient(gebweb.app([], {"docs": false}));
+site_probes.queueState.set("queueReady", true);
+let response = client.get("/ready");
+io.println(response.status);
+io.println((response.json()["checks"] as dict<string, any>).keys().sorted());
+```
+
+```text
+200
+["database", "queue"]
+```
+
+A `useHealth(app, probes)` or `useOps(app, probes)` call with probes or
+options replaces the section. The `ops` section takes no `checks`; pass probes
+to `useOps` in code. See [Hook sections](29-services-yaml.md#hook-sections).
 
 ## Reference
 

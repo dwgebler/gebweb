@@ -183,17 +183,25 @@ export class __NAME__Controller {
 }
 `
 
-const controllerTestTemplate = `import gebweb;
+const controllerTestTemplate = `import app as application;
+import gebweb;
+import log;
 import test;
 import __SNAKE___controller as controller;
 
 class __NAME__ControllerTest extends test.Test {
+    gebweb.GebwebApp app;
     gebweb.TestClient client;
 
     func setup(): void {
-        this.client = gebweb.TestClient(
-            gebweb.app([controller.__NAME__Controller()], {"docs": false})
-        );
+        this.app = application.build({"connections": {"default": "sqlite::memory:"}});
+        gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
+        gebweb.addControllers(this.app, [controller.__NAME__Controller]);
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func teardown(): void {
+        gebweb.shutdown(this.app);
     }
 
     @test
@@ -299,16 +307,30 @@ export class __NAME__Repository implements repository.Repository<__NAME__> {
 `
 
 const resourceTestTemplate = `module __SNAKE__;
-import test;
+import app as application;
 import gebweb;
+import log;
+import test;
 
 class __NAME__ResourceTest extends test.Test {
+    gebweb.GebwebApp app;
     gebweb.TestClient client;
 
     func setup(): void {
-        let app = gebweb.app([__NAME__]);
-        gebweb.registerInstance(app, __NAME__Repository, __NAME__Repository());
-        this.client = gebweb.TestClient(app);
+        this.app = application.build({"connections": {"default": "sqlite::memory:"}});
+        gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
+        gebweb.addControllers(this.app, [__NAME__]);
+        gebweb.registerInstance(this.app, __NAME__Repository, __NAME__Repository());
+        this.client = gebweb.TestClient(this.app, {"cookieJar": true});
+    }
+
+    func teardown(): void {
+        gebweb.shutdown(this.app);
+    }
+
+    /* Echoes the CSRF cookie when the project enables csrf; an empty header otherwise. */
+    func csrf(): dict<string, any> {
+        return {"X-CSRF-Token": this.client.cookie("geb_csrf") ?? ""};
     }
 
     @test
@@ -319,11 +341,12 @@ class __NAME__ResourceTest extends test.Test {
 
     @test
     func deletingAnEarlierRecordDoesNotReuseAnExistingId(): void {
-        let first = this.client.post("/__ROUTE__", {"name": "first"}).json()["id"] as string;
-        let second = this.client.post("/__ROUTE__", {"name": "second"}).json()["id"] as string;
-        this.client.delete("/__ROUTE__/" + first);
+        this.client.get("/__ROUTE__");
+        let first = this.client.request("POST", "/__ROUTE__", {"name": "first"}, this.csrf()).json()["id"] as string;
+        let second = this.client.request("POST", "/__ROUTE__", {"name": "second"}, this.csrf()).json()["id"] as string;
+        this.client.request("DELETE", "/__ROUTE__/" + first, null, this.csrf()).assertStatus(204);
 
-        let third = this.client.post("/__ROUTE__", {"name": "third"}).json()["id"] as string;
+        let third = this.client.request("POST", "/__ROUTE__", {"name": "third"}, this.csrf()).json()["id"] as string;
 
         this.assertTrue(second != third);
         this.assertEquals("second", this.client.get("/__ROUTE__/" + second).json()["name"]);
@@ -331,7 +354,8 @@ class __NAME__ResourceTest extends test.Test {
 
     @test
     func createsAndReadsBack(): void {
-        let created = this.client.post("/__ROUTE__", {"name": "example"});
+        this.client.get("/__ROUTE__");
+        let created = this.client.request("POST", "/__ROUTE__", {"name": "example"}, this.csrf());
         created.assertStatus(201);
         let id = created.json()["id"];
         let fetched = this.client.get("/__ROUTE__/${id}");

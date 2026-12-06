@@ -21,10 +21,17 @@ request filtering; it does not replace those controls or input validation.
 
 ## Defaults
 
-`gebweb.useSecurity(app)` installs response headers and, when requested by CSP,
-a request nonce and its `cspNonce` view-context value. Configure it before
-before-middleware gates that might reject a request, so the nonce is available
-even when a gate answers early.
+A `security` section in `config/services.yaml` installs response headers and,
+when requested by CSP, a request nonce and its `cspNonce` view-context value.
+An empty section takes the defaults:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+security: {}
+```
+
+The section's middleware runs ahead of every gate the application registers,
+so the nonce is available even when a gate answers early:
 
 <!-- doctest:run -->
 ```gb
@@ -32,7 +39,6 @@ import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useSecurity(app);
 let response = gebweb.TestClient(app).get("/missing");
 io.println(response.status);
 io.println(response.headers["X-Content-Type-Options"]);
@@ -60,8 +66,23 @@ false
 | `cspReportOnly` | `false` | Use the report-only CSP header instead of enforcement. |
 | `hsts` | Omitted | HSTS settings; omitted means no HSTS header. |
 
+The options are the section's keys. In code, `gebweb.useSecurity(app, opts)`
+takes the same options; a call given options wins over the section, a bare
+`gebweb.useSecurity(app)` reads it, and `gebweb doctor` reports a section that
+code overrides. A `useSecurity` call installs its middleware where the call is,
+so make it before any before-middleware gate. The later examples call
+`useSecurity` so each is complete on its own.
+
 Suppressing a header stops this middleware adding it; it does not remove a
 header already supplied elsewhere. For example, a same-origin framing policy:
+
+```yaml
+security:
+  frameOptions: SAMEORIGIN
+  referrerPolicy: no-referrer
+```
+
+The same in code:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -70,8 +91,16 @@ gebweb.useSecurity(app, {"frameOptions": "SAMEORIGIN", "referrerPolicy": "no-ref
 
 ## Request body limits
 
-The default application limit is 10 * 1024 * 1024 bytes. A positive
-`useMaxBodyBytes` value is also passed to the HTTP server unless server options
+The default application limit is 10 * 1024 * 1024 bytes. The `maxBodyBytes`
+section changes it:
+
+```yaml
+maxBodyBytes:
+  maxBytes: 1024
+```
+
+In code, `gebweb.useMaxBodyBytes(app, 1024)` does the same and wins over the
+section. A positive limit is also passed to the HTTP server unless server options
 override it. The server limit protects buffering at the transport boundary;
 route-level checks run after the request is available to the framework.
 
@@ -125,8 +154,20 @@ Create `templates/secure.html`:
 <script nonce="{{ cspNonce }}">document.title = 'Ready';</script>
 ```
 
-This program checks that the template nonce matches its response header and
-that another request gets a different nonce, without printing random values:
+In configuration, a policy with a script nonce is:
+
+```yaml
+security:
+  csp:
+    defaultSrc: ["'self'"]
+    scriptSrc: ["'self'", "'nonce'"]
+    objectSrc: ["'none'"]
+    baseUri: ["'self'"]
+```
+
+This program sets the same policy in code and checks that the template nonce
+matches its response header and that another request gets a different nonce,
+without printing random values:
 
 <!-- doctest:run -->
 ```gb
@@ -186,7 +227,8 @@ by the corresponding directive.
 
 ### Report-only mode
 
-Trial a policy before enforcing it:
+Trial a policy before enforcing it with `cspReportOnly: true` in the section,
+or in code:
 
 <!-- doctest:run -->
 ```gb
@@ -217,6 +259,16 @@ that endpoint or use a reporting service.
 Enable HSTS only for a deployed HTTPS host. Gebweb emits the configured header
 without checking the request scheme; TLS may terminate at a trusted proxy.
 
+```yaml
+security:
+  hsts:
+    maxAge: 31536000
+    includeSubdomains: true
+    preload: false
+```
+
+The same in code:
+
 <!-- doctest:fragment context=app -->
 ```gb
 gebweb.useSecurity(app, {"hsts": {"maxAge": 31536000, "includeSubdomains": true, "preload": false}});
@@ -241,8 +293,8 @@ not make arbitrary same-origin uploaded content safe.
 
 ## Overriding the defaults
 
-Register `useSecurity` once during setup. Configure its options rather than
-stacking multiple installations. After-middleware runs in reverse registration
+Configure security once, in the section or with one `useSecurity` call. Set
+its options rather than stacking multiple installations. After-middleware runs in reverse registration
 order; if another middleware also writes a header, ordering determines which
 value survives.
 
@@ -251,6 +303,23 @@ value survives.
 `gebweb.securityHeaders(opts)` is a separate lightweight middleware factory for
 the basic headers. It does not mint CSP nonces or publish view context. Prefer
 `useSecurity` when configuring CSP or HSTS.
+
+## Configuration
+
+The `security:` section of `config/services.yaml` mounts the security headers
+at startup with the options of `useSecurity`, and `maxBodyBytes:` sets the body
+cap with `maxBytes`:
+
+```yaml
+security:
+  frameOptions: SAMEORIGIN
+  hsts: { maxAge: 31536000, includeSubdomains: true }
+maxBodyBytes:
+  maxBytes: 1048576
+```
+
+A `useSecurity` call with options, or any `useMaxBodyBytes` call, replaces
+the section, and `gebweb doctor` reports the section it overrides. See [Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference
 

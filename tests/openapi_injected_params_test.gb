@@ -1,0 +1,87 @@
+/**
+ * @title OpenAPI leaves out parameters the framework injects
+ * @summary Request, the raw request dict, uploads, Locale, Translator, Tenant
+ *          and the user are supplied by the framework, so the spec lists only
+ *          what a client sends, for local, cross-module and inherited handlers.
+ */
+import gebweb;
+import json;
+import openapi_injected_params_donor as donor;
+import openapi_spec_check as speccheck;
+import test;
+
+@Controller("/local")
+class LocalController {
+    @Post("/upload/{id}")
+    func upload(int id, dict<string, gebweb.UploadedFile> files, gebweb.Translator translator, ?string note = null): dict<string, any> {
+        return {"id": id};
+    }
+
+    @Get("/raw/{id}")
+    func raw(dict<string, any> request, int id): dict<string, any> {
+        return {"id": id};
+    }
+
+    @Get("/tenant")
+    func tenant(gebweb.Tenant tenant, gebweb.Request request, int page = 1): dict<string, any> {
+        return {"page": page};
+    }
+
+    @Get("/request")
+    func onlyRequest(gebweb.Request request): dict<string, any> {
+        return {"path": request.path()};
+    }
+}
+
+class OpenApiInjectedParamsTest extends test.Test {
+    dict<string, any> spec = {};
+
+    func setUp(): void {
+        let app = gebweb.app([LocalController, donor.CrossModuleNotes], {"docs": true});
+        gebweb.useAuthenticator(app, donor.Caller, func(gebweb.Request request): ?donor.Caller { return donor.Caller(); });
+        this.spec = gebweb.TestClient(app).get("/openapi.json").json() as dict<string, any>;
+    }
+
+    func names(string path, string method): string {
+        let op = (this.spec["paths"][path] as dict<string, any>)[method] as dict<string, any>;
+        list<string> out = [];
+        for (p in (op["parameters"] ?? []) as list<any>) {
+            out.push("${p["in"]}:${p["name"]}");
+        }
+        return json.stringify(out);
+    }
+
+    @test
+    func injectedParametersAreLeftOut(): void {
+        this.assertEquals("[\"path:id\",\"query:note\"]", this.names("/local/upload/{id}", "post"));
+        this.assertEquals("[\"path:id\"]", this.names("/local/raw/{id}", "get"));
+        this.assertEquals("[\"query:page\"]", this.names("/local/tenant", "get"));
+        this.assertEquals("[]", this.names("/local/request", "get"));
+    }
+
+    @test
+    func crossModuleAndInheritedHandlersLeaveThemOutToo(): void {
+        this.assertEquals("[\"path:id\"]", this.names("/notes/{id}", "get"));
+        this.assertEquals("[\"path:id\",\"query:q\"]", this.names("/notes/inherited/{id}", "get"));
+    }
+
+    @test
+    func theSpecHasNoDanglingReferences(): void {
+        this.assertEquals("[]", json.stringify(speccheck.problems(this.spec)));
+        let schemas = (this.spec["components"] ?? {})["schemas"] ?? {};
+        for (key in (schemas as dict<string, any>).keys()) {
+            this.assertFalse((key as string).endsWith("Request"));
+        }
+    }
+
+    @test
+    func injectedParametersStillBind(): void {
+        let app = gebweb.app([LocalController, donor.CrossModuleNotes], {"docs": false});
+        gebweb.useAuthenticator(app, donor.Caller, func(gebweb.Request request): ?donor.Caller { return donor.Caller(); });
+        let client = gebweb.TestClient(app);
+        this.assertEquals("{\"id\":3,\"caller\":\"u1\"}", client.get("/notes/3").text());
+        this.assertEquals("{\"id\":4,\"q\":\"x\",\"path\":\"/notes/inherited/4\"}", client.get("/notes/inherited/4?q=x").text());
+        this.assertEquals("{\"id\":5}", client.get("/local/raw/5").text());
+        this.assertEquals("{\"path\":\"/local/request\"}", client.get("/local/request").text());
+    }
+}

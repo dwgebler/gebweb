@@ -1,0 +1,40 @@
+/**
+ * @title Inherited event subscribers
+ * @summary `@On` methods a subscriber class inherits are registered like its
+ * own, for a parent in the same module or another one.
+ */
+import test;
+import gebweb;
+import inherited_methods_donor as donor;
+
+class LocalBase {
+    @On("order.placed")
+    func local(gebweb.Event event): void {
+        donor.heard.push("local ${event.payload["id"]}");
+    }
+}
+
+class LocalSub extends LocalBase {
+    @On("order.shipped")
+    func shipped(gebweb.Event event): void {
+        donor.heard.push("shipped ${event.payload["id"]}");
+    }
+}
+
+class RemoteSub extends donor.AuditSubscriber {}
+
+class InheritedEventsTest extends test.Test {
+    func setUp(): void {
+        donor.heard.clear();
+    }
+
+    @test
+    func inheritedSubscribersReceiveEvents(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useEvents(app);
+        gebweb.registerEventSubscribers(app, [LocalSub(), RemoteSub(), donor.DonorAuditSubscriber()]);
+        gebweb.publish(app, "order.placed", {"id": 7});
+        gebweb.publish(app, "order.shipped", {"id": 8});
+        this.assertEquals(["local 7", "placed 7", "placed 7", "shipped 8"], donor.heard.sorted());
+    }
+}

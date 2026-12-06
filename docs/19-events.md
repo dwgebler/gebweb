@@ -8,6 +8,17 @@ returns. Use them for application extension points and notifications that belong
 in the current operation. Use a durable job when work needs retries or must
 survive process failure.
 
+An `events` section in `config/services.yaml` attaches the event bus; it has
+no keys:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+events: {}
+```
+
+In code, `gebweb.useEvents(app)` does the same. See
+[Configuration](#configuration).
+
 ## Publishing from a controller
 
 This endpoint returns a typed greeting and publishes `greeting.created`. A
@@ -82,7 +93,6 @@ class GreetingController {
 
 let app = gebweb.app();
 let audit = AuditTotals();
-gebweb.useEvents(app);
 gebweb.registerInstance(app, AuditTotals, audit);
 let response = gebweb.TestClient(app).post("/greetings", {"name": "Ada"});
 io.println(response.status);
@@ -97,17 +107,18 @@ io.println(audit.count("greeting.created"));
 ```
 
 `@Tag("event.subscriber")` marks the service for discovery; `@On` marks its
-listener methods. Configure the event bus and required services before
-triggering discovery. For an application, do that in `build(conn)` before
+listener methods. Register the services subscribers need before triggering
+discovery. For an application, do that in `build(conn)` before
 `gebweb.cli`; see [Getting started](01-getting-started.md) for the entry-point
 pattern. The short example uses `TestClient` to avoid opening a listener.
 
 ## Subscriber registration and event data
 
-Call `gebweb.useEvents(app)` before `gebweb.publish` or
-`gebweb.registerEventSubscribers`. Repeated `useEvents` calls preserve existing
-registrations. A publish with no matching listeners is a no-op once the bus
-exists; publishing without a configured bus raises an error.
+With the `events` section, the first `gebweb.publish` or
+`gebweb.registerEventSubscribers` attaches the bus; without it, call
+`gebweb.useEvents(app)` before either. Repeated `useEvents` calls preserve
+existing registrations. A publish with no matching listeners is a no-op once
+the bus exists; publishing without a configured bus raises an error.
 
 Alternatively, pass already-constructed subscriber instances to
 `gebweb.registerEventSubscribers(app, instances)`. This is useful for explicit
@@ -130,7 +141,6 @@ class UserAudit {
 }
 
 let app = gebweb.app();
-gebweb.useEvents(app);
 gebweb.registerEventSubscribers(app, [UserAudit()]);
 gebweb.publish(app, "user.created", {"id": "u-1"});
 gebweb.publish(app, "user.deleted", {"id": "u-1"});
@@ -183,7 +193,6 @@ gebweb.on(app, "sample", func(gebweb.Event event): void {
 }, -1);
 io.println(gebweb.off(app, removed));
 io.println(gebweb.off(app, removed));
-gebweb.useEvents(app);
 gebweb.publish(app, "sample", {});
 ```
 
@@ -448,6 +457,14 @@ write and event publish atomic. Use an outbox or a deliberately shared
 transaction when those operations must commit together. Do not launch
 unobserved background work from a listener and assume it has durable delivery.
 See [Background jobs](18-background-jobs.md).
+
+## Configuration
+
+An `events:` section (`events: {}`) in `config/services.yaml` attaches the
+event bus at startup, as `gebweb.useEvents(app)` does; it has no other keys,
+and `enabled: false` leaves the bus off. Subscribers registered before startup
+or discovered with `@Tag("event.subscriber")` attach to it. See
+[Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference
 

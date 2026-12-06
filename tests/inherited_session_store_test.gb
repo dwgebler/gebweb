@@ -1,0 +1,45 @@
+/**
+ * @title Inherited session store methods
+ * @summary `useSession` accepts a load/save store whose methods come from a
+ * parent class, in the same module or another one.
+ */
+import test;
+import gebweb;
+import inherited_methods_donor as donor;
+
+class BaseStore {
+    func load(dict<string, any> request): dict<string, any> {
+        return {"from": "local"};
+    }
+
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options): dict<string, any> {
+        return response;
+    }
+}
+
+class LocalStore extends BaseStore {}
+
+class RemoteStore extends donor.LegacyStore {}
+
+class InheritedSessionStoreTest extends test.Test {
+    func loadedFrom(any store): string {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useSession(app, store);
+        return app.sessionStore.load({})["from"] as string;
+    }
+
+    @test
+    func sameModuleSubclassIsAccepted(): void {
+        this.assertEquals("local", this.loadedFrom(LocalStore()));
+    }
+
+    @test
+    func crossModuleSubclassIsAccepted(): void {
+        this.assertEquals("donor", this.loadedFrom(RemoteStore()));
+    }
+
+    @test
+    func donorModuleSubclassIsAccepted(): void {
+        this.assertEquals("donor", this.loadedFrom(donor.DonorLegacyStore()));
+    }
+}

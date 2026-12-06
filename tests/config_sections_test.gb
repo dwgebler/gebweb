@@ -1,0 +1,252 @@
+/**
+ * @title Feature sections
+ * @summary A feature section in services.yaml enables its feature at startup
+ * like the bare use* call, `enabled: false` turns it off, keys are validated
+ * at load, a use* call with options or a backend replaces the section, and
+ * the environment overlay can enable or disable a section.
+ */
+import test;
+import io;
+import sys;
+import gebweb;
+import web.session as wsess;
+import config_sections_donor as donor;
+
+class ConfigSectionsTest extends test.Test {
+    string dir = "";
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-sections-");
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.unsetenv("GEBWEB_ENV");
+        sys.unsetenv("GEBWEB_TEST_SECTION_ON");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+        sys.unsetenv("GEBWEB_TEST_SECTION_ON");
+        io.remove(this.dir);
+    }
+
+    func file(string yaml): string {
+        string path = this.dir + "/services.yaml";
+        io.writeText(path, yaml);
+        return path;
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, this.file(yaml));
+        return app;
+    }
+
+    func started(string yaml): gebweb.GebwebApp {
+        let app = this.configured(yaml);
+        gebweb.TestClient(app);
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func flagsOff(gebweb.GebwebApp app): bool {
+        try {
+            gebweb.flags(app);
+        } catch (Error error) {
+            return true;
+        }
+        return false;
+    }
+
+    func locksOff(gebweb.GebwebApp app): bool {
+        try {
+            gebweb.locks(app);
+        } catch (Error error) {
+            return true;
+        }
+        return false;
+    }
+
+    @test
+    func sessionSectionMatchesTheBareCall(): void {
+        string yaml = "session:\n  driver: memory\n  cookieName: sec_sid\n  identityKeys: [account]\n";
+        let fromSection = this.started(yaml);
+        let fromCall = this.configured(yaml);
+        gebweb.useSession(fromCall);
+        for (app in [fromSection, fromCall]) {
+            let store = (app as gebweb.GebwebApp).sessionStore;
+            this.assertTrue(store instanceof wsess.MemorySessionStore);
+            this.assertEquals("sec_sid", (store as wsess.MemorySessionStore).cookieName);
+            this.assertEquals(["account"], (app as gebweb.GebwebApp).sessionIdentityKeys);
+            this.assertEquals("section", (app as gebweb.GebwebApp).featureOwners["session"]);
+        }
+    }
+
+    @test
+    func featuresSectionMatchesTheBareCall(): void {
+        string yaml = "features:\n  cacheTtl: 0\n  flags:\n    beta: true\n";
+        let fromSection = this.started(yaml);
+        let fromCall = this.configured(yaml);
+        gebweb.useFeatures(fromCall);
+        for (app in [fromSection, fromCall]) {
+            this.assertTrue(gebweb.flags(app as gebweb.GebwebApp).enabled("beta"));
+            this.assertEquals(0, gebweb.flags(app as gebweb.GebwebApp).cacheTtlMs);
+        }
+    }
+
+    @test
+    func locksSectionMatchesTheBareCall(): void {
+        string yaml = "locks:\n  driver: memory\n  pollMs: 7\n";
+        let fromSection = this.started(yaml);
+        let fromCall = this.configured(yaml);
+        gebweb.useLocks(fromCall);
+        for (app in [fromSection, fromCall]) {
+            let locks = gebweb.locks(app as gebweb.GebwebApp);
+            this.assertEquals(7, locks.pollMs);
+            this.assertTrue(locks.store instanceof gebweb.MemoryLockStore);
+        }
+    }
+
+    @test
+    func broadcastSectionMatchesTheBareCall(): void {
+        string yaml = "broadcast:\n  backplane: memory\n  channel: chat\n";
+        let fromSection = this.started(yaml);
+        let fromCall = this.configured(yaml);
+        gebweb.useBroadcast(fromCall);
+        for (app in [fromSection, fromCall]) {
+            let hub = gebweb.broadcastHub(app as gebweb.GebwebApp);
+            this.assertTrue(hub.backplane instanceof gebweb.MemoryBackplane);
+            this.assertEquals("chat", hub.channel);
+        }
+    }
+
+    @test
+    func enabledFalseLeavesEachFeatureOff(): void {
+        let app = this.started(
+            "session:\n  enabled: false\n  driver: memory\n"
+            + "features:\n  enabled: false\n"
+            + "locks:\n  enabled: false\n  driver: memory\n"
+            + "broadcast:\n  enabled: false\n  backplane: memory\n"
+        );
+        this.assertTrue(app.sessionStore == null);
+        this.assertTrue(this.flagsOff(app));
+        this.assertTrue(this.locksOff(app));
+        this.assertTrue(gebweb.broadcastHub(app).backplane == null);
+        this.assertTrue(app.featureOwners.isEmpty());
+    }
+
+    @test
+    func aBareCallEnablesADisabledSection(): void {
+        let app = this.configured("features:\n  enabled: false\n  flags:\n    beta: true\n");
+        gebweb.useFeatures(app);
+        gebweb.TestClient(app);
+        this.assertTrue(gebweb.flags(app).enabled("beta"));
+    }
+
+    @test
+    func unknownKeysFailAtLoadNamingFileSectionAndKey(): void {
+        string path = this.dir + "/services.yaml";
+        for (section in ["session", "features", "locks", "broadcast"]) {
+            string message = this.loadError((section as string) + ":\n  bogus: 1\n");
+            this.assertContains(message, "unknown key 'bogus' in section " + (section as string) + " of " + path);
+        }
+    }
+
+    @test
+    func wrongTypesFailAtLoad(): void {
+        string path = this.dir + "/services.yaml";
+        this.assertContains(this.loadError("features:\n  cacheTtl: five\n"), "key 'cacheTtl' in section features of " + path + " must be int");
+        this.assertContains(this.loadError("locks:\n  pollMs: [1]\n"), "key 'pollMs' in section locks of " + path + " must be int");
+        this.assertContains(this.loadError("session:\n  cookie: strict\n"), "key 'cookie' in section session of " + path + " must be dict");
+        this.assertContains(this.loadError("broadcast:\n  redis: 5\n"), "key 'redis' in section broadcast of " + path + " must be string or dict");
+        this.assertContains(this.loadError("broadcast:\n  enabled: maybe\n"), "key 'enabled' in section broadcast of " + path + " must be bool");
+        this.assertContains(this.loadError("locks: [memory]\n"), "the locks section must be a mapping in " + path);
+    }
+
+    @test
+    func optionsOrABackendReplaceTheSection(): void {
+        string yaml = "session:\n  driver: memory\n  cookieName: sec_sid\n"
+            + "features:\n  flags:\n    beta: true\n"
+            + "locks:\n  driver: memory\n  pollMs: 7\n";
+        let app = this.configured(yaml);
+        gebweb.useSession(app, null, {"driver": "memory"});
+        gebweb.useFeatures(app, null, {"flags": {"own": true}});
+        gebweb.useLocks(app, gebweb.MemoryLockStore());
+        gebweb.TestClient(app);
+        this.assertEquals("geb_sid", (app.sessionStore as wsess.MemorySessionStore).cookieName);
+        this.assertFalse(gebweb.flags(app).enabled("beta"));
+        this.assertTrue(gebweb.flags(app).enabled("own"));
+        this.assertEquals(100, gebweb.locks(app).pollMs);
+        for (section in ["session", "features", "locks"]) {
+            this.assertEquals("code", app.featureOwners[section as string]);
+        }
+
+        let given = wsess.memorySessionStore();
+        let withStore = this.configured(yaml);
+        gebweb.useSession(withStore, given);
+        gebweb.TestClient(withStore);
+        this.assertTrue(withStore.sessionStore is given);
+    }
+
+    @test
+    func sessionOptionsWithoutAStoreNeedADriver(): void {
+        let app = this.configured("session:\n  driver: memory\n");
+        string message = "";
+        try {
+            gebweb.useSession(app, null, {"cookie": {"sameSite": "Strict"}});
+        } catch (Error error) {
+            message = error.message;
+        }
+        this.assertContains(message, "'driver' is required");
+    }
+
+    @test
+    func startupLeavesABareCallAlone(): void {
+        let app = this.configured("features:\n  flags:\n    beta: true\n");
+        gebweb.useFeatures(app);
+        let before = gebweb.flags(app);
+        gebweb.TestClient(app);
+        this.assertTrue(gebweb.flags(app) is before);
+    }
+
+    @test
+    func theEnvironmentOverlayEnablesAndDisablesSections(): void {
+        io.writeText(this.dir + "/services_dev.yaml", "features:\n  enabled: true\nlocks:\n  enabled: false\n");
+        string yaml = "features:\n  enabled: false\n  flags:\n    beta: true\nlocks:\n  driver: memory\n";
+        sys.setenv("GEBWEB_ENV", "dev");
+        let dev = this.started(yaml);
+        this.assertTrue(gebweb.flags(dev).enabled("beta"));
+        this.assertTrue(this.locksOff(dev));
+        sys.setenv("GEBWEB_ENV", "prod");
+        let prod = this.started(yaml);
+        this.assertTrue(this.flagsOff(prod));
+        this.assertEquals(100, gebweb.locks(prod).pollMs);
+    }
+
+    @test
+    func enabledCanComeFromTheEnvironment(): void {
+        string yaml = "features:\n  enabled: \"%env(bool:GEBWEB_TEST_SECTION_ON:-false)%\"\n  flags:\n    beta: true\n";
+        this.assertTrue(this.flagsOff(this.started(yaml)));
+        sys.setenv("GEBWEB_TEST_SECTION_ON", "true");
+        this.assertTrue(gebweb.flags(this.started(yaml)).enabled("beta"));
+    }
+
+    @test
+    func aSectionEnablesFeaturesForControllersInAnotherModule(): void {
+        let app = donor.build(this.file("features:\n  flags:\n    beta: true\n"));
+        let response = gebweb.TestClient(app).get("/beta");
+        this.assertEquals(200, response.status);
+        this.assertEquals("beta on", response.json());
+    }
+}

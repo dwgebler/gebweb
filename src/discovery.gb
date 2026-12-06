@@ -11,7 +11,7 @@ import gebweb.di as di;
  * Walks every user class via reflect.classes() and routes those
  * carrying gebweb markers into the right registry:
  *
- *   @Controller        -> addControllers(app, [cls])
+ *   @Controller, @ApiResource -> addControllers(app, [cls])
  *   @Service           -> marker only; container auto-wires on
  *                         first resolve via ctor-param walking
  *   @Tag("event.subscriber") / @Tag("job.handler") /
@@ -95,7 +95,8 @@ export func discoverCached(appmod.GebwebApp app, callable eventReg, callable job
         let parsed = json.parse(io.readText(cachePath));
         if (parsed instanceof dict) {
             let manifest = parsed as dict<string, any>;
-            if (manifest.contains("fingerprint")
+            if (manifest.get("format") == manifestFormat
+                && manifest.contains("fingerprint")
                 && (manifest["fingerprint"] as string) == fingerprint
                 && (manifest["mountControllers"] ?? false) == mountControllers) {
                 return executePlan(
@@ -118,7 +119,7 @@ export func discoverCached(appmod.GebwebApp app, callable eventReg, callable job
 func buildPlan(bool mountControllers): DiscoveryPlan {
     let plan = DiscoveryPlan();
     for (cls in reflect.classes()) {
-        bool isController = mountControllers && reflect.hasDecorator(cls, "Controller");
+        bool isController = mountControllers && (reflect.hasDecorator(cls, "Controller") || reflect.hasDecorator(cls, "ApiResource"));
         bool isService = reflect.hasDecorator(cls, "Service");
         bool isPolicy = hasPolicyMethod(cls);
         list<string> tags = tagsOf(cls);
@@ -222,6 +223,9 @@ func computeFingerprint(): string {
     return crypt.sha256(json.stringify(names.sorted()));
 }
 
+/* Bumped when the plan's meaning changes, so an older cache is rescanned. */
+const manifestFormat = 2;
+
 func planToManifest(DiscoveryPlan plan, bool mountControllers, string fingerprint): dict<string, any> {
     list<dict<string, any>> services = [];
     for (s in plan.services) {
@@ -233,6 +237,7 @@ func planToManifest(DiscoveryPlan plan, bool mountControllers, string fingerprin
         });
     }
     return {
+        "format": manifestFormat,
         "fingerprint": fingerprint,
         "mountControllers": mountControllers,
         "controllers": classNames(plan.controllers),

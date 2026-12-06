@@ -1,0 +1,121 @@
+module authflows_join_donor;
+
+/* Account classes in their own module, so the tests name them across a module boundary. */
+import crypt;
+import db;
+import gebweb;
+
+export const FLOW_SECRET = "join-flow-secret-for-tests-0123456789abcdef";
+
+export class Account {
+    string id;
+    string email;
+    string passwordHash;
+    list<string> roles;
+
+    func Account(string id, string email, string passwordHash, list<string> roles) {
+        this.id = id;
+        this.email = email;
+        this.passwordHash = passwordHash;
+        this.roles = roles;
+    }
+}
+
+export class Accounts implements gebweb.UserProvider {
+    db.Connection conn;
+
+    func Accounts(db.Connection conn) {
+        this.conn = conn;
+        conn.exec(
+            "CREATE TABLE IF NOT EXISTS join_accounts (id TEXT PRIMARY KEY, email TEXT, password_hash TEXT, roles TEXT)"
+        );
+    }
+
+    func add(string id, string email, string password, string roles = ""): void {
+        this.conn.exec(
+            "INSERT INTO join_accounts (id, email, password_hash, roles) VALUES (?, ?, ?, ?)",
+            [id, email, crypt.passwordHash(password), roles]
+        );
+    }
+
+    func row(string column, string value): ?any {
+        let found = this.conn.queryOne(
+            "SELECT id, email, password_hash, roles FROM join_accounts WHERE " + column + " = ?",
+            [value]
+        );
+        if (found == null) {
+            return null;
+        }
+        let r = found as dict<string, any>;
+        string roles = r["roles"] as string;
+        return Account(
+            r["id"] as string,
+            r["email"] as string,
+            r["password_hash"] as string,
+            roles.isEmpty() ? [] : roles.split(",")
+        );
+    }
+
+    func findByEmail(string email): ?any {
+        return this.row("email", email.lower());
+    }
+
+    func findById(string id): ?any {
+        return this.row("id", id);
+    }
+
+    func idOf(any user): string {
+        return (user as Account).id;
+    }
+
+    func emailOf(any user): string {
+        return (user as Account).email;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as Account).passwordHash;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        this.conn.exec("UPDATE join_accounts SET password_hash = ? WHERE id = ?", [hash, this.idOf(user)]);
+    }
+
+    func isVerified(any user): bool {
+        return true;
+    }
+
+    func markVerified(any user): void {}
+}
+
+export class StaticKeys implements gebweb.ApiKeyResolver {
+    Accounts accounts;
+
+    func StaticKeys(Accounts accounts) {
+        this.accounts = accounts;
+    }
+
+    func findByKey(string key): ?any {
+        return key == "key-org" ? this.accounts.findById("org") : null;
+    }
+}
+
+@Controller("")
+export class JoinPages {
+    @Get("/me")
+    @Auth
+    func me(Account user): dict<string, any> {
+        return {"email": user.email};
+    }
+
+    @Get("/gate")
+    @Auth
+    func gate(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/organisers")
+    @RequiresRole("organiser")
+    func organisers(): dict<string, any> {
+        return {"organiser": true};
+    }
+}

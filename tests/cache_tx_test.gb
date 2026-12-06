@@ -1,0 +1,40 @@
+/**
+ * @title Database cache stores inside request transactions
+ * @summary A web.cache database store given to useCacheStore on the request's
+ * connection joins a request transaction, so a cached transactional route
+ * stores and serves its response without waiting.
+ */
+import db;
+import test;
+import io;
+import gebweb;
+import web.cache as webcache;
+import cache_tx_donor as donor;
+
+class CacheTransactionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-cache-tx-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    @test
+    func aCachedTransactionalRouteRunsOnce(): void {
+        for (path in [":memory:", this.dir + "/app.db"]) {
+            let conn = db.Connection("sqlite", path);
+            let app = gebweb.app([], {"docs": false, "env": false});
+            gebweb.registerInstance(app, db.Connection, conn);
+            gebweb.addControllers(app, [donor.Prices]);
+            gebweb.useCacheStore(app, webcache.databaseCacheStore(conn, "cache_entries", 60).install());
+            let client = gebweb.TestClient(app);
+            this.assertEquals(42, client.get("/price").json()["price"]);
+            this.assertEquals(42, client.get("/price").json()["price"]);
+            this.assertEquals(1, client.get("/reads").json());
+            conn.close();
+        }
+    }
+}

@@ -1,0 +1,40 @@
+/**
+ * @title Database feature flags inside request transactions
+ * @summary A database flag store on the request's connection joins a request
+ * transaction: a transactional route reads flags without waiting, and a flag
+ * change rolls back with its request.
+ */
+import test;
+import io;
+import gebweb;
+import features_tx_donor as donor;
+
+class FeaturesTransactionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-flags-tx-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    @test
+    func flagChangesFollowTheRequestOutcome(): void {
+        for (url in ["sqlite::memory:", "sqlite:" + this.dir + "/app.db"]) {
+            string file = this.dir + "/services.yaml";
+            io.writeText(file, "database:\n  url: \"" + url + "\"\nfeatures:\n  driver: database\n  cacheTtl: 0\n");
+            let app = gebweb.app([donor.Flags], {"docs": false, "env": false});
+            gebweb.loadConfig(app, file);
+            let client = gebweb.TestClient(app);
+            this.assertEquals(false, client.get("/flags/beta").json());
+            let rejected = client.post("/flags/beta/422", {});
+            this.assertEquals(422, rejected.status);
+            this.assertEquals(true, rejected.json()["on"]);
+            this.assertEquals(false, client.get("/flags/beta").json());
+            this.assertEquals(200, client.post("/flags/beta/200", {}).status);
+            this.assertEquals(true, client.get("/flags/beta").json());
+        }
+    }
+}

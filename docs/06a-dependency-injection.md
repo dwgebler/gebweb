@@ -89,8 +89,11 @@ see [Concurrency and shared state](35-concurrency.md).
 | Per request | `registerPerRequest(app, T, factory)` | One instance per HTTP request; a new one for the next request |
 | New every time | A `services.yaml` entry with `shared: false` | A new instance on every resolve |
 
-Controllers are built once, when the app starts handling requests, so they
-should hold only shared dependencies. To use a per-request service, ask the
+Controllers are built once, when the app starts, so they should hold only
+shared dependencies. This holds for a listed controller
+class too: `gebweb.app([ReportController])` registers its routes but does not
+construct it, so printing routes or exporting the entity schema runs no
+controller constructor. A constructor that throws fails startup. To use a per-request service, ask the
 container for it during the request. Declaring a `gebweb.GebwebApp`
 constructor parameter gives a class the app it belongs to:
 
@@ -169,11 +172,18 @@ gebweb.registerInstance(app, NoteRepository, NoteRepository(conn));
 resolve and its result is shared from then on. Use it when building the object
 is expensive and not every run needs it. Register before the app handles its
 first request: controllers are built then, and an instance already injected
-into a controller is not replaced by a later registration. Register a shared native connection directly with
-`gebweb.registerInstance(app, db.Connection, conn)`. Classes that take a
-`db.Connection`, `gebweb.Database` or typed SQL repository can then be built
-from their constructors. Use a repository factory only for additional values
-or custom construction. The caller still owns closing the connection.
+into a controller is not replaced by a later registration.
+
+A `database` section in `config/services.yaml` (an empty `database: {}` takes
+its URL from `DATABASE_URL`) gives the app a `db.Connection` without any
+registration; see
+[Database connections](06b-database-connections.md#configuring-connections).
+To supply the connection from code instead, register it directly with
+`gebweb.registerInstance(app, db.Connection, conn)`; a registered connection
+replaces the configured default, and the caller still owns closing it.
+Classes that take a `db.Connection`, `gebweb.Database` or typed SQL
+repository are then built from their constructors. Use a repository factory
+only for additional values or custom construction.
 
 ### Configuration values
 
@@ -182,6 +192,25 @@ parameter store, set with `gebweb.parameter(app, key, value)` or loaded from
 `config/services.yaml`. Use it for strings, numbers and flags that a class
 needs but the container cannot infer. A missing key is an error naming the
 key when the class is built.
+
+### Named database connections
+
+`@Connection("name")` on a constructor parameter of type `db.Connection`
+injects the named connection declared under `database.connections`;
+`@Connection` with no name, or an unmarked `db.Connection` parameter, gets the
+default. Any other parameter type is an error when the class is built, as is a
+name the configuration does not declare.
+
+<!-- doctest:fragment context=app -->
+```gb
+class ReportQueries {
+    db.Connection reports;
+
+    func ReportQueries(@Connection("reports") db.Connection reports) {
+        this.reports = reports;
+    }
+}
+```
 
 ### Interfaces
 
@@ -230,7 +259,8 @@ emailed: B-12 is low
 For an interface from another module, use its qualified name, such as
 `"notify.Notifier"`. [services.yaml](29-services-yaml.md) can bind interfaces
 to services declaratively. Built-in integrations register themselves this way:
-`gebweb.useLlm(app, client)` makes an `llm.Client` parameter work.
+an `llm` section, or `gebweb.useLlm(app, client)` in code, makes an
+`llm.Client` parameter work.
 
 ### Named services
 

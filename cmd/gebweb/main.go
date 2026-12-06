@@ -195,15 +195,27 @@ func printNewHelp(w io.Writer) {
 	fmt.Fprintln(w, "                   api: JSON-only. Default app.")
 	fmt.Fprintln(w, "  --db <driver>    sqlite (default) | postgres | pgvector | mysql.")
 	fmt.Fprintln(w, "  --docker         Also generate a Dockerfile and compose.yaml.")
-	fmt.Fprintln(w, "  --port <port>    Port wired into .env / Docker. Default 8080.")
+	fmt.Fprintln(w, "  --port <port>    Port wired into main.gb, .env and Docker. Default 8080.")
 	fmt.Fprintln(w, "  --yes, -y        Accept defaults for unspecified options (no prompts).")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Created files include geblang.yaml, .env, src/main.gb, a sample")
-	fmt.Fprintln(w, "controller + model + repository, a TestClient suite, and (for app)")
-	fmt.Fprintln(w, "a template and a CSS/TS asset, plus Docker files when --docker.")
+	fmt.Fprintln(w, "Created files:")
+	fmt.Fprintln(w, "  geblang.yaml           package manifest (gebweb dependency, assets for app)")
+	fmt.Fprintln(w, "  config/services.yaml   database, requestContext, security and health;")
+	fmt.Fprintln(w, "                         app adds session, csrf, views and staticAssets;")
+	fmt.Fprintln(w, "                         commented examples for more features")
+	fmt.Fprintln(w, "  .env                   GEBWEB_PORT, DATABASE_URL (a URL such as")
+	fmt.Fprintln(w, "                         sqlite:./app.db) and, for app, a random CSRF_SECRET")
+	fmt.Fprintln(w, "  .env.test              the test DATABASE_URL, read when GEBWEB_ENV=test")
+	fmt.Fprintln(w, "  src/main.gb            entry point: gebweb.cli(app.build(), ...)")
+	fmt.Fprintln(w, "  src/app.gb             build(opts): the app; connections come by injection")
+	fmt.Fprintln(w, "  src/main_test.gb       TestClient suite on an in-memory SQLite database")
+	fmt.Fprintln(w, "  a sample controller, model, repository and migration; for app a")
+	fmt.Fprintln(w, "  template and a CSS/TS asset; Docker files with --docker.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "After scaffolding:")
 	fmt.Fprintln(w, "  cd <name>")
+	fmt.Fprintln(w, "  geblang install       # fetch the framework package")
+	fmt.Fprintln(w, "  gebweb migrate up     # create the tables")
 	fmt.Fprintln(w, "  gebweb dev            # hot-reloading dev server")
 	fmt.Fprintln(w, "  geblang test src/     # run the starter test suite")
 }
@@ -450,9 +462,10 @@ func printGenerateClientHelp(w io.Writer) {
 func printMigrateHelp(w io.Writer) {
 	fmt.Fprintln(w, "usage: gebweb migrate <subcommand> [args]")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Run versioned SQL migrations against the database identified by")
-	fmt.Fprintln(w, "the DATABASE_URL environment variable. Supports sqlite, postgres,")
-	fmt.Fprintln(w, "and mysql; the driver is selected from the URL scheme.")
+	fmt.Fprintln(w, "Run versioned SQL migrations against the application's database,")
+	fmt.Fprintln(w, "found the way the app finds it: DATABASE_URL, then the database")
+	fmt.Fprintln(w, "section of config/services.yaml. Supports sqlite, postgres and")
+	fmt.Fprintln(w, "mysql; the driver is selected from the URL scheme.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Migration files live under ./migrations/ and use a delimiter")
 	fmt.Fprintln(w, "convention to separate the up and down SQL:")
@@ -492,8 +505,21 @@ func printMigrateHelp(w io.Writer) {
 	fmt.Fprintln(w, "                            gebweb.serve. Tables named gebweb_* and")
 	fmt.Fprintln(w, "                            geblang_* are never proposed for dropping.")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Environment:")
-	fmt.Fprintln(w, "  DATABASE_URL    Required. Examples:")
+	fmt.Fprintln(w, "Options (up, down, status, diff):")
+	fmt.Fprintln(w, "  --connection NAME         Use the connection NAME declared under")
+	fmt.Fprintln(w, "                            database.connections instead of the default.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Configuration:")
+	fmt.Fprintln(w, "  config/services.yaml      The database section is read, with its")
+	fmt.Fprintln(w, "                            imports and the services_<GEBWEB_ENV>.yaml")
+	fmt.Fprintln(w, "                            overlay; env(...) markers resolve as in the")
+	fmt.Fprintln(w, "                            app. secret() and parameter markers are not")
+	fmt.Fprintln(w, "                            available here: use an environment variable.")
+	fmt.Fprintln(w, "                            Pool and SQLite keys apply like URL options.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Environment (process, then .env.local or .env.test, then .env):")
+	fmt.Fprintln(w, "  DATABASE_URL    The default connection; wins over the database")
+	fmt.Fprintln(w, "                  section's url. Examples:")
 	fmt.Fprintln(w, "                    sqlite:./app.db")
 	fmt.Fprintln(w, "                    sqlite::memory:")
 	fmt.Fprintln(w, "                    postgres://user:pass@localhost/db")
@@ -503,8 +529,11 @@ func printMigrateHelp(w io.Writer) {
 	fmt.Fprintln(w, "                  options in the query (foreignKeys, wal, ...) are")
 	fmt.Fprintln(w, "                  applied; pool options are validated but not applied;")
 	fmt.Fprintln(w, "                  other sqlite parameters are rejected.")
-	fmt.Fprintln(w, "  DB_DRIVER       sqlite, postgres or mysql when DATABASE_URL is a raw")
-	fmt.Fprintln(w, "                  driver connection string instead of a URL.")
+	fmt.Fprintln(w, "  DATABASE_<NAME>_URL")
+	fmt.Fprintln(w, "                  The URL of a named connection (NAME upper-cased,")
+	fmt.Fprintln(w, "                  - and . as _); wins over its configured url.")
+	fmt.Fprintln(w, "  DB_DRIVER       sqlite, postgres (or postgresql) or mysql when the URL")
+	fmt.Fprintln(w, "                  is a raw driver connection string.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Examples:")
 	fmt.Fprintln(w, "  gebweb migrate create add_users")
@@ -512,6 +541,7 @@ func printMigrateHelp(w io.Writer) {
 	fmt.Fprintln(w, "  gebweb migrate up --target 20260101_120000")
 	fmt.Fprintln(w, "  gebweb migrate down")
 	fmt.Fprintln(w, "  gebweb migrate status")
+	fmt.Fprintln(w, "  gebweb migrate up --connection reporting")
 	fmt.Fprintln(w, "  gebweb migrate diff --name add_orders")
 }
 
@@ -560,7 +590,7 @@ func printWorkerHelp(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  dlq <list|retry|purge>   Inspect and recover failed jobs via")
-	fmt.Fprintln(w, "                           $DATABASE_URL. See `gebweb worker dlq --help`.")
+	fmt.Fprintln(w, "                           the migrate database. See `gebweb worker dlq --help`.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Examples:")
 	fmt.Fprintln(w, "  gebweb worker")
@@ -573,14 +603,6 @@ func printWorkerHelp(w io.Writer) {
 	fmt.Fprintln(w, "      Run only the `image-resize` job; skip messaging.")
 }
 
-// runNew scaffolds a new project. Layout:
-//
-//	<name>/
-//	  geblang.yaml
-//	  src/main.gb
-//	  src/main_test.gb
-//	  README.md
-//
 // runDev watches src/ (recursively) and restarts the app on
 // every change. Coalesces rapid bursts (e.g. editor saves) via a
 // 200 ms debounce.

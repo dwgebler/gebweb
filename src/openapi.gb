@@ -217,9 +217,10 @@ func isProblemSchema(any cls): bool {
     return false;
 }
 
-func classSchema(any cls, SchemaNames names): dict<string, any> {
+func classSchema(any cls, SchemaNames names, ContextSchemas contexts): dict<string, any> {
     list<string> required = [];
     dict<string, any> properties = {};
+    let chain = bindingChain(cls, [], names);
     for (field in serialization.fields(cls)) {
         let f = field as dict<string, any>;
         string fname = serialization.fieldName(f, cls);
@@ -227,9 +228,9 @@ func classSchema(any cls, SchemaNames names): dict<string, any> {
         if (fname == "typeUri" && f["declaringClass"] == errors.Problem) {
             fname = "type";
         }
-        string ftype = f["type"] as string;
-        properties[fname] = typedSchema(ftype, f["class"], f["elementClass"], names);
-        if (!ftype.startsWith("?")) {
+        let typed = contexts.fieldSchema(f, cls, chain, null, false, false);
+        properties[fname] = typed["schema"];
+        if (!(typed["nullable"] as bool)) {
             required = required.push(fname);
         }
     }
@@ -240,6 +241,182 @@ func classSchema(any cls, SchemaNames names): dict<string, any> {
     return result;
 }
 
+/* A declared type as written: `?Name<Arg, ...>`; `T[]` parses as `list<T>`. */
+class TypeNode {
+    bool nullable = false;
+    string name = "";
+    list<TypeNode> args = [];
+}
+
+func parseType(string text): TypeNode {
+    let node = TypeNode();
+    string t = text.trim();
+    if (t.startsWith("?")) {
+        node.nullable = true;
+        t = t.substring(1, t.length()).trim();
+    }
+    if (t.endsWith("[]")) {
+        node.name = "list";
+        node.args = [parseType(t.substring(0, t.length() - 2))];
+        return node;
+    }
+    int open = t.indexOf("<");
+    if (open < 0 || !t.endsWith(">")) {
+        node.name = t;
+        return node;
+    }
+    node.name = t.substring(0, open).trim();
+    string inner = t.substring(open + 1, t.length() - 1);
+    int depth = 0;
+    int start = 0;
+    for (i in 0..<inner.length()) {
+        string ch = inner.substring(i, i + 1);
+        if (ch == "<") {
+            depth = depth + 1;
+        } else if (ch == ">") {
+            depth = depth - 1;
+        } else if (ch == "," && depth == 0) {
+            node.args.push(parseType(inner.substring(start, i)));
+            start = i + 1;
+        }
+    }
+    node.args.push(parseType(inner.substring(start, inner.length())));
+    return node;
+}
+
+func isCollectionName(string name): bool {
+    return name == "list" || name == "set" || name == "dict";
+}
+
+func hasTypeArguments(TypeNode node): bool {
+    if (!node.args.isEmpty() && !isCollectionName(node.name)) {
+        return true;
+    }
+    for (arg in node.args) {
+        if (hasTypeArguments(arg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func isGenericClass(any cls): bool {
+    return schemaClass(cls) != null && !reflect.typeParameters(cls).isEmpty();
+}
+
+/* A type resolved in its declaring module, with type parameters substituted. */
+class Shape {
+    string kind = "";
+    bool nullable = false;
+    string text = "";
+    ?Shape items = null;
+    any target = null;
+    list<Shape> args = [];
+
+    func withNullable(bool nullable): Shape {
+        let copy = Shape();
+        copy.kind = this.kind;
+        copy.nullable = this.nullable || nullable;
+        copy.text = this.text;
+        copy.items = this.items;
+        copy.target = this.target;
+        copy.args = this.args;
+        return copy;
+    }
+}
+
+func shapeOf(string kind, string text, bool nullable): Shape {
+    let shape = Shape();
+    shape.kind = kind;
+    shape.text = text;
+    shape.nullable = nullable;
+    return shape;
+}
+
+func resolveShape(TypeNode node, any scope, dict<string, Shape> bindings): Shape {
+    if (node.args.isEmpty() && bindings.contains(node.name)) {
+        return bindings[node.name].withNullable(node.nullable);
+    }
+    if (types.isPrimitiveType(node.name)) {
+        return shapeOf("primitive", node.name, node.nullable);
+    }
+    if (node.name == "list" || node.name == "set") {
+        let shape = shapeOf("array", node.name, node.nullable);
+        shape.items = node.args.isEmpty() ? shapeOf("unbound", "", false) : resolveShape(node.args[0], scope, bindings);
+        return shape;
+    }
+    if (node.name == "dict" || node.name == "any") {
+        return shapeOf("object", node.name, node.nullable);
+    }
+    let cls = reflect.resolveClass(scope, node.name);
+    if (cls == null) {
+        let found = reflect.resolveEnum(scope, node.name);
+        let shape = shapeOf(found == null ? "named" : "enum", node.name, node.nullable);
+        shape.target = found;
+        return shape;
+    }
+    if (reflect.isBuiltin(cls)) {
+        return shapeOf("object", node.name, node.nullable);
+    }
+    let shape = shapeOf("class", node.name, node.nullable);
+    shape.target = cls;
+    for (arg in node.args) {
+        shape.args.push(resolveShape(arg, scope, bindings));
+    }
+    return shape;
+}
+
+/* Bindings of each class in the chain, keyed by class key: the class's own parameters, then each parent's from its extends clause. */
+func bindingChain(any cls, list<Shape> args, SchemaNames names): dict<string, dict<string, Shape>> {
+    dict<string, dict<string, Shape>> chain = {};
+    any current = cls;
+    list<Shape> currentArgs = args;
+    while (current != null && schemaClass(current) != null) {
+        dict<string, Shape> bindings = {};
+        let params = reflect.typeParameters(current);
+        for (i in 0..<params.length()) {
+            bindings[params[i] as string] = i < currentArgs.length() ? currentArgs[i] : shapeOf("unbound", "", false);
+        }
+        chain[names.key(current)] = bindings;
+        let parentText = reflect.parentType(current);
+        if (parentText == null) {
+            break;
+        }
+        let parentShape = resolveShape(parseType(parentText as string), current, bindings);
+        current = parentShape.kind == "class" ? parentShape.target : null;
+        currentArgs = parentShape.args;
+    }
+    return chain;
+}
+
+func fieldShape(dict<string, any> field, any cls, dict<string, dict<string, Shape>> chain, SchemaNames names): Shape {
+    let owner = field["declaringClass"] ?? cls;
+    return resolveShape(parseType(field["type"] as string), owner, chain[names.key(owner)] ?? {});
+}
+
+/* Backed enums publish their values and plain enums their case names, as the JSON encoder writes them. */
+func enumSchema(any found, string name, bool nullable): dict<string, any> {
+    let backing = reflect.enumBacking(found);
+    list<any> values = [];
+    for (variant in reflect.enumCases(found)) {
+        let v = variant as dict<string, any>;
+        if (!(v["fields"] as list<any>).isEmpty()) {
+            throw ValueError("OpenAPI cannot describe enum ${name}: case ${v["name"]} carries data, which has no JSON form");
+        }
+        values.push(backing == null ? v["name"] : v["value"]);
+    }
+    string kind = backing == "int" ? "integer" : "string";
+    if (!nullable) {
+        return {"type": kind, "enum": values};
+    }
+    values.push(null);
+    return {"type": [kind, "null"], "enum": values};
+}
+
+func capitalized(string text): string {
+    return text.isEmpty() ? text : text.substring(0, 1).upper() + text.substring(1, text.length());
+}
+
 class ContextSchemas {
     SchemaNames names;
     dict<string, any> schemas = {};
@@ -248,9 +425,18 @@ class ContextSchemas {
         this.names = names;
     }
 
-    func schema(string t, any declaredCls, any declaredElement, ?list<string> groups, bool writing, bool legacy = false, bool partial = false): dict<string, any> {
+    func schema(string t, any declaredCls, any declaredElement, ?list<string> groups, bool writing, bool legacy = false, bool partial = false, any scope = null): dict<string, any> {
         let cls = schemaClass(declaredCls);
         let element = schemaClass(declaredElement);
+        bool declared = scope != null && !t.isEmpty();
+        if (isGenericClass(cls) || isGenericClass(element) || (declared && (hasTypeArguments(parseType(t)) || (cls == null && element == null && !types.isPrimitiveType(t))))) {
+            if (scope != null && !t.isEmpty()) {
+                return this.shapeSchema(resolveShape(parseType(t), scope, {}), groups, writing, legacy, partial);
+            }
+            let raw = shapeOf("class", "", t.startsWith("?"));
+            raw.target = cls;
+            return this.shapeSchema(raw, groups, writing, legacy, partial);
+        }
         if (groups == null || (cls == null && element == null)) {
             return typedSchema(t, cls, element, this.names);
         }
@@ -267,6 +453,7 @@ class ContextSchemas {
             this.schemas[key] = {};
             dict<string, any> properties = {};
             list<string> required = [];
+            let chain = bindingChain(cls, [], this.names);
             for (field in serialization.fields(cls)) {
                 bool visible = writing && !legacy
                     ? serialization.fieldWritable(field, groups)
@@ -278,9 +465,9 @@ class ContextSchemas {
                 if (name == "typeUri" && field["declaringClass"] == errors.Problem) {
                     name = "type";
                 }
-                string typ = field["type"] as string;
-                properties[name] = this.schema(typ, field["class"], field["elementClass"], groups, writing, legacy);
-                if (!partial && !typ.startsWith("?")) {
+                let typed = this.fieldSchema(field, cls, chain, groups, writing, legacy);
+                properties[name] = typed["schema"];
+                if (!partial && !(typed["nullable"] as bool)) {
                     required.push(name);
                 }
             }
@@ -292,6 +479,179 @@ class ContextSchemas {
         }
         dict<string, any> reference = {"$ref": "#/components/schemas/" + key};
         return t.startsWith("?") ? {"oneOf": [reference, {"type": "null"}]} : reference;
+    }
+
+    /* A field declared by a generic class resolves through the bindings the chain gives it. */
+    func fieldSchema(dict<string, any> field, any cls, dict<string, dict<string, Shape>> chain, ?list<string> groups, bool writing, bool legacy): dict<string, any> {
+        let owner = field["declaringClass"] ?? cls;
+        string ftype = field["type"] as string;
+        let bindings = chain[this.names.key(owner)] ?? {};
+        if ((bindings as dict<string, Shape>).isEmpty()) {
+            return {
+                "schema": this.schema(ftype, field["class"], field["elementClass"], groups, writing, legacy, false, owner),
+                "nullable": ftype.startsWith("?"),
+            };
+        }
+        let typed = fieldShape(field, cls, chain, this.names);
+        return {"schema": this.shapeSchema(typed, groups, writing, legacy, false), "nullable": typed.nullable};
+    }
+
+    /* Path, query and header schemas; only enums need the declaring scope. */
+    func paramSchema(string t, any scope): dict<string, any> {
+        let shape = resolveShape(parseType(t), scope, {});
+        bool enumLike = shape.kind == "enum" || (shape.kind == "array" && (shape.items as Shape).kind == "enum");
+        return enumLike ? this.shapeSchema(shape, null, false, false, false) : schemaFor(t);
+    }
+
+    func shapeSchema(Shape shape, ?list<string> groups, bool writing, bool legacy, bool partial): dict<string, any> {
+        string kind = shape.kind;
+        if (kind == "primitive") {
+            return primitiveSchema((shape.nullable ? "?" : "") + shape.text);
+        }
+        if (kind == "array") {
+            return {
+                "type": shape.nullable ? ["array", "null"] : "array",
+                "items": this.shapeSchema(shape.items as Shape, groups, writing, legacy, partial),
+            };
+        }
+        if (kind == "object") {
+            return {"type": "object", "additionalProperties": true};
+        }
+        if (kind == "unbound") {
+            return {};
+        }
+        if (kind == "named") {
+            return schemaFor((shape.nullable ? "?" : "") + shape.text);
+        }
+        if (kind == "enum") {
+            return enumSchema(shape.target, shape.text, shape.nullable);
+        }
+        dict<string, any> reference = isGenericClass(shape.target)
+            ? {"$ref": "#/components/schemas/" + this.instance(shape, groups, writing, legacy, partial)}
+            : this.schema("", shape.target, null, groups, writing, legacy, partial);
+        return shape.nullable ? {"oneOf": [reference, {"type": "null"}]} : reference;
+    }
+
+    func shapeName(Shape shape): string {
+        string name = "";
+        if (shape.kind == "primitive") {
+            name = capitalized(shape.text);
+        } else if (shape.kind == "array") {
+            name = capitalized(shape.text) + "_" + this.shapeName(shape.items as Shape);
+        } else if (shape.kind == "object") {
+            name = shape.text == "dict" ? "Dict" : "Object";
+        } else if (shape.kind == "unbound") {
+            name = "Any";
+        } else if (shape.kind == "named" || shape.kind == "enum") {
+            let parts = shape.text.split(".");
+            name = parts[parts.length() - 1] as string;
+        } else {
+            name = this.instanceName(shape);
+        }
+        return shape.nullable ? "Optional_" + name : name;
+    }
+
+    /* `CursorPage<Task>` is CursorPage_Task; a generic class used without arguments keeps its own name. */
+    func instanceName(Shape shape): string {
+        string name = this.names.nameOf(shape.target);
+        if (!isGenericClass(shape.target)) {
+            return name;
+        }
+        for (arg in shape.args) {
+            name = name + "_" + this.shapeName(arg);
+        }
+        return name;
+    }
+
+    func instance(Shape shape, ?list<string> groups, bool writing, bool legacy, bool partial): string {
+        let cls = shape.target;
+        string key = this.instanceName(shape);
+        if (groups != null) {
+            key = key + (writing ? (legacy ? "__legacy_write_" : "__write_") : "__read_") + (partial ? "partial_" : "")
+                + crypt.sha256(json.stringify(groups)).substring(0, 12);
+        }
+        if (this.schemas.contains(key)) {
+            return key;
+        }
+        this.schemas[key] = {};
+        let chain = bindingChain(cls, shape.args, this.names);
+        dict<string, any> properties = {};
+        list<string> required = [];
+        for (field in serialization.fields(cls)) {
+            if (groups != null) {
+                bool visible = writing && !legacy
+                    ? serialization.fieldWritable(field, groups)
+                    : serialization.fieldVisible(field, groups as list<string>);
+                if (!visible) {
+                    continue;
+                }
+            }
+            string name = serialization.fieldName(field, cls);
+            let typed = this.fieldSchema(field, cls, chain, groups, writing, legacy);
+            properties[name] = typed["schema"];
+            if (!partial && !(typed["nullable"] as bool)) {
+                required.push(name);
+            }
+        }
+        let result = {"type": "object", "properties": properties};
+        if (!required.isEmpty()) {
+            result["required"] = required;
+        }
+        this.schemas[key] = result;
+        return key;
+    }
+}
+
+/* Adds every class a resolved type reaches to the naming set, through generic instances' substituted fields. */
+func collectShape(Shape shape, SchemaNames names, list<string> seen): void {
+    if (shape.kind == "array") {
+        collectShape(shape.items as Shape, names, seen);
+        return;
+    }
+    if (shape.kind != "class") {
+        return;
+    }
+    names.add(shape.target);
+    for (arg in shape.args) {
+        collectShape(arg, names, seen);
+    }
+    if (!isGenericClass(shape.target)) {
+        return;
+    }
+    string mark = shapeSignature(shape, names);
+    if (seen.contains(mark)) {
+        return;
+    }
+    seen.push(mark);
+    let chain = bindingChain(shape.target, shape.args, names);
+    for (field in serialization.fields(shape.target)) {
+        collectShape(fieldShape(field, shape.target, chain, names), names, seen);
+    }
+}
+
+func shapeSignature(Shape shape, SchemaNames names): string {
+    string text = (shape.nullable ? "?" : "") + shape.kind + ":" + (shape.kind == "class" ? names.key(shape.target) : shape.text);
+    if (shape.items != null) {
+        text = text + "[" + shapeSignature(shape.items as Shape, names) + "]";
+    }
+    if (!shape.args.isEmpty()) {
+        list<string> parts = [];
+        for (arg in shape.args) {
+            parts.push(shapeSignature(arg, names));
+        }
+        text = text + "<" + parts.join(",") + ">";
+    }
+    return text;
+}
+
+/* Collects the classes a declared type reaches when it carries type arguments. */
+func collectType(string t, any scope, SchemaNames names, list<string> seen): void {
+    if (t.isEmpty() || scope == null) {
+        return;
+    }
+    let node = parseType(t);
+    if (hasTypeArguments(node) || !types.isPrimitiveType(t)) {
+        collectShape(resolveShape(node, scope, {}), names, seen);
     }
 }
 
@@ -343,7 +703,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                     "required": !t.startsWith("?"),
                     "content": {
                         "application/json": {
-                            "schema": contexts.schema(t, p["class"], p["elementClass"], inputGroups, true),
+                            "schema": contexts.schema(t, p["class"], p["elementClass"], inputGroups, true, false, false, handler),
                         },
                     },
                 };
@@ -357,7 +717,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                 "name": key,
                 "in": inLoc,
                 "required": inLoc == "path" || !mayBeOmitted(p, t),
-                "schema": schemaFor(t),
+                "schema": contexts.paramSchema(t, handler),
             };
             if (!paramDesc.isEmpty()) {
                 decParam["description"] = paramDesc;
@@ -378,7 +738,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                 "name": name,
                 "in": "path",
                 "required": true,
-                "schema": schemaFor(t),
+                "schema": contexts.paramSchema(t, handler),
             };
             if (!paramDesc.isEmpty()) {
                 pathParam["description"] = paramDesc;
@@ -387,9 +747,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
             continue;
         }
 
-        /* Skip the user-injection slot: it's not a path/query/body
-         * parameter from the client's perspective. */
-        if (authmod.isUserParameter(p, userClassName)) {
+        if (binding.injectedKind(p, userClassName) != "") {
             continue;
         }
 
@@ -399,7 +757,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                 "required": !t.startsWith("?"),
                 "content": {
                     "application/json": {
-                        "schema": contexts.schema(t, p["class"], p["elementClass"], inputGroups, true),
+                        "schema": contexts.schema(t, p["class"], p["elementClass"], inputGroups, true, false, false, handler),
                     },
                 },
             };
@@ -413,7 +771,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
             "name": name,
             "in": "query",
             "required": !mayBeOmitted(p, t),
-            "schema": schemaFor(t),
+            "schema": contexts.paramSchema(t, handler),
         };
         if (!paramDesc.isEmpty()) {
             queryParam["description"] = paramDesc;
@@ -438,7 +796,10 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                         returned["class"],
                         returned["elementClass"],
                         outputGroups.isEmpty() ? null : outputGroups,
-                        false
+                        false,
+                        false,
+                        false,
+                        handler
                     ),
                 },
             },
@@ -551,6 +912,7 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
     dict<string, any> securitySchemes = authmod.securitySchemes(auth);
 
     SchemaNames names = SchemaNames();
+    list<string> seen = [];
     for (routeAny in routes) {
         let route = routeAny as dict<string, any>;
         names.add(route["entityClass"] ?? null);
@@ -563,10 +925,12 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
         if (bodyIdx >= 0) {
             names.add(params[bodyIdx]["class"]);
             names.add(params[bodyIdx]["elementClass"]);
+            collectType(params[bodyIdx]["type"] as string, route["handlerValue"], names, seen);
         }
         let returned = reflect.returnClass(route["handlerValue"]) as dict<string, any>;
         names.add(returned["class"]);
         names.add(returned["elementClass"]);
+        collectType(reflect.returnType(route["handlerValue"]) as string, route["handlerValue"], names, seen);
         for (response in route["apiResponses"] as list<dict<string, any>>) {
             names.add(responseSchemaClass(response));
         }
@@ -574,10 +938,18 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
     /* names.classes grows while walked, so nested field classes are collected transitively. */
     int next = 0;
     while (next < names.classes.length() && next < 1024) {
-        for (fieldAny in reflect.fields(names.classes[next], inherited: true)) {
+        let current = names.classes[next];
+        let chain = bindingChain(current, [], names);
+        for (fieldAny in reflect.fields(current, inherited: true)) {
             let f = fieldAny as dict<string, any>;
             names.add(f["class"]);
             names.add(f["elementClass"]);
+            let owner = f["declaringClass"] ?? current;
+            if (!((chain[names.key(owner)] ?? {}) as dict<string, Shape>).isEmpty()) {
+                collectShape(fieldShape(f, current, chain, names), names, seen);
+            } else {
+                collectType(f["type"] as string, owner, names, seen);
+            }
         }
         next = next + 1;
     }
@@ -615,7 +987,9 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
 
     dict<string, any> schemas = {};
     for (cls in names.classes) {
-        schemas[names.nameOf(cls)] = classSchema(cls, names);
+        if (!isGenericClass(cls)) {
+            schemas[names.nameOf(cls)] = classSchema(cls, names, contexts);
+        }
     }
 
     for (key, value in contexts.schemas) {

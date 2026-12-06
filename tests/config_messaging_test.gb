@@ -1,0 +1,273 @@
+/**
+ * @title Configuration section: messaging handles
+ * @summary Each entry of the messaging section opens a broker handle at
+ * startup and registers it as useMessageQueue or useMessageTopic would, from
+ * a URL (amqp, amqps, stomp, kafka), MESSAGING_<NAME>_URL or a driver with
+ * its keys; SQS and SNS read AWS credentials from the environment unless set.
+ * Handlers from another module bind to section handles, handles close at
+ * shutdown, a code-registered handle replaces the section, and errors mask
+ * credentials.
+ */
+import test;
+import io;
+import bytes;
+import sys;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.messaging as msgmod;
+import messaging.kafka as kafka;
+import messaging.sqs as sqs;
+import messaging.sns as sns;
+import fixtures.log_capture as logcap;
+import config_messaging_donor as donor;
+
+let ENV_NAMES = ["MESSAGING_EVENTS_URL", "MESSAGING_ORDER_EVENTS_URL", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"];
+
+class FakeQueue {
+    list<string> published = [];
+
+    func publish(any payload): void {
+        this.published.push(payload as string);
+    }
+
+    func consume(callable handler): void {
+        while (!this.published.isEmpty()) {
+            let body = this.published[0];
+            this.published = this.published.slice(1, this.published.length());
+            handler({"body": body, "id": "1", "handle": "1"});
+        }
+    }
+
+    func close(): void {}
+}
+
+class MessagingSectionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-messaging-section-");
+        for (name in ENV_NAMES) {
+            sys.unsetenv(name as string);
+        }
+    }
+
+    func tearDown(): void {
+        for (name in ENV_NAMES) {
+            sys.unsetenv(name as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func file(): string {
+        return this.dir + "/services.yaml";
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.file(), yaml);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, this.file());
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func startError(gebweb.GebwebApp app): string {
+        try {
+            gebweb.TestClient(app);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func handleOf(gebweb.GebwebApp app, string name): dict<string, any> {
+        return (appmod.messaging(app) as msgmod.MessagingConfig).handles[name];
+    }
+
+    @test
+    func sectionHandlesOpenAtStartupLikeUseMessageQueueAndTopic(): void {
+        let app = this.configured(
+            "messaging:\n  events:\n    url: \"kafka://127.0.0.1:1,127.0.0.2\"\n    topic: events\n    groupId: web\n"
+            + "  audit:\n    url: \"kafka://127.0.0.1:1\"\n    topic: audit\n    kind: topic\n"
+        );
+        gebweb.TestClient(app);
+        let events = this.handleOf(app, "events");
+        this.assertEquals("queue", events["kind"]);
+        this.assertTrue(events["handle"] instanceof kafka.KafkaQueue);
+        let audit = this.handleOf(app, "audit");
+        this.assertEquals("topic", audit["kind"]);
+        this.assertEquals(["127.0.0.1:1"], (audit["handle"] as kafka.KafkaTopic).brokers);
+        this.assertEquals("section", app.featureOwners["messaging"]);
+        let coded = gebweb.app([], {"docs": false, "config": false});
+        gebweb.useMessageTopic(coded, "audit", kafka.topic({"brokers": ["127.0.0.1:1"], "topic": "audit"}));
+        this.assertEquals("topic", this.handleOf(coded, "audit")["kind"]);
+        this.assertTrue(gebweb.shutdown(app));
+        gebweb.shutdown(coded);
+    }
+
+    @test
+    func messagingUrlFromTheEnvironmentWins(): void {
+        sys.setenv("MESSAGING_ORDER_EVENTS_URL", "kafka://10.1.1.1:9093,10.1.1.2");
+        let app = this.configured("messaging:\n  order-events:\n    url: \"kafka://127.0.0.1:1\"\n    topic: orders\n    kind: topic\n");
+        gebweb.TestClient(app);
+        this.assertEquals(["10.1.1.1:9093", "10.1.1.2:9092"], (this.handleOf(app, "order-events")["handle"] as kafka.KafkaTopic).brokers);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func sqsAndSnsReadAwsCredentialsFromTheEnvironmentUnlessSet(): void {
+        sys.setenv("AWS_ACCESS_KEY_ID", "AKIAENV");
+        sys.setenv("AWS_SECRET_ACCESS_KEY", "env-secret");
+        let app = this.configured(
+            "messaging:\n  jobs:\n    driver: sqs\n    queueUrl: \"https://sqs.eu-west-1.amazonaws.com/1/jobs\"\n    region: eu-west-1\n"
+            + "  fanout:\n    driver: sns\n    kind: topic\n    topicArn: \"arn:aws:sns:eu-west-1:1:fanout\"\n    region: eu-west-1\n    accessKey: AKIAOWN\n    secretKey: own-secret\n"
+        );
+        gebweb.TestClient(app);
+        let queue = this.handleOf(app, "jobs")["handle"] as sqs.SqsQueue;
+        this.assertEquals("AKIAENV", queue.accessKey);
+        this.assertEquals("env-secret", queue.secretKey);
+        this.assertEquals("https://sqs.eu-west-1.amazonaws.com/1/jobs", queue.queueUrl);
+        let topic = this.handleOf(app, "fanout")["handle"] as sns.SnsTopic;
+        this.assertEquals("AKIAOWN", topic.accessKey);
+        this.assertEquals("own-secret", topic.secretKey);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func sqsAndSnsSendSessionTokens(): void {
+        sys.setenv("AWS_ACCESS_KEY_ID", "AKIAENV");
+        sys.setenv("AWS_SECRET_ACCESS_KEY", "env-secret");
+        sys.setenv("AWS_SESSION_TOKEN", "temporary");
+        let app = this.configured(
+            "messaging:\n  jobs:\n    driver: sqs\n    queueUrl: \"https://q\"\n    region: eu-west-1\n"
+            + "  fanout:\n    driver: sns\n    kind: topic\n    topicArn: \"arn:aws:sns:eu-west-1:1:fanout\"\n    region: eu-west-1\n    endpoint: \"https://sns.vpce.example\"\n"
+            + "    accessKey: AKIAOWN\n    secretKey: own-secret\n    sessionToken: own-token\n    queueUrl: \"https://sub\"\n"
+            + "  longTerm:\n    driver: sqs\n    queueUrl: \"https://lt\"\n    region: eu-west-1\n    accessKey: AKIALONG\n    secretKey: long-secret\n"
+        );
+        gebweb.TestClient(app);
+        let queue = this.handleOf(app, "jobs")["handle"] as sqs.SqsQueue;
+        this.assertEquals("AKIAENV", queue.accessKey);
+        this.assertEquals("temporary", queue.sessionToken);
+        let topic = this.handleOf(app, "fanout")["handle"] as sns.SnsTopic;
+        this.assertEquals("own-token", topic.sessionToken);
+        this.assertEquals("https://sns.vpce.example", topic.endpoint);
+        this.assertEquals("own-token", (topic.subQueue as sqs.SqsQueue).sessionToken);
+        this.assertEquals("", (this.handleOf(app, "longTerm")["handle"] as sqs.SqsQueue).sessionToken);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func stompSslUrlAndTlsKeyEnableTls(): void {
+        let app = this.configured(
+            "messaging:\n  orders:\n    url: \"stomp+ssl://u:p@broker.internal\"\n    destination: /queue/orders\n"
+            + "  audit:\n    url: \"stomp://broker.internal:61613\"\n    destination: /topic/audit\n    kind: topic\n    tls:\n      caCerts: PEM\n      serverName: broker\n"
+            + "  pinned:\n    url: \"stomp+ssl://broker.internal:7000\"\n    destination: /queue/p\n    tls:\n      verify: false\n"
+        );
+        let orders = appmod.messagingHandleOptions(app, "orders");
+        this.assertEquals("broker.internal", orders["host"]);
+        this.assertEquals(61614, orders["port"]);
+        this.assertEquals(true, orders["tls"]);
+        this.assertEquals({"caCerts": "PEM", "serverName": "broker"}, appmod.messagingHandleOptions(app, "audit")["tls"]);
+        let pinned = appmod.messagingHandleOptions(app, "pinned");
+        this.assertEquals(7000, pinned["port"]);
+        this.assertEquals({"verify": false}, pinned["tls"]);
+        this.assertContains(this.loadError("messaging:\n  orders:\n    url: \"stomp+ssl://h\"\n    tls: false\n"), "tls is false but the url is stomp+ssl://");
+        this.assertContains(this.loadError("messaging:\n  orders:\n    url: \"stomp://h\"\n    tls:\n      ca: x\n"), "section messaging.orders of " + this.file() + ": unknown tls key 'ca'");
+        this.assertContains(this.loadError("messaging:\n  orders:\n    url: \"stomp://h\"\n    tls: 1\n"), "tls must be a bool or a mapping");
+        this.assertContains(this.loadError("messaging:\n  orders:\n    url: \"kafka://h\"\n    tls: true\n"), "key 'tls' does not apply to the kafka driver given by url");
+    }
+
+    @test
+    func handlersFromAnotherModuleBindToSectionHandles(): void {
+        let app = this.configured("messaging:\n  orders:\n    url: \"kafka://127.0.0.1:1\"\n    topic: orders\n    groupId: web\n");
+        gebweb.registerMessageHandlers(app, [donor.OrderListener()]);
+        gebweb.TestClient(app);
+        this.assertEquals(1, msgmod.handlerCount(appmod.messaging(app) as msgmod.MessagingConfig, "orders"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func codeRegisteredHandleReplacesTheSection(): void {
+        let app = this.configured("messaging:\n  orders:\n    url: \"amqp://guest:hush@127.0.0.1:1/\"\n    queue: orders\n");
+        let fake = FakeQueue();
+        gebweb.useMessageQueue(app, "orders", fake);
+        gebweb.registerMessageHandlers(app, [donor.OrderListener()]);
+        gebweb.TestClient(app);
+        this.assertTrue(this.handleOf(app, "orders")["handle"] is fake);
+        this.assertEquals("code", app.featureOwners["messaging"]);
+        fake.publish("order-7");
+        gebweb.runMessageWorker(app, {"handle": "orders"});
+        this.assertTrue(donor.received.contains("order-7"));
+    }
+
+    @test
+    func unreachableBrokerFailsStartupWithTheUrlMasked(): void {
+        let app = this.configured("messaging:\n  orders:\n    url: \"amqp://guest:hush@127.0.0.1:1/\"\n    queue: orders\n");
+        string message = this.startError(app);
+        this.assertContains(message, "gebweb: messaging handle 'orders' (amqp://guest:xxxxx@127.0.0.1:1/) failed to open");
+        this.assertFalse(message.contains("hush"));
+    }
+
+    @test
+    func messagingSectionErrorsNameTheHandleAndFile(): void {
+        string scheme = this.loadError("messaging:\n  orders:\n    url: \"nats://u:hush@h\"\n");
+        this.assertContains(scheme, "section messaging.orders of " + this.file() + ": messaging URL nats://u:xxxxx@h has unsupported scheme 'nats' (supported: amqp://, amqps://, stomp://, stomp+ssl://, kafka://)");
+        this.assertFalse(scheme.contains("hush"));
+        this.assertContains(this.loadError("messaging:\n  orders:\n    url: \"kafka://h\"\n    queue: x\n"), "key 'queue' does not apply to the kafka driver given by url");
+        this.assertContains(this.loadError("messaging:\n  orders:\n    driver: sqs\n    kind: topic\n"), "the sqs driver has no topics; use sns");
+        this.assertContains(this.loadError("messaging:\n  orders:\n    driver: sns\n"), "the sns driver is a topic; set kind: topic");
+        this.assertContains(this.loadError("messaging:\n  orders:\n    url: \"kafka://h\"\n    kind: stream\n"), "kind must be queue or topic");
+        this.assertContains(this.loadError("messaging:\n  orders:\n    driver: zeromq\n"), "unknown driver 'zeromq' (supported: rabbitmq, stomp, kafka, sqs, sns)");
+        this.assertContains(this.loadError("messaging:\n  orders: kafka\n"), "section messaging.orders of " + this.file() + " must be a mapping");
+        this.assertContains(this.loadError("messaging:\n  orders:\n    url: \"stomp://u:p@h/vhost\"\n"), "takes no path; set virtualHost");
+        this.assertContains(this.startError(this.configured("messaging:\n  orders:\n    queue: q\n")), "gebweb config: section messaging.orders needs url or driver");
+    }
+
+    @test
+    func handlesCloseAtShutdownBeforeTheClientsTheyFollow(): void {
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\nmessaging:\n  first:\n    url: \"kafka://127.0.0.1:1\"\n    topic: a\n    groupId: g\n  second:\n    url: \"kafka://127.0.0.1:1\"\n    topic: b\n    kind: topic\n"
+        );
+        let capture = logcap.Capture();
+        gebweb.useLogger(app, capture.handle);
+        gebweb.TestClient(app);
+        this.assertTrue(gebweb.shutdown(app));
+        list<string> closed = [];
+        for (message in capture.messages()) {
+            if (message.startsWith("closed")) {
+                closed.push(message);
+            }
+        }
+        this.assertEquals(["closed messaging handle 'second'", "closed messaging handle 'first'", "closed database connection 'default'"], closed);
+    }
+
+    @test
+    func liveRabbitMqHandleFromTheSection(): void {
+        string url = sys.getenv("GEBLANG_JOBS_AMQP_URL") ?? "";
+        if (url.isEmpty()) {
+            this.skip("set GEBLANG_JOBS_AMQP_URL to run against RabbitMQ");
+            return;
+        }
+        sys.setenv("MESSAGING_ORDERS_URL", url);
+        let app = this.configured("messaging:\n  orders:\n    queue: gebweb-config-section-test\n    durable: false\n");
+        try {
+            gebweb.TestClient(app);
+            let queue = this.handleOf(app, "orders")["handle"];
+            queue.publish("live-1");
+            let received = queue.receive(5000);
+            this.assertTrue(received != null);
+            this.assertEquals("live-1", bytes.toString((received as dict<string, any>)["body"] as bytes));
+            queue.ack((received as dict<string, any>)["handle"]);
+            this.assertTrue(gebweb.shutdown(app));
+        } finally {
+            sys.unsetenv("MESSAGING_ORDERS_URL");
+        }
+    }
+}

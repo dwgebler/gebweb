@@ -1,0 +1,239 @@
+/**
+ * @title Lazy listed controllers
+ * @summary Controllers listed in gebweb.app are registered there and built at
+ * startup: route printing and entity-schema export construct none of them, a
+ * failing constructor fails startup, and listed controllers keep their routes,
+ * order and single instance.
+ */
+import test;
+import db;
+import io;
+import sys;
+import gebweb;
+import lazy_controllers_donor as donor;
+
+let BAD_URL = "postgres://app:secret@127.0.0.1:1/app";
+let built = {"report": 0, "first": 0, "second": 0, "broken": 0, "greeting": 0, "found": 0};
+
+class ReportController {
+    db.Connection conn;
+
+    func ReportController(db.Connection conn) {
+        built["report"] = (built["report"] as int) + 1;
+        this.conn = conn;
+    }
+
+    @Get("/reports")
+    func index(): dict<string, any> {
+        return {"one": (this.conn.queryOne("select 1 as one") as dict<string, any>)["one"]};
+    }
+}
+
+class FirstController {
+    int calls = 0;
+
+    func FirstController() {
+        built["first"] = (built["first"] as int) + 1;
+    }
+
+    @Get("/first")
+    func show(): dict<string, any> {
+        this.calls += 1;
+        return {"calls": this.calls};
+    }
+
+    @Post("/first/{id}")
+    func update(int id): dict<string, any> {
+        return {"id": id};
+    }
+}
+
+class SecondController {
+    func SecondController() {
+        built["second"] = (built["second"] as int) + 1;
+    }
+
+    @Get("/second")
+    func show(): string {
+        return "second";
+    }
+}
+
+class BrokenController {
+    func BrokenController() {
+        built["broken"] = (built["broken"] as int) + 1;
+        throw RuntimeError("broken controller");
+    }
+
+    @Get("/broken")
+    func show(): string {
+        return "never";
+    }
+}
+
+class GreetingController extends donor.GreetingBase {
+    func GreetingController() {
+        built["greeting"] = (built["greeting"] as int) + 1;
+        parent("Hello");
+    }
+}
+
+@Controller("/found")
+class FoundController {
+    func FoundController(db.Connection conn) {
+        built["found"] = (built["found"] as int) + 1;
+    }
+
+    @Get("/")
+    func index(): string {
+        return "found";
+    }
+}
+
+func routeLines(gebweb.GebwebApp app): list<string> {
+    list<string> out = [];
+    for (route in gebweb.routes(app)) {
+        out.push((route["method"] as string) + " " + (route["path"] as string) + " " + (route["controller"] as string) + "." + (route["handler"] as string));
+    }
+    return out;
+}
+
+class LazyControllersTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-lazy-");
+        for (key in built.keys()) {
+            built[key] = 0;
+        }
+    }
+
+    func tearDown(): void {
+        sys.unsetenv("GEBWEB_PRINT_ROUTES");
+        sys.unsetenv("GEBWEB_ENTITY_SCHEMA");
+        io.remove(this.dir);
+    }
+
+    func configured(list<any> controllers, string url): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "database:\n  url: \"" + url + "\"\n");
+        let app = gebweb.app(controllers, {"docs": true});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    @test
+    func routePrintingAndEntitySchemaBuildNoController(): void {
+        let app = this.configured([ReportController], BAD_URL);
+        sys.setenv("GEBWEB_PRINT_ROUTES", "1");
+        gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        gebweb.serve(app, "127.0.0.1:0");
+        sys.unsetenv("GEBWEB_PRINT_ROUTES");
+        string schema = this.dir + "/schema.json";
+        sys.setenv("GEBWEB_ENTITY_SCHEMA", schema);
+        gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        sys.unsetenv("GEBWEB_ENTITY_SCHEMA");
+        this.assertTrue(io.exists(schema));
+        this.assertEquals(["GET /reports ReportController.index"], routeLines(app));
+        this.assertEquals(0, built["report"]);
+        this.assertEquals(0, app.ownedResources.length());
+        this.assertThrows(func(): void {
+            gebweb.TestClient(app);
+        }, "database connection 'default' (postgres://app:xxxxx@127.0.0.1:1/app) failed to open");
+        this.assertEquals(0, built["report"]);
+    }
+
+    @test
+    func listedControllersAreBuiltOnceAtStartup(): void {
+        let app = this.configured([ReportController], "sqlite:" + this.dir + "/main.db");
+        this.assertEquals(0, built["report"]);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(1, built["report"]);
+        this.assertEquals({"one": 1}, client.get("/reports").json());
+        this.assertEquals({"one": 1}, client.get("/reports").json());
+        gebweb.TestClient(app);
+        this.assertEquals(1, built["report"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func listedControllersKeepOrderRoutesAndState(): void {
+        let app = gebweb.app([SecondController, FirstController, GreetingController], {"docs": true});
+        this.assertEquals(
+            [
+                "GET /second SecondController.show",
+                "GET /first FirstController.show",
+                "POST /first/{id} FirstController.update",
+                "GET /greet/{name} GreetingController.greet",
+            ],
+            routeLines(app)
+        );
+        this.assertEquals({"report": 0, "first": 0, "second": 0, "broken": 0, "greeting": 0, "found": 0}, built);
+        let client = gebweb.TestClient(app);
+        this.assertEquals({"calls": 1}, client.get("/first").json());
+        this.assertEquals({"calls": 2}, client.get("/first").json());
+        this.assertEquals({"id": 7}, client.post("/first/7", {}).json());
+        this.assertEquals("second", client.get("/second").json());
+        this.assertEquals("Hello, Ada", client.get("/greet/Ada").json());
+        this.assertEquals(1, built["first"]);
+        this.assertEquals(1, built["second"]);
+        this.assertEquals(1, built["greeting"]);
+        let paths = client.get("/openapi.json").json()["paths"] as dict<string, any>;
+        this.assertTrue(paths.contains("/first/{id}"));
+        this.assertTrue(paths.contains("/greet/{name}"));
+    }
+
+    @test
+    func failingConstructorFailsStartup(): void {
+        for (entry in ["testclient", "cli"]) {
+            built["broken"] = 0;
+            let app = gebweb.app([FirstController, BrokenController]);
+            this.assertEquals(0, built["broken"]);
+            list<string> hooks = [];
+            gebweb.onShutdown(app, "user", func(): void {
+                hooks.push("ran");
+            });
+            this.assertThrows(func(): void {
+                if (entry == "cli") {
+                    gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+                } else {
+                    gebweb.TestClient(app);
+                }
+            }, "broken controller");
+            this.assertEquals(1, built["broken"]);
+            this.assertEquals("ran", hooks.join(","));
+            this.assertThrows(func(): void {
+                gebweb.TestClient(app);
+            }, "gebweb: startup already failed: broken controller");
+        }
+    }
+
+    @test
+    func discoveredControllersAreBuiltAtStartupToo(): void {
+        let app = this.configured([], BAD_URL);
+        sys.setenv("GEBWEB_PRINT_ROUTES", "1");
+        gebweb.cli(app, {"host": "127.0.0.1", "port": 0});
+        sys.unsetenv("GEBWEB_PRINT_ROUTES");
+        this.assertEquals(["GET /found/ FoundController.index"], routeLines(app));
+        this.assertEquals(0, built["found"]);
+        this.assertEquals(0, app.ownedResources.length());
+        let ok = this.configured([], "sqlite:" + this.dir + "/main.db");
+        let client = gebweb.TestClient(ok);
+        this.assertEquals(1, built["found"]);
+        this.assertEquals("found", client.get("/found/").json());
+        gebweb.shutdown(ok);
+    }
+
+    @test
+    func dispatcherStartsTheApp(): void {
+        let app = gebweb.app([FirstController]);
+        this.assertEquals(0, built["first"]);
+        let dispatch = gebweb.dispatcher(app);
+        this.assertEquals(1, built["first"]);
+        let response = dispatch({"method": "GET", "path": "/first", "headers": {}, "query": {}, "body": ""}) as dict<string, any>;
+        this.assertEquals(200, response["status"]);
+        dispatch({"method": "GET", "path": "/first", "headers": {}, "query": {}, "body": ""});
+        gebweb.dispatcher(app);
+        this.assertEquals(1, built["first"]);
+    }
+}

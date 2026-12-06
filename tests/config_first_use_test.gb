@@ -1,0 +1,201 @@
+/**
+ * @title Config sections on first use
+ * @summary Helpers that read a configured feature (views, i18n, webhooks,
+ * signed URLs, broadcast, transactions, authentication) apply its section on
+ * first use before startup, once, and a use* call still wins.
+ */
+import test;
+import io;
+import sys;
+import async;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.request as reqmod;
+import config_first_use_donor as donor;
+import config_hooks_donor as hookdonor;
+
+class FirstUseTest extends test.Test {
+    string dir = "";
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-first-use-");
+        for (name in ["templates", "code", "messages"]) {
+            io.mkdir(this.dir + "/" + (name as string), 0o755);
+        }
+        io.writeText(this.dir + "/templates/page.html", "section {{ name }}");
+        io.writeText(this.dir + "/templates/welcome.html", "<p>Hello {{ name }}</p>");
+        io.writeText(this.dir + "/code/page.html", "code {{ name }}");
+        io.writeText(this.dir + "/messages/en.yaml", "home:\n  greeting: Hello\n");
+        io.writeText(this.dir + "/messages/de.yaml", "home:\n  greeting: Hallo\n");
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "prod");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, yaml);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func views(): string {
+        return "views:\n  dir: \"" + this.dir + "/templates\"\n";
+    }
+
+    func assertNotStarted(gebweb.GebwebApp app): void {
+        this.assertEquals(null, app.opsStore.get("startup"));
+    }
+
+    @test
+    func viewRendersFromTheSectionBeforeStartup(): void {
+        let app = this.configured(this.views());
+        this.assertEquals("section ada", gebweb.view(app, "page.html", {"name": "ada"}));
+        this.assertNotStarted(app);
+        this.assertEquals("section", app.featureOwners["views"]);
+        gebweb.TestClient(app);
+        this.assertEquals("section bo", gebweb.view(app, "page.html", {"name": "bo"}));
+    }
+
+    @test
+    func templateMailableSendsBeforeStartup(): void {
+        let app = this.configured(this.views() + "mailer:\n  url: \"memory:\"\n  from: board@example.test\n");
+        donor.welcome(app, "ada");
+        gebweb.send(app, donor.Welcome("bo"));
+        this.assertNotStarted(app);
+        let sent = (gebweb.mailer(app) as gebweb.MemoryMailer).sent;
+        this.assertEquals(2, sent.length());
+        this.assertEquals("Welcome ada", sent[0]["subject"]);
+        this.assertContains(sent[0]["html"] ?? sent[0]["body"] ?? "", "<p>Hello ada</p>");
+        this.assertContains(sent[1]["html"] ?? sent[1]["body"] ?? "", "<p>Hello bo</p>");
+    }
+
+    @test
+    func translateReadsTheI18nSectionBeforeStartup(): void {
+        let app = this.configured("i18n:\n  locales: [en, de]\n  default: en\n  messages: \"" + this.dir + "/messages\"\n");
+        this.assertEquals("Hallo", gebweb.t(app, "de", "home.greeting"));
+        this.assertEquals("Hello", gebweb.t(app, "en", "home.greeting"));
+        this.assertNotStarted(app);
+        this.assertEquals("home.greeting", gebweb.t(this.configured("{}\n"), "en", "home.greeting"));
+    }
+
+    @test
+    func webhooksSubscribeAndDispatchBeforeStartup(): void {
+        let app = this.configured("database:\n  url: \"sqlite::memory:\"\njobs: {}\nwebhooks:\n  signatureHeader: X-Board-Sig\n");
+        gebweb.subscribeWebhook(app, "task.done", "https://hooks.example.test/a");
+        gebweb.subscribeWebhook(app, "task.done", "https://hooks.example.test/b");
+        this.assertEquals(2, gebweb.dispatchWebhook(app, "task.done", {"id": 1}));
+        this.assertTrue(gebweb.unsubscribeWebhook(app, "task.done", "https://hooks.example.test/b"));
+        this.assertNotStarted(app);
+        gebweb.TestClient(app);
+        this.assertEquals(1, gebweb.dispatchWebhook(app, "task.done", {"id": 2}));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func signedUrlsUseTheirSectionOrTheCsrfSecret(): void {
+        let signed = this.configured("signedUrls:\n  keys: [section-key-0123456789abcdef0123456789]\n  publicBaseUrl: https://board.example.test\n");
+        string url = gebweb.signedUrl(signed, "/files/report", {}, 600);
+        this.assertTrue(url.startsWith("https://board.example.test/files/report?"));
+        let viaCsrf = this.configured("csrf:\n  secret: csrf-secret-0123456789abcdef0123456789\n");
+        this.assertTrue(gebweb.signedUrl(viaCsrf, "/files/report").startsWith("/files/report?"));
+        this.assertNotStarted(signed);
+        this.assertNotStarted(viaCsrf);
+    }
+
+    @test
+    func signedUrlsTakeTheOidcBaseUrlBeforeStartup(): void {
+        string yaml = "csrf:\n  secret: csrf-secret-0123456789abcdef0123456789\noidc:\n  publicBaseUrl: https://login.example.test/\n  stateSecret: state-secret-0123456789abcdef0123456789\n  userResolver: OidcUsers\n  providers:\n    google:\n      clientId: c\n      clientSecret: s\n";
+        let early = this.configured(yaml);
+        this.assertTrue(gebweb.signedUrl(early, "/files/report", {}, 600).startsWith("https://login.example.test/files/report?"));
+        let started = this.configured(yaml);
+        gebweb.TestClient(started);
+        this.assertTrue(gebweb.signedUrl(started, "/files/report", {}, 600).startsWith("https://login.example.test/files/report?"));
+    }
+
+    @test
+    func transactionsUseTheConfiguredConnectionBeforeStartup(): void {
+        let app = this.configured("database:\n  url: \"sqlite::memory:\"\n  connections:\n    reports:\n      url: \"sqlite::memory:\"\ntransactions:\n  connection: reports\n");
+        gebweb.connection(app, "reports").exec("CREATE TABLE marks (n INTEGER)");
+        gebweb.database(app).exec("INSERT INTO marks VALUES (1)");
+        this.assertEquals(1, gebweb.connection(app, "reports").queryOne("SELECT COUNT(*) AS c FROM marks")["c"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func authenticateReadsTheAuthSectionBeforeStartup(): void {
+        let app = this.configured("auth:\n  user: Member\n  apiKey:\n    resolver: Keys\n");
+        let request = reqmod.Request({"method": "GET", "path": "/", "headers": {"X-API-Key": "key-ada"}, "query": {}, "body": ""});
+        let result = gebweb.authenticate(app, request);
+        this.assertEquals("ada", (result.user as donor.Member).id);
+        this.assertNotStarted(app);
+    }
+
+    @test
+    func accountFlowsTakeTheCsrfSecretBeforeStartup(): void {
+        let app = this.configured("database:\n  url: \"sqlite::memory:\"\ncsrf:\n  secret: csrf-secret-0123456789abcdef0123456789\n");
+        let flows = gebweb.authFlows(app, hookdonor.FlowAccounts(gebweb.connection(app)));
+        this.assertTrue(gebweb.authFlows(app) == flows);
+        this.assertNotStarted(app);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func broadcastHubIsBuiltOnceUnderConcurrentFirstUse(): void {
+        let app = this.configured("broadcast:\n  queueSize: 8\n");
+        list<any> tasks = [];
+        for (let int i = 0; i < 20; i++) {
+            tasks.push(async.run(func(): any {
+                return gebweb.broadcastHub(app);
+            }));
+        }
+        let first = async.await(tasks[0]);
+        for (t in tasks) {
+            this.assertTrue(async.await(t) == first);
+        }
+        gebweb.TestClient(app);
+        this.assertTrue(gebweb.broadcastHub(app) == first);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func concurrentFirstRendersApplyTheSectionOnce(): void {
+        let app = this.configured(this.views());
+        list<any> tasks = [];
+        for (let int i = 0; i < 20; i++) {
+            let n = i;
+            tasks.push(async.run(func(): string {
+                return gebweb.view(app, "page.html", {"name": "u${n}"});
+            }));
+        }
+        for (let int i = 0; i < 20; i++) {
+            this.assertEquals("section u${i}", async.await(tasks[i]) as string);
+        }
+        this.assertTrue(appmod.views(app) == appmod.views(app));
+    }
+
+    @test
+    func codeStillWinsAndDoctorReportsIt(): void {
+        let app = this.configured(this.views());
+        gebweb.useViews(app, this.dir + "/code");
+        this.assertEquals("code ada", gebweb.view(app, "page.html", {"name": "ada"}));
+        this.assertEquals("code", app.featureOwners["views"]);
+        string warnings = appmod.configurationWarnings(app).join("\n");
+        this.assertContains(warnings, "views section in");
+        let bare = this.configured(this.views() + "events: {}\n");
+        gebweb.useEvents(bare);
+        gebweb.useViews(bare);
+        this.assertEquals("section ada", gebweb.view(bare, "page.html", {"name": "ada"}));
+        this.assertEquals([] as list<string>, appmod.configurationWarnings(bare));
+    }
+}

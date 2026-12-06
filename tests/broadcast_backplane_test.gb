@@ -363,9 +363,8 @@ class UseBroadcastTest extends test.Test {
     }
 
     @test
-    func servicesYamlConfiguresTheHubAndOptionsOverrideIt(): void {
-        let app = appWithYaml(
-            "parameters:\n" +
+    func servicesYamlConfiguresTheHubAndOptionsReplaceIt(): void {
+        string yaml = "parameters:\n" +
             "  node.name: node-7\n" +
             "services:\n" +
             "  app.backplane:\n" +
@@ -374,15 +373,22 @@ class UseBroadcastTest extends test.Test {
             "  backplane: \"@app.backplane\"\n" +
             "  channel: events\n" +
             "  instanceId: \"%node.name%\"\n" +
-            "  queueSize: 4\n"
-        );
-        gebweb.useBroadcast(app, {"queueSize": 16});
+            "  queueSize: 4\n";
+        let app = appWithYaml(yaml);
+        gebweb.useBroadcast(app);
         let hub = gebweb.broadcastHub(app);
         this.assertTrue(hub.backplane instanceof donor.RecordingBackplane);
         this.assertTrue(hub.backplane == gebweb.service(app, "app.backplane"));
         this.assertEquals("events", hub.channel);
         this.assertEquals("node-7", hub.instanceId);
-        this.assertEquals(16, hub.queueSize);
+        this.assertEquals(4, hub.queueSize);
+
+        let replaced = appWithYaml(yaml);
+        gebweb.useBroadcast(replaced, {"queueSize": 16});
+        let own = gebweb.broadcastHub(replaced);
+        this.assertTrue(own.backplane == null);
+        this.assertEquals("gebweb.broadcast", own.channel);
+        this.assertEquals(16, own.queueSize);
     }
 
     @test

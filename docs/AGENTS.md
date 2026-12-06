@@ -3,7 +3,7 @@
 <!-- doctest:strict -->
 
 This is a framework cheatsheet for editing Gebweb applications. Use Geblang
-1.49.0 or later with Gebweb 1.12.1. Consult the language manual for syntax and
+1.49.0 or later with Gebweb 1.13.0. Consult the language manual for syntax and
 runtime primitives, and the linked chapters for complete framework contracts.
 Ground APIs in the installed version rather than borrowing conventions from
 another language or framework.
@@ -205,8 +205,10 @@ See [DI](06a-dependency-injection.md), [pools](06b-database-connections.md) and
 
 `services.yaml` supports parameters, named services, interface bindings, tags
 and overlays. A whole `%parameter%` marker preserves its type; embedding a
-marker in text produces a string. `dotenv.loadAndApply` never overwrites
-existing process values, so load the most specific file first. See
+marker in text produces a string. `%env(int:NAME:-4)%` converts to `int`,
+`bool` or `decimal` with an optional default. `gebweb.app()` loads
+`.env.local` (or `.env.test` when `GEBWEB_ENV=test`), then `.env`, never
+replacing a set variable; `{"env": false}` opts out. See
 [configuration](29-services-yaml.md).
 
 ## Auth
@@ -236,9 +238,10 @@ params, ttlSeconds)` and are checked by `@ValidSignature`; see
 
 For email verification, password reset, remember-me, TOTP and lockout, implement
 `gebweb.UserProvider` over your accounts and call `gebweb.authFlows(app,
-provider, {"connection": conn, ...})`; pass `flows.authenticator()` to `useAuth`
-and mount routes with `useAuthFlows`. `@RequiresVerified` gates on a verified
-address. See [account flows](40a-account-flows.md).
+provider, {...})` (default connection unless `connection` names another), or
+configure the `auth_flows` section; the flows' authenticator joins the auth
+chain automatically, and `useAuthFlows` mounts the routes. `@RequiresVerified`
+gates on a verified address. See [account flows](40a-account-flows.md).
 
 ## Middleware
 
@@ -263,7 +266,9 @@ writes under their documented contract. See [caching and idempotency](10-caching
 
 ## Background jobs
 
-Call `useJobs` before registering job handlers or webhooks. Tag discovered
+Call `useJobs(app)` (default connection, or `opts.connection` as a
+`db.Connection` or connection name) before registering job handlers or
+webhooks. Tag discovered
 handler classes with `@Tag("job.handler")`; `@Job("name")` marks methods.
 Throw to retry, configure queue limits/backoff, and make external effects
 idempotent. Workers need the same bootstrap/configuration as producers. Use
@@ -300,7 +305,7 @@ never `{"mode": "raw"}`. See [full-text search](06f-full-text-search.md).
 
 For one transaction per request, register the `db.Connection` before adding
 controllers, mark routes `@Transactional` and inject `gebweb.Database` into
-repositories instead of `db.Connection` (`useTransactions(app, conn, opts)` is
+repositories instead of `db.Connection` (`useTransactions(app, opts: {...})` is
 only for another connection or options); `gebweb.enqueue` joins the same
 transaction. See [request transactions](06c-transactions.md).
 
@@ -393,7 +398,7 @@ framework package dependency are installed separately.
 
 Read the linked contract and inspect an observable TestClient response. Use a
 real server test when transport behavior matters. The complete
-[bookmarks](38-building-bookmarks.md) and [authentication](40-authentication.md)
+[authentication](40-authentication.md) and `examples/bookmarks`
 applications exercise source, cached VM, evaluator and standalone builds.
 
 ## Explicit template reload policy

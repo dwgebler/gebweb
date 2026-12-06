@@ -26,6 +26,7 @@ func startMockSes(int respStatus, string respBody): dict<string, any> {
         io.writeText(path.join(dir, "method"), req["method"] as string);
         io.writeText(path.join(dir, "path"), req["path"] as string);
         io.writeText(path.join(dir, "auth"), (headers["Authorization"] ?? "") as string);
+        io.writeText(path.join(dir, "token"), (headers["X-Amz-Security-Token"] ?? "") as string);
         io.writeText(path.join(dir, "body"), req["body"] as string);
         return {"status": respStatus, "headers": {"Content-Type": "application/json"}, "body": respBody};
     });
@@ -76,6 +77,25 @@ class SesMailerTest extends test.Test {
         let bodyContent = simple["Body"] as dict<string, any>;
         let html = bodyContent["Html"] as dict<string, any>;
         this.assertEquals("<p>hi</p>", html["Data"] as string);
+    }
+
+    @test
+    func sessionTokenIsSentAndSigned(): void {
+        let mock = startMockSes(200, "{\"MessageId\":\"t\"}");
+        defer io.remove(mock["dir"] as string);
+        let m = gebweb.sesMailer({
+            "region": "us-east-1",
+            "accessKey": "ASIATEMPORARY",
+            "secretKey": "temporary-secret",
+            "sessionToken": "session-token-value",
+            "from": "noreply@acme.test",
+            "endpoint": "http://127.0.0.1:" + (mock["port"] as string)
+        });
+        m.deliver("ada@example.com", "Hi", "<p>x</p>", "");
+        http.shutdown(mock["server"]);
+        string auth = io.readText(path.join(mock["dir"] as string, "auth"));
+        this.assertTrue(auth.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
+        this.assertEquals("session-token-value", io.readText(path.join(mock["dir"] as string, "token")));
     }
 
     @test

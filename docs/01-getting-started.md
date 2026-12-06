@@ -32,7 +32,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.12.1
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.13.0
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -51,11 +51,23 @@ framework package at the CLI's version; `geblang install` fetches it so
 `import gebweb;` resolves. Run `geblang test src/` and `geblang test --runtime evaluator src/` for the
 generated tests. Apply the generated migration before starting the app.
 
+The generated project is configuration-driven. `src/main.gb` only passes the
+app that `src/app.gb` builds to `gebweb.cli`. `config/services.yaml` turns on
+the database, request ids, security headers and health endpoints, plus
+sessions, CSRF protection, views and assets in an `app` project. `.env` holds
+`DATABASE_URL` (such as `sqlite:./app.db`) and, for an `app`, a random
+`CSRF_SECRET`. Repositories receive the database connection by injection, and
+the tests build the same app on an in-memory SQLite database. The
+[CLI chapter](15-cli.md) shows every generated file, and
+[Configuration](29-services-yaml.md) covers each section. The rest of this
+chapter builds an app by hand, wiring the database in code, to show the parts
+one at a time.
+
 In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.12.1
+geblang install github.com/dwgebler/gebweb@v1.13.0
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is
@@ -294,12 +306,16 @@ export func build(db.Connection conn): gebweb.GebwebApp {
 - `conn.migrate` applies each migration once and records it, so `build` is
   safe to run on every start. See [Database migrations](17-migrations.md).
 - `gebweb.app()` with no arguments discovers every loaded class marked
-  `@Controller`. Discovery only sees classes in modules that have been
+  `@Controller` (or `@ApiResource`). Discovery only sees classes in modules that have been
   imported, which is why `app.gb` imports `notes_controller` without naming
   anything from it. The `@allowUnusedImports` tag in the file's doc block
   tells `geblang check` that the import is deliberate.
 - `registerInstance` gives the container the one `NoteRepository` to share.
   The container builds the controller with it on the first request.
+- A generated project declares the database in `config/services.yaml`
+  instead: the app opens the connection at startup, injects it into
+  `NoteRepository` with no `registerInstance`, and closes it at shutdown. See
+  [Database connections](06b-database-connections.md#configuring-connections).
 
 ### The entry point
 
@@ -420,12 +436,12 @@ A request passes through these steps:
 ## App construction
 
 `gebweb.app()` creates the app and loads `config/services.yaml` when that file
-exists ([services.yaml](29-services-yaml.md)). Called with no arguments, it
+exists (see [Configuration](29-services-yaml.md)). Called with no arguments, it
 discovers controllers: when the app first handles a request, through
 `gebweb.cli`, `serve`, `listen`, `TestClient` or `dispatcher`, Gebweb mounts
-every loaded class marked `@Controller`. The same sweep registers `@Service`
-classes, `@Policy` methods and tagged event, job, message and scheduled
-handlers. It runs once per app.
+every loaded class marked `@Controller` or `@ApiResource`. The same sweep
+registers `@Service` classes, `@Policy` methods and tagged event, job,
+message and scheduled handlers. It runs once per app.
 
 Discovery inspects the classes that are loaded, not the files on disk. A
 module that nothing imports is never loaded, so its controllers are never
@@ -457,7 +473,9 @@ neither; pass
 `gebweb.app([], {"docs": true})` or set `GEBWEB_DOCS=on` to mount them there.
 `{"docs": false}` or `GEBWEB_DOCS=off` turns them off everywhere, and
 `{"swaggerUi": false}` keeps the spec but drops SwaggerUI.
-`gebweb.useDocsAuth(app, guard)` keeps them mounted behind a check. See
+A `docsAuth` section naming a guard class (implementing `gebweb.DocsGuard`),
+or `gebweb.useDocsAuth(app, guard)` in code, keeps them mounted behind a
+check. See
 [OpenAPI and SwaggerUI](13-openapi.md).
 
 ## Serving
@@ -475,7 +493,7 @@ The other ways to run an app are for programs that manage their own process:
 |----------|-----|
 | `gebweb.serve(app, address, opts)` | Serve on one address and block until shutdown. No flags, banner or signal handling. |
 | `gebweb.listen(app, address, opts)` | Start serving in the background and return a handle for `http.wait` or `http.shutdown`, for example to serve several ports. |
-| `gebweb.dispatcher(app)` | Return the in-process request handler that `TestClient` uses. |
+| `gebweb.dispatcher(app)` | Start the app and return the in-process request handler that `TestClient` uses. |
 | `gebweb.routes(app)` | Return the registered route table. |
 
 `serve` and `listen` take the server options of `http.listen` in `opts`, such

@@ -9,7 +9,7 @@ supervises the selected consumer tasks; the backend owns the broker protocol.
 
 ## Connect a broker and declare a handler
 
-Start with the application's message handler, then register the broker handle
+Start with the application's message handler, then declare the broker handle
 under the name used by `@OnMessage`. Import the handler module from the app's
 factory so discovery can see it.
 
@@ -43,15 +43,28 @@ export class OrderProcessor {
 }
 ```
 
-A RabbitMQ connection uses the language's `messaging.connect` factory; the
-[connection example below](#handles-queues-and-topics) shows its options. In the
-app factory, register it with `gebweb.useMessageQueue(app, "orders", queue)`.
+Declare the handle in the `messaging` section of `config/services.yaml`. Each
+entry is a handle named as `@OnMessage` refers to it; this one is a RabbitMQ
+queue:
+
+```yaml
+messaging:
+  orders:
+    url: "%env(AMQP_URL:-amqp://localhost:5672/)%"
+    queue: orders
+```
+
+The handle opens when the app starts and closes at shutdown, and
+`MESSAGING_ORDERS_URL` overrides its URL. In code, the language's
+`messaging.connect` factory builds the same handle and
+`gebweb.useMessageQueue(app, "orders", queue)` registers it; the
+[connection example below](#handles-queues-and-topics) shows its options.
 Then start a dedicated worker with `gebweb.runMessageWorker(app)`, or the
 [CLI worker command](15-cli.md). The worker prepares discovery, consumes
 messages, acknowledges successful handling and closes its selected handles
 when it stops. Keep business effects idempotent because deliveries may repeat.
 
-Use environment configuration for broker credentials. Configure a managed
+Keep broker credentials in the environment or the secrets vault. Configure a managed
 consumer and a shutdown deadline for a long-running deployment; the later
 sections explain these contracts. HTTP body binding does not run for messages:
 the handler above explicitly validates the external payload.
@@ -61,7 +74,9 @@ the handler above explicitly validates the external payload.
 The finite queue below is a test fixture, not a production broker. It holds a
 fixed batch, retains unacknowledged messages in a `store.Store`, and implements
 both the queue and cooperative-consumption contracts. It returns when its batch
-is empty, so examples need no sleeps or background service.
+is empty, so examples need no sleeps or background service. A custom queue is
+code-only: the `messaging` section has no key that names a class, so the
+examples register the instance with `gebweb.useMessageQueue`.
 
 Put it in `src/batch_queue.gb`:
 
@@ -169,6 +184,13 @@ until it is stopped, rather than returning on an empty poll.
 | `gebweb.useMessageTopic(app, name, handle)` | Topic from `messaging.topic(opts)` or a compatible custom topic | Drive its subscribe loop. |
 | `gebweb.registerMessageHandlers(app, instances)` | Already-constructed handler instances | Register decorated methods without DI construction. |
 
+The `messaging` section declares the handles: each entry takes a URL
+(`amqp://`, `amqps://`, `stomp://`, `stomp+ssl://`, `kafka://`) or a `driver`
+with its keys, and `kind: topic` makes it a topic. `MESSAGING_<NAME>_URL`
+overrides a handle's URL. Registering any handle in code replaces the whole
+section, and `gebweb doctor` reports the section it overrides. See
+[Configuration](29-services-yaml.md#message-broker-handles).
+
 The registration name is an application label matched exactly by `@OnMessage`;
 it need not equal a broker queue, topic or consumer-group name. Registering a
 handle configures messaging automatically. Before worker startup, registering
@@ -188,9 +210,19 @@ business effects.
 | `sqs` | SQS queue | Not supported by `messaging.topic`; use SNS fan-out with SQS subscriptions. |
 | `sns` | Not a queue driver | SNS publishing; subscription consumption requires a paired `queueUrl`. |
 
-Broker connection options belong to the language's `messaging` module. The
-framework does not invent a second connection format. For example, RabbitMQ
-queue construction requires `url` and `queue`:
+Broker connection options belong to the language's `messaging` module; a
+section entry takes the same keys. For example, RabbitMQ queue construction
+requires `url` and `queue`:
+
+```yaml
+messaging:
+  orders:
+    url: "amqp://localhost:5672/"
+    queue: orders
+    durable: true
+```
+
+The same handle in code:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -205,12 +237,13 @@ let queue = messaging.connect({
 gebweb.useMessageQueue(app, "orders", queue);
 ```
 
-That fragment requires a running RabbitMQ service when executed. Provision
+Either form requires a running RabbitMQ service when the app starts. Provision
 credentials, broker permissions and the intended queue/exchange topology for
 your environment. Do not put real connection secrets in source examples.
 
 An SNS `topic` name alone is not sufficient: the factory requires
-`topicArn`, `region`, `accessKey` and `secretKey`. A topic handle without a
+`topicArn`, `region`, `accessKey` and `secretKey` (plus `sessionToken` for
+temporary credentials). A topic handle without a
 `queueUrl` can publish but cannot subscribe. Provision the SNS-to-SQS
 subscription separately; creating a handle does not create that subscription.
 
@@ -287,40 +320,33 @@ succeeded.
 
 ## Running a module worker
 
-Use a module exporting `main(list<string> args): int`, configure its handles and
-handlers, and return `gebweb.workerCli(app, args)`. This RabbitMQ entry point is
-strict-checked without contacting the broker; save it as `src/broker_worker.gb`:
+Use a module exporting `main(list<string> args): int` that builds the app and
+returns `gebweb.workerCli(app, args)`. With the `messaging` section above,
+`workerCli` opens the handle at startup and `gebweb.shutdown` closes it. This
+entry point is strict-checked without contacting the broker; save it as
+`src/broker_worker.gb`:
 
 <!-- doctest:file broker_worker.gb -->
 ```gb
 /** @allowUnusedImports */
 module broker_worker;
 import gebweb;
-import log;
-import messaging;
 import order_handlers;
-import sys;
 
 export func main(list<string> args): int {
     let app = gebweb.app();
-    gebweb.useLogger(app, log.stderr());
-    let queue = messaging.connect({
-        "driver": "rabbitmq",
-        "url": sys.getenv("AMQP_URL") ?? "amqp://localhost:5672/",
-        "queue": "orders",
-    });
-    gebweb.onShutdown(app, "orders", func(): void {
-        queue.close();
-    });
     try {
-        gebweb.useMessageQueue(app, "orders", queue);
-        gebweb.discover(app);
         return gebweb.workerCli(app, args);
     } finally {
         gebweb.shutdown(app);
     }
 }
 ```
+
+Without the section, build the handle in code before `workerCli`: call
+`messaging.connect`, register it with `gebweb.useMessageQueue(app, "orders",
+queue)` and close it in a `gebweb.onShutdown` hook, since the framework closes
+only the handles it opened.
 
 Run it with the messaging mode explicitly selected:
 
