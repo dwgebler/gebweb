@@ -7,6 +7,8 @@ import test;
 import io;
 import path;
 import sys;
+import bytes;
+import secrets;
 import gebweb;
 import gebweb.config as configmod;
 
@@ -220,5 +222,27 @@ class ConfigEmbeddedTest extends test.Test {
         this.assertThrows(func(): void {
             gebweb.getParameter(app, "token");
         }, "secrets file not found at " + secretsFile);
+    }
+
+    @test
+    func perEnvironmentSecretFilesResolveFromTheEmbeddedCopyButKeysDoNot(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        let key = secrets.randomBytes(32);
+        string root = r.work + "/config/secrets";
+        put(r.bundle, root + "/prod/api.token", "unused");
+        put(r.bundle, root + "/prod/api.token.enc", gebweb.encryptSecretValue("api.token", "embedded-token", key));
+        put(r.bundle, root + "/prod.key", bytes.toBase64(key));
+        sys.setenv("GEBWEB_SECRETS_KEY", "");
+        defer sys.setenv("GEBWEB_SECRETS_KEY", "");
+        let app = gebweb.app([], {"docs": false, "env": false});
+        gebweb.useSecrets(app, gebweb.environmentSecrets(root));
+        gebweb.parameter(app, "token", "%secret(api.token)%");
+        this.assertThrows(func(): void {
+            gebweb.getParameter(app, "token");
+        }, "no key for the prod secrets");
+        sys.setenv("GEBWEB_SECRETS_KEY", bytes.toBase64(key));
+        this.assertEquals("embedded-token", gebweb.getParameter(app, "token"));
     }
 }

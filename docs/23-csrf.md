@@ -31,12 +31,18 @@ Turn on views and CSRF protection in `config/services.yaml`:
 views:
   dir: templates
 csrf:
-  secret: "%env(CSRF_SECRET:-example-only-csrf-signing-secret)%"
+  secret: "%env(CSRF_SECRET)%"
 ```
 
-The fallback secret in the marker is only for the example. In production, set
-`CSRF_SECRET` to a dedicated, stable secret shared by every instance, and drop
-the fallback so a missing variable fails startup.
+The marker has no fallback, so a missing variable fails startup. For these
+examples a `.env` file supplies a placeholder; in production set `CSRF_SECRET`
+in the real environment to a dedicated, stable secret shared by every instance
+(see [Deployment](37-deployment.md#configuration-and-secrets-in-production)):
+
+<!-- doctest:file .env -->
+```text
+CSRF_SECRET=example-only-csrf-signing-secret
+```
 
 The app below renders the form and accepts a typed, validated body. The upload
 route will also be used later in this chapter. Put it in `src/post_forms.gb`:

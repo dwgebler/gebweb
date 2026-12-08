@@ -34,7 +34,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.13.1
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.14.0
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -64,11 +64,18 @@ the tests build the same app on an in-memory SQLite database. The
 [Configuration](29-services-yaml.md) covers each section. The rest of this
 chapter builds the same kind of app one part at a time.
 
+`.env` is for development only: git ignores it, and the committed
+`.env.example` lists the same names for a new checkout to copy. In production,
+set the variables in the real environment and keep `.env` files off the
+server; a `.env` file cannot switch the environment, and production logs a
+notice when it loads one. See
+[Deployment](37-deployment.md#configuration-and-secrets-in-production).
+
 In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.13.1
+geblang install github.com/dwgebler/gebweb@v1.14.0
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is

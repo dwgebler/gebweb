@@ -334,7 +334,15 @@ both the cookie and header explicitly:
 <!-- doctest:file config/services.yaml -->
 ```yaml
 csrf:
-  secret: "%env(CSRF_SECRET:-example-only-csrf-secret)%"
+  secret: "%env(CSRF_SECRET)%"
+```
+
+For this example a `.env` file supplies a placeholder `CSRF_SECRET`; a
+deployment sets a real value in the environment:
+
+<!-- doctest:file .env -->
+```text
+CSRF_SECRET=example-only-csrf-secret
 ```
 
 <!-- doctest:run -->

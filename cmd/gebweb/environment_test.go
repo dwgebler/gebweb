@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -74,5 +76,35 @@ func TestMigrationCLIUsesTheGeneratedAppDatabase(t *testing.T) {
 	}
 	if code := runMigrateDown([]string{"--steps", "1"}); code != 0 {
 		t.Fatalf("down exit %d", code)
+	}
+}
+
+func TestProjectEnvironmentIgnoresGebwebEnvFromFiles(t *testing.T) {
+	var notices bytes.Buffer
+	environmentNotices = &notices
+	defer func() { environmentNotices = os.Stderr }()
+	dir := t.TempDir()
+	writeProjectFile(t, dir, ".env", "GEBWEB_ENV=dev\nSECRET_TOKEN=hidden-value\n")
+
+	values, err := projectEnvironment(dir, nil)
+
+	if err != nil || values[gebwebEnvVar] != "" || values["SECRET_TOKEN"] != "hidden-value" {
+		t.Fatalf("values %#v %v", values, err)
+	}
+	want := "gebweb: ignoring GEBWEB_ENV in " + filepath.Join(dir, ".env") + "; set it in the real environment or pass --dev\n" +
+		"gebweb: the prod environment loaded " + filepath.Join(dir, ".env") + "; production should use the real environment\n"
+	if notices.String() != want {
+		t.Fatalf("notices:\n%s\nwant:\n%s", notices.String(), want)
+	}
+	notices.Reset()
+	if _, err := projectEnvironment(dir, []string{"GEBWEB_ENV=dev"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(notices.String(), "prod environment") || strings.Contains(notices.String(), "hidden") {
+		t.Fatalf("dev notices: %q", notices.String())
+	}
+	notices.Reset()
+	if _, err := projectEnvironment(t.TempDir(), nil); err != nil || notices.Len() != 0 {
+		t.Fatalf("no files: %q %v", notices.String(), err)
 	}
 }

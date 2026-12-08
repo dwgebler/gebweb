@@ -152,8 +152,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "                              or write one from @Entity changes.")
 	fmt.Fprintln(w, "  db seed                     Run the app's seeders.")
 	fmt.Fprintln(w, "  search reindex [Entity]     Rebuild @Searchable full-text indexes.")
-	fmt.Fprintln(w, "  secrets <init|edit|set|get|list>")
-	fmt.Fprintln(w, "                              Manage the encrypted secrets vault that")
+	fmt.Fprintln(w, "  secrets <init|set|get|list|rm|edit>")
+	fmt.Fprintln(w, "                              Manage the encrypted secrets that")
 	io.WriteString(w, "                              `%secret(...)%` markers in config/services.yaml\n")
 	fmt.Fprintln(w, "                              resolve through.")
 	fmt.Fprintln(w, "")
@@ -262,7 +262,11 @@ func printBuildHelp(w io.Writer) {
 	fmt.Fprintln(w, "templates/, public/ and config/ are embedded so the binary is")
 	fmt.Fprintln(w, "self-contained. The app reads them via sys.bundleDir(). A")
 	fmt.Fprintln(w, "working-directory config/ file still wins over its embedded")
-	fmt.Fprintln(w, "copy; the secrets vault and key are never embedded.")
+	fmt.Fprintln(w, "copy; the legacy secrets vault and every key file under")
+	fmt.Fprintln(w, "config/secrets/ are never embedded (config/secrets/<env>/*.enc")
+	fmt.Fprintln(w, "files are). Warns on stderr, naming file and key but never the")
+	fmt.Fprintln(w, "value, when config/ holds a literal value under a secret-like key")
+	fmt.Fprintln(w, "or a key, certificate or .env file.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Options:")
 	fmt.Fprintln(w, "  --entry <path>    Entry file. Default: src/main.gb.")
@@ -827,6 +831,21 @@ func runBuild(args []string) int {
 	}
 	for _, file := range skipped {
 		fmt.Printf("gebweb build: %s is not embedded; secrets files stay on the deploy host\n", file)
+	}
+	if configResource != "" {
+		staged, err := stagedConfigFiles(filepath.Join(stageDir, configDir))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
+			return 1
+		}
+		warnings, err := buildSecretWarnings(staged)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
+			return 1
+		}
+		for _, warning := range warnings {
+			fmt.Fprintf(os.Stderr, "gebweb build: warning: %s\n", warning)
+		}
 	}
 	embedded, err := manifestSecretWarnings("geblang.yaml")
 	if err != nil {

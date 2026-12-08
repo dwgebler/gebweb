@@ -185,8 +185,10 @@ class NotesTest extends test.Test {
 
 The framework opens the connection `DATABASE_URL` names at startup, injects
 it into `NoteRepository` and closes it at shutdown. Tests replace its URL
-without touching the environment, and `.env.test` supplies `CSRF_SECRET`
-when `GEBWEB_ENV` is `test`. Only a dependency that no section can describe
+without touching the environment. A project from `gebweb new` commits a
+`.env.test` with a test-only `CSRF_SECRET`, which `gebweb.app()` reads when
+`GEBWEB_ENV` is `test`; its generated tests set `GEBWEB_ENV=test` before they
+build the app, so a fresh clone's tests pass without a `.env`. Only a dependency that no section can describe
 belongs in code: `build` then takes it as a parameter and registers it with
 `gebweb.registerInstance`, and the entry point owns its cleanup.
 
@@ -718,10 +720,12 @@ is a string like any other. A bad value then fails far from its cause, on the
 first request that uses it.
 
 Configuration does much of this checking for you. In `config/services.yaml`,
-a `%env(NAME)%` marker without a default fails startup when the variable is
-missing, and a typed marker such as `%env(int:DB_POOL_SIZE:-8)%` fails,
-naming the variable, when the value does not convert; section keys are
-checked when the file loads. Rules a marker cannot express, such as a
+a `%env(NAME)%` marker without a default in a feature section fails startup
+when the variable is missing. The same marker under `parameters` fails only
+when the parameter is first read, which can be after startup; `gebweb doctor`
+lists such unset references. A typed marker such as
+`%env(int:DB_POOL_SIZE:-8)%` fails, naming the variable, when the value does
+not convert; section keys are checked when the file loads. Rules a marker cannot express, such as a
 minimum secret length, belong in the entry point.
 
 Avoid trusting a value because it is present: `secret: "%env(CSRF_SECRET)%"`

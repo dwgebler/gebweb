@@ -241,9 +241,20 @@ mailer:
   host: smtp.example.test
   port: 587
   username: noreply
-  password: "%env(SMTP_PASSWORD:-example-only)%"
+  password: "%env(SMTP_PASSWORD)%"
   from: "Team <noreply@example.test>"
   startTLS: true
+```
+
+The password comes from the environment, with no fallback. For these examples
+a `.env` file supplies placeholders for this and the SES example below; a
+deployment sets real values in the environment:
+
+<!-- doctest:file .env -->
+```text
+SMTP_PASSWORD=example-only
+SES_ACCESS_KEY=EXAMPLE_ACCESS_KEY
+SES_SECRET_KEY=example-only-secret
 ```
 
 <!-- doctest:run -->
@@ -293,8 +304,8 @@ so this example does not contact AWS:
 mailer:
   url: "ses://eu-west-2"
   from: "Team <noreply@example.test>"
-  accessKey: EXAMPLE_ACCESS_KEY
-  secretKey: "%env(SES_SECRET_KEY:-example-only-secret)%"
+  accessKey: "%env(SES_ACCESS_KEY)%"
+  secretKey: "%env(SES_SECRET_KEY)%"
 ```
 
 <!-- doctest:run -->

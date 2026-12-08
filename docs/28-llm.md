@@ -11,18 +11,26 @@ model interchangeable; the supported combinations are listed below.
 ## Wiring
 
 An `llm` section builds the client without code; its keys are the options of
-`gebweb.llmClient`. The application's model is an ordinary parameter. These
-examples use a placeholder key; a real app reads it from the environment, as
-in [Picking a provider](#picking-a-provider):
+`gebweb.llmClient`. The application's model is an ordinary parameter. The
+key comes from the environment, never from a literal in `config/`, which
+`gebweb build` embeds in the binary:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
 llm:
   provider: anthropic
-  apiKey: example-only-key
+  apiKey: "%env(ANTHROPIC_API_KEY)%"
   timeoutMs: 15000
 parameters:
   llm.model: example-model
+```
+
+For these examples a `.env` file supplies a placeholder key; a deployment sets
+the real one in the environment, as in [Picking a provider](#picking-a-provider):
+
+<!-- doctest:file .env -->
+```text
+ANTHROPIC_API_KEY=example-only-key
 ```
 
 Building the client selects an adapter and stores its configuration. It does

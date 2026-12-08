@@ -1,5 +1,75 @@
 # Gebweb changelog
 
+## 1.14.0
+
+### Added
+
+- A per-environment secrets store: each secret is one committed file,
+  `config/secrets/<env>/NAME.enc`, encrypted with AES-256-GCM and bound to its
+  name, so a renamed or swapped file fails to decrypt. Each environment has
+  its own key, read from `GEBWEB_SECRETS_KEY` or the untracked
+  `config/secrets/<env>.key`. Secrets are decrypted on first use and cached.
+- `%secret(NAME)%` resolves the `NAME` environment variable (or `NAME_FILE`),
+  then the current environment's store, then the legacy
+  `config/secrets.enc` vault, and otherwise fails naming the places it
+  looked. There is no fallback across environments. Without a `useSecrets`
+  call the app uses this order; a `secrets` section points its last step at
+  another vault.
+- `gebweb build` embeds the per-environment `.enc` files, so a binary resolves
+  secrets from any directory once given the key; key files are never
+  embedded.
+- `gebweb.environmentSecrets(root)` and `gebweb.encryptSecretValue(name,
+  value, key)`.
+- `%env(NAME)%` reads the file named by `NAME_FILE` when `NAME` is unset or
+  empty, removing one trailing newline, for secrets mounted as files. The
+  `DATABASE_URL`, `REDIS_URL`, `MAILER_URL` and other `*_URL` overrides accept
+  a `_FILE` variable too, in the app and in `gebweb migrate`.
+- `gebweb secrets` manages the per-environment store with `--env ENV`, or
+  whenever `config/secrets/` exists: `init`, `set`, `get`, `list` and the new
+  `rm`. `set --stdin` reads the value from standard input, keeping it out of
+  shell history. `init` adds the key file to `.gitignore`.
+- `gebweb migrate` and the other database commands resolve `%secret()%` in
+  database URLs through the same order as the app's default store.
+- `gebweb build` warns, without printing values, about literal values under
+  secret-like keys in `config/` and about key, PEM or `.env` files it would
+  embed.
+- `gebweb doctor` warns about key files tracked by git, literal secret-like
+  values, `:-` defaults on secret-like keys, and `%env()`/`%secret()`
+  references in `parameters` that the environment does not supply.
+  `doctor --strict` counts these warnings.
+- `gebweb new` commits a `.env.example`, and `.env.test` carries a test-only
+  `CSRF_SECRET`, so a fresh clone's tests pass without a `.env`.
+- `gebweb docker` writes a `.dockerignore` that keeps `.env` files, keys and
+  SQLite databases out of the build context.
+- The manual has a Configuration and secrets in production section in
+  Deployment, covering systemd, Docker, Kubernetes, mounted secret files and
+  committed encrypted secrets.
+
+### Changed
+
+- A `GEBWEB_ENV` line in a `.env` file is ignored, with one notice on
+  stderr: only the real environment or `--dev` selects the environment, in
+  the app and in the CLI. A project that set `GEBWEB_ENV` in `.env` must set
+  it in the environment instead.
+- In the `prod` environment, loading any `.env` file logs one stderr line
+  naming the files.
+- The `gebweb docker` Dockerfile no longer copies `config/` into the image;
+  the binary embeds it.
+- The scaffold `.gitignore` also ignores `.env.*.local`, `config/secrets.key`
+  and `config/secrets/*.key`.
+- Generated tests (`gebweb new`, `gebweb generate controller` and
+  `resource`) set `GEBWEB_ENV=test` before building the app, so they read
+  `.env.test`.
+- Without a `useSecrets` call or a `secrets` section, `%secret()%` resolves
+  through the default store instead of failing for a missing provider.
+- The manual's examples no longer give secrets `:-` defaults or literal
+  credentials.
+
+### Fixed
+
+- `gebweb secrets edit` help described one `name=value` per line; the editor
+  receives the vault as JSON, and the help now says so.
+
 ## 1.13.1
 
 ### Added

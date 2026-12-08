@@ -186,6 +186,7 @@ export class __NAME__Controller {
 const controllerTestTemplate = `import app as application;
 import gebweb;
 import log;
+import sys;
 import test;
 import __SNAKE___controller as controller;
 
@@ -194,6 +195,7 @@ class __NAME__ControllerTest extends test.Test {
     gebweb.TestClient client;
 
     func setup(): void {
+        sys.setenv("GEBWEB_ENV", "test");
         this.app = application.build({"connections": {"default": "sqlite::memory:"}});
         gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
         gebweb.addControllers(this.app, [controller.__NAME__Controller]);
@@ -310,6 +312,7 @@ const resourceTestTemplate = `module __SNAKE__;
 import app as application;
 import gebweb;
 import log;
+import sys;
 import test;
 
 class __NAME__ResourceTest extends test.Test {
@@ -317,6 +320,7 @@ class __NAME__ResourceTest extends test.Test {
     gebweb.TestClient client;
 
     func setup(): void {
+        sys.setenv("GEBWEB_ENV", "test");
         this.app = application.build({"connections": {"default": "sqlite::memory:"}});
         gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
         gebweb.addControllers(this.app, [__NAME__]);

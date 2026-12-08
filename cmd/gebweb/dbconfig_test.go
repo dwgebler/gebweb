@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,14 +118,63 @@ func TestResolveDatabaseMarkersAndOptions(t *testing.T) {
 	}
 }
 
-func TestResolveDatabaseRejectsSecretAndParameterMarkers(t *testing.T) {
-	for _, url := range []string{"%secret(DB_URL)%", "postgres://app:%secret(DB_PASS)%@db/app", "%database_url%"} {
-		root := t.TempDir()
-		writeProjectFile(t, root, "config/services.yaml", "database:\n  url: \""+url+"\"\n")
-		_, _, err := resolveDatabase(root, map[string]string{}, "")
-		if err == nil || !strings.Contains(err.Error(), "gebweb config: database.url uses %") || !strings.Contains(err.Error(), "set it with an environment variable") {
-			t.Fatalf("%s: %v", url, err)
-		}
+func TestResolveDatabaseRejectsParameterMarkers(t *testing.T) {
+	root := t.TempDir()
+	writeProjectFile(t, root, "config/services.yaml", "database:\n  url: \"%database_url%\"\n")
+	_, _, err := resolveDatabase(root, map[string]string{}, "")
+	if err == nil || !strings.Contains(err.Error(), "gebweb config: database.url uses %database_url%, which the gebweb CLI cannot resolve; use %env(NAME)% or %secret(NAME)%") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestResolveDatabaseResolvesSecretMarkers(t *testing.T) {
+	root := t.TempDir()
+	key := randKey(t)
+	writeKeyFile(t, filepath.Join(root, "config/secrets/staging.key"), key)
+	body, err := encryptSecretValue("DB_PASS", "p@ss-staging", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeProjectFile(t, root, "config/secrets/staging/DB_PASS.enc", body)
+	writeProjectFile(t, root, "config/services.yaml", "database:\n  url: \"postgres://app:%secret(DB_PASS)%@db/app\"\n")
+
+	_, dsn, err := resolveDatabase(root, map[string]string{"GEBWEB_ENV": "staging"}, "")
+	if err != nil || dsn != "postgres://app:p@ss-staging@db/app" {
+		t.Fatalf("per-env store: %q %v", dsn, err)
+	}
+	_, dsn, err = resolveDatabase(root, map[string]string{"GEBWEB_ENV": "staging", "DB_PASS": "from-env"}, "")
+	if err != nil || dsn != "postgres://app:from-env@db/app" {
+		t.Fatalf("environment override: %q %v", dsn, err)
+	}
+	_, _, err = resolveDatabase(root, map[string]string{"GEBWEB_ENV": "prod"}, "")
+	if err == nil || !strings.Contains(err.Error(), `secret "DB_PASS" not found in the environment (DB_PASS, DB_PASS_FILE), config/secrets/prod/DB_PASS.enc or config/secrets.enc`) {
+		t.Fatalf("no cross-env fallback: %v", err)
+	}
+	vault, err := encryptVault(map[string]string{"DB_PASS": "from-vault"}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeProjectFile(t, root, "config/secrets.enc", vault)
+	_, dsn, err = resolveDatabase(root, map[string]string{"GEBWEB_ENV": "prod", "GEBWEB_SECRETS_KEY": base64.StdEncoding.EncodeToString(key)}, "")
+	if err != nil || dsn != "postgres://app:from-vault@db/app" {
+		t.Fatalf("legacy vault: %q %v", dsn, err)
+	}
+}
+
+func TestResolveDatabaseReadsFileVariables(t *testing.T) {
+	root := t.TempDir()
+	writeProjectFile(t, root, "db-url", "sqlite:file.db\n")
+	writeProjectFile(t, root, "pool", "4\n")
+	writeProjectFile(t, root, "config/services.yaml", "database:\n  busyTimeoutMs: \"%env(int:POOL)%\"\n")
+	values := map[string]string{"DATABASE_URL_FILE": filepath.Join(root, "db-url"), "POOL_FILE": filepath.Join(root, "pool")}
+	_, dsn, err := resolveDatabase(root, values, "")
+	if err != nil || !strings.HasPrefix(dsn, "file:file.db?_pragma=busy_timeout(4)&") {
+		t.Fatalf("got %q %v", dsn, err)
+	}
+	values["DATABASE_URL_FILE"] = filepath.Join(root, "absent")
+	_, _, err = resolveDatabase(root, values, "")
+	if err == nil || err.Error() != "gebweb config: DATABASE_URL_FILE names "+filepath.Join(root, "absent")+", which cannot be read" {
+		t.Fatalf("missing file: %v", err)
 	}
 }
 

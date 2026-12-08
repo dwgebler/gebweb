@@ -399,7 +399,8 @@ proposed for `DROP TABLE`, and the `search_vector` column is never proposed for
 The CLI finds the database the way the app does. Existing process values win,
 followed by `.env.local` (`.env.test` when `GEBWEB_ENV` is `test`), then
 `.env`; file values never overwrite an existing process variable, including an
-empty one, and a malformed line is an error naming the file and line. The CLI
+empty one, and a malformed line is an error naming the file and line. As in
+the app, a file cannot set `GEBWEB_ENV`. The CLI
 does not run the app factory to obtain its connection; it reads only the
 `database` section of `config/services.yaml`, with that file's imports and the
 `services_<GEBWEB_ENV>.yaml` overlay (lower-cased). Unlike the app, which creates connections
@@ -408,16 +409,21 @@ alone is enough for `gebweb migrate`.
 
 | Source | Used for |
 |--------|----------|
-| `DATABASE_URL` | The default connection; wins over the section's `url`. |
-| `DATABASE_<NAME>_URL` | The named connection (`--connection NAME`); wins over its `url`. |
+| `DATABASE_URL` | The default connection; wins over the section's `url`. `DATABASE_URL_FILE` names a file to read it from when it is unset. |
+| `DATABASE_<NAME>_URL` | The named connection (`--connection NAME`); wins over its `url`. A `_FILE` variable works the same way. |
 | `database.url`, `database.connections.NAME.url` | The URL when the variable is not set. |
 | Pool and SQLite keys of the section | Applied like the same URL options below. |
 | `DB_DRIVER` | The driver for a URL without a scheme: `sqlite`, `postgres` (or `postgresql`), `mysql`. |
 
 `%env(...)%` markers in the section resolve as in the app, including typed
-markers and defaults, against the same environment. `%secret()%` and
-`%parameter%` markers need the running app, so the CLI rejects them with an
-error asking for an environment variable instead. `gebweb worker dlq` (without
+markers, defaults and `NAME_FILE`, against the same environment. `%secret()%`
+markers resolve through the same order as the app's default store: the `NAME`
+variable or `NAME_FILE`, then `config/secrets/<env>/NAME.enc` with
+`GEBWEB_SECRETS_KEY` or `config/secrets/<env>.key`, then the legacy
+`config/secrets.enc`. The CLI does not see a provider registered in code or a
+`secrets` section that moves the vault; give such a database URL an `%env()%`
+marker instead. `%parameter%` markers need the running app, so the CLI rejects
+them. `gebweb worker dlq` (without
 `--entry`) uses the same connection, and takes `--connection NAME` too.
 
 | URL form | CLI driver / interpretation |

@@ -38,7 +38,15 @@ session:
   directory: var/sessions
   ttl: 3600
 csrf:
-  secret: "%env(CSRF_SECRET:-example-only-contact-csrf-secret)%"
+  secret: "%env(CSRF_SECRET)%"
+```
+
+`CSRF_SECRET` comes from the environment. For these examples a `.env` file
+supplies a placeholder; a deployment sets a real value instead:
+
+<!-- doctest:file .env -->
+```text
+CSRF_SECRET=example-only-contact-csrf-secret
 ```
 
 The application acknowledges a valid submission. Its reserved-address branch

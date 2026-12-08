@@ -99,9 +99,10 @@ func TestDoctorWarnsAboutSectionsCodeOverridesAndFailsWithStrict(t *testing.T) {
 	root := t.TempDir()
 	chdir(t, root)
 	t.Setenv("GEBLANG_BIN", bin)
+	t.Setenv("CSRF_SECRET", "doctor-probe-secret-AAAAAAAAAAAAAA")
 	files := map[string]string{
 		"geblang.yaml":         "name: warn-probe\nversion: 1.0.0\nsource: src\ndependencies:\n  gebweb:\n    path: " + framework + "\n",
-		"config/services.yaml": "session:\n  driver: memory\ncsrf:\n  secret: doctor-probe-secret-AAAAAAAAAAAAAA\n",
+		"config/services.yaml": "session:\n  driver: memory\ncsrf:\n  secret: \"%env(CSRF_SECRET)%\"\n",
 		"src/main.gb": `module main;
 import gebweb;
 import web.session as wsess;
@@ -147,7 +148,7 @@ export func main(list<string> args): int {
 	if code != 1 || !strings.Contains(output.String(), want) || !strings.Contains(output.String(), "error: 1 configuration warning(s) with --strict") {
 		t.Fatalf("doctor --strict exit %d:\n%s", code, output.String())
 	}
-	if err := os.WriteFile("config/services.yaml", []byte("csrf:\n  secret: doctor-probe-secret-AAAAAAAAAAAAAA\n"), 0o644); err != nil {
+	if err := os.WriteFile("config/services.yaml", []byte("csrf:\n  secret: \"%env(CSRF_SECRET)%\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	output.Reset()

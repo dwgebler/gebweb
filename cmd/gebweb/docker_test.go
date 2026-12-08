@@ -110,7 +110,7 @@ func TestGenerateDockerRejectsUnknownDB(t *testing.T) {
 	}
 }
 
-func TestGenerateDockerShipsConfigurationWhenPresent(t *testing.T) {
+func TestGenerateDockerWiresConfigurationWhenPresent(t *testing.T) {
 	cases := map[string]string{
 		"sqlite":   `DATABASE_URL: "sqlite:///data/app.db"`,
 		"mysql":    `DATABASE_URL: "mysql://${MYSQL_USER:-app}:${MYSQL_PASSWORD:-app}@db:3306/${MYSQL_DATABASE:-app}"`,
@@ -134,12 +134,44 @@ func TestGenerateDockerShipsConfigurationWhenPresent(t *testing.T) {
 			if err := generateDocker(dockerOptions{db: db, port: 8080, binary: "build/app", force: true}); err != nil {
 				t.Fatal(err)
 			}
-			if df := readFile(t, "Dockerfile"); !strings.Contains(df, "COPY config /config\n") {
-				t.Errorf("Dockerfile:\n%s", df)
+			if df := readFile(t, "Dockerfile"); strings.Contains(df, "COPY config") || !strings.Contains(df, "embeds\n# config/ (never key files)") {
+				t.Errorf("Dockerfile must rely on the embedded config:\n%s", df)
 			}
 			if cm := readFile(t, "compose.yaml"); !strings.Contains(cm, "    environment:\n      "+wantURL+"\n") {
 				t.Errorf("compose.yaml:\n%s", cm)
 			}
 		})
+	}
+}
+
+func TestGenerateDockerIgnoresSecretsAndDatabases(t *testing.T) {
+	chdir(t, t.TempDir())
+	if err := generateDocker(dockerOptions{db: "sqlite", port: 8080, binary: "build/app"}); err != nil {
+		t.Fatal(err)
+	}
+	ignore := readFile(t, ".dockerignore")
+	for _, line := range []string{".env", ".env.*", "!.env.example", "config/secrets.key", "config/secrets/*.key", "*.key", "*.db"} {
+		if !strings.Contains("\n"+ignore, "\n"+line+"\n") {
+			t.Errorf(".dockerignore lacks %q:\n%s", line, ignore)
+		}
+	}
+	if strings.Index(ignore, "!.env.example") < strings.Index(ignore, ".env.*") {
+		t.Error("the .env.example exception must follow the .env.* rule")
+	}
+	if strings.Contains(ignore, "build") || strings.Contains(ignore, "config/\n") {
+		t.Errorf(".dockerignore excludes what the image copies:\n%s", ignore)
+	}
+	compose := readFile(t, "compose.yaml")
+	if !strings.Contains(compose, "# env_file is for local runs;") {
+		t.Errorf("compose.yaml lacks the local-only note:\n%s", compose)
+	}
+	if err := os.WriteFile(".dockerignore", []byte("custom\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := generateDocker(dockerOptions{db: "sqlite", port: 8080, binary: "build/app"}); err != nil {
+		t.Fatal(err)
+	}
+	if readFile(t, ".dockerignore") != "custom\n" {
+		t.Error(".dockerignore overwritten without --force")
 	}
 }

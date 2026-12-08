@@ -124,6 +124,14 @@ func TestScaffoldedProjectsPassTheirOwnTests(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(project, "app.db")); err == nil {
 					t.Fatal("--help, route printing or the tests opened the development database")
 				}
+				freshClone(t, project, func() {
+					for _, runtime := range []string{"vm", "evaluator"} {
+						out, err := run(nil, "test", "--runtime="+runtime, "src/")
+						if err != nil || !strings.Contains(out, total) {
+							t.Fatalf("%s tests without the gitignored .env failed: %v\n%s", runtime, err, out)
+						}
+					}
+				})
 
 				services := filepath.Join(project, "config", "services.yaml")
 				original := readFile(t, services)
@@ -143,6 +151,21 @@ func TestScaffoldedProjectsPassTheirOwnTests(t *testing.T) {
 			})
 		}
 	}
+}
+
+// freshClone runs fn with the gitignored .env moved aside, as in a new checkout.
+func freshClone(t *testing.T, project string, fn func()) {
+	t.Helper()
+	env, aside := filepath.Join(project, ".env"), filepath.Join(project, "env.aside")
+	if err := os.Rename(env, aside); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Rename(aside, env); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	fn()
 }
 
 // generateIntoScaffold adds a generated controller, its test and a resource, imported as the generator advises.

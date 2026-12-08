@@ -21,6 +21,7 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 		"myapp/geblang.yaml",
 		"myapp/.env",
 		"myapp/.env.test",
+		"myapp/.env.example",
 		"myapp/.gitignore",
 		"myapp/config/services.yaml",
 		"myapp/README.md",
@@ -90,11 +91,15 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 	if !strings.Contains(env, "GEBWEB_PORT=8080\nDATABASE_URL=sqlite:./app.db\n") || strings.Contains(env, "DB_DRIVER") || secret == nil {
 		t.Errorf(".env not wired: %s", env)
 	}
-	if got := readFile(t, filepath.Join(dir, "myapp/.env.test")); got != "DATABASE_URL=sqlite:./app_test.db\n" {
+	if got := readFile(t, filepath.Join(dir, "myapp/.env.test")); got != "DATABASE_URL=sqlite:./app_test.db\n# Test-only value, committed so a fresh clone's tests run. Never use it elsewhere.\nCSRF_SECRET=test-only-csrf-secret-do-not-use-in-production\n" {
 		t.Errorf(".env.test: %q", got)
 	}
-	if got := readFile(t, filepath.Join(dir, "myapp/.gitignore")); got != "/build/\n*.db\n.env\n.env.local\n" {
+	if got := readFile(t, filepath.Join(dir, "myapp/.gitignore")); got != "/build/\n*.db\n.env\n.env.local\n.env.*.local\nconfig/secrets.key\nconfig/secrets/*.key\n" {
 		t.Errorf(".gitignore: %q", got)
+	}
+	example := readFile(t, filepath.Join(dir, "myapp/.env.example"))
+	if !strings.Contains(example, "GEBWEB_PORT=8080\nDATABASE_URL=sqlite:./app.db\n# Generate one with: openssl rand -hex 32\nCSRF_SECRET=\n") || strings.Contains(example, secret[1]) {
+		t.Errorf(".env.example: %q", example)
 	}
 	chdir(t, t.TempDir())
 	if code := runNew([]string{"other"}); code != 0 {
@@ -122,6 +127,9 @@ func TestRunNewDatabaseURLs(t *testing.T) {
 			}
 			if got := readFile(t, "svc/.env.test"); got != "DATABASE_URL="+want[1]+"\n" {
 				t.Errorf(".env.test: %q", got)
+			}
+			if got := readFile(t, "svc/.env.example"); !strings.HasSuffix(got, "GEBWEB_PORT=8080\nDATABASE_URL="+want[0]+"\n") || strings.Contains(got, "CSRF_SECRET") {
+				t.Errorf(".env.example: %q", got)
 			}
 		})
 	}
@@ -163,8 +171,11 @@ func TestRunNewApiPostgresDocker(t *testing.T) {
 		!strings.Contains(compose, `DATABASE_URL: "postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-app}?sslmode=disable"`) {
 		t.Errorf("compose missing postgres service or URL:\n%s", compose)
 	}
-	if dockerfile := readFile(t, filepath.Join(dir, "svc/Dockerfile")); !strings.Contains(dockerfile, "COPY config /config\n") {
-		t.Errorf("Dockerfile does not ship the configuration:\n%s", dockerfile)
+	if dockerfile := readFile(t, filepath.Join(dir, "svc/Dockerfile")); strings.Contains(dockerfile, "COPY config") {
+		t.Errorf("Dockerfile copies config/, which the binary embeds:\n%s", dockerfile)
+	}
+	if ignore := readFile(t, filepath.Join(dir, "svc/.dockerignore")); !strings.Contains(ignore, "\n.env\n") || !strings.Contains(ignore, "\n!.env.example\n") {
+		t.Errorf(".dockerignore:\n%s", ignore)
 	}
 }
 

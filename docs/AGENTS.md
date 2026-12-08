@@ -217,9 +217,13 @@ tags and overlays. A whole `%parameter%` marker preserves its type; embedding a
 marker in text produces a string. `%env(int:NAME:-4)%` converts to `int`,
 `bool` or `decimal` with an optional default. `gebweb.app()` loads
 `.env.local` (or `.env.test` when `GEBWEB_ENV=test`), then `.env`, never
-replacing a set variable; `{"env": false}` opts out. In a built binary each
-config file falls back to the embedded copy when the working directory lacks
-it; `gebweb build` embeds `config/` without the secrets vault and key. See
+replacing a set variable; `{"env": false}` opts out. A `.env` file cannot set
+`GEBWEB_ENV`. `%env(NAME)%` falls back to the file `NAME_FILE` names.
+`%secret(NAME)%` reads `NAME`/`NAME_FILE`, then `config/secrets/<env>/NAME.enc`,
+then the legacy `config/secrets.enc`; never give a secret a `:-` default or a
+literal value in `config/`. In a built binary each config file falls back to
+the embedded copy when the working directory lacks it; `gebweb build` embeds
+`config/` without key files or the legacy vault. See
 [configuration](29-services-yaml.md).
 
 ## Auth

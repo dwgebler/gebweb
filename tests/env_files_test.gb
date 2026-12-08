@@ -107,31 +107,81 @@ class EnvFilesTest extends test.Test {
     }
 
     @test
-    func envFileSelectsTheDevOverlayWhenTheRealEnvironmentHasNone(): void {
+    func envFileCannotSelectTheEnvironment(): void {
         for (name in [".env.local", ".env"]) {
             sys.unsetenv("GEBWEB_ENV");
-            this.write(name, "GEBWEB_ENV=dev\n");
+            this.write(name, "GEBWEB_ENV=dev\nGW_EF_FILEENV_A=kept\n");
             io.writeText(this.dir + "/services.yaml", "parameters:\n  mode: base\n");
             io.writeText(this.dir + "/services_dev.yaml", "parameters:\n  mode: dev\n");
-            this.assertEquals([this.dir + "/" + name], appmod.loadAppEnvironment(null, this.dir, []));
-            this.assertEquals("dev", configmod.currentEnv());
+            let err = io.captureStderr();
+            string warned = "";
+            try {
+                this.assertEquals([this.dir + "/" + name], appmod.loadAppEnvironment(null, this.dir, []));
+                warned = io.toString(err);
+            } finally {
+                io.close(err);
+            }
+            this.assertNull(sys.getenv("GEBWEB_ENV"));
+            this.assertEquals("kept", sys.getenv("GW_EF_FILEENV_A"));
+            this.assertEquals("prod", configmod.currentEnv());
+            this.assertEquals(1, warned.split("ignoring GEBWEB_ENV").length() - 1);
+            this.assertContains(warned, "ignoring GEBWEB_ENV in " + this.dir + "/" + name + "; set it in the real environment or pass --dev");
             let app = gebweb.app([], {"docs": false, "env": false});
             gebweb.loadConfig(app, this.dir + "/services.yaml");
-            this.assertEquals("dev", gebweb.getParameter(app, "mode"));
+            this.assertEquals("base", gebweb.getParameter(app, "mode"));
             io.remove(this.dir + "/" + name);
+            sys.unsetenv("GW_EF_FILEENV_A");
         }
     }
 
     @test
-    func testEnvironmentFromAFileDoesNotSwitchTheFileSet(): void {
+    func prodNoticeNamesTheLoadedFilesButNoValues(): void {
+        this.write(".env.local", "GW_EF_LOCAL_A=hidden-local-value\n");
+        this.write(".env", "GW_EF_LOCAL_B=hidden-shared-value\n");
+        let err = io.captureStderr();
+        string warned = "";
+        try {
+            configmod.loadEnvironment(this.dir, []);
+            warned = io.toString(err);
+        } finally {
+            io.close(err);
+        }
+        this.assertEquals("gebweb: the prod environment loaded " + this.dir + "/.env.local, " + this.dir + "/.env; production should use the real environment\n", warned);
+        this.assertFalse(warned.contains("hidden"));
+    }
+
+    @test
+    func noProdNoticeOutsideProdOrWithoutFiles(): void {
+        let err = io.captureStderr();
+        string warned = "";
+        try {
+            configmod.loadEnvironment(this.dir, []);
+            sys.setenv("GEBWEB_ENV", "dev");
+            this.write(".env", "GW_EF_DEV_A=dev\n");
+            configmod.loadEnvironment(this.dir, []);
+            warned = io.toString(err);
+        } finally {
+            io.close(err);
+        }
+        this.assertEquals("", warned);
+    }
+
+    @test
+    func testEnvironmentFromAFileIsIgnored(): void {
         this.write(".env.local", "GEBWEB_ENV=test\nGW_EF_FILEENV_A=local\n");
         this.write(".env.test", "GW_EF_FILEENV_A=test\nGW_EF_FILEENV_B=test\n");
         this.write(".env", "GW_EF_FILEENV_A=shared\n");
-        let loaded = configmod.loadEnvironment(this.dir, []);
+        let err = io.captureStderr();
+        list<string> loaded = [];
+        try {
+            loaded = configmod.loadEnvironment(this.dir, []);
+        } finally {
+            io.close(err);
+        }
         this.assertEquals([this.dir + "/.env.local", this.dir + "/.env"], loaded);
         this.assertEquals("local", sys.getenv("GW_EF_FILEENV_A"));
         this.assertNull(sys.getenv("GW_EF_FILEENV_B"));
-        this.assertEquals("test", configmod.currentEnv());
+        this.assertEquals("prod", configmod.currentEnv());
     }
 
     @test
@@ -279,6 +329,39 @@ class EnvMarkerTest extends test.Test {
         this.assertEquals("gebweb config: env var 'GW_EM_YES' must be a bool (true, false, 1 or 0)", this.failure("%env(bool:GW_EM_YES)%"));
         this.assertEquals("gebweb config: env var 'GW_EM_UNSET' must be an int", this.failure("%env(int:GW_EM_UNSET:-four)%"));
         this.assertTrue(this.failure("%env(float:GW_EM_BAD)%").contains("unknown %env() type 'float' for env var 'GW_EM_BAD'"));
+    }
+
+    @test
+    func fileVariableSuppliesAnUnsetValue(): void {
+        string dir = io.tempDir("gebweb-env-file-");
+        defer io.remove(dir);
+        io.writeText(dir + "/token", "file-token\n\n");
+        io.writeText(dir + "/port", "8081\r\n");
+        sys.setenv("GW_EM_TOKEN_FILE", dir + "/token");
+        sys.setenv("GW_EM_PORT_FILE", dir + "/port");
+        this.assertEquals("file-token\n", this.value("%env(GW_EM_TOKEN)%"));
+        this.assertEquals(8081, this.value("%env(int:GW_EM_PORT)%"));
+        this.assertTrue(this.value("%env(int:GW_EM_PORT)%") instanceof int);
+        sys.setenv("GW_EM_TOKEN", "direct");
+        this.assertEquals("direct", this.value("%env(GW_EM_TOKEN)%"));
+        sys.setenv("GW_EM_TOKEN", "");
+        this.assertEquals("file-token\n", this.value("%env(GW_EM_TOKEN:-fallback)%"));
+        io.writeText(dir + "/empty", "");
+        sys.setenv("GW_EM_EMPTY_FILE", dir + "/empty");
+        this.assertEquals("fallback", this.value("%env(GW_EM_EMPTY:-fallback)%"));
+        io.writeText(dir + "/flag", "yes");
+        sys.setenv("GW_EM_FLAG_FILE", dir + "/flag");
+        this.assertEquals("gebweb config: env var 'GW_EM_FLAG' must be a bool (true, false, 1 or 0)", this.failure("%env(bool:GW_EM_FLAG)%"));
+    }
+
+    @test
+    func missingFileFailsNamingTheVariableAndPath(): void {
+        string dir = io.tempDir("gebweb-env-file-");
+        defer io.remove(dir);
+        sys.setenv("GW_EM_GONE_FILE", dir + "/absent");
+        this.assertEquals("gebweb config: GW_EM_GONE_FILE names " + dir + "/absent, which cannot be read", this.failure("%env(GW_EM_GONE:-fallback)%"));
+        sys.setenv("GW_EM_GONE_FILE", dir);
+        this.assertEquals("gebweb config: GW_EM_GONE_FILE names " + dir + ", which cannot be read", this.failure("%env(int:GW_EM_GONE)%"));
     }
 
     @test

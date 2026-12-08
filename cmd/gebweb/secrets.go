@@ -55,9 +55,13 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 }
 
 type secretsOptions struct {
-	keyPath string
-	encPath string
-	force   bool
+	keyPath  string
+	encPath  string
+	force    bool
+	stdin    bool
+	env      string
+	envGiven bool
+	legacy   bool
 }
 
 func runSecrets(args []string) int {
@@ -75,6 +79,16 @@ func runSecrets(args []string) int {
 		fmt.Fprintf(os.Stderr, "gebweb secrets: %v\n", err)
 		return 2
 	}
+	if opts.envGiven && opts.legacy {
+		fmt.Fprintln(os.Stderr, "gebweb secrets: --env selects the per-environment store; --file and --key-file select the legacy vault")
+		return 2
+	}
+	if !opts.legacy && (opts.envGiven || dirExists(secretsStoreRoot)) {
+		if !opts.envGiven {
+			opts.env = overlayEnv(os.Getenv(gebwebEnvVar))
+		}
+		return runEnvSecrets(sub, opts, rest)
+	}
 	switch sub {
 	case "init":
 		return runSecretsInit(opts)
@@ -86,6 +100,8 @@ func runSecrets(args []string) int {
 		return runSecretsGet(opts, rest)
 	case "list":
 		return runSecretsList(opts)
+	case "rm":
+		return runSecretsRemove(opts, rest)
 	default:
 		fmt.Fprintf(os.Stderr, "gebweb secrets: unknown subcommand %q\n", sub)
 		printSecretsHelp(os.Stderr)
@@ -103,15 +119,29 @@ func parseSecretsFlags(args []string) (secretsOptions, []string, error) {
 				return opts, nil, fmt.Errorf("--key-file requires a path")
 			}
 			opts.keyPath = args[i+1]
+			opts.legacy = true
 			i++
 		case "--file":
 			if i+1 >= len(args) {
 				return opts, nil, fmt.Errorf("--file requires a path")
 			}
 			opts.encPath = args[i+1]
+			opts.legacy = true
+			i++
+		case "--env":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return opts, nil, fmt.Errorf("--env requires an environment name")
+			}
+			opts.env = overlayEnv(args[i+1])
+			if !validSecretName(opts.env) {
+				return opts, nil, fmt.Errorf("invalid --env %q (use letters, digits, _, . and -)", args[i+1])
+			}
+			opts.envGiven = true
 			i++
 		case "--force":
 			opts.force = true
+		case "--stdin":
+			opts.stdin = true
 		default:
 			rest = append(rest, args[i])
 		}
@@ -120,64 +150,63 @@ func parseSecretsFlags(args []string) (secretsOptions, []string, error) {
 }
 
 func printSecretsHelp(w io.Writer) {
-	fmt.Fprintln(w, "usage: gebweb secrets <subcommand> [options]")
+	fmt.Fprintln(w, "usage: gebweb secrets <init|set|get|list|rm|edit> [options]")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Manage the encrypted secrets vault. The vault stores name -> value")
-	io.WriteString(w, "string pairs that config/services.yaml resolves with `%secret(name)%`\n")
-	fmt.Fprintln(w, "markers at app startup. Keep API keys, database passwords, and")
-	fmt.Fprintln(w, "signing secrets here instead of in plaintext config.")
+	io.WriteString(w, "Manage encrypted secrets that `%secret(NAME)%` markers in config/services.yaml\n")
+	fmt.Fprintln(w, "resolve through. A marker reads, in order: the NAME environment variable or")
+	fmt.Fprintln(w, "the file NAME_FILE names, then config/secrets/<env>/NAME.enc for the current")
+	fmt.Fprintln(w, "environment only, then the legacy vault config/secrets.enc.")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Storage layout:")
-	fmt.Fprintln(w, "  config/secrets.key    32-byte AES-256 key, base64-encoded. NEVER commit.")
-	fmt.Fprintln(w, "  config/secrets.enc    AES-256-GCM ciphertext of a JSON dict. Commit this.")
+	fmt.Fprintln(w, "Per-environment store (used with --env, or whenever config/secrets/ exists):")
+	fmt.Fprintln(w, "  config/secrets/<env>.key       32-byte AES-256 key, base64. NEVER commit.")
+	fmt.Fprintln(w, "  config/secrets/<env>/NAME.enc  One AES-256-GCM secret per file. Commit these.")
+	fmt.Fprintln(w, "<env> defaults to the lower-cased GEBWEB_ENV, or prod when it is unset.")
+	fmt.Fprintln(w, "NAME uses letters, digits, _, . and -.")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "The key file is the only sensitive artefact. In production, leave the")
-	fmt.Fprintln(w, "key file out of the deploy bundle and pass the key bytes through the")
-	fmt.Fprintln(w, "GEBWEB_SECRETS_KEY environment variable instead (base64-encoded value).")
+	fmt.Fprintln(w, "Legacy vault (used otherwise, or with --file / --key-file):")
+	fmt.Fprintln(w, "  config/secrets.key    32-byte AES-256 key, base64. NEVER commit.")
+	fmt.Fprintln(w, "  config/secrets.enc    AES-256-GCM ciphertext of a JSON object. Commit this.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "The GEBWEB_SECRETS_KEY environment variable (base64) wins over a key file.")
+	fmt.Fprintln(w, "In production, leave key files out of the deploy and inject the key instead.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Subcommands:")
-	fmt.Fprintln(w, "  init                  Generate a fresh AES-256 key and an empty vault.")
-	fmt.Fprintln(w, "                        Run this once per project. Writes both files with")
-	fmt.Fprintln(w, "                        mode 0600. Refuses to overwrite existing files")
-	fmt.Fprintln(w, "                        unless --force is passed.")
-	fmt.Fprintln(w, "  edit                  Decrypt the vault to a tempfile, open it in $EDITOR")
-	fmt.Fprintln(w, "                        (one `name=value` per line), and re-encrypt on save.")
-	fmt.Fprintln(w, "                        Aborts cleanly if the editor exits non-zero. Best")
-	fmt.Fprintln(w, "                        for bulk edits and reviewing the full set.")
-	fmt.Fprintln(w, "  set <name> <value>    Store one secret non-interactively. Overwrites if")
-	fmt.Fprintln(w, "                        `<name>` already exists. Use this in CI scripts.")
-	fmt.Fprintln(w, "  get <name>            Decrypt and print one secret to stdout (no newline")
-	fmt.Fprintln(w, "                        unless the value contains one). Exits 1 if the")
-	fmt.Fprintln(w, "                        name is missing. Use sparingly; values land in")
-	fmt.Fprintln(w, "                        shell history.")
-	fmt.Fprintln(w, "  list                  Print the names of stored secrets, one per line,")
-	fmt.Fprintln(w, "                        sorted. Values never leave the vault.")
+	fmt.Fprintln(w, "  init                  Generate a fresh key (and, for the legacy vault, an")
+	fmt.Fprintln(w, "                        empty vault) with mode 0600, and add the key path to")
+	fmt.Fprintln(w, "                        .gitignore when the project has one. Refuses to")
+	fmt.Fprintln(w, "                        overwrite existing files unless --force is passed.")
+	fmt.Fprintln(w, "  set <name> [<value>]  Store one secret, replacing an existing one. With")
+	fmt.Fprintln(w, "                        --stdin the value is read from standard input (one")
+	fmt.Fprintln(w, "                        trailing newline removed), keeping it out of shell")
+	fmt.Fprintln(w, "                        history.")
+	fmt.Fprintln(w, "  get <name>            Decrypt and print one secret. Exits 1 if it is missing.")
+	fmt.Fprintln(w, "  list                  Print the stored names, sorted. Values stay encrypted.")
+	fmt.Fprintln(w, "  rm <name>             Delete one secret. Exits 1 if it is missing.")
+	fmt.Fprintln(w, "  edit                  Legacy vault only: decrypt it to a temporary JSON file,")
+	fmt.Fprintln(w, "                        open it in $VISUAL or $EDITOR, and re-encrypt on save.")
+	fmt.Fprintln(w, "                        The file must stay a JSON object of name/value strings.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Options:")
-	fmt.Fprintln(w, "  --key-file <path>     Override config/secrets.key. The GEBWEB_SECRETS_KEY")
-	fmt.Fprintln(w, "                        environment variable still wins when set.")
-	fmt.Fprintln(w, "  --file <path>         Override config/secrets.enc (the vault file).")
-	fmt.Fprintln(w, "  --force               Overwrite existing files during `init`. Use with care:")
-	fmt.Fprintln(w, "                        re-keying renders the old vault unreadable.")
+	fmt.Fprintln(w, "  --env <env>           Use the per-environment store for <env>.")
+	fmt.Fprintln(w, "  --stdin               Read the value for `set` from standard input.")
+	fmt.Fprintln(w, "  --key-file <path>     Legacy vault key file (default config/secrets.key).")
+	fmt.Fprintln(w, "  --file <path>         Legacy vault file (default config/secrets.enc).")
+	fmt.Fprintln(w, "  --force               Overwrite existing key files during `init`. Re-keying")
+	fmt.Fprintln(w, "                        makes the secrets encrypted with the old key unreadable.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Examples:")
-	fmt.Fprintln(w, "  gebweb secrets init")
-	fmt.Fprintln(w, "      First-time setup; creates the key and an empty vault.")
-	fmt.Fprintln(w, "  gebweb secrets set stripe.key sk_live_xxx")
-	fmt.Fprintln(w, "      Add or replace a single secret.")
-	fmt.Fprintln(w, "  gebweb secrets list")
-	fmt.Fprintln(w, "      Inspect which names are populated (values stay encrypted).")
-	fmt.Fprintln(w, "  gebweb secrets edit")
-	fmt.Fprintln(w, "      Open the full vault in $EDITOR for review or bulk edits.")
-	fmt.Fprintln(w, "  GEBWEB_SECRETS_KEY=$(cat secrets.key) gebweb secrets list")
-	fmt.Fprintln(w, "      Resolve the key from env instead of a file (CI / production).")
+	fmt.Fprintln(w, "  gebweb secrets init --env prod")
+	fmt.Fprintln(w, "      Create config/secrets/prod.key and config/secrets/prod/.")
+	fmt.Fprintln(w, "  gebweb secrets set STRIPE_KEY --stdin --env prod < stripe-key.txt")
+	fmt.Fprintln(w, "      Add or replace one secret without putting it on the command line.")
+	fmt.Fprintln(w, "  gebweb secrets list --env prod")
+	fmt.Fprintln(w, "      Show which names exist (no key needed).")
+	fmt.Fprintln(w, "  GEBWEB_SECRETS_KEY=\"$(cat prod.key)\" gebweb secrets get STRIPE_KEY --env prod")
+	fmt.Fprintln(w, "      Resolve the key from the environment instead of a file.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Reference in config/services.yaml:")
 	fmt.Fprintln(w, "  parameters:")
-	io.WriteString(w, "    stripe.api_key: \"%secret(stripe.key)%\"\n")
-	fmt.Fprintln(w, "  services:")
-	fmt.Fprintln(w, "    StripeClient:")
-	io.WriteString(w, "      args: { apiKey: \"%stripe.api_key%\" }\n")
+	io.WriteString(w, "    stripe.api_key: \"%secret(STRIPE_KEY)%\"\n")
 }
 
 func runSecretsInit(opts secretsOptions) int {
@@ -209,7 +238,8 @@ func runSecretsInit(opts secretsOptions) int {
 		return fail("writing vault: %v", err)
 	}
 	fmt.Printf("Wrote %s (mode 0600) and %s\n", opts.keyPath, opts.encPath)
-	fmt.Println("Add the key file to .gitignore and pass GEBWEB_SECRETS_KEY in production.")
+	reportGitignore(opts.keyPath)
+	fmt.Println("Pass GEBWEB_SECRETS_KEY in production instead of shipping the key file.")
 	return 0
 }
 
@@ -235,11 +265,10 @@ func uniqueDirs(paths ...string) []string {
 }
 
 func runSecretsSet(opts secretsOptions, rest []string) int {
-	if len(rest) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: gebweb secrets set <name> <value>")
+	name, value, ok := secretsSetArgs(opts, rest)
+	if !ok {
 		return 2
 	}
-	name, value := rest[0], rest[1]
 	key, err := resolveSecretsKey(opts.keyPath)
 	if err != nil {
 		return fail("%v", err)
@@ -249,6 +278,59 @@ func runSecretsSet(opts secretsOptions, rest []string) int {
 		return fail("%v", err)
 	}
 	vault[name] = value
+	if err := saveVault(opts.encPath, vault, key); err != nil {
+		return fail("%v", err)
+	}
+	return 0
+}
+
+// secretsSetArgs takes the name and the value from the arguments, or from stdin with --stdin.
+func secretsSetArgs(opts secretsOptions, rest []string) (string, string, bool) {
+	if opts.stdin {
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: gebweb secrets set <name> --stdin")
+			return "", "", false
+		}
+		raw, err := io.ReadAll(secretsStdin)
+		if err != nil {
+			fail("reading stdin: %v", err)
+			return "", "", false
+		}
+		text := string(raw)
+		if trimmed, found := strings.CutSuffix(text, "\r\n"); found {
+			text = trimmed
+		} else {
+			text = strings.TrimSuffix(text, "\n")
+		}
+		return rest[0], text, true
+	}
+	if len(rest) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: gebweb secrets set <name> <value> (or --stdin)")
+		return "", "", false
+	}
+	return rest[0], rest[1], true
+}
+
+// secretsStdin is the --stdin source; tests replace it.
+var secretsStdin io.Reader = os.Stdin
+
+func runSecretsRemove(opts secretsOptions, rest []string) int {
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: gebweb secrets rm <name>")
+		return 2
+	}
+	key, err := resolveSecretsKey(opts.keyPath)
+	if err != nil {
+		return fail("%v", err)
+	}
+	vault, err := loadVault(opts.encPath, key)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if _, ok := vault[rest[0]]; !ok {
+		return fail("unknown secret %q", rest[0])
+	}
+	delete(vault, rest[0])
 	if err := saveVault(opts.encPath, vault, key); err != nil {
 		return fail("%v", err)
 	}

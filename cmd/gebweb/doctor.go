@@ -20,6 +20,9 @@ func printDoctorHelp(w io.Writer) {
 	fmt.Fprintln(w, "connections and building controllers) to validate DI, required settings")
 	fmt.Fprintln(w, "and routes without starting a listener.")
 	fmt.Fprintln(w, "Setup code still runs; --static skips that bootstrap step.")
+	fmt.Fprintln(w, "Warns about key files under config/ that git tracks, literal values or")
+	fmt.Fprintln(w, ":- defaults under secret-like keys in config/, and parameters whose")
+	io.WriteString(w, "%env()% variables or %secret()% secrets are not set (names only).\n")
 	fmt.Fprintln(w, "Warns about configuration sections that code overrides; --strict makes")
 	fmt.Fprintln(w, "warnings fail the check (exit 1).")
 	fmt.Fprintln(w, "The entry defaults to src/main.gb. GEBLANG_BIN overrides geblang on PATH.")
@@ -96,9 +99,14 @@ func doctorTo(output io.Writer, args []string) int {
 		return 1
 	}
 	fmt.Fprintf(output, "ok: %s\n", strings.TrimSpace(versionOutput))
-	if _, err := projectEnvironment(".", os.Environ()); err != nil {
+	values, err := projectEnvironment(".", os.Environ())
+	if err != nil {
 		fmt.Fprintf(output, "error: environment files: %v\n", err)
 		return 1
+	}
+	secretWarnings := doctorSecretWarnings(values)
+	for _, warning := range secretWarnings {
+		fmt.Fprintf(output, "warning: %s\n", warning)
 	}
 	if result, err := run(nil, "check", "--strict", manifest.Source); err != nil {
 		fmt.Fprintf(output, "error: strict source check failed; verify dependencies with `geblang install`\n%s", result)
@@ -107,6 +115,10 @@ func doctorTo(output io.Writer, args []string) int {
 	fmt.Fprintln(output, "ok: strict source check and dependency resolution")
 	if static {
 		fmt.Fprintln(output, "skipped: application setup and discovery (--static)")
+		if strict && len(secretWarnings) > 0 {
+			fmt.Fprintf(output, "error: %d configuration warning(s) with --strict\n", len(secretWarnings))
+			return 1
+		}
 		return 0
 	}
 	result, err := run([]string{"GEBWEB_PRINT_ROUTES=1", "GEBWEB_DOCTOR=1"}, "run", entry)
@@ -137,8 +149,8 @@ func doctorTo(output io.Writer, args []string) int {
 		}
 		fmt.Fprintln(output, "note: no application routes registered; discovery only sees imported modules")
 	}
-	if strict && len(warnings) > 0 {
-		fmt.Fprintf(output, "error: %d configuration warning(s) with --strict\n", len(warnings))
+	if total := len(warnings) + len(secretWarnings); strict && total > 0 {
+		fmt.Fprintf(output, "error: %d configuration warning(s) with --strict\n", total)
 		return 1
 	}
 	return 0

@@ -12,7 +12,7 @@ import (
 
 const configDir = "config"
 
-// stageConfig copies config/ minus the secrets vault and key; it returns the --resource spec and the files left out.
+// stageConfig copies config/ minus the secrets vault and key files; it returns the --resource spec and the files left out.
 func stageConfig(staged string) (string, []string, error) {
 	if !dirExists(configDir) {
 		return "", nil, nil
@@ -29,7 +29,7 @@ func stageConfig(staged string) (string, []string, error) {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		if secrets[filepath.Clean(path)] {
+		if secrets[filepath.Clean(path)] || storeKeyFile(path) {
 			skipped = append(skipped, filepath.ToSlash(path))
 			return nil
 		}
@@ -54,6 +54,28 @@ func stageConfig(staged string) (string, []string, error) {
 		return "", nil, err
 	}
 	return staged + "=" + configDir, skipped, nil
+}
+
+func storeKeyFile(path string) bool {
+	slashed := filepath.ToSlash(filepath.Clean(path))
+	return strings.HasPrefix(slashed, secretsStoreRoot+"/") && strings.HasSuffix(slashed, ".key")
+}
+
+// stagedConfigFiles names the files a staged config directory embeds, as config/ paths.
+func stagedConfigFiles(staged string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(staged, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(staged, path)
+		if err == nil {
+			files = append(files, filepath.ToSlash(filepath.Join(configDir, rel)))
+		}
+		return err
+	})
+	sort.Strings(files)
+	return files, err
 }
 
 // secretsFiles lists the default vault and key plus every literal secrets.file / keyFile in config/*.yaml.

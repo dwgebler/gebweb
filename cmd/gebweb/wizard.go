@@ -193,7 +193,8 @@ func scaffoldProject(opts newOptions) error {
 		"geblang.yaml":                      manifestContent(opts),
 		".env":                              envContent(opts, csrfSecret),
 		".env.test":                         envTestContent(opts),
-		".gitignore":                        "/build/\n*.db\n.env\n.env.local\n",
+		".env.example":                      envExampleContent(opts),
+		".gitignore":                        scaffoldGitignore,
 		"README.md":                         readmeContent(opts),
 		"config/services.yaml":              servicesContent(opts),
 		"src/widget.gb":                     modelContent(),
@@ -276,9 +277,30 @@ func envContent(opts newOptions, csrfSecret string) string {
 	return env
 }
 
-// envTestContent is loaded instead of .env.local when GEBWEB_ENV=test.
+const scaffoldGitignore = "/build/\n*.db\n.env\n.env.local\n.env.*.local\nconfig/secrets.key\nconfig/secrets/*.key\n"
+
+// envTestContent is loaded instead of .env.local when GEBWEB_ENV=test, which the generated tests set.
 func envTestContent(opts newOptions) string {
-	return "DATABASE_URL=" + databaseURL(opts.db, "app_test") + "\n"
+	env := "DATABASE_URL=" + databaseURL(opts.db, "app_test") + "\n"
+	if opts.typ == "app" {
+		env += "# Test-only value, committed so a fresh clone's tests run. Never use it elsewhere.\n"
+		env += "CSRF_SECRET=test-only-csrf-secret-do-not-use-in-production\n"
+	}
+	return env
+}
+
+// envExampleContent is the committed template for .env, with no real values.
+func envExampleContent(opts newOptions) string {
+	var b strings.Builder
+	b.WriteString("# Copy to .env for local development; never commit .env.\n")
+	b.WriteString("# Production sets these in the real environment, not in a file.\n")
+	fmt.Fprintf(&b, "GEBWEB_PORT=%d\n", opts.port)
+	fmt.Fprintf(&b, "DATABASE_URL=%s\n", databaseURL(opts.db, "app"))
+	if opts.typ == "app" {
+		b.WriteString("# Generate one with: openssl rand -hex 32\n")
+		b.WriteString("CSRF_SECRET=\n")
+	}
+	return b.String()
 }
 
 func servicesContent(opts newOptions) string {
@@ -519,6 +541,7 @@ func testContent(opts newOptions) string {
 	return fmt.Sprintf(`import app as application;
 import gebweb;
 import log;
+import sys;
 import test;
 
 class MainTest extends test.Test {
@@ -526,6 +549,7 @@ class MainTest extends test.Test {
     gebweb.TestClient client;
 
     func setUp(): void {
+        sys.setenv("GEBWEB_ENV", "test");
         this.app = application.build({"connections": {"default": "sqlite::memory:"}});
         gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
         gebweb.connection(this.app).exec(
@@ -561,7 +585,8 @@ func readmeContent(opts newOptions) string {
 	}
 	fmt.Fprintf(&b, "# %s\n\nA Gebweb %s (database: %s).\n\n", opts.name, kind, opts.db)
 	b.WriteString("## Install dependencies\n\n    geblang install\n\n")
-	b.WriteString("## Configure\n\nconfig/services.yaml turns the framework features on. The environment wins over\nthe files: the process, then .env.local, then .env. DATABASE_URL names the\ndatabase; with GEBWEB_ENV=test, .env.test replaces .env.local.\n\n")
+	b.WriteString("## Configure\n\nconfig/services.yaml turns the framework features on. The environment wins over\nthe files: the process, then .env.local, then .env. DATABASE_URL names the\ndatabase; with GEBWEB_ENV=test, .env.test replaces .env.local. A .env file\ncannot set GEBWEB_ENV.\n\n")
+	b.WriteString("Copy .env.example to .env for local development. .env and key files are\ngitignored; .env.test holds test-only values. In production, set the variables\nin the real environment and keep .env files off the server.\n\n")
 	b.WriteString("## Prepare the database\n\n    gebweb migrate up\n\nThe app and the migration CLI read the same DATABASE_URL.\n\n")
 	b.WriteString("## Develop\n\n    gebweb dev\n\n")
 	b.WriteString("## Test\n\n    geblang test src/\n    geblang test --runtime=evaluator src/\n\nTests build the same app on an in-memory SQLite database (the `connections` option of `gebweb.app`) and shut it down in tearDown.\n\n")

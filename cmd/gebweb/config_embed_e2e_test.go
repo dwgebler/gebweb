@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"os"
@@ -191,4 +193,44 @@ func TestBuiltBinaryReadsEmbeddedConfigFromAnyDirectory(t *testing.T) {
 
 		checkEmbeddedApp(t, startBuiltApp(t, built, empty, "GEBWEB_ENV=PROD"), "Embedded prod", false)
 	})
+}
+
+func TestBuiltBinaryResolvesEmbeddedPerEnvironmentSecrets(t *testing.T) {
+	bin, framework := scaffoldToolchain(t)
+	project := t.TempDir()
+	writeEmbedConfigProject(t, project, framework, "")
+	for _, legacy := range []string{"config/secrets.key", "config/secrets.enc"} {
+		if err := os.Remove(filepath.Join(project, legacy)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := randKey(t)
+	writeKeyFile(t, filepath.Join(project, "config/secrets/prod.key"), key)
+	body, err := encryptSecretValue("PAGE_TITLE", "Title from the prod store", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, project, "config/secrets/prod/PAGE_TITLE.enc", body)
+	writeFile(t, project, "config/services_prod.yaml", "parameters:\n  title: \"%secret(PAGE_TITLE)%\"\n")
+	chdir(t, project)
+	t.Setenv("GEBLANG_BIN", bin)
+	built := filepath.Join(t.TempDir(), "cfgapp")
+	printed := captureStdout(t, func() int { return runBuild([]string{"--out", built, "--no-swagger"}) })
+	if !strings.Contains(printed, "config/secrets/prod.key is not embedded") {
+		t.Fatalf("build output does not report leaving out the key:\n%s", printed)
+	}
+
+	base := startBuiltApp(t, built, t.TempDir(), secretsKeyEnv+"="+base64.StdEncoding.EncodeToString(key))
+	if resp, body := getBody(t, base+"/"); resp.StatusCode != 200 || !strings.Contains(body, "<h1>Title from the prod store</h1>") {
+		t.Fatalf("GET / = %d %q", resp.StatusCode, body)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, built, "--port", strconv.Itoa(freePort(t)))
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(os.Environ(), "GEBWEB_LOG_FORMAT=", "GEBWEB_ENV=", secretsKeyEnv+"=", "APP_DB="+filepath.Join(t.TempDir(), "app.db"))
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "no key for the prod secrets") || strings.Contains(string(out), "Title from the prod store") {
+		t.Fatalf("without the key: %v\n%s", err, out)
+	}
 }

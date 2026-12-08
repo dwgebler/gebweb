@@ -48,7 +48,7 @@ database:
 session:
   driver: memory
 signedUrls:
-  keys: "%env(AUTH_SECRET:-example-only-secret-of-at-least-32-chars)%"
+  keys: "%env(AUTH_SECRET)%"
 mailer:
   url: "memory:"
   from: "Example <accounts@example.test>"
@@ -56,13 +56,22 @@ auth:
   user: User
 auth_flows:
   provider: Users
-  secret: "%env(AUTH_SECRET:-example-only-secret-of-at-least-32-chars)%"
+  secret: "%env(AUTH_SECRET)%"
   issuer: Example
 ```
 
 The `memory:` mailer keeps sent mail for the check below; in production,
-`MAILER_URL` replaces it, and `AUTH_SECRET` replaces the example secret. Put
-the application in `src/accounts_app.gb`:
+`MAILER_URL` replaces it. `AUTH_SECRET` has no fallback, so a missing secret
+fails startup. For these examples a `.env` file supplies a placeholder; in
+production set it in the real environment (see
+[Deployment](37-deployment.md#configuration-and-secrets-in-production)):
+
+<!-- doctest:file .env -->
+```text
+AUTH_SECRET=example-only-secret-of-at-least-32-chars
+```
+
+Put the application in `src/accounts_app.gb`:
 
 <!-- doctest:file accounts_app.gb -->
 ```gb

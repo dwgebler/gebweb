@@ -42,6 +42,7 @@ func rawEnv(): string {
 /**
  * Applies `--dev` from `args`, then loads `.env.local` (`.env.test` under GEBWEB_ENV=test)
  * and `.env` from `dir` without replacing set variables. Returns the files loaded.
+ * A file cannot set GEBWEB_ENV; only the real environment or `--dev` selects it.
  */
 export func loadEnvironment(string dir = ".", list<string> args = []): list<string> {
     if (args.contains("--dev") && !isDevEnv()) {
@@ -49,6 +50,7 @@ export func loadEnvironment(string dir = ".", list<string> args = []): list<stri
     }
     list<string> names = currentEnv() == "test" ? [".env.test", ".env"] : [".env.local", ".env"];
     list<string> loaded = [];
+    list<string> ignored = [];
     for (name in names) {
         string file = natpath.join(dir, name);
         if (!io.exists(file)) {
@@ -60,10 +62,46 @@ export func loadEnvironment(string dir = ".", list<string> args = []): list<stri
         } catch (Error e) {
             throw RuntimeError("gebweb: cannot load environment file " + file + ": " + e.message);
         }
+        if (values.contains(ENV_VAR_NAME)) {
+            values.remove(ENV_VAR_NAME);
+            ignored.push(file);
+        }
         dotenv.apply(values);
         loaded.push(file);
     }
+    if (!ignored.isEmpty()) {
+        io.stderrPrintln("gebweb: ignoring " + ENV_VAR_NAME + " in " + ignored.join(", ") + "; set it in the real environment or pass --dev");
+    }
+    if (!loaded.isEmpty() && currentEnv() == "prod") {
+        io.stderrPrintln("gebweb: the prod environment loaded " + loaded.join(", ") + "; production should use the real environment");
+    }
     return loaded;
+}
+
+/**
+ * The variable `name`, else the content of the file `name`_FILE names with one trailing
+ * newline removed, else "". An unreadable file fails naming the variable and path.
+ */
+export func envOrFile(string name): string {
+    let raw = sys.getenv(name);
+    if (raw != null && !(raw as string).isEmpty()) {
+        return raw as string;
+    }
+    string fileVar = name + "_FILE";
+    let filePath = sys.getenv(fileVar);
+    if (filePath == null || (filePath as string).isEmpty()) {
+        return "";
+    }
+    string text;
+    try {
+        text = io.readText(filePath as string);
+    } catch (Error e) {
+        throw RuntimeError("gebweb config: " + fileVar + " names " + (filePath as string) + ", which cannot be read");
+    }
+    if (text.endsWith("\r\n")) {
+        return text.substring(0, text.length() - 2);
+    }
+    return text.endsWith("\n") ? text.substring(0, text.length() - 1) : text;
 }
 
 /**
@@ -92,7 +130,7 @@ export func loadConfigDict(string configPath = "config/services.yaml", ?dict<str
 }
 
 /* Lower-cased but not aliased, so services_development.yaml still loads for development. */
-func overlayEnv(): string {
+export func overlayEnv(): string {
     string env = rawEnv().lower();
     return env.isEmpty() ? DEFAULT_ENV : env;
 }

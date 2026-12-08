@@ -32,9 +32,12 @@ func resolveDatabase(root string, values map[string]string, name string) (string
 		return "", "", err
 	}
 	envName := connectionEnvName(name)
-	url := values[envName]
+	url, err := envOrFile(values, envName)
+	if err != nil {
+		return "", "", err
+	}
 	if url == "" && spec["url"] != nil {
-		resolved, err := resolveDatabaseMarkers(spec["url"], values, connectionSetting(name))
+		resolved, err := resolveDatabaseMarkers(root, spec["url"], values, connectionSetting(name))
 		if err != nil {
 			return "", "", err
 		}
@@ -51,7 +54,7 @@ func resolveDatabase(root string, values map[string]string, name string) (string
 		if key == "url" {
 			continue
 		}
-		resolved, err := resolveDatabaseMarkers(value, values, connectionPath(name)+"."+key)
+		resolved, err := resolveDatabaseMarkers(root, value, values, connectionPath(name)+"."+key)
 		if err != nil {
 			return "", "", err
 		}
@@ -324,14 +327,14 @@ func validateConnectionKey(key, where, path string) error {
 	return fmt.Errorf("gebweb config: unknown key '%s' in section %s of %s (known: url, %s)", key, where, path, strings.Join(databaseOptionKeys, ", "))
 }
 
-// resolveDatabaseMarkers applies the app's %env()% grammar; %secret()% and %param% need the running app.
-func resolveDatabaseMarkers(value any, values map[string]string, setting string) (any, error) {
+// resolveDatabaseMarkers applies the app's %env()% and %secret()% grammar; %param% needs the running app.
+func resolveDatabaseMarkers(root string, value any, values map[string]string, setting string) (any, error) {
 	text, isString := value.(string)
 	if !isString || !strings.Contains(text, "%") {
 		return value, nil
 	}
 	if len(text) >= 3 && text[0] == '%' && text[len(text)-1] == '%' && !strings.Contains(text[1:len(text)-1], "%") {
-		return resolveDatabaseToken(text[1:len(text)-1], values, setting)
+		return resolveDatabaseToken(root, text[1:len(text)-1], values, setting)
 	}
 	var out strings.Builder
 	for i := 0; i < len(text); {
@@ -352,7 +355,7 @@ func resolveDatabaseMarkers(value any, values map[string]string, setting string)
 			return nil, fmt.Errorf("gebweb config: %s: unterminated %% in the value", setting)
 		}
 		end := start + 1 + rel
-		resolved, err := resolveDatabaseToken(text[start+1:end], values, setting)
+		resolved, err := resolveDatabaseToken(root, text[start+1:end], values, setting)
 		if err != nil {
 			return nil, err
 		}
@@ -362,9 +365,16 @@ func resolveDatabaseMarkers(value any, values map[string]string, setting string)
 	return out.String(), nil
 }
 
-func resolveDatabaseToken(token string, values map[string]string, setting string) (any, error) {
+func resolveDatabaseToken(root, token string, values map[string]string, setting string) (any, error) {
+	if strings.HasPrefix(token, "secret(") && strings.HasSuffix(token, ")") {
+		value, err := resolveSecret(root, values, token[7:len(token)-1])
+		if err != nil {
+			return nil, fmt.Errorf("gebweb config: %s: %w", setting, err)
+		}
+		return value, nil
+	}
 	if !strings.HasPrefix(token, "env(") || !strings.HasSuffix(token, ")") {
-		return nil, fmt.Errorf("gebweb config: %s uses %%%s%%, which the gebweb CLI cannot resolve; set it with an environment variable (%%env(NAME)%%)", setting, token)
+		return nil, fmt.Errorf("gebweb config: %s uses %%%s%%, which the gebweb CLI cannot resolve; use %%env(NAME)%% or %%secret(NAME)%%", setting, token)
 	}
 	spec := token[4 : len(token)-1]
 	name, fallback, hasFallback := strings.Cut(spec, ":-")
@@ -375,7 +385,10 @@ func resolveDatabaseToken(token string, values map[string]string, setting string
 			return nil, fmt.Errorf("gebweb config: unknown %%env() type '%s' for env var '%s' (use int, bool or decimal)", kind, name)
 		}
 	}
-	text := values[name]
+	text, err := envOrFile(values, name)
+	if err != nil {
+		return nil, err
+	}
 	if text == "" {
 		if !hasFallback {
 			return nil, fmt.Errorf("gebweb config: env var '%s' is not set", name)

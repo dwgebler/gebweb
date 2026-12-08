@@ -215,10 +215,9 @@ class GebwebApp {
      * gebweb.parameter(app, key); string values are scanned for
      * %env(...)% / %secret(...)% / %ref% markers on read. */
     dict<string, any> parameters;
-    /* Secrets provider registered via gebweb.useSecrets(app, p).
-     * Consulted when %secret(...)% markers resolve in YAML
-     * parameters. Null = no provider, marker resolution throws. */
+    /* Secrets provider registered via gebweb.useSecrets(app, p). Null = the default store below. */
     ?secretsmod.SecretsProvider secretsProvider;
+    secretsmod.EnvironmentSecretsProvider defaultSecrets;
     /* The `database:` section, or null. */
     ?dict<string, any> databaseConfig;
     /* Declared connections by name, default first; values are the raw section options. */
@@ -307,6 +306,7 @@ class GebwebApp {
         this.viewContextInjectors = {};
         this.parameters = {};
         this.secretsProvider = null;
+        this.defaultSecrets = secretsmod.EnvironmentSecretsProvider("", "", "", false);
         this.databaseConfig = null;
         this.connectionSpecs = {};
         this.connectionOverrides = {};
@@ -480,10 +480,13 @@ func resolveParamToken(GebwebApp app, string token, set<string> resolving): any 
         if (app.secretsProvider == null) {
             applySection(app, "secrets");
         }
-        if (app.secretsProvider == null) {
-            throw RuntimeError("gebweb config: %secret(" + secretName + ")% requires a secrets provider (add a secrets section to config/services.yaml or call gebweb.useSecrets(app, provider))");
+        if (app.secretsProvider != null) {
+            return app.secretsProvider.getSecret(secretName);
         }
-        return app.secretsProvider.getSecret(secretName);
+        if (app.featureSections.contains("secrets")) {
+            throw RuntimeError("gebweb config: %secret(" + secretName + ")% requires a secrets provider, and the secrets section is disabled (enable it or call gebweb.useSecrets(app, provider))");
+        }
+        return app.defaultSecrets.getSecret(secretName);
     }
     if (resolving.contains(token)) {
         throw RuntimeError("gebweb config: cyclic parameter reference at '" + token + "'");
@@ -494,7 +497,7 @@ func resolveParamToken(GebwebApp app, string token, set<string> resolving): any 
     return resolveParamValue(app, app.parameters[token], resolving.add(token));
 }
 
-/* `[TYPE:]NAME[:-default]`; the default replaces an unset or empty value before conversion. */
+/* `[TYPE:]NAME[:-default]`; NAME_FILE, then the default, replace an unset or empty value before conversion. */
 func resolveEnvMarker(string spec): any {
     string name = spec;
     ?string fallback = null;
@@ -512,8 +515,7 @@ func resolveEnvMarker(string spec): any {
             throw RuntimeError("gebweb config: unknown %env() type '" + kind + "' for env var '" + name + "' (use int, bool or decimal)");
         }
     }
-    let raw = sys.getenv(name);
-    string text = raw == null ? "" : raw as string;
+    string text = configmod.envOrFile(name);
     if (text.isEmpty()) {
         if (fallback == null) {
             throw RuntimeError("gebweb config: env var '" + name + "' is not set");
@@ -2951,17 +2953,12 @@ export func tagsForService(GebwebApp app, string id): list<string> {
 }
 
 /** Attach a secrets provider so %secret(...)% markers in YAML
- *  parameters resolve. Built-in: gebweb.encryptedFileSecrets(path);
+ *  parameters resolve. With none, the per-environment store with the section's legacy vault;
  *  custom providers implement SecretsProvider. */
 export func useSecrets(GebwebApp app, ?secretsmod.SecretsProvider provider = null): GebwebApp {
     dict<string, any> settings = claimFeature(app, "secrets", {}, provider != null, "useSecrets");
     if (provider == null) {
-        let file = settings["file"] ?? "config/secrets.enc";
-        let keyFile = settings["keyFile"] ?? "";
-        provider = secretsmod.EncryptedFileSecretsProvider(
-            file as string,
-            secretsmod.loadKey(keyFile as string)
-        );
+        provider = secretsmod.EnvironmentSecretsProvider("", (settings["file"] ?? "") as string, (settings["keyFile"] ?? "") as string, settings.contains("file"));
     }
     app.secretsProvider = provider;
     return app;
@@ -3653,8 +3650,7 @@ export func database(GebwebApp app): txmod.Database {
 }
 
 func envValue(string name): string {
-    let raw = sys.getenv(name);
-    return raw == null ? "" : raw as string;
+    return configmod.envOrFile(name);
 }
 
 func setConnectionOverrides(GebwebApp app, ?dict<string, any> opts): void {

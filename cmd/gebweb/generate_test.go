@@ -220,9 +220,15 @@ func TestGenerateEveryKindChecksAndRunsOnBothRuntimes(t *testing.T) {
 		{"run", "src/smoke.gb"},
 		{"run", "--disable-vm", "src/smoke.gb"},
 	} {
-		out, err := exec.Command(bin, args...).CombinedOutput()
+		cmd := exec.Command(bin, args...)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
 		if err != nil || string(out) != generatedSmokeOutput {
-			t.Fatalf("%v: %v\n%s", args, err, out)
+			t.Fatalf("%v: %v\n%s%s", args, err, out, stderr.String())
+		}
+		if notice := "gebweb: the prod environment loaded .env; production should use the real environment\n"; strings.ReplaceAll(stderr.String(), notice, "") != "" {
+			t.Fatalf("%v: unexpected stderr:\n%s", args, stderr.String())
 		}
 	}
 }

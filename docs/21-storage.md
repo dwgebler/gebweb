@@ -291,9 +291,18 @@ This example builds a location without contacting a service:
 ```yaml
 storage:
   url: "s3://uploads?region=us-east-1&endpoint=http://127.0.0.1:9000"
-  accessKey: EXAMPLE_ACCESS_KEY
-  secretKey: "%env(S3_SECRET_KEY:-example-only-secret)%"
+  accessKey: "%env(S3_ACCESS_KEY)%"
+  secretKey: "%env(S3_SECRET_KEY)%"
   timeoutMs: 30000
+```
+
+The credentials come from the environment, with no fallback. For this example
+a `.env` file supplies placeholders; a deployment sets real values instead:
+
+<!-- doctest:file .env -->
+```text
+S3_ACCESS_KEY=EXAMPLE_ACCESS_KEY
+S3_SECRET_KEY=example-only-secret
 ```
 
 <!-- doctest:run -->

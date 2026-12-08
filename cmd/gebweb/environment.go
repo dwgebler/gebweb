@@ -2,12 +2,19 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
+// environmentNotices receives the .env notices; tests replace it.
+var environmentNotices io.Writer = os.Stderr
+
+const gebwebEnvVar = "GEBWEB_ENV"
+
 // projectEnvironment layers .env.local (.env.test when GEBWEB_ENV is test) and .env under the inherited variables, like gebweb.app.
+// A file cannot set GEBWEB_ENV.
 func projectEnvironment(root string, inherited []string) (map[string]string, error) {
 	values := map[string]string{}
 	for _, entry := range inherited {
@@ -17,11 +24,13 @@ func projectEnvironment(root string, inherited []string) (map[string]string, err
 		}
 	}
 	names := []string{".env.local", ".env"}
-	if normalisedEnv(values["GEBWEB_ENV"]) == "test" {
+	if normalisedEnv(values[gebwebEnvVar]) == "test" {
 		names[0] = ".env.test"
 	}
+	var loaded, ignored []string
 	for _, name := range names {
-		raw, err := os.ReadFile(filepath.Join(root, name))
+		file := filepath.Join(root, name)
+		raw, err := os.ReadFile(file)
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -32,13 +41,44 @@ func projectEnvironment(root string, inherited []string) (map[string]string, err
 		if err != nil {
 			return nil, err
 		}
+		if _, sets := fileValues[gebwebEnvVar]; sets {
+			delete(fileValues, gebwebEnvVar)
+			ignored = append(ignored, file)
+		}
 		for key, value := range fileValues {
 			if _, exists := values[key]; !exists {
 				values[key] = value
 			}
 		}
+		loaded = append(loaded, file)
+	}
+	if len(ignored) > 0 {
+		fmt.Fprintf(environmentNotices, "gebweb: ignoring %s in %s; set it in the real environment or pass --dev\n", gebwebEnvVar, strings.Join(ignored, ", "))
+	}
+	if len(loaded) > 0 && normalisedEnv(values[gebwebEnvVar]) == "prod" {
+		fmt.Fprintf(environmentNotices, "gebweb: the prod environment loaded %s; production should use the real environment\n", strings.Join(loaded, ", "))
 	}
 	return values, nil
+}
+
+// envOrFile mirrors gebweb.config's envOrFile: NAME, else the file NAME_FILE names minus one trailing newline.
+func envOrFile(values map[string]string, name string) (string, error) {
+	if value := values[name]; value != "" {
+		return value, nil
+	}
+	path := values[name+"_FILE"]
+	if path == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("gebweb config: %s_FILE names %s, which cannot be read", name, path)
+	}
+	text := string(raw)
+	if trimmed, ok := strings.CutSuffix(text, "\r\n"); ok {
+		return trimmed, nil
+	}
+	return strings.TrimSuffix(text, "\n"), nil
 }
 
 func normalisedEnv(raw string) string {

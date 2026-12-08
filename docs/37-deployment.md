@@ -107,11 +107,99 @@ A built binary does not need the project directory. `gebweb build` embeds
 `config/`, `templates/` and `public/`, so the binary can run from `/srv` or a
 distroless image with no files beside it. A `config/` file in the working
 directory still wins over its embedded copy, file by file, so a deployment can
-override one overlay such as `config/services_prod.yaml`. The secrets vault
-and key are never embedded: put them on the host, or pass the key in
-`GEBWEB_SECRETS_KEY`. A plain `geblang build` embeds only what `resources:`
-lists in `geblang.yaml`, so list `config/*.yaml` there. See
+override one overlay such as `config/services_prod.yaml`. Key files and the
+legacy secrets vault are never embedded; per-environment secret files
+(`config/secrets/<env>/NAME.enc`) are, and need the key at run time. A plain
+`geblang build` embeds only what `resources:` lists in `geblang.yaml`, so list
+`config/*.yaml` there. See
 [embedded configuration](29-services-yaml.md#embedded-configuration-in-a-built-binary).
+
+## Configuration and secrets in production
+
+In production, configuration comes from the real environment. `.env` files
+are a development convenience: keep them out of the deploy directory, the image
+and the release bundle. A `.env` file cannot select the environment
+(`GEBWEB_ENV` comes only from the real environment or `--dev`), and when the
+`prod` environment does load one the app logs a line naming it on stderr; treat
+that line as a deployment mistake. Never give a secret a `%env(NAME:-default)%`
+fallback; without one, a missing secret fails instead of running with a value
+anyone can read in your repository. `gebweb doctor` lists the variables and
+secrets that `parameters` reference but the environment does not supply.
+
+How the variables reach the process depends on the platform.
+
+**systemd.** Put the variables in an `EnvironmentFile` outside the deploy
+directory, owned by root and readable only by root and the service group:
+
+```ini
+# /etc/systemd/system/myapp.service
+[Service]
+User=myapp
+Group=myapp
+WorkingDirectory=/srv/myapp
+EnvironmentFile=/etc/myapp/env
+ExecStart=/srv/myapp/myapp --port 8080
+```
+
+```sh
+sudo install -d -m 0750 -o root -g myapp /etc/myapp
+sudo install -m 0640 -o root -g myapp env.production /etc/myapp/env
+```
+
+**Docker.** Pass the variables when the container starts, not in the image.
+`gebweb docker` writes a `.dockerignore` that keeps `.env` files and keys out
+of the build context; its `compose.yaml` `env_file` is for local runs:
+
+```sh
+docker run --env-file /etc/myapp/env -p 8080:8080 myapp:1.4.0
+```
+
+**Kubernetes.** Load the variables from a Secret with `envFrom`, or pick
+single keys with `secretKeyRef`:
+
+```yaml
+containers:
+  - name: myapp
+    image: registry.example.com/myapp:1.4.0
+    envFrom:
+      - secretRef:
+          name: myapp-env
+    env:
+      - name: GEBWEB_SECRETS_KEY
+        valueFrom:
+          secretKeyRef:
+            name: myapp-secrets-key
+            key: prod
+```
+
+**Mounted secret files.** Docker and Kubernetes secrets can also be mounted
+as files. Set `NAME_FILE` to the path instead of `NAME`: `%env(NAME)%`,
+`%secret(NAME)%` and the `*_URL` overrides read the file, removing one
+trailing newline, when `NAME` is unset.
+
+```sh
+DATABASE_URL_FILE=/run/secrets/database_url
+CSRF_SECRET_FILE=/run/secrets/csrf_secret
+```
+
+**Committed encrypted secrets.** The per-environment store keeps secrets in
+the repository, encrypted, as `config/secrets/<env>/NAME.enc`, and
+`gebweb build` embeds them. Only the key stays outside: inject it as
+`GEBWEB_SECRETS_KEY` (base64) through any of the mechanisms above, and the
+binary resolves `%secret(NAME)%` from an empty directory. Production never
+reads another environment's secrets, and the key for each environment is
+separate:
+
+```sh
+gebweb secrets init --env prod                       # once; keep config/secrets/prod.key safe
+gebweb secrets set CSRF_SECRET --stdin --env prod < csrf-secret.txt
+gebweb build
+GEBWEB_SECRETS_KEY="$(cat config/secrets/prod.key)" ./build/app   # or from the platform's secret store
+```
+
+A real environment variable with the secret's name still wins over the
+encrypted file, so an operator can override a single value. See
+[Secrets](29-services-yaml.md#secrets) for the resolution order.
 
 ## Setup and resource ownership
 

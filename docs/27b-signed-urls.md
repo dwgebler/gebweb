@@ -10,13 +10,21 @@ reset, unsubscribe links and temporary downloads.
 
 ## A complete example
 
-Configure the signing key in `config/services.yaml`. The fallback in the
-marker is only for the example; set `LINK_KEY` in deployment:
+Configure the signing key in `config/services.yaml`. The key comes from the
+environment, with no fallback, so a missing key fails startup:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
 signedUrls:
-  keys: ["%env(LINK_KEY:-example-signing-key-0123456789abcdef)%"]
+  keys: ["%env(LINK_KEY)%"]
+```
+
+For these examples a `.env` file supplies a placeholder; set `LINK_KEY` in the
+real environment in deployment:
+
+<!-- doctest:file .env -->
+```text
+LINK_KEY=example-signing-key-0123456789abcdef
 ```
 
 Put this application in `src/downloads_app.gb`. `@ValidSignature` guards the

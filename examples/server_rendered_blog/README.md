@@ -16,8 +16,10 @@ From this directory, so `config/services.yaml` is found:
 geblang -m main
 ```
 
-Set `CSRF_SECRET` to a random value outside a demo; the configured fallback
-is for local use only. Posts are stored in `blog.db` (override with
+`CSRF_SECRET` has no fallback, so startup fails without it. Copy
+`.env.example` to `.env` and set it to a random value, for example the output
+of `openssl rand -hex 32`; `.env` is ignored by git. In production, set it in
+the real environment instead. Posts are stored in `blog.db` (override with
 `DATABASE_URL`); startup applies the migration automatically.
 
 Open http://127.0.0.1:8080 in a browser. Use `GEBWEB_PORT` or `--port` to

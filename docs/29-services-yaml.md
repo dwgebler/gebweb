@@ -35,8 +35,9 @@ Framework CLI settings such as `GEBWEB_PORT` are separate from arbitrary YAML
 parameters: defining `app.port` does not configure the server automatically.
 Pass that value deliberately as a CLI default if you want it to. Use one owner
 for each setting rather than repeating defaults in several modules. Required
-production secrets should fail at startup; development fallback values must
-be explicitly gated. See [Deployment](37-deployment.md).
+production secrets should fail rather than fall back: never give a secret a
+`:-` default (see [Secrets](#secrets)). See
+[Deployment](37-deployment.md#configuration-and-secrets-in-production).
 
 ## The shape
 
@@ -109,11 +110,11 @@ read-only after setup.
 
 | Marker | Resolution |
 |--------|------------|
-| `%env(NAME)%` | Nonempty process environment string; unset or empty throws. |
+| `%env(NAME)%` | Nonempty process environment string, else the content of the file `NAME_FILE` names; unset or empty throws. |
 | `%env(NAME:-default)%` | The variable, or `default` when it is unset or empty. |
 | `%env(int:NAME)%` | The variable as an `int`; `bool` and `decimal` work the same way. |
 | `%env(int:NAME:-4)%` | A typed marker with a default; the default is converted too. |
-| `%secret(name)%` | String returned by the registered secrets provider; missing provider throws. |
+| `%secret(name)%` | The secret, from the registered provider or the per-environment store; see [Secrets](#secrets). A missing secret throws, naming it. |
 | `%other.key%` | Another parameter, recursively; unknown keys and cycles throw. |
 | `%%` | Literal percent sign. |
 
@@ -124,6 +125,28 @@ must parse completely, and a `bool` value must be `true` or `false` (in any
 case), `1` or `0`. A value that does not convert throws, naming the variable
 and the type. A typed marker that is the whole value keeps its type; inside
 longer text it is converted back to text.
+
+When `NAME` is unset or empty and `NAME_FILE` is set, the marker reads the
+file `NAME_FILE` names, removes one trailing newline and applies the same
+conversion, so a secret mounted as a file (Docker or Kubernetes secrets) needs
+no wrapper script. A file that cannot be read throws, naming the variable and
+the path but not the content. `NAME` itself wins when it is set, and the
+`:-` default applies only when both give nothing. The `*_URL` overrides such as
+`DATABASE_URL`, `REDIS_URL` and `MAILER_URL` accept a `_FILE` variable the
+same way.
+
+Markers in `parameters` resolve each time the parameter is read, not when the
+file loads. A parameter with an unset `%env()%` variable or a missing
+`%secret()%` therefore fails on its first read, which for a constructor
+`@Param` is when the container first builds that service, not necessarily at
+startup. Markers in a feature section resolve when the section applies at
+startup, so a missing value there stops the app from starting. Run
+`gebweb doctor` to list unset parameter references before deploying.
+
+Any value written literally in `config/` is embedded in a `gebweb build`
+binary and can be read back out of it. Keep credentials in the environment or
+the secrets store and refer to them with markers; `gebweb build` and
+`gebweb doctor` warn about literal values under secret-like keys.
 
 <!-- doctest:run -->
 ```gb
@@ -189,6 +212,7 @@ APP_GREETING=hello from .env.local
 ```text
 APP_GREETING=hello from .env
 APP_WORKERS=8
+CSRF_SECRET=example-only-csrf-secret-0123456789abcdef
 ```
 
 <!-- doctest:run -->
@@ -208,8 +232,10 @@ hello from .env.local
 ```
 
 The environment name is chosen in this order: the `--dev` argument, the real
-`GEBWEB_ENV`, `GEBWEB_ENV` from `.env.local`, then from `.env`, otherwise
-`prod`. `gebweb.app()` sees `--dev` among the process arguments and sets
+`GEBWEB_ENV`, otherwise `prod`. A `.env` file cannot choose it: a `GEBWEB_ENV`
+line in any environment file is ignored, and the app says so once on stderr,
+so a stray file cannot turn a production server into a development one.
+`gebweb.app()` sees `--dev` among the process arguments and sets
 `GEBWEB_ENV=dev` before it loads YAML, so the `services_dev.yaml` overlay
 applies; `gebweb.cli` still validates every argument. When the process runs
 with `GEBWEB_ENV=test`, `.env.test` is loaded instead of `.env.local`, so a
@@ -236,7 +262,12 @@ true
 
 Keep `.env` files a local convenience; do not ship them in a release or
 commit credentials. Production settings belong in the real environment or a
-secrets provider.
+secrets provider. When the environment is `prod` and any environment file was
+loaded, the app logs one line on stderr naming the files, never their values:
+
+```text
+gebweb: the prod environment loaded .env; production should use the real environment
+```
 
 ## Services entries
 
@@ -583,10 +614,13 @@ resources:
   - templates
 ```
 
-The secrets vault and key are never read from the embedded copy. The `file`
-and `keyFile` of the `secrets` section, and the `config/secrets.enc` and
-`config/secrets.key` defaults, resolve against the working directory only;
-supply them on the deploy host, or the key through `GEBWEB_SECRETS_KEY`.
+Per-environment secret files, `config/secrets/<env>/NAME.enc`, follow the same
+per-file rule, so a binary built with them resolves `%secret()%` from any
+directory once it has the key. Keys are never read from the embedded copy,
+and the legacy vault is not either. The `file` and `keyFile` of the `secrets`
+section, the `config/secrets.enc` and `config/secrets.key` defaults, and
+`config/secrets/<env>.key` resolve against the working directory only; supply
+them on the deploy host, or the key through `GEBWEB_SECRETS_KEY`.
 `gebweb build` leaves those files out of the binary and prints each one.
 `geblang build` embeds whatever `resources:` lists, so list `config/*.yaml`
 rather than `config` when the directory holds a key; `gebweb build` warns
@@ -594,14 +628,116 @@ when a `resources:` entry would embed one.
 
 ## Secrets
 
-The `secrets` section (see [Secrets and logging](#secrets-and-logging)) names
-the encrypted vault that `%secret(name)%` markers read. Merely loading a
-parameter containing `%secret(name)%` does not read the secret.
+A `%secret(NAME)%` marker resolves, in this order:
 
-The built-in provider uses AES-256-GCM and caches the decrypted vault on first
-read. A provider can also be registered in code with `useSecrets`, which
-replaces the section; this round trip does so because it creates a temporary
-vault and a fresh key at run time. No actual secret or key is printed:
+1. the environment variable `NAME`, or the file `NAME_FILE` names (as for
+   `%env()%`);
+2. `config/secrets/<env>/NAME.enc`, for the current environment only;
+3. the legacy vault, `config/secrets.enc`, when it exists;
+4. otherwise an error naming `NAME` and the places it looked, never a value.
+
+`<env>` is the lower-cased `GEBWEB_ENV`, or `prod` when it is unset: the same
+name the `services_<env>.yaml` overlay uses. There is no fallback across
+environments, so production never reads a development secret. This order is
+the default store, used when no provider is registered. A `secrets` section
+keeps it and points the last step at its own `file` and `keyFile`; a provider
+registered with `useSecrets(app, provider)` replaces it. A section with
+`enabled: false` turns secrets off, and a marker then throws.
+
+Merely loading a parameter containing `%secret(name)%` does not read the
+secret. Each secret is decrypted on its first use and cached for the process
+in a synchronized store, so concurrent first reads are safe.
+
+### The per-environment store
+
+Each secret is one file, `config/secrets/<env>/NAME.enc`, holding one line of
+base64: a 12-byte nonce followed by the AES-256-GCM ciphertext and tag. The
+secret's name is bound in as additional data, so a renamed or swapped file
+fails to decrypt instead of supplying another secret's value. A name uses
+letters, digits, `_`, `.` and `-`; a name with a path separator never reaches
+the file system. Commit the `.enc` files.
+
+Each environment has its own 32-byte key. The app reads it, base64-encoded,
+from `GEBWEB_SECRETS_KEY` when that is set, otherwise from the untracked file
+`config/secrets/<env>.key`. Create and fill the store with the CLI:
+
+```sh
+gebweb secrets init --env prod
+gebweb secrets set MAIL_TOKEN --stdin --env prod < mail-token.txt
+```
+
+This round trip builds a store in a temporary directory with a fresh key, so
+no real secret is involved. It shows the environment variable winning over
+the file, and the missing secret failing without any value in the message:
+
+<!-- doctest:code-config the store and key are created at run time -->
+<!-- doctest:run -->
+```gb
+import bytes;
+import gebweb;
+import io;
+import path;
+import secrets;
+import sys;
+
+let root = io.tempDir("manual-secrets-");
+try {
+    let key = secrets.randomBytes(32);
+    io.mkdir(path.join(root, "prod"), 0o755);
+    io.writeText(path.join(root, "prod.key"), bytes.toBase64(key));
+    io.writeText(
+        path.join(root, "prod", "MAIL_TOKEN.enc"),
+        gebweb.encryptSecretValue("MAIL_TOKEN", "example-only-value", key)
+    );
+    sys.setenv("GEBWEB_ENV", "prod");
+    let app = gebweb.app([], {"docs": false, "env": false});
+    gebweb.useSecrets(app, gebweb.environmentSecrets(root));
+    gebweb.parameter(app, "mail.token", "%secret(MAIL_TOKEN)%");
+    gebweb.parameter(app, "missing", "%secret(NOT_STORED)%");
+    io.println(gebweb.getParameter(app, "mail.token") == "example-only-value");
+    sys.setenv("MAIL_TOKEN", "from-the-environment");
+    io.println(gebweb.getParameter(app, "mail.token"));
+    try {
+        gebweb.getParameter(app, "missing");
+    } catch (RuntimeError e) {
+        io.println(e.message.startsWith("gebweb secrets: secret 'NOT_STORED' not found"));
+    }
+} finally {
+    io.remove(root);
+}
+```
+
+```text
+true
+from-the-environment
+true
+```
+
+`gebweb.environmentSecrets(root = "config/secrets")` returns this store as a
+`SecretsProvider`; `gebweb.encryptSecretValue(name, value, key)` writes one
+file body. `gebweb migrate` resolves `%secret()%` in database URLs through the
+same order, using the default paths.
+
+### Rules for secrets
+
+- Never give a secret a `:-` default. `%env(CSRF_SECRET:-something)%` starts
+  the app with a value anyone can read in your repository; without the default
+  a missing secret fails instead. `gebweb doctor` warns about such defaults.
+- Never write a secret literally in `config/`: `gebweb build` embeds the
+  directory, and the value can be extracted from the binary.
+- Keep every key file out of git, images and release bundles. Inject
+  `GEBWEB_SECRETS_KEY` in production; see
+  [Deployment](37-deployment.md#configuration-and-secrets-in-production).
+
+### The legacy vault
+
+The `secrets` section (see [Secrets and logging](#secrets-and-logging)) names
+the single encrypted vault that the last step reads, `config/secrets.enc` by
+default. It holds every secret as one AES-256-GCM-encrypted JSON object. The
+vault is decrypted on first read and cached. A provider can also be registered
+in code with `useSecrets`, which replaces the section; this round trip does so
+because it creates a temporary vault and a fresh key at run time. No actual
+secret or key is printed:
 
 <!-- doctest:code-config the vault and key are created at run time -->
 <!-- doctest:run -->
@@ -648,35 +784,40 @@ provider access bounded and safe for shared use across requests.
 
 ### `gebweb secrets` CLI
 
-Run these commands from the project root. Flags follow the subcommand:
+Run these commands from the project root. With `--env`, or once
+`config/secrets/` exists, they manage the per-environment store; otherwise the
+legacy vault. See [`gebweb secrets`](15-cli.md) for every option.
 
 ```sh
-gebweb secrets init
-gebweb secrets set mail.token example-only-value
+gebweb secrets init                      # legacy vault
+gebweb secrets set mail.token --stdin < mail-token.txt
 gebweb secrets list
 gebweb secrets get mail.token
+gebweb secrets rm mail.token
 gebweb secrets edit
 gebweb secrets init --key-file private/vault.key --file config/vault.enc
 ```
 
 | Command / option | Behavior |
 |------------------|----------|
-| `init` | Generate a key and empty vault; refuse overwrites unless `--force`. |
-| `set name value` | Add or replace a value and re-encrypt. |
+| `init` | Generate a key (and an empty vault); refuse overwrites unless `--force`; add the key to `.gitignore`. |
+| `set name value` | Add or replace a value and re-encrypt. `--stdin` reads the value from standard input. |
 | `get name` | Print the plaintext value; avoid logs/history captures. |
 | `list` | Print sorted secret names. |
-| `edit` | Open JSON in `$VISUAL`, then `$EDITOR`; re-encrypt valid saved JSON. |
-| `--key-file PATH` | Alternate key file; a nonempty `GEBWEB_SECRETS_KEY` still takes precedence. |
-| `--file PATH` | Alternate encrypted vault file. |
+| `rm name` | Delete a secret. |
+| `edit` | Legacy vault: open JSON in `$VISUAL`, then `$EDITOR`; re-encrypt valid saved JSON. |
+| `--env ENV` | Use the per-environment store for `ENV`. |
+| `--key-file PATH` | Alternate legacy key file; a nonempty `GEBWEB_SECRETS_KEY` still takes precedence. |
+| `--file PATH` | Alternate legacy vault file. |
 
-`init` creates files with mode `0600`. `edit` uses a temporary plaintext file
-with mode `0600`, removed when the command finishes. `set` is convenient for
-examples; its plaintext argument can enter shell history/process listings.
-Use `edit` or an appropriate deployment secret mechanism for real credentials.
-Keep the key out of source control and deployment bundles. Store the encrypted
-vault separately from its key and arrange production key injection explicitly.
+`init` creates key files with mode `0600`. `edit` uses a temporary plaintext
+file with mode `0600`, removed when the command finishes. A value given to
+`set` on the command line can enter shell history and process listings; use
+`--stdin` for real credentials. Keep keys out of source control and deployment
+bundles. Store the encrypted files separately from their keys and arrange
+production key injection explicitly.
 
-The runtime/tooling wire format is base64-encoded `12-byte nonce || ciphertext`
+The legacy vault's wire format is base64-encoded `12-byte nonce || ciphertext`
 (including the authentication tag), wrapped at 80 columns between
 `-----BEGIN GEBWEB SECRETS-----` and `-----END GEBWEB SECRETS-----`.
 
@@ -899,7 +1040,9 @@ the request pipeline (`security`, `requestContext`, `admissionControl`,
 Controllers are built last.
 
 This application turns on feature flags, CSRF protection, security headers,
-request ids and the metrics endpoint from configuration alone:
+request ids and the metrics endpoint from configuration alone. `CSRF_SECRET`
+comes from the environment; here the `.env` file from
+[Environment files](#environment-files) supplies an example value:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
@@ -907,7 +1050,7 @@ features:
   flags:
     beta: true
 csrf:
-  secret: "%env(CSRF_SECRET:-dev-only-csrf-secret-0123456789abcdef)%"
+  secret: "%env(CSRF_SECRET)%"
 security:
   frameOptions: SAMEORIGIN
 requestContext: {}
@@ -1215,10 +1358,13 @@ A literal `%` in a URL, as in a percent-escaped password, is written `%%`.
 
 ### Secrets and logging
 
-The `secrets` section is the encrypted-file provider of
-[Secrets](#secrets): `%secret(name)%` markers in every other section and in
-`parameters` resolve through it, whenever they are read, so no `useSecrets`
-call is needed. `gebweb.useSecrets(app, provider)` replaces it.
+The `secrets` section configures the default store of [Secrets](#secrets):
+`file` and `keyFile` name the legacy vault it falls back to. `%secret(name)%`
+markers in every other section and in `parameters` resolve through it,
+whenever they are read, so no `useSecrets` call is needed. Without the section
+the same store applies with the default paths. A `file` named here must exist
+when a secret falls through to it. `gebweb.useSecrets(app, provider)` replaces
+it.
 
 ```yaml
 secrets:
@@ -1562,7 +1708,7 @@ handle in code replaces the whole section.
 | Unknown class during YAML loading | Import its module before building/loading configuration. |
 | A hook class `does not implement` an interface | Implement the interface the section's key names; see [Hook sections](#hook-sections). |
 | `cannot build` a hook class | Register what its constructor needs, or declare the connection it takes. |
-| Missing env/secret/parameter marker | Supply the value/provider before reading or resolving consumers. |
+| Missing env/secret/parameter marker | Supply the value, `NAME_FILE` or secret before reading or resolving consumers; `gebweb doctor` lists unset parameter references. |
 | Cyclic parameter or import error | Remove the configuration dependency cycle. |
 | `not found in the working directory or the embedded resources` | Add the file to `config/`, embed it, or pass the path that exists. |
 | ID registered to a different class | Use distinct IDs; loading another file is not service replacement. |
@@ -1590,7 +1736,9 @@ handle in code replaces the whole section.
 | `taggedServices(app, tag)` / `taggedServiceIds(app, tag)` | Tagged instances / IDs in registration order. |
 | `tagsForService(app, id)` | Tags for one service. |
 | `interfaceBindings(app)` | Interface-name to service-ID bindings. |
-| `useSecrets(app, provider = null)` | Attach a secrets provider; with none, the `secrets` section's encrypted file. |
+| `useSecrets(app, provider = null)` | Attach a secrets provider; with none, the per-environment store with the `secrets` section's legacy vault. |
+| `environmentSecrets(root = "config/secrets")` | The per-environment store as a `SecretsProvider`. |
+| `encryptSecretValue(name, value, key)` | One per-environment secret file body, bound to `name`. |
 | `redisClient(app, name = "default")` | The pool of a client of the `redis` section. |
 | `encryptedFileSecrets(path)` / `encryptSecrets(values, key)` | Read a vault provider / create encrypted vault text. |
 | `bindConfig(app, ConfigClass, opts = {})` | Hydrate and validate a typed configuration object. |
