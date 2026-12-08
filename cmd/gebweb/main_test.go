@@ -38,8 +38,14 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 		}
 	}
 	main := readFile(t, filepath.Join(dir, "myapp/src/main.gb"))
-	if !strings.Contains(main, "module main;") || !strings.Contains(main, `gebweb.cli(application.build(), {"name": "myapp", "port": 8080});`) {
-		t.Errorf("main.gb is not a configuration-driven entry module:\n%s", main)
+	for _, want := range []string{"module main;", "import gebweb.cli as cli;", `let defaults = {"name": "myapp", "port": 8080};`,
+		"cli.checkArgs(args, defaults);", "gebweb.cli(application.build(), defaults);"} {
+		if !strings.Contains(main, want) {
+			t.Errorf("main.gb lacks %q:\n%s", want, main)
+		}
+	}
+	if strings.Index(main, "cli.checkArgs") > strings.Index(main, "application.build()") {
+		t.Errorf("main.gb must check arguments before building the app:\n%s", main)
 	}
 	for _, manual := range []string{"dotenv", "db.connect", "onShutdown", "gebweb.shutdown"} {
 		if strings.Contains(main, manual) {

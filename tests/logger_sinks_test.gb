@@ -1,0 +1,740 @@
+/**
+ * @title Logger sinks
+ * @summary The logger section's sinks: load-time validation, every driver,
+ * fan-out with per-sink levels, the queued sinks' buffering, drop counting,
+ * stderr fallback and shutdown flush, concurrent requests, and S3 and
+ * CloudWatch delivery against local fake endpoints that check SigV4 headers.
+ */
+import test;
+import async;
+import bytes;
+import crypt;
+import db;
+import http;
+import io;
+import json;
+import log;
+import net;
+import store;
+import sys;
+import time;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.logsinks as sinks;
+import gebweb.storage as storagemod;
+
+const requests = store.Store();
+
+let ENV_NAMES = [
+    "GEBWEB_LOG_FORMAT",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+];
+
+class LoggingController {
+    @Get("/work/{n}")
+    func work(int n): dict<string, any> {
+        return {"n": n};
+    }
+}
+
+/* Records each request under its sequence number; a path starting /fail answers 500. */
+func startFakeAws(): dict<string, any> {
+    requests.clear();
+    let server = http.listen("127.0.0.1:0", func(dict<string, any> req): dict<string, any> {
+        int n = requests.incr("count");
+        let headers = req["headers"] as dict<string, any>;
+        requests.set("req" + (n as string), {
+            "method": req["method"],
+            "path": req["path"],
+            "body": req["body"],
+            "authorization": (headers["Authorization"] ?? "") as string,
+            "target": (headers["X-Amz-Target"] ?? "") as string,
+            "contentType": (headers["Content-Type"] ?? "") as string,
+            "date": (headers["X-Amz-Date"] ?? "") as string,
+            "token": (headers["X-Amz-Security-Token"] ?? "") as string,
+            "host": (headers["Host"] ?? req["host"] ?? "") as string,
+        });
+        if ((req["path"] as string).startsWith("/fail")) {
+            return {
+                "status": 500,
+                "headers": {},
+                "body": "{\"__type\":\"ServiceUnavailableException\",\"message\":\"down\"}",
+            };
+        }
+        return {"status": 200, "headers": {"Content-Type": "application/json"}, "body": "{}"};
+    });
+    let port = http.serverAddr(server).split(":")[1];
+    return {"server": server, "url": "http://127.0.0.1:" + (port as string)};
+}
+
+func recorded(): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    int total = (requests.get("count") ?? 0) as int;
+    for (let i = 1; i <= total; i = i + 1) {
+        out.push(requests.get("req" + (i as string)) as dict<string, any>);
+    }
+    return out;
+}
+
+func entry(int timeMs, string message): sinks.Entry {
+    return sinks.Entry(timeMs, "info", message, "{}", "app", "");
+}
+
+class LoggerSinksTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-logger-sinks-");
+        for (name in ENV_NAMES) {
+            sys.unsetenv(name as string);
+        }
+    }
+
+    func tearDown(): void {
+        for (name in ENV_NAMES) {
+            sys.unsetenv(name as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([LoggingController], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func buildError(string yaml): string {
+        try {
+            gebweb.logger(this.configured(yaml));
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+
+    func stats(gebweb.GebwebApp app, string driver): dict<string, any> {
+        for (entry in gebweb.loggerStats(app)) {
+            if (entry["driver"] == driver) {
+                return entry as dict<string, any>;
+            }
+        }
+        return {};
+    }
+
+    func fileLines(string path): list<string> {
+        if (!io.exists(path)) {
+            return [];
+        }
+        list<string> out = [];
+        for (line in io.readText(path).split("\n")) {
+            if (!(line as string).isEmpty()) {
+                out.push(line as string);
+            }
+        }
+        return out;
+    }
+
+    @test
+    func sectionsAreValidatedWhenTheFileLoads(): void {
+        string where = "section logger of " + this.dir + "/services.yaml";
+        this.assertContains(
+            this.loadError("logger:\n  driver: kafka\n"),
+            where + ": unknown driver 'kafka' (supported: stdout, stderr, file, syslog, database, s3, cloudwatch)"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  driver: file\n"),
+            where + ": the file driver needs path"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  sinks:\n    - driver: s3\n      region: eu-west-1\n"),
+            where + ", sinks[0]: the s3 driver needs bucket"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  sinks:\n    - path: x.log\n"),
+            where + ", sinks[0]: driver is required"
+        );
+        this.assertContains(
+            this.loadError(
+                "logger:\n  sinks:\n    - driver: file\n      path: x.log\n      bucket: b\n"
+            ),
+            "key 'bucket' does not apply to the file driver"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  sinks:\n    - driver: database\n      batchSize: many\n"),
+            "sinks[0]: key 'batchSize' must be int"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  sinks:\n    - driver: database\n      flushMs: 0\n"),
+            "flushMs must be a positive integer"
+        );
+        this.assertContains(
+            this.loadError(
+                "logger:\n  sinks:\n    - driver: database\n      table: \"logs; drop\"\n"
+            ),
+            "table must be a plain SQL identifier"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  sinks:\n    - driver: stdout\n      level: loud\n"),
+            "level must be one of debug, info, warn, error"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  sinks:\n    - driver: syslog\n"),
+            "the syslog driver needs address"
+        );
+        this.assertContains(
+            this.loadError(
+                "logger:\n  sinks:\n    - driver: syslog\n      network: pigeon\n      address: x:1\n"
+            ),
+            "network must be one of udp, tcp, local"
+        );
+        this.assertContains(
+            this.loadError(
+                "logger:\n  sinks:\n    - driver: cloudwatch\n      region: eu-west-1\n      group: g\n      format: json\n"
+            ),
+            "key 'format' does not apply to the cloudwatch driver"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  driver: stdout\n  sinks: []\n"),
+            "set sinks or driver, not both"
+        );
+        this.assertContains(this.loadError("logger:\n  path: x.log\n"), "key 'path' needs a driver");
+        this.assertContains(
+            this.loadError("logger:\n  driver: s3\n  bucket: b\n  region: r\n  format: json\n"),
+            "format applies only to the stdout, stderr and file drivers"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  sinks:\n    - 3\n"),
+            "sinks[0] must be a mapping"
+        );
+        this.assertContains(
+            this.loadError(
+                "logger:\n  sinks:\n    - driver: file\n      path: x.log\n      colour: red\n"
+            ),
+            "unknown key 'colour'"
+        );
+        this.assertEquals(
+            "",
+            this.loadError("logger:\n  sinks:\n    - driver: \"%env(LOG_DRIVER:-stdout)%\"\n")
+        );
+    }
+
+    @test
+    func missingAwsCredentialsFailWhenTheSinkIsBuilt(): void {
+        this.assertContains(
+            this.buildError("logger:\n  driver: cloudwatch\n  region: eu-west-1\n  group: g\n"),
+            "no AWS credentials; set accessKey and secretKey, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+        );
+        this.assertContains(
+            this.buildError(
+                "logger:\n  driver: s3\n  bucket: b\n  region: eu-west-1\n  accessKey: a\n"
+            ),
+            "set both accessKey and secretKey"
+        );
+    }
+
+    @test
+    func markersResolveInEverySinkValue(): void {
+        sys.setenv("GEBWEB_TEST_LOG_PATH", this.dir + "/marked.log");
+        sys.setenv("GEBWEB_TEST_LOG_LEVEL", "warn");
+        let app = this.configured(
+            "logger:\n  sinks:\n    - driver: file\n      path: \"%env(GEBWEB_TEST_LOG_PATH)%\"\n      level: \"%env(GEBWEB_TEST_LOG_LEVEL)%\"\n"
+        );
+        appmod.logAt(app, "info", "filtered");
+        appmod.logAt(app, "warn", "kept");
+        sys.unsetenv("GEBWEB_TEST_LOG_PATH");
+        sys.unsetenv("GEBWEB_TEST_LOG_LEVEL");
+        let lines = this.fileLines(this.dir + "/marked.log");
+        this.assertEquals(1, lines.length());
+        this.assertContains(lines[0], "WARN gebweb: kept");
+    }
+
+    @test
+    func noSinksKeepsTheDefaultLogger(): void {
+        let app = this.configured("logger:\n  level: warn\n");
+        this.assertEquals([], gebweb.loggerStats(app));
+        this.assertEquals("warn", (gebweb.logger(app) as log.Logger).level());
+    }
+
+    @test
+    func streamSinksWriteTextOrJsonLines(): void {
+        let app = this.configured(
+            "logger:\n  sinks:\n    - driver: stdout\n    - driver: stderr\n      format: json\n      level: warn\n"
+        );
+        appmod.setAppName(app, "shop");
+        let out = io.captureStdout();
+        let err = io.captureStderr();
+        string printed = "";
+        string warned = "";
+        try {
+            appmod.logAt(app, "info", "to stdout only", {"a": 1});
+            appmod.logAt(app, "error", "to both", {"trace": "at line 3"});
+            printed = io.toString(out);
+            warned = io.toString(err);
+        } finally {
+            io.close(out);
+            io.close(err);
+        }
+        this.assertContains(printed, "shop: to stdout only\n");
+        this.assertContains(printed, "shop: to both\nat line 3\n");
+        this.assertFalse(warned.contains("to stdout only"));
+        let line = json.parse(warned.trim()) as dict<string, any>;
+        this.assertEquals("error", line["level"]);
+        this.assertEquals("to both", line["message"]);
+        this.assertEquals("at line 3", (line["fields"] as dict<string, any>)["trace"]);
+        this.assertTrue((line["time"] as string).endsWith("Z"));
+    }
+
+    @test
+    func fanOutHonoursEachSinksLevelAndTheSectionDefaults(): void {
+        string all = this.dir + "/all.log";
+        string errors = this.dir + "/errors.log";
+        let app = this.configured(
+            "logger:\n  level: info\n  format: json\n  sinks:\n    - driver: file\n      path: " + all + "\n    - driver: file\n      path: " + errors + "\n      level: error\n      format: text\n"
+        );
+        this.assertEquals("info", (gebweb.logger(app) as log.Logger).level());
+        appmod.logAt(app, "debug", "below every sink");
+        appmod.logAt(app, "info", "routine", {"k": "v"});
+        appmod.logAt(app, "error", "broken");
+        let everything = this.fileLines(all);
+        this.assertEquals(2, everything.length());
+        let first = json.parse(everything[0]) as dict<string, any>;
+        this.assertEquals("routine", first["message"]);
+        this.assertEquals("v", (first["fields"] as dict<string, any>)["k"]);
+        let onlyErrors = this.fileLines(errors);
+        this.assertEquals(1, onlyErrors.length());
+        this.assertTrue(
+            onlyErrors[0].matchesRegex(
+                "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z ERROR gebweb: broken$"
+            )
+        );
+    }
+
+    @test
+    func driverShorthandIsASingleSink(): void {
+        string path = this.dir + "/single.log";
+        let app = this.configured("logger:\n  driver: file\n  path: " + path + "\n  level: warn\n");
+        appmod.logAt(app, "info", "quiet");
+        appmod.logAt(app, "warn", "loud");
+        this.assertEquals(1, gebweb.loggerStats(app).length());
+        this.assertEquals(1, this.fileLines(path).length());
+    }
+
+    @test
+    func fileSinkFollowsExternalRotation(): void {
+        string path = this.dir + "/rotating.log";
+        let app = this.configured("logger:\n  driver: file\n  path: " + path + "\n");
+        appmod.logAt(app, "info", "before rotation");
+        io.rename(path, path + ".1");
+        appmod.logAt(app, "info", "after rename");
+        this.assertEquals(1, this.fileLines(path + ".1").length());
+        this.assertContains(this.fileLines(path)[0], "after rename");
+        io.writeText(path, "");
+        appmod.logAt(app, "info", "after truncation");
+        let lines = this.fileLines(path);
+        this.assertEquals(1, lines.length());
+        this.assertContains(lines[0], "after truncation");
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func unwritableFileFallsBackToStderr(): void {
+        let app = this.configured(
+            "logger:\n  driver: file\n  path: " + this.dir + "/missing-dir/app.log\n"
+        );
+        let err = io.captureStderr();
+        string warned = "";
+        try {
+            appmod.logAt(app, "info", "first lost line");
+            appmod.logAt(app, "info", "second lost line");
+            warned = io.toString(err);
+        } finally {
+            io.close(err);
+        }
+        this.assertEquals(1, warned.split("failed").length() - 1);
+        this.assertContains(warned, "first lost line");
+        this.assertContains(warned, "second lost line");
+    }
+
+    @test
+    func syslogSinkSendsRfc5424Records(): void {
+        let srv = net.listenUdp("127.0.0.1:0");
+        net.setDeadline(srv, 5000);
+        let app = this.configured(
+            "logger:\n  sinks:\n    - driver: syslog\n      network: udp\n      address: \"" + net.localAddr(srv) + "\"\n      facility: local0\n      level: warn\n"
+        );
+        appmod.setAppName(app, "shop");
+        appmod.logAt(app, "info", "not sent");
+        appmod.logAt(app, "error", "sent", {"order": 7});
+        let record = (net.readFrom(srv, 4096)["data"] as bytes).toString();
+        net.close(srv);
+        gebweb.shutdown(app);
+        this.assertEquals(0, record.indexOf("<131>1 "));
+        this.assertContains(record, " shop ");
+        this.assertContains(record, "\"message\":\"sent\"");
+        this.assertContains(record, "\"order\":7");
+    }
+
+    @test
+    func databaseSinkBatchesIntoTheConfiguredTable(): void {
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\nlogger:\n  sinks:\n    - driver: database\n      table: app_logs\n      batchSize: 2\n      flushMs: 60000\n"
+        );
+        appmod.setAppName(app, "shop");
+        appmod.logAt(app, "warn", "first", {"user": 1});
+        appmod.logAt(app, "info", "second");
+        appmod.logAt(app, "error", "third");
+        int deadline = time.monotonic() + 3000;
+        while ((this.stats(app, "database")["delivered"] as int) < 2 && time.monotonic() < deadline) {
+            time.sleep(10);
+        }
+        this.assertEquals(2, this.stats(app, "database")["delivered"]);
+        this.assertEquals(1, this.stats(app, "database")["queued"]);
+        gebweb.flushLogger(app);
+        let rows = gebweb.connection(app).query("SELECT logged_at, level, message, context, app FROM app_logs ORDER BY rowid").all();
+        this.assertEquals(3, rows.length());
+        this.assertEquals("warn", rows[0]["level"]);
+        this.assertEquals("{\"user\":1}", rows[0]["context"]);
+        this.assertEquals("shop", rows[0]["app"]);
+        this.assertTrue((rows[0]["logged_at"] as string).endsWith("Z"));
+        this.assertEquals("third", rows[2]["message"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func installFalseLeavesTheTableToTheApp(): void {
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\nlogger:\n  driver: database\n  install: false\n"
+        );
+        let err = io.captureStderr();
+        string warned = "";
+        try {
+            appmod.logAt(app, "info", "nowhere to go");
+            gebweb.flushLogger(app);
+            warned = io.toString(err);
+        } finally {
+            io.close(err);
+        }
+        this.assertContains(warned, "the database sink failed to deliver 1 entries");
+        this.assertContains(warned, "\"message\":\"nowhere to go\"");
+        this.assertEquals(1, this.stats(app, "database")["fallback"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func intervalFlushesOffTheRequestPath(): void {
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\nlogger:\n  driver: database\n  flushMs: 500\n"
+        );
+        appmod.logAt(app, "info", "eventually");
+        this.assertEquals(1, this.stats(app, "database")["queued"]);
+        int deadline = time.monotonic() + 3000;
+        while ((this.stats(app, "database")["delivered"] as int) < 1 && time.monotonic() < deadline) {
+            time.sleep(10);
+        }
+        this.assertEquals(1, this.stats(app, "database")["delivered"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func fullBufferDropsTheOldestAndCountsThem(): void {
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\nlogger:\n  driver: database\n  bufferSize: 5\n  batchSize: 100\n  flushMs: 60000\n"
+        );
+        for (let i = 1; i <= 8; i = i + 1) {
+            appmod.logAt(app, "info", "entry " + (i as string));
+        }
+        this.assertEquals(3, this.stats(app, "database")["dropped"]);
+        this.assertEquals(5, this.stats(app, "database")["queued"]);
+        let err = io.captureStderr();
+        string warned = "";
+        try {
+            gebweb.flushLogger(app);
+            warned = io.toString(err);
+        } finally {
+            io.close(err);
+        }
+        this.assertContains(warned, "the database sink dropped 3 entries (buffer of 5 full)");
+        let rows = gebweb.connection(app).query("SELECT message FROM gebweb_logs ORDER BY rowid").all();
+        this.assertEquals(
+            ["entry 4", "entry 5", "entry 6", "entry 7", "entry 8"],
+            rows.map(func(any r): any { return r["message"]; })
+        );
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func repeatedFailuresReportOnceAndWriteTheEntriesToStderr(): void {
+        let fake = startFakeAws();
+        let app = this.configured(
+            "logger:\n  driver: s3\n  bucket: logs\n  region: us-east-1\n  endpoint: \"" + (fake["url"] as string) + "/fail\"\n  accessKey: AKIDTEST\n  secretKey: secret\n  flushMs: 10\n  batchSize: 1\n"
+        );
+        let err = io.captureStderr();
+        string warned = "";
+        try {
+            appmod.logAt(app, "info", "first undeliverable");
+            appmod.logAt(app, "info", "second undeliverable");
+            int deadline = time.monotonic() + 5000;
+            while ((this.stats(app, "s3")["fallback"] as int) < 2 && time.monotonic() < deadline) {
+                time.sleep(10);
+            }
+            warned = io.toString(err);
+        } finally {
+            io.close(err);
+        }
+        http.close(fake["server"]);
+        this.assertEquals(2, this.stats(app, "s3")["fallback"]);
+        this.assertEquals(6, recorded().length());
+        this.assertEquals(1, warned.split("failed to deliver").length() - 1);
+        this.assertContains(warned, "first undeliverable");
+        this.assertContains(warned, "second undeliverable");
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func shutdownFlushesQueuedEntriesBeforeTheConnectionCloses(): void {
+        string dbPath = this.dir + "/shutdown.db";
+        let app = this.configured(
+            "database:\n  url: \"sqlite:" + dbPath + "\"\nlogger:\n  sinks:\n    - driver: database\n      level: warn\n      flushMs: 60000\n"
+        );
+        gebweb.TestClient(app);
+        appmod.logAt(app, "warn", "queued at shutdown");
+        this.assertEquals(1, this.stats(app, "database")["queued"]);
+        this.assertTrue(gebweb.shutdown(app));
+        let conn = db.connect("sqlite", dbPath);
+        let rows = conn.query("SELECT message FROM gebweb_logs").all();
+        conn.close();
+        this.assertEquals(1, rows.length());
+        this.assertEquals("queued at shutdown", rows[0]["message"]);
+    }
+
+    @test
+    func concurrentRequestsLogEveryEntryOnce(): void {
+        string dbPath = this.dir + "/concurrent.db";
+        string logPath = this.dir + "/concurrent.log";
+        let app = this.configured(
+            "database:\n  url: \"sqlite:" + dbPath + "\"\nlogger:\n  level: info\n  sinks:\n    - driver: file\n      format: json\n      path: " + logPath + "\n    - driver: database\n      batchSize: 7\n      flushMs: 5\n"
+        );
+        gebweb.use(app, gebweb.requestLog({"logger": gebweb.logger(app)}));
+        let client = gebweb.TestClient(app);
+        list<any> tasks = [];
+        for (let int i = 0; i < 60; i++) {
+            let n = i;
+            tasks.push(
+                async.run(func(): int { return client.get("/work/" + (n as string)).status; })
+            );
+        }
+        for (t in tasks) {
+            this.assertEquals(200, async.await(t));
+        }
+        this.assertTrue(gebweb.shutdown(app));
+        int fileHits = 0;
+        for (line in this.fileLines(logPath)) {
+            if ((line as string).contains("/work/")) {
+                fileHits += 1;
+            }
+        }
+        this.assertEquals(60, fileHits);
+        let conn = db.connect("sqlite", dbPath);
+        let row = conn.queryOne("SELECT count(*) AS n FROM gebweb_logs WHERE context LIKE '%/work/%'") as dict<string, any>;
+        conn.close();
+        this.assertEquals(60, row["n"]);
+    }
+
+    @test
+    func s3SinkPutsSignedNewlineDelimitedObjects(): void {
+        let fake = startFakeAws();
+        let app = this.configured(
+            "logger:\n  driver: s3\n  bucket: logs\n  region: eu-west-1\n  prefix: shop/app\n  endpoint: \"" + (fake["url"] as string) + "\"\n  accessKey: AKIDTEST\n  secretKey: secret\n  sessionToken: tok\n  flushMs: 60000\n"
+        );
+        appmod.setAppName(app, "shop");
+        appmod.logAt(app, "info", "one", {"n": 1});
+        appmod.logAt(app, "warn", "two");
+        gebweb.flushLogger(app);
+        http.close(fake["server"]);
+        let calls = recorded();
+        this.assertEquals(1, calls.length());
+        let put = calls[0];
+        this.assertEquals("PUT", put["method"]);
+        this.assertTrue(
+            (put["path"] as string).matchesRegex(
+                "^/logs/shop/app/\\d{4}/\\d{2}/\\d{2}/\\d{8}T\\d{6}Z-[0-9a-f]{8}-1\\.jsonl$"
+            )
+        );
+        this.assertTrue(
+            (put["authorization"] as string).matchesRegex(
+                "^AWS4-HMAC-SHA256 Credential=AKIDTEST/\\d{8}/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$"
+            )
+        );
+        this.assertEquals("tok", put["token"]);
+        let lines = (put["body"] as string).trim().split("\n");
+        this.assertEquals(2, lines.length());
+        let first = json.parse(lines[0]) as dict<string, any>;
+        this.assertEquals("one", first["message"]);
+        this.assertEquals(1, (first["context"] as dict<string, any>)["n"]);
+        this.assertEquals("shop", first["app"]);
+        this.assertEquals("warn", (json.parse(lines[1]) as dict<string, any>)["level"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func cloudwatchSinkSignsPutLogEventsAndCreatesItsStream(): void {
+        let fake = startFakeAws();
+        sys.setenv("AWS_ACCESS_KEY_ID", "AKIDENV");
+        sys.setenv("AWS_SECRET_ACCESS_KEY", "env-secret");
+        let app = this.configured(
+            "logger:\n  driver: cloudwatch\n  region: us-east-1\n  group: /shop/app\n  createGroup: true\n  createStream: true\n  endpoint: \"" + (fake["url"] as string) + "\"\n  flushMs: 60000\n"
+        );
+        appmod.setAppName(app, "shop");
+        appmod.logAt(app, "info", "hello", {"n": 1});
+        appmod.logAt(app, "error", "broken");
+        gebweb.flushLogger(app);
+        http.close(fake["server"]);
+        let calls = recorded();
+        this.assertEquals(3, calls.length());
+        this.assertEquals("Logs_20140328.CreateLogGroup", calls[0]["target"]);
+        this.assertEquals("Logs_20140328.CreateLogStream", calls[1]["target"]);
+        this.assertEquals(
+            "shop-" + sys.hostname(),
+            (json.parse(calls[1]["body"] as string) as dict<string, any>)["logStreamName"]
+        );
+        let put = calls[2];
+        this.assertEquals("Logs_20140328.PutLogEvents", put["target"]);
+        this.assertEquals("application/x-amz-json-1.1", put["contentType"]);
+        this.assertTrue(
+            (put["authorization"] as string).matchesRegex(
+                "^AWS4-HMAC-SHA256 Credential=AKIDENV/\\d{8}/us-east-1/logs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-target, Signature=[0-9a-f]{64}$"
+            )
+        );
+        this.assertEquals(
+            this.expectedSignature(put, "env-secret", "us-east-1"),
+            (put["authorization"] as string).split("Signature=")[1]
+        );
+        let body = json.parse(put["body"] as string) as dict<string, any>;
+        this.assertEquals("/shop/app", body["logGroupName"]);
+        let events = body["logEvents"] as list<any>;
+        this.assertEquals(2, events.length());
+        let first = events[0] as dict<string, any>;
+        this.assertTrue(first["timestamp"] instanceof int);
+        this.assertEquals(
+            "hello",
+            (json.parse(first["message"] as string) as dict<string, any>)["message"]
+        );
+        gebweb.shutdown(app);
+    }
+
+    /* Recomputes the signature from what the fake endpoint received. */
+    func expectedSignature(dict<string, any> call, string secret, string region): string {
+        string amzDate = call["date"] as string;
+        string dateStamp = amzDate.substring(0, 8);
+        string body = call["body"] as string;
+        dict<string, string> signed = {
+            "content-type": call["contentType"] as string,
+            "host": call["host"] as string,
+            "x-amz-date": amzDate,
+            "x-amz-target": call["target"] as string,
+        };
+        let canonical = storagemod.canonicalRequest("POST", "/", "", signed, crypt.sha256(body));
+        let toSign = storagemod.stringToSignForSigv4(amzDate, dateStamp, region, "logs", canonical);
+        return bytes.toHex(
+            crypt.hmacSha256Bytes(storagemod.signingKey(secret, dateStamp, region, "logs"), toSign)
+        );
+    }
+
+    @test
+    func cloudwatchBatchesRespectTheApiLimits(): void {
+        list<sinks.Entry> many = [];
+        for (let i = 0; i < 10001; i = i + 1) {
+            many.push(entry(1000000 + i, "m"));
+        }
+        int total = 0;
+        for (part in sinks.cloudwatchBatches(many)) {
+            this.assertTrue(part.length() <= 10000);
+            total += part.length();
+        }
+        this.assertEquals(10001, total);
+
+        list<sinks.Entry> large = [];
+        string body = "x".repeat(200000);
+        for (let i = 0; i < 6; i = i + 1) {
+            large.push(entry(1000000 + i, body));
+        }
+        let bySize = sinks.cloudwatchBatches(large);
+        this.assertEquals(2, bySize.length());
+        for (part in bySize) {
+            int size = 0;
+            for (e in part) {
+                size += (e.record() as bytes).length() + 26;
+            }
+            this.assertTrue(size <= 1048576);
+        }
+
+        let spanned = sinks.cloudwatchBatches([
+            entry(90000000 + 5, "late"),
+            entry(1000, "early"),
+            entry(86401001, "next day"),
+        ]);
+        this.assertEquals(2, spanned.length());
+        this.assertEquals("early", spanned[0][0].message);
+        this.assertEquals(1, spanned[0].length());
+        this.assertEquals(
+            ["next day", "late"],
+            spanned[1].map(func(sinks.Entry e): string { return e.message; })
+        );
+
+        let huge = sinks.cloudwatchBatches([entry(1, "y".repeat(300000))]);
+        this.assertTrue((huge[0][0].record() as bytes).length() <= 262144 - 26);
+        this.assertContains(huge[0][0].record(), "\"truncated\":true");
+    }
+
+    @test
+    func codeLoggerReplacesTheSection(): void {
+        let app = this.configured("logger:\n  driver: file\n  path: " + this.dir + "/unused.log\n");
+        let buffer = io.captureStdout();
+        try {
+            gebweb.useLogger(app, log.stdout());
+        } finally {
+            io.close(buffer);
+        }
+        this.assertEquals("code", app.featureOwners["logger"]);
+    }
+
+    @test
+    func liveS3AndCloudWatchWhenConfigured(): void {
+        let bucket = sys.getenv("GEBWEB_LIVE_LOG_S3_BUCKET");
+        let group = sys.getenv("GEBWEB_LIVE_LOG_CLOUDWATCH_GROUP");
+        let region = sys.getenv("AWS_REGION");
+        if (region == null || (bucket == null && group == null)) {
+            this.skip(
+                "set AWS_REGION, AWS credentials and GEBWEB_LIVE_LOG_S3_BUCKET or GEBWEB_LIVE_LOG_CLOUDWATCH_GROUP"
+            );
+            return;
+        }
+        string yaml = "logger:\n  sinks:\n";
+        if (bucket != null) {
+            yaml = yaml + "    - driver: s3\n      bucket: " + (bucket as string) + "\n      region: " + (region as string) + "\n      prefix: gebweb-live-test\n";
+        }
+        if (group != null) {
+            yaml = yaml + "    - driver: cloudwatch\n      region: " + (region as string) + "\n      group: " + (group as string) + "\n      createStream: true\n";
+        }
+        let app = this.configured(yaml);
+        appmod.logAt(app, "info", "gebweb live logger test");
+        gebweb.flushLogger(app);
+        for (entry in gebweb.loggerStats(app)) {
+            this.assertEquals(1, entry["delivered"]);
+            this.assertEquals(0, entry["fallback"]);
+        }
+        gebweb.shutdown(app);
+    }
+}

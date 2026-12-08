@@ -1,23 +1,16 @@
 /** @allowUnusedImports */
 module app;
 import api_controller;
-import bookmark_repository as repo;
-import db;
 import gebweb;
 import migrations;
 import pages_controller;
-import web.session as session;
 
-/* Builds the application around its dependencies, so tests can pass an in-memory database. */
-export func build(db.Connection conn, string csrfSecret, string sessionDir): gebweb.GebwebApp {
-    if (csrfSecret.trim().isEmpty()) {
+/* Tests pass {"connections": {"default": "sqlite::memory:"}} to run on a throwaway database. */
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    let app = gebweb.app([], opts);
+    if ((gebweb.getParameter(app, "csrf.secret") as string).trim().isEmpty()) {
         throw ValueError("CSRF_SECRET must not be empty");
     }
-    conn.migrate(migrations.all());
-    let app = gebweb.app();
-    gebweb.registerInstance(app, repo.BookmarkRepository, repo.BookmarkRepository(conn));
-    gebweb.useViews(app, "templates");
-    gebweb.useSession(app, session.fileSessionStore(sessionDir, 86400));
-    gebweb.useCsrf(app, {"secret": csrfSecret});
+    gebweb.connection(app).migrate(migrations.all());
     return app;
 }

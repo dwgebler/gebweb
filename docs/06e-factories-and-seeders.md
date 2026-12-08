@@ -132,16 +132,23 @@ callable taking the context; it is called once for each instance.
 
 `create` inserts through `SqlRepository<T>`. A field value that is another
 factory, or a `state(...)` builder, creates that row first and uses its id,
-which is how foreign keys are filled:
+which is how foreign keys are filled. The examples from here on write to a
+throwaway in-memory database declared in `config/services.yaml`, through the
+app's `gebweb.Database`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
 
 <!-- doctest:run -->
 ```gb
 import club;
-import db;
 import gebweb;
 import io;
 
-let database = gebweb.Database(db.Connection("sqlite", ":memory:"));
+let database = gebweb.database(gebweb.app([], {"docs": false}));
 club.schema(database);
 let teams = club.TeamFactory(database);
 let players = club.players(database);
@@ -214,7 +221,6 @@ requests and disappear with `client.rollback()`:
 <!-- doctest:run -->
 ```gb
 import club;
-import db;
 import gebweb;
 import io;
 
@@ -232,10 +238,8 @@ class TeamController extends gebweb.Controller {
     }
 }
 
-let app = gebweb.app([], {"docs": false});
-gebweb.registerInstance(app, db.Connection, db.Connection("sqlite", ":memory:"));
+let app = gebweb.app([TeamController], {"docs": false});
 club.schema(gebweb.database(app));
-gebweb.addControllers(app, [TeamController]);
 
 let client = gebweb.TestClient(app, {"transaction": true});
 club.TeamFactory(gebweb.database(app)).createMany(3);
@@ -301,12 +305,10 @@ It returns the names in the order they ran:
 ```gb
 import club;
 import club_seeders;
-import db;
 import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.registerInstance(app, db.Connection, db.Connection("sqlite", ":memory:"));
 club.schema(gebweb.database(app));
 
 io.println(gebweb.seed(app, [club_seeders.PlayerSeeder, club_seeders.TeamSeeder]));

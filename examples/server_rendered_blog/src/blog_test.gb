@@ -1,0 +1,161 @@
+import async;
+import blog;
+import encoding;
+import gebweb;
+import io;
+import test;
+
+func memoryOptions(): dict<string, any> {
+    return {"connections": {"default": "sqlite::memory:"}};
+}
+
+func formHeaders(): dict<string, any> {
+    return {
+        "Accept": "text/html",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Referer": "/",
+    };
+}
+
+func publish(gebweb.TestClient client, string title, string body): int {
+    client.get("/");
+    let fields = "title="
+        + encoding.urlEncode(title)
+        + "&body="
+        + encoding.urlEncode(body)
+        + "&_csrf="
+        + encoding.urlEncode(client.cookie("geb_csrf") as string);
+    return client.request("POST", "/posts", fields, formHeaders()).status;
+}
+
+func publisher(gebweb.GebwebApp app, int n): callable {
+    return func(): int {
+        return publish(gebweb.TestClient(app, {"cookieJar": true}), "Post ${n}", "Body ${n}");
+    };
+}
+
+func occurrences(string text, string needle): int {
+    return text.split(needle).length() - 1;
+}
+
+class BlogTest extends test.Test {
+    gebweb.GebwebApp application;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.application = blog.build(memoryOptions());
+        this.client = gebweb.TestClient(this.application, {"cookieJar": true});
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.application);
+    }
+
+    @test
+    func listPageRendersFormAssetsAndNonce(): void {
+        let page = this.client.get("/");
+
+        page.assertStatus(200);
+        this.assertContains(page.text(), "No posts yet.");
+        this.assertContains(
+            page.text(),
+            "name=\"_csrf\" value=\"" + (this.client.cookie("geb_csrf") as string) + "\""
+        );
+        this.assertContains(page.text(), "/assets/app-");
+        let csp = page.headers["Content-Security-Policy"] as string;
+        let nonce = csp.split("'nonce-")[1].split("'")[0];
+        this.assertContains(page.text(), "<script nonce=\"" + nonce + "\">");
+    }
+
+    @test
+    func publishedPostIsListedEscapedWithFlashOnce(): void {
+        this.assertEquals(303, publish(this.client, "Hello", "<b>World</b>"));
+
+        let page = this.client.get("/");
+        this.assertContains(page.text(), "<h2>Hello</h2>");
+        this.assertContains(page.text(), "<p>&lt;b&gt;World&lt;/b&gt;</p>");
+        this.assertContains(page.text(), "Post published.");
+        let next = this.client.get("/");
+        this.assertFalse(next.text().contains("Post published."));
+        this.assertContains(next.text(), "<h2>Hello</h2>");
+    }
+
+    @test
+    func rejectsMissingCsrfWithoutWriting(): void {
+        this.client.get("/");
+        this.client.request("POST", "/posts", "title=Nope&body=Nope", formHeaders()).assertStatus(
+            403
+        );
+
+        this.assertContains(this.client.get("/").text(), "No posts yet.");
+    }
+
+    @test
+    func anonymousInvalidPostShowsErrorsOnceWithoutKeepingInput(): void {
+        this.assertEquals(303, publish(this.client, "", "draft text"));
+
+        let page = this.client.get("/");
+        this.assertContains(page.text(), "must not be blank");
+        this.assertFalse(page.text().contains("draft text"));
+        this.assertFalse(this.client.get("/").text().contains("must not be blank"));
+        this.assertContains(this.client.get("/").text(), "No posts yet.");
+    }
+
+    @test
+    func invalidPostKeepsEscapedInputForAVisitorWithSessionData(): void {
+        /* Stands in for a sign-in: old input is kept only for a session that already holds data. */
+        let saved = gebweb.sessionStore(this.application).save({}, {"user": "mara"}, {});
+        this.client.cookieJar().receiveCookies(
+            "http://localhost/",
+            saved["headers"] as dict<string, any>
+        );
+
+        this.assertEquals(303, publish(this.client, "", "<i>draft</i>"));
+
+        let page = this.client.get("/");
+        this.assertContains(page.text(), "must not be blank");
+        this.assertContains(page.text(), "&lt;i&gt;draft&lt;/i&gt;</textarea>");
+        this.assertFalse(page.text().contains("<i>draft</i>"));
+        let next = this.client.get("/");
+        this.assertFalse(next.text().contains("draft"));
+        this.assertFalse(next.text().contains("must not be blank"));
+    }
+
+    @test
+    func postsSurviveARestart(): void {
+        let dir = io.tempDir("blog-db-*");
+        let options = {"connections": {"default": "sqlite:" + dir + "/blog.db"}};
+        let first = blog.build(options);
+        this.assertEquals(
+            303,
+            publish(gebweb.TestClient(first, {"cookieJar": true}), "Kept", "across restarts")
+        );
+        gebweb.shutdown(first);
+
+        let second = blog.build(options);
+        let page = gebweb.TestClient(second).get("/");
+        gebweb.shutdown(second);
+        for (name in io.listDir(dir)) {
+            io.remove(dir + "/" + (name as string));
+        }
+        io.remove(dir);
+        this.assertContains(page.text(), "<h2>Kept</h2>");
+    }
+
+    @test
+    func concurrentPublishesKeepEveryPostOnce(): void {
+        list<Task<int>> tasks = [];
+        for (i in range(1, 24)) {
+            tasks.push(async.run(publisher(this.application, i)));
+        }
+        for (task in tasks) {
+            this.assertEquals(303, async.await(task));
+        }
+
+        let page = this.client.get("/").text();
+        this.assertEquals(24, occurrences(page, "<article>"));
+        for (i in range(1, 24)) {
+            this.assertEquals(1, occurrences(page, "<h2>Post ${i}</h2>"));
+        }
+    }
+}

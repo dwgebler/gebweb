@@ -249,8 +249,7 @@ fails is dropped the same way. `leave` and `hub.close()` (which leaves every
 subscriber) wait for messages already queued to be delivered.
 
 Set the queue length with `queueSize` in the `broadcast` section (see
-[Configuring the shared hub](#configuring-the-shared-hub)), or in code with
-`gebweb.newHub({"queueSize": n})` registered as the shared service.
+[Configuring the shared hub](#configuring-the-shared-hub)).
 `queueSize: 0` sends directly on the broadcasting task, one subscriber at a
 time, with no queue.
 
@@ -329,19 +328,11 @@ broadcast:
   instanceId: "%env(HOSTNAME)%"
 ```
 
-In code, a bare `gebweb.useBroadcast(app)` reads the section and registers
-the hub at once, before startup:
-
-<!-- doctest:fragment context=script -->
-```gb
-let app = gebweb.app();
-gebweb.useBroadcast(app);
-```
-
-Options passed to `useBroadcast(app, opts)` replace the section entirely, so
-code can configure the hub without YAML, for example
-`gebweb.useBroadcast(app, {"backplane": gebweb.messagingBackplane(topic)})`;
-`gebweb doctor` reports the section such a call overrides.
+`gebweb.broadcastHub(app)` applies the section on first use. A backplane
+object built in code has no section form: pass it to
+`gebweb.useBroadcast(app, {"backplane": gebweb.messagingBackplane(topic)})`,
+which replaces the section; `gebweb doctor` reports the section such a call
+overrides.
 
 | Option | Default | Meaning |
 |--------|---------|---------|

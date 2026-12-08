@@ -16,8 +16,7 @@ no keys:
 events: {}
 ```
 
-In code, `gebweb.useEvents(app)` does the same. See
-[Configuration](#configuration).
+See [Configuration](#configuration).
 
 ## Publishing from a controller
 
@@ -92,12 +91,10 @@ class GreetingController {
 }
 
 let app = gebweb.app();
-let audit = AuditTotals();
-gebweb.registerInstance(app, AuditTotals, audit);
 let response = gebweb.TestClient(app).post("/greetings", {"name": "Ada"});
 io.println(response.status);
 io.println(response.text());
-io.println(audit.count("greeting.created"));
+io.println((gebweb.resolve(app, AuditTotals) as AuditTotals).count("greeting.created"));
 ```
 
 ```text
@@ -107,17 +104,15 @@ io.println(audit.count("greeting.created"));
 ```
 
 `@Tag("event.subscriber")` marks the service for discovery; `@On` marks its
-listener methods. Register the services subscribers need before triggering
-discovery. For an application, do that in `build(conn)` before
-`gebweb.cli`; see [Getting started](01-getting-started.md) for the entry-point
-pattern. The short example uses `TestClient` to avoid opening a listener.
+listener methods. The container builds the subscriber and the `AuditTotals`
+singleton it asks for, the same instance the script resolves afterwards. The
+short example uses `TestClient` to avoid opening a listener; an application
+serves with `gebweb.cli`, as in [Getting started](01-getting-started.md).
 
 ## Subscriber registration and event data
 
 With the `events` section, the first `gebweb.publish` or
-`gebweb.registerEventSubscribers` attaches the bus; without it, call
-`gebweb.useEvents(app)` before either. Repeated `useEvents` calls preserve
-existing registrations. A publish with no matching listeners is a no-op once
+`gebweb.registerEventSubscribers` attaches the bus. A publish with no matching listeners is a no-op once
 the bus exists; publishing without a configured bus raises an error.
 
 Alternatively, pass already-constructed subscriber instances to
@@ -440,11 +435,11 @@ See [Deployment](37-deployment.md#shutdown-hooks).
 | Long-lived resource shutdown | `onShutdown`. |
 | Durable execution, retry and process-independent work | Background jobs. |
 
-An event listener can enqueue durable work once jobs are configured:
+An event listener can enqueue durable work once the `jobs` section is
+configured:
 
 <!-- doctest:fragment context=app -->
 ```gb
-gebweb.useJobs(app, conn);
 gebweb.on(app, "order.placed", func(gebweb.Event event): void {
     let application = event.app as gebweb.GebwebApp;
     gebweb.enqueue(application, "send-receipt", {"orderId": event.payload["orderId"]});
@@ -470,7 +465,8 @@ or discovered with `@Tag("event.subscriber")` attach to it. See
 
 | API | Contract |
 |-----|----------|
-| `gebweb.useEvents(app)` | Configure the bus if absent; preserve existing listeners. |
+| `events` section | Attach the bus at startup. |
+| `gebweb.useEvents(app)` | The section in code: configure the bus if absent; preserve existing listeners. |
 | `gebweb.registerEventSubscribers(app, instances)` | Register decorated methods on supplied instances; return the app. |
 | `gebweb.publish(app, name, payload)` | Synchronously dispatch an exact event name; return `void`. |
 | `gebweb.on(app, name, listener, priority = 0)` | Register a callable; return its integer ID. |

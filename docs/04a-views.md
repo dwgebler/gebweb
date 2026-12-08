@@ -104,12 +104,12 @@ text/html; charset=utf-8
 ```
 
 The `dir` is relative to the working directory, so start the app from the
-project root. In code, `gebweb.useViews(app, "templates")` registers the
-engine at once; a call given a directory or options wins over the section,
-and `gebweb doctor` reports the section it overrides. The later examples call
-it so each is complete on its own, and because `gebweb.view` renders without
-starting the app. A child template's blocks replace the layout's blocks of the
+project root. A child template's blocks replace the layout's blocks of the
 same name, and blocks it leaves out keep the layout's content.
+
+The section stays in place for the rest of this chapter. `gebweb.view`,
+`viewsFilter` and `preloadViews` apply it on first use, so the later examples
+render without starting the app.
 
 ## Template syntax
 
@@ -160,7 +160,6 @@ import gebweb;
 import io;
 
 let app = gebweb.app([]);
-gebweb.useViews(app, "templates");
 let comment = {"text": "<b>hi</b>", "html": "<em>trusted</em>"};
 io.println(gebweb.view(app, "comment.html", {"comment": comment}).trim());
 ```
@@ -213,7 +212,6 @@ import gebweb;
 import io;
 
 let app = gebweb.app([]);
-gebweb.useViews(app, "templates");
 gebweb.viewsFilter(app, "money", func(any value, any currency, any places = 2): any {
     return "${currency} ${(value as decimal).format(places as int)}";
 });
@@ -253,7 +251,6 @@ class HomePage extends gebweb.Controller {
 }
 
 let app = gebweb.app();
-gebweb.useViews(app, "templates");
 
 func siteName(gebweb.Request request): any {
     return "Library";
@@ -279,7 +276,7 @@ Library: signed in as ada
 
 A key passed in the context wins over an injector of the same name. The
 framework registers injectors itself when you turn features on: `csrf` with
-`useCsrf`, `flashes` with sessions, `errors` and `old` for
+the `csrf` section, `flashes` with sessions, `errors` and `old` for
 [form rehydration](25-forms.md), `cspNonce` with
 [security headers](27-security.md), and `asset` with the
 [asset pipeline](26-assets.md). Injectors run only when the render has the
@@ -357,7 +354,6 @@ class ShelfPages extends gebweb.Controller {
 }
 
 let app = gebweb.app();
-gebweb.useViews(app, "templates");
 let client = gebweb.TestClient(app);
 let swap = client.request("POST", "/shelf", "", {"HX-Request": "true"});
 io.println(swap.text().trim());
@@ -441,18 +437,22 @@ The engine compiles each template on first use and keeps the compiled form.
 When running from source, it checks the file's modification time on each
 render and recompiles a changed template, so edits show up without a restart.
 A built binary keeps compiled templates for the life of the process. Set
-`reload: false` or `reload: true` in the `views` section, or pass
-`{"reload": false}` as the third argument of `useViews`, to choose
+`reload: false` or `reload: true` in the `views` section to choose
 explicitly; any other value is a `ValueError`. This cache is separate
 from HTTP response caching: every request still renders with its own context.
 
-To find a broken template at startup instead of on its first request, preload
-the templates production uses. List layouts and includes too, because preload
-compiles only the names given:
+To find a broken template at startup instead of on its first request, set
+`reload: false` and preload the templates production uses. List layouts and
+includes too, because preload compiles only the names given:
+
+```yaml
+views:
+  dir: templates
+  reload: false
+```
 
 <!-- doctest:fragment context=app -->
 ```gb
-gebweb.useViews(app, "templates", {"reload": false});
 gebweb.preloadViews(app, ["layout.html", "books/index.html", "partials/nav.html"]);
 ```
 
@@ -464,17 +464,11 @@ others.
 
 ## Configuration
 
-A `views:` section in `config/services.yaml` attaches the view engine at
-startup, with `dir` (default `templates`) and `reload`:
-
-```yaml
-views:
-  dir: templates
-  reload: false
-```
-
-`gebweb.useViews(app)` with no arguments reads the section; a call with a
-directory or options replaces it. See [Feature sections](29-services-yaml.md#feature-sections).
+The `views` section in `config/services.yaml` attaches the view engine at
+startup, with `dir` (default `templates`) and `reload`. The code alternative,
+`gebweb.useViews(app, dir, options)`, replaces the section, and
+`gebweb doctor` reports the section it overrides; with no arguments it reads
+the section. See [Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference
 

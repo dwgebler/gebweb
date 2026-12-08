@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.13.0 with Geblang 1.49.0 or later. Consult the
+This manual documents Gebweb 1.13.1 with Geblang 1.49.0 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 
@@ -27,10 +27,10 @@ Follow this path in order. Each stage adds a useful capability to a running app:
    validate it and return typed data. Learn [binding](03-parameter-binding.md),
    [validation](05-validation.md) and [responses](04-responses.md) at that boundary.
 4. [Construct the app once](06a-dependency-injection.md): keep the entry point
-   small, register shared infrastructure, import controllers and reuse the app
-   factory from tests. Read [best practices](39-best-practices.md) alongside it.
-5. [Persist data](06d-entities.md): use typed entities/repositories, own the
-   database pool, make schema changes with [migrations](17-migrations.md) and
+   small, let configuration supply shared infrastructure, import controllers
+   and reuse the app factory from tests. Read [best practices](39-best-practices.md) alongside it.
+5. [Persist data](06d-entities.md): use typed entities/repositories on the
+   configured connection, make schema changes with [migrations](17-migrations.md) and
    choose [transaction boundaries](06c-transactions.md).
 6. Choose your next flow: an [HTML application](38-tutorial-event-booking.md) with
    accounts, forms and CSRF, or a [JSON API](38a-tutorial-task-board.md) with

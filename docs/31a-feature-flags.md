@@ -4,9 +4,9 @@
 
 Feature flags turn code paths on and off without a deploy: hide an unfinished
 page, roll a change out to a share of users, or open it to named users,
-tenants or roles first. A `features:` section in `config/services.yaml` (or
-`gebweb.useFeatures(app)`) turns them on, `@Feature` gates routes, `gebweb.flags(app)` answers in code, and `feature(name)` answers
-in templates.
+tenants or roles first. A `features:` section in `config/services.yaml` turns
+them on, `@Feature` gates routes, `gebweb.flags(app)` answers in code, and
+`feature(name)` answers in templates.
 
 ## A first flag
 
@@ -202,7 +202,7 @@ The `driver` key of the `features:` section chooses where definitions live:
 | Driver | Options |
 |--------|---------|
 | `config` (default) | `flags`: the definitions above |
-| `database` | `connection` (`@service-id`; defaults to the registered `db.Connection`), `table` (`gebweb_feature_flags`), `install` (`true`) |
+| `database` | `connection` (a connection of the `database` section, or `@service-id`; defaults to the default connection), `table` (`gebweb_feature_flags`), `install` (`true`) |
 | `redis` | `client` (a client of the [`redis` section](29-services-yaml.md#redis-clients), or `@service-id` of a Redis client), `address` (`host:port`) with `password`, `db`, `poolSize` and `tls`, and `key` (`gebweb:features`); with no `client` or `address`, the default client of the `redis` section |
 
 ```yaml
@@ -227,17 +227,23 @@ flag keeps its last cached definition, or is off when it has none, and the
 failure is logged as a warning.
 
 `flags.set(name, definition)` checks the definition, so a bad one is rejected
-before it reaches the store:
+before it reaches the store. This application keeps its flags in a database
+store on a throwaway in-memory database:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+features:
+  driver: database
+```
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-let conn = db.connect("sqlite", ":memory:");
-gebweb.useFeatures(app, gebweb.DatabaseFlagStore(conn));
 let flags = gebweb.flags(app);
 flags.set("beta-search", {"tenants": ["acme"]});
 io.println(flags.enabled("beta-search", null, {"tenant": "acme"}));
@@ -255,19 +261,18 @@ true
 gebweb feature 'beta-search': percentage must be an int from 0 to 100
 ```
 
-Pass a store or options to `useFeatures` to configure flags in code instead:
-`useFeatures(app, store, {"cacheTtl": 10})` or
-`useFeatures(app, null, {"driver": "database"})`. Code that passes a store or
-options replaces the section entirely, and `gebweb doctor` reports the
-section it overrides; `useFeatures(app)` with neither reads the section. `enabled: false` in the section leaves flags off unless code calls
-`useFeatures`. `gebweb.featureStoreFromConfig(app, config)` builds a store
-from a dictionary shaped like the section.
+`enabled: false` in the section leaves flags off.
+`gebweb.featureStoreFromConfig(app, config)` builds a store from a dictionary
+shaped like the section.
 
 ### Custom stores
 
 A store implements `gebweb.FlagStore`: `get(name)` returns the definition (a
 bool or a mapping) or null, and `set`, `delete` and `names` manage them. This
-one, in `src/remote_flags.gb`, reads flags another service publishes:
+one, in `src/remote_flags.gb`, reads flags another service publishes. A store
+instance comes from code: `gebweb.useFeatures(app, store, opts)` replaces the
+section entirely, and `gebweb doctor` reports the section it overrides;
+`useFeatures(app)` with neither a store nor options reads the section.
 
 <!-- doctest:file remote_flags.gb -->
 ```gb
@@ -303,6 +308,7 @@ export class RemoteFlags implements gebweb.FlagStore {
 }
 ```
 
+<!-- doctest:code-config a custom store instance has no section form -->
 <!-- doctest:run -->
 ```gb
 import gebweb;

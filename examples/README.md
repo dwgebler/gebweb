@@ -35,7 +35,7 @@ multi-file ones).
 - [`chat/`](chat/) - single-room chat application. Shows that one
   Gebweb app can serve HTTP routes and WebSocket connections on
   the same port, sharing a DI-injected broadcast hub.
-- [`server_rendered_blog/`](server_rendered_blog/) - in-memory
+- [`server_rendered_blog/`](server_rendered_blog/) - SQLite-backed
   blog exercising every server-rendered UX feature: CSRF, flash
   messages, form-state rehydration, fingerprinted assets, and
   CSP nonces.

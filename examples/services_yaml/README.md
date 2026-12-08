@@ -13,8 +13,9 @@ encrypted-file secrets provider.
   `HttpFeedClient` for `FeedClient`.
 - `config/services_dev.yaml` rebinds `FeedClient -> StubFeedClient`
   and overrides `feed.host`. Selected when `GEBWEB_ENV=dev`.
-- `main.gb` only attaches the secrets provider when the env is
-  not `dev`, so the stub path needs no vault.
+- The `secrets` section of `config/services.yaml` turns on the
+  encrypted-file secrets provider; the dev overlay sets
+  `secrets: {enabled: false}`, so the stub path needs no vault.
 
 ## Run with the stub (no secrets)
 

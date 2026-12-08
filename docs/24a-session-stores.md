@@ -2,8 +2,8 @@
 
 <!-- doctest:strict -->
 
-A `session` section in `config/services.yaml`, or `gebweb.useSession(app,
-store)` in code, gives the app a session: the store that flash messages, form
+A `session` section in `config/services.yaml` gives the app a session: the
+store that flash messages, form
 state, session authentication and OIDC sign-in read and write. This chapter
 covers the stores Geblang provides, how to choose one in configuration, and
 what a custom store must implement.
@@ -69,8 +69,8 @@ re-bound to it automatically, so forms rendered earlier keep working.
 ## Choosing the store in configuration
 
 A `session:` section in the loaded configuration turns sessions on when the
-app starts; `gebweb.useSession(app)` with no store or options builds the same
-store at once. Put this in `config/services.yaml`:
+app starts, and `gebweb.sessionStore(app)` returns the store it builds. Put
+this in `config/services.yaml`:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
@@ -89,7 +89,6 @@ import io;
 import web.session as session;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useSession(app);
 let store = gebweb.sessionStore(app) as session.MemorySessionStore;
 io.println([store.ttl, store.maxSessions]);
 io.println(app.sessionCookieOptions["sameSite"]);
@@ -122,11 +121,12 @@ loads, naming the file, section and key. An unknown driver, an option the
 chosen driver does not accept or a missing required option raises an error
 naming it when the store is built, at startup or in `useSession`.
 
-Code that passes a store or options to `useSession` replaces the section
-entirely, and `gebweb doctor` reports the section it overrides: `useSession(app, null, {"driver": "memory", "cookie": {...}})`
-builds its store from those options alone, so options without a store need
-`driver`. `enabled: false` in the section leaves sessions off unless code
-calls `useSession`.
+In code, `gebweb.useSession(app, store, opts)` registers a store, such as a
+[custom store](#custom-stores), and replaces the section entirely;
+`gebweb doctor` reports the section it overrides. `useSession(app, null,
+{"driver": "memory", "cookie": {...}})` builds its store from those options
+alone, so options without a store need `driver`. `enabled: false` in the
+section leaves sessions off unless code calls `useSession`.
 
 `gebweb.sessionStoreFromConfig(app, config)` builds a store from a dictionary
 of the same shape without registering it, for example to build the store in
@@ -151,8 +151,9 @@ the saved data to a new id, deletes the old record, keeps the cookie attributes
 the handler chose (such as a longer `maxAge`) and rotates the
 [CSRF](23-csrf.md) nonce as an explicit sign-in does.
 
-This login handler only calls `save`, and still gets a new id. It passes its
-store to `useSession` in code because the handler holds it directly:
+This login handler only calls `save`, and still gets a new id. It uses the
+configured store, injected as described in
+[Using the store in your code](#using-the-store-in-your-code):
 
 <!-- doctest:run -->
 ```gb
@@ -160,15 +161,19 @@ import gebweb;
 import io;
 import web.session as session;
 
-let sessions = session.memorySessionStore();
-
 class LoginPages {
+    session.SessionStore sessions;
+
+    func LoginPages(session.SessionStore sessions) {
+        this.sessions = sessions;
+    }
+
     @Post("/login")
     func login(gebweb.Request request): dict<string, any> {
-        let data = sessions.load(request.toDict());
+        let data = this.sessions.load(request.toDict());
         data["user"] = "ada";
         let response = {"status": 303, "headers": {"Location": "/"}, "body": ""};
-        return sessions.save(response, data, {}, request.toDict());
+        return this.sessions.save(response, data, {}, request.toDict());
     }
 }
 
@@ -178,8 +183,8 @@ func sessionId(any headers): string {
     return first.split(";")[0].substring("geb_sid=".length());
 }
 
-let app = gebweb.app([LoginPages()], {"docs": false});
-gebweb.useSession(app, sessions);
+let app = gebweb.app([LoginPages], {"docs": false});
+let sessions = gebweb.sessionStore(app);
 
 string before = sessionId(sessions.save({}, {"cart": 2}, {})["headers"]);
 let client = gebweb.TestClient(app);
@@ -206,13 +211,6 @@ session:
   identityKeys: [accountId, tenant]
 ```
 
-In code, the same keys go in `useSession`'s options:
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useSession(app, session.memorySessionStore(), {"identityKeys": ["accountId", "tenant"]});
-```
-
 The rules:
 
 - Signing in, signing out by removing the keys, and switching to another user
@@ -231,8 +229,8 @@ The rules:
 
 ## Using the store in your code
 
-The store the app uses, whether `useSession` set it or the `session` section
-built it, injects into a constructor parameter typed
+The store the app uses, whether the `session` section built it or
+`useSession` set it, injects into a constructor parameter typed
 `web.session.SessionStore`, and `gebweb.sessionStore(app)` returns it. A
 handler that writes its own session data, such as a sign-in, uses it:
 

@@ -104,24 +104,22 @@ run. Register them during startup.
 | Middleware | Phase | Purpose |
 |------------|-------|---------|
 | `gebweb.cors(opts)` | `use` | Cross-origin headers and preflight answers |
-| `gebweb.securityHeaders(opts)` | `use` | Basic security headers; see [Security headers](27-security.md) for `useSecurity` |
+| `gebweb.securityHeaders(opts)` | `use` | Basic security headers; see [Security headers](27-security.md) for the `security` section |
 | `gebweb.requestId()` | `use` | Echo or generate `X-Request-ID` |
-| `gebweb.useRequestContext(app)` | both | Correlation id on the request, response and logs |
+| `requestContext` section | both | Correlation id on the request, response and logs |
 | `gebweb.requestLog(opts)` | `use` | One log entry per request |
 | `gebweb.compress(opts)` | `use` | Gzip response bodies |
-| `gebweb.useEtag(app, opts)` | `use` | ETags and 304 revalidation |
-| `gebweb.useServerTiming(app)` | both | `Server-Timing` header |
+| `etag` section | `use` | ETags and 304 revalidation |
+| `serverTiming` section | both | `Server-Timing` header |
 | `gebweb.rateLimit(opts)` | `before` | Per-client token bucket, per process |
 | `gebweb.redisRateLimit(opts)` | `before` | Per-client token bucket shared through Redis |
 | `gebweb.abuseGuard(opts)` | `before` | Ban clients that probe for credentials and admin panels |
 | `gebweb.waf(opts)` | `before` | Block injection and traversal payloads |
-| `gebweb.useAdmissionControl(app, opts)` | around dispatch | Shed load above a concurrency limit |
+| `admissionControl` section | around dispatch | Shed load above a concurrency limit |
 
-The factories are also available from `gebweb.middleware`. The four `use*`
-entries also have a section in `config/services.yaml` (`requestContext`,
-`etag`, `serverTiming`, `admissionControl`), which is the usual way to turn
-them on; see [Configuration](#configuration). The factories are registered in
-code.
+The factories are also available from `gebweb.middleware` and are registered
+in code. The four sections go in `config/services.yaml`; see
+[Configuration](#configuration).
 
 ### CORS
 
@@ -190,7 +188,7 @@ credentials with `*`. For CORS on some routes only, see
 `gebweb.securityHeaders({})` adds `X-Content-Type-Options: nosniff`,
 `X-Frame-Options: DENY` and `Referrer-Policy: strict-origin-when-cross-origin`;
 `extra` adds or replaces headers. For a full policy including CSP with
-per-request nonces and HSTS, use `gebweb.useSecurity` from
+per-request nonces and HSTS, use the `security` section from
 [Security headers](27-security.md) instead.
 
 ### Request ids and correlation
@@ -228,8 +226,7 @@ Output:
 {"order":7,"requestId":"trace-abc"} trace-abc
 ```
 
-In code, `gebweb.useRequestContext(app)` does the same. `gebweb.requestLogger(req)`
-returns a logger whose entries carry the id. Pass
+`gebweb.requestLogger(req)` returns a logger whose entries carry the id. Pass
 the id on to outbound calls and job payloads yourself, for example with
 `http.request(url).withHeader("X-Request-Id", req.requestId())`.
 
@@ -252,7 +249,7 @@ and not compressed; precompress static assets instead
 
 ### ETags
 
-An `etag` section, or `gebweb.useEtag(app, opts)` in code, tags 2xx responses
+An `etag` section tags 2xx responses
 with a SHA-256 ETag and answers a GET or HEAD whose `If-None-Match` matches
 with an empty 304. Keys and options:
 `minBytes` (default 0) and `maxBytes` (default 1048576) bound which bodies are
@@ -262,7 +259,7 @@ a middleware to register with `gebweb.use`.
 
 ### Server timing
 
-A `serverTiming` section, or `gebweb.useServerTiming(app)` in code, adds a
+A `serverTiming` section adds a
 `Server-Timing` header that browser developer tools show as a request
 waterfall. Handlers add entries through the
 raw request:
@@ -625,9 +622,9 @@ its section, and `gebweb doctor` reports the section it overrides. See
 | `gebweb.before(app, fn)` | Request phase: `fn(gebweb.Request): ?http.Response`. |
 | `gebweb.use(app, fn)` / `gebweb.after(app, fn)` | Response phase: `fn(gebweb.Request, http.Response): http.Response`. |
 | `gebweb.onRequestEnd(app, fn)` | Finalizer after every request: `fn(dict<string, any> request)`. |
-| `gebweb.useAdmissionControl(app, opts)` | Concurrency limit: `maxConcurrent`, `onOverload`. |
-| `gebweb.useRequestContext(app)` / `gebweb.requestLogger(req)` | Correlation ids. |
-| `gebweb.useEtag(app, opts)` / `gebweb.useServerTiming(app)` | ETags; timing header. |
+| `requestContext`, `etag`, `serverTiming`, `admissionControl` sections | Framework middleware; the `use*` calls of the same names replace them in code. |
+| `gebweb.useAdmissionControl(app, opts)` | Concurrency limit in code: `maxConcurrent`, `onOverload`. |
+| `gebweb.requestLogger(req)` | Logger carrying the request id. |
 | `gebweb.measureTiming(request, label, fn)` / `gebweb.recordTiming(request, label, ms)` | Server timing entries; pass `req.toDict()`. |
 | Factories | `cors`, `securityHeaders`, `requestId`, `requestLog`, `compress`, `etag`, `rateLimit`, `redisRateLimit`, `abuseGuard`, `waf`, on `gebweb` and `gebweb.middleware`. |
 | Decorators | `@RateLimit(perSecond, burst)`, `@Cors(opts)`, `@MaxBody(bytes)`. |

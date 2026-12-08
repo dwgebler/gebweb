@@ -19,13 +19,15 @@ Keep ownership clear before choosing a configuration mechanism:
 
 1. `gebweb.app()` loads `.env.local`, then `.env` (see
    [Environment files](#environment-files)); process values take precedence
-   over files. The entry point checks CLI arguments and opens
-   application-owned resources.
-2. The app factory receives those resources and registers them with DI. Tests
-   call the same factory with isolated dependencies.
-3. Put application values and service bindings in `config/services.yaml` when
-   declarative wiring helps. It is optional; simple applications can configure
-   services directly. YAML names refer to imported classes and never load modules.
+   over files. The entry point checks CLI arguments, then calls the app
+   factory and `gebweb.cli`.
+2. `config/services.yaml` declares the framework features: the database and
+   other connections, stores and backends, hook classes, and the feature
+   sections. The framework opens what they describe at startup and closes it
+   at shutdown. YAML names refer to imported classes and never load modules.
+3. The app factory, `build(opts = {})`, passes `opts` to `gebweb.app`. Tests
+   call the same factory, replacing connections with the `connections` option.
+   Code registers only what no section describes.
 4. Bind a typed configuration object once when multiple services need validated
    settings; see [Typed configuration binding](#typed-configuration-binding).
 
@@ -546,14 +548,16 @@ true
 
 ## Secrets
 
-Register a `gebweb.SecretsProvider` with `useSecrets` before reading a secret
-marker or constructing a service that needs one. Merely loading a parameter
-containing `%secret(name)%` does not read the secret.
+The `secrets` section (see [Secrets and logging](#secrets-and-logging)) names
+the encrypted vault that `%secret(name)%` markers read. Merely loading a
+parameter containing `%secret(name)%` does not read the secret.
 
 The built-in provider uses AES-256-GCM and caches the decrypted vault on first
-read. Here is a complete round trip using a temporary vault and a fresh key;
-no actual secret or key is printed:
+read. A provider can also be registered in code with `useSecrets`, which
+replaces the section; this round trip does so because it creates a temporary
+vault and a fresh key at run time. No actual secret or key is printed:
 
+<!-- doctest:code-config the vault and key are created at run time -->
 <!-- doctest:run -->
 ```gb
 import gebweb;
@@ -1147,7 +1151,7 @@ a `use*` call given a backend replaces it while a bare call reads it.
 | Section | URL schemes | Environment | Keys |
 |---------|-------------|-------------|------|
 | `secrets` | | | `file` (`config/secrets.enc`), `keyFile` (`config/secrets.key`) |
-| `logger` | | | `level` (`debug`, `info`, `warn`, `error`), `format` (`text`, `json`) |
+| `logger` | | | `level` (`debug`, `info`, `warn`, `error`), `format` (`text`, `json`), `sinks`, or `driver` with one sink's keys (see [Logger sinks](#logger-sinks)) |
 | `redis` | `redis://[:password@]host[:port][/db]`, `rediss://` (TLS) | `REDIS_URL`, `REDIS_<NAME>_URL` | `url`, `poolSize` (8), `tls`, `clients` |
 | `cache` | | | `driver` (`memory`, `redis`), `ttl` (300), `capacity` (memory), `client` (redis) |
 | `idempotency` | | | `driver` (`memory`, `redis`, `database`), `client` (redis), `connection`, `table` (`gebweb_idempotency`), `install` (`true`) (database) |
@@ -1183,7 +1187,120 @@ logger:
 The `logger` section configures the framework logger described in
 [Deployment](37-deployment.md#logging): `level` is the lowest level written
 and `format: json` writes one JSON object per line, as
-`GEBWEB_LOG_FORMAT=json` does. `gebweb.useLogger(app, handle)` replaces it.
+`GEBWEB_LOG_FORMAT=json` does. Without `sinks` or `driver` the logger writes
+to stdout and stderr as before. `gebweb.useLogger(app, handle)` replaces it.
+
+### Logger sinks
+
+`sinks` lists the logger's destinations; every entry goes to each sink
+whose `level` admits it. A sink's `level` and `format` default to the
+section's, and `level` to `debug` when neither sets it. A section with
+`driver` instead of `sinks` is shorthand for one sink:
+`logger: { driver: file, path: /var/log/myapp.log }`. `%env()%` and
+`%secret()%` markers work in every key.
+
+| Driver | Required | Optional |
+|--------|----------|----------|
+| `stdout`, `stderr` | | `format` (`text`, `json`) |
+| `file` | `path` | `format` (`text`, `json`) |
+| `syslog` | `address` (unless `network: local`) | `network` (`udp`, `tcp`, `local`; `udp`), `facility` (`user`), `app` (the app name) |
+| `database` | | `connection` (`default`), `table` (`gebweb_logs`), `install` (`true`) |
+| `s3` | `bucket`, `region` | `prefix`, `endpoint`, `accessKey`, `secretKey`, `sessionToken`, `timeoutMs` |
+| `cloudwatch` | `region`, `group` | `stream` (the app name and host name), `createGroup` (`false`), `createStream` (`false`), `endpoint`, `accessKey`, `secretKey`, `sessionToken` |
+
+Every sink also takes `level`. The `database`, `s3` and `cloudwatch` sinks
+queue entries and take `batchSize` (100), `flushMs` (1000) and `bufferSize`
+(10000); [Deployment](37-deployment.md#logging) describes delivery,
+dropping and the stderr fallback.
+
+A text line in a file starts with the time and level
+(`2026-03-01T09:15:02.481Z WARN myapp: disk almost full`); on stdout and
+stderr it is the app name and message. A JSON line has `level`, `message`,
+`fields` and `time`. The section is checked when the file loads: an unknown
+driver, a missing required key, a key that belongs to another driver or a
+value of the wrong type names the sink, as in
+`section logger of config/services.yaml, sinks[1]: the s3 driver needs bucket`.
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+logger:
+  format: json
+  sinks:
+    - driver: file
+      path: app.log
+    - driver: file
+      path: errors.log
+      level: error
+      format: text
+```
+
+<!-- doctest:run file=main.gb -->
+```gb
+module main;
+import gebweb;
+import io;
+import json;
+import log;
+
+export func main(list<string> args): int {
+    let app = gebweb.app([]);
+    log.info(gebweb.logger(app), "order placed", {"order": 42});
+    log.error(gebweb.logger(app), "payment declined", {"order": 42});
+    for (line in io.readText("app.log").trim().split("\n")) {
+        let entry = json.parse(line as string) as dict<string, any>;
+        io.println("app.log: ${entry["level"]} ${entry["message"]} ${entry["fields"]}");
+    }
+    string error = io.readText("errors.log").trim();
+    io.println("errors.log: " + error.substring(error.indexOf(" ") + 1));
+    return 0;
+}
+```
+
+```text
+app.log: info order placed {"order": 42}
+app.log: error payment declined {"order": 42}
+errors.log: ERROR gebweb: payment declined
+```
+
+The database sink creates its table on first delivery unless
+`install: false`. Each row holds `logged_at` (RFC 3339 UTC with
+milliseconds), `level`, `message`, `context` (the fields as JSON) and `app`;
+an app that creates the table itself, for example in a migration, needs
+those columns.
+
+The `s3` and `cloudwatch` sinks take AWS credentials as the `storage`
+section does: `accessKey` and `secretKey` (with an optional
+`sessionToken`), or `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_SESSION_TOKEN` from the environment. The `s3` sink writes each batch
+as one object of newline-delimited JSON records (`time`, `level`, `message`,
+`context`, `app`) under
+`prefix/YYYY/MM/DD/<time>-<id>-<n>.jsonl`. The `cloudwatch` sink sends
+`PutLogEvents` calls, sorted by time and split to stay within the API's
+limits of 10000 events, 1 MB and 24 hours per call; an event over 256 KB
+is truncated. `createGroup` and `createStream` create the log group and
+stream on first delivery and accept ones that already exist.
+
+```yaml
+logger:
+  level: info
+  sinks:
+    - driver: stdout
+    - driver: syslog
+      network: udp
+      address: "logs.internal:514"
+      facility: local0
+      level: warn
+    - driver: s3
+      bucket: acme-logs
+      region: eu-west-1
+      prefix: shop
+    - driver: cloudwatch
+      region: eu-west-1
+      group: /acme/shop
+      createStream: true
+      accessKey: "%env(CW_ACCESS_KEY)%"
+      secretKey: "%secret(cloudwatch.secret)%"
+```
 
 ### Mail, storage, cache and idempotency
 

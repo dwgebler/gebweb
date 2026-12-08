@@ -152,20 +152,29 @@ keep the first instance for every request.
 
 ### Instances and factories
 
-Register an instance when the object needs values the container cannot
-supply, such as a database connection, or when it already exists:
+Infrastructure comes from configuration, not registration. A `database`
+section in `config/services.yaml` (an empty `database: {}` takes its URL from
+`DATABASE_URL`) gives the app a `db.Connection`, so classes that take a
+`db.Connection`, `gebweb.Database` or typed SQL repository are built from
+their constructors; see
+[Database connections](06b-database-connections.md#configuring-connections).
+The session, mailer, storage, cache and other sections supply their backends
+the same way.
+
+Register an instance when an object needs values that neither the container
+nor a section can supply, or when it already exists:
 
 <!-- doctest:fragment context=app -->
 ```gb
-class NoteRepository {
-    db.Connection conn;
+class RateTable {
+    dict<string, decimal> rates;
 
-    func NoteRepository(db.Connection conn) {
-        this.conn = conn;
+    func RateTable(dict<string, decimal> rates) {
+        this.rates = rates;
     }
 }
 
-gebweb.registerInstance(app, NoteRepository, NoteRepository(conn));
+gebweb.registerInstance(app, RateTable, RateTable({"EUR": 1.0, "GBP": 0.85}));
 ```
 
 `register(app, T, factory)` registers a function instead; it runs on the first
@@ -174,16 +183,10 @@ is expensive and not every run needs it. Register before the app handles its
 first request: controllers are built then, and an instance already injected
 into a controller is not replaced by a later registration.
 
-A `database` section in `config/services.yaml` (an empty `database: {}` takes
-its URL from `DATABASE_URL`) gives the app a `db.Connection` without any
-registration; see
-[Database connections](06b-database-connections.md#configuring-connections).
-To supply the connection from code instead, register it directly with
-`gebweb.registerInstance(app, db.Connection, conn)`; a registered connection
-replaces the configured default, and the caller still owns closing it.
-Classes that take a `db.Connection`, `gebweb.Database` or typed SQL
-repository are then built from their constructors. Use a repository factory
-only for additional values or custom construction.
+A `db.Connection` registered in code replaces the configured default, and the
+caller owns closing it; [Database connections](06b-database-connections.md)
+shows that alternative. Use a repository factory only for additional values
+or custom construction.
 
 ### Configuration values
 
@@ -259,8 +262,7 @@ emailed: B-12 is low
 For an interface from another module, use its qualified name, such as
 `"notify.Notifier"`. [services.yaml](29-services-yaml.md) can bind interfaces
 to services declaratively. Built-in integrations register themselves this way:
-an `llm` section, or `gebweb.useLlm(app, client)` in code, makes an
-`llm.Client` parameter work.
+an `llm` section makes an `llm.Client` parameter work.
 
 ### Named services
 

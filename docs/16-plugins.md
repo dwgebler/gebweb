@@ -201,7 +201,7 @@ plugin's required constructor arguments.
 
 ## Setup order and resource ownership
 
-Install plugins in the application's `build(conn)` factory, alongside service
+Install plugins in the application's `build` factory, alongside any code
 registration and other framework setup, before calling `gebweb.cli`. Short
 examples use `TestClient` to exercise that configuration without a listener;
 see [Getting started](01-getting-started.md) for the full entry-point pattern.

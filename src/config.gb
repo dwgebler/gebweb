@@ -582,7 +582,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "maxAttempts": "int",
         },
         "secrets": {"file": "string", "keyFile": "string"},
-        "logger": {"level": "string", "format": "string"},
+        "logger": loggerSchema(),
         "cache": {"driver": "string", "ttl": "int", "capacity": "int", "client": "string"},
         "idempotency": {
             "driver": "string",
@@ -663,6 +663,186 @@ func validateFeatureSection(string name, any section, dict<string, string> schem
                 throw ValueError("gebweb config: " + error.message + " in section " + name + " of " + filePath);
             }
         }
+    }
+}
+
+func logSinkDrivers(): dict<string, list<string>> {
+    return {
+        "stdout": ["format"],
+        "stderr": ["format"],
+        "file": ["path", "format"],
+        "syslog": ["network", "address", "facility", "app"],
+        "database": ["connection", "table", "install", "batchSize", "flushMs", "bufferSize"],
+        "s3": [
+            "bucket",
+            "prefix",
+            "timeoutMs",
+            "region",
+            "endpoint",
+            "accessKey",
+            "secretKey",
+            "sessionToken",
+            "batchSize",
+            "flushMs",
+            "bufferSize",
+        ],
+        "cloudwatch": [
+            "group",
+            "stream",
+            "createGroup",
+            "createStream",
+            "region",
+            "endpoint",
+            "accessKey",
+            "secretKey",
+            "sessionToken",
+            "batchSize",
+            "flushMs",
+            "bufferSize",
+        ],
+    };
+}
+
+func logSinkKeyTypes(): dict<string, string> {
+    return {
+        "driver": "string",
+        "level": "string",
+        "format": "string",
+        "path": "string",
+        "network": "string",
+        "address": "string",
+        "facility": "string",
+        "app": "string",
+        "connection": "string",
+        "table": "string",
+        "install": "bool",
+        "batchSize": "int",
+        "flushMs": "int",
+        "bufferSize": "int",
+        "bucket": "string",
+        "prefix": "string",
+        "timeoutMs": "int",
+        "region": "string",
+        "endpoint": "string",
+        "accessKey": "string",
+        "secretKey": "string",
+        "sessionToken": "string",
+        "group": "string",
+        "stream": "string",
+        "createGroup": "bool",
+        "createStream": "bool",
+    };
+}
+
+func loggerSchema(): dict<string, string> {
+    dict<string, string> keys = logSinkKeyTypes();
+    keys["sinks"] = "list";
+    return keys;
+}
+
+/** Load-time and build-time checks of one logger sink; a % marker defers its value's checks. */
+export func checkLogSink(string where, dict<string, any> spec, bool resolved): void {
+    let driver = spec.get("driver");
+    if (driver == null) {
+        throw ValueError(where + ": driver is required (supported: " + keyList(logSinkDrivers()) + ")");
+    }
+    if (!(driver instanceof string)) {
+        throw ValueError(where + ": driver must be string");
+    }
+    if ((driver as string).contains("%") && !resolved) {
+        return;
+    }
+    let drivers = logSinkDrivers();
+    if (!drivers.contains(driver as string)) {
+        throw ValueError(where + ": unknown driver '" + (driver as string) + "' (supported: " + keyList(drivers) + ")");
+    }
+    let allowed = drivers[driver as string];
+    let types = logSinkKeyTypes();
+    for (key, value in spec) {
+        string name = key as string;
+        if (name != "driver" && name != "level" && !allowed.contains(name)) {
+            if (types.contains(name)) {
+                throw ValueError(where + ": key '" + name + "' does not apply to the " + (driver as string) + " driver");
+            }
+            throw ValueError(where + ": unknown key '" + name + "'");
+        }
+        if (!valueHasKind(value, types[name] as string)) {
+            throw ValueError(where + ": key '" + name + "' must be " + (types[name] as string));
+        }
+        if (value instanceof int && (value as int) <= 0) {
+            throw ValueError(where + ": " + name + " must be a positive integer");
+        }
+    }
+    checkChoice(where, spec, "level", ["debug", "info", "warn", "error"]);
+    checkChoice(where, spec, "format", ["text", "json"]);
+    checkChoice(where, spec, "network", ["udp", "tcp", "local"]);
+    dict<string, list<string>> required = {
+        "file": ["path"],
+        "s3": ["bucket", "region"],
+        "cloudwatch": ["region", "group"],
+        "syslog": spec.get("network") == "local" ? [] : ["address"],
+    };
+    for (key in required[driver as string] ?? []) {
+        if (!spec.contains(key as string)) {
+            throw ValueError(where + ": the " + (driver as string) + " driver needs " + (key as string));
+        }
+    }
+    let table = spec.get("table");
+    if (table instanceof string && (resolved || !(table as string).contains("%")) && !isSqlIdentifier(table as string)) {
+        throw ValueError(where + ": table must be a plain SQL identifier, not '" + (table as string) + "'");
+    }
+}
+
+func isSqlIdentifier(string name): bool {
+    if (name.isEmpty() || name.length() > 64) {
+        return false;
+    }
+    for (let i = 0; i < name.length(); i = i + 1) {
+        string ch = name.substring(i, i + 1);
+        bool letter = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch == "_";
+        if (!letter && !(i > 0 && ch >= "0" && ch <= "9")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func validateLoggerSection(string where, dict<string, any> spec): void {
+    checkChoice(where, spec, "level", ["debug", "info", "warn", "error"]);
+    checkChoice(where, spec, "format", ["text", "json"]);
+    if (spec.contains("sinks") && spec.contains("driver")) {
+        throw ValueError(where + ": set sinks or driver, not both");
+    }
+    if (spec.contains("driver")) {
+        dict<string, any> single = {};
+        for (key, value in spec) {
+            if (key != "format" || !(spec.get("driver") instanceof string) || ["stdout", "stderr", "file"].contains(spec.get("driver") as string) || (spec.get("driver") as string).contains("%")) {
+                single[key as string] = value;
+            }
+        }
+        if (spec.contains("format") && !single.contains("format")) {
+            throw ValueError(where + ": format applies only to the stdout, stderr and file drivers");
+        }
+        checkLogSink(where, single, false);
+        return;
+    }
+    for (key in spec.keys()) {
+        if (key != "level" && key != "format" && key != "sinks" && key != "enabled") {
+            throw ValueError(where + ": key '" + (key as string) + "' needs a driver; set driver or list the sink under sinks");
+        }
+    }
+    let sinks = spec.get("sinks");
+    if (!(sinks instanceof list)) {
+        return;
+    }
+    int i = 0;
+    for (entry in sinks as list<any>) {
+        string at = where + ", sinks[" + (i as string) + "]";
+        if (!(entry instanceof dict)) {
+            throw ValueError(at + " must be a mapping");
+        }
+        checkLogSink(at, entry as dict<string, any>, false);
+        i += 1;
     }
 }
 
@@ -982,8 +1162,7 @@ func validateSectionValues(string name, any section, string filePath): void {
     let spec = section as dict<string, any>;
     string where = "gebweb config: section " + name + " of " + filePath;
     if (name == "logger") {
-        checkChoice(where, spec, "level", ["debug", "info", "warn", "error"]);
-        checkChoice(where, spec, "format", ["text", "json"]);
+        validateLoggerSection(where, spec);
     } else if (name == "cache") {
         checkDriverKeys(where, spec, {"memory": ["capacity"], "redis": ["client"]}, "memory");
     } else if (name == "idempotency") {

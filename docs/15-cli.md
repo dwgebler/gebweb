@@ -11,8 +11,15 @@ schema migrations, and drives the background-job + messaging worker.
 
 `dev`, `routes` and `build` use `src/main.gb` by default. Keep application
 construction separate from the entry point so tests can build the same app
-without starting a server. This small application keeps its database connection
-in a repository and lets discovery construct the controller.
+without starting a server. This small application declares its database in
+`config/services.yaml`, keeps the connection in a repository and lets
+discovery construct the controller:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:status.db"
+```
 
 Put this in `src/status_app.gb`:
 
@@ -47,32 +54,24 @@ class HealthController {
     }
 }
 
-export func build(db.Connection conn): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.registerInstance(app, StatusRepository, StatusRepository(conn));
-    return app;
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
 }
 ```
 
-Then `src/main.gb` handles arguments before opening resources and registers
-cleanup before serving:
+Then `src/main.gb` checks the arguments and serves; the framework opens the
+configured database at startup and closes it at shutdown:
 
 <!-- doctest:run file=main.gb -->
 ```gb
 module main;
-import db;
 import gebweb;
 import gebweb.cli as cli;
 import status_app;
 
 export func main(list<string> args): int {
     cli.checkArgs(args, {"name": "status"});
-    let conn = db.connect("sqlite", ":memory:");
-    let app = status_app.build(conn);
-    gebweb.onShutdown(app, "database", func(): void {
-        conn.close();
-    });
-    gebweb.cli(app, {"name": "status", "port": 8080});
+    gebweb.cli(status_app.build(), {"name": "status", "port": 8080});
     return 0;
 }
 ```
@@ -84,21 +83,19 @@ METHOD  PATH                          HANDLER
 GET     /health                       HealthController.show
 ```
 
-The same factory works in a test or a short diagnostic script:
+The same factory works in a test or a short diagnostic script, here with the
+default connection replaced by an in-memory database:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import status_app;
 
-let conn = db.connect("sqlite", ":memory:");
-let client = gebweb.TestClient(status_app.build(conn));
+let client = gebweb.TestClient(status_app.build({"connections": {"default": "sqlite::memory:"}}));
 let response = client.get("/health");
 io.println(response.status);
 io.println(response.json()["ready"]);
-conn.close();
 ```
 
 ```text
@@ -106,28 +103,28 @@ conn.close();
 true
 ```
 
-For a persistent application, open the configured database instead of
-`:memory:`. `cli.checkArgs` answers `--help` and `--version`, rejects unknown
-arguments and applies `--dev` before database setup. `gebweb.cli` handles the
+`DATABASE_URL` replaces the configured URL. `cli.checkArgs` answers `--help`
+and `--version`, rejects unknown arguments and applies `--dev` before the app
+is built. `gebweb.cli` handles the
 HTTP flags and graceful shutdown; see [Deployment](37-deployment.md).
 
 ## Install
 
-Gebweb 1.13.0 requires Geblang 1.49.0 or later. Install the Geblang toolchain
+Gebweb 1.13.1 requires Geblang 1.49.0 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.13.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.13.1
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.13.0`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.13.1`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
@@ -169,18 +166,23 @@ myapp/
   templates/, assets/     app only: a page and a CSS/TS asset
 ```
 
-`src/main.gb` hands the app to `gebweb.cli`, which answers `--help`,
-`--version`, `--port` and `--dev`, opens the configured database at startup
-and closes it on Ctrl+C or SIGTERM; see [Deployment](37-deployment.md):
+`src/main.gb` checks the arguments with `cli.checkArgs`, which answers
+`--help` and `--version` and rejects unknown flags before the app is built,
+then hands the app to `gebweb.cli`, which handles `--port` and `--dev`, opens
+the configured database at startup and closes it on Ctrl+C or SIGTERM; see
+[Deployment](37-deployment.md):
 
 <!-- doctest:skip generated by gebweb new; the CLI tests check it matches -->
 ```gb
 module main;
 import app as application;
 import gebweb;
+import gebweb.cli as cli;
 
 export func main(list<string> args): int {
-    gebweb.cli(application.build(), {"name": "myapp", "port": 8080});
+    let defaults = {"name": "myapp", "port": 8080};
+    cli.checkArgs(args, defaults);
+    gebweb.cli(application.build(), defaults);
     return 0;
 }
 ```
@@ -674,10 +676,8 @@ io.println((gebweb.mailer(app) as gebweb.MemoryMailer).sent[0]["subject"]);
 Hello, Ada
 ```
 
-In code, `gebweb.useJobs(app, conn)`, `gebweb.useMailer(app, transport)` and
-`gebweb.useViews(app, "templates")` set the same features up and replace
-their sections; see [Background jobs](18-background-jobs.md) and
-[Mail](20-mailer.md).
+See [Background jobs](18-background-jobs.md), [Mail](20-mailer.md) and
+[Views](04a-views.md) for the sections' keys.
 
 `generate repository OrderLine` writes `src/order_line_repository.gb` with an
 `@Entity("order_lines")` class and an `OrderLineRepository` that extends
@@ -790,8 +790,7 @@ fails for a name that is not a searchable entity, or on MySQL. See
 
 Manages the encrypted secrets file that the `secrets` section of
 `config/services.yaml` reads (`file` and `keyFile`, defaulting to the paths
-below), or that `gebweb.useSecrets(app, gebweb.encryptedFileSecrets())` reads
-in code. The vault stores name -> value pairs that YAML `%secret(name)%`
+below). The vault stores name -> value pairs that YAML `%secret(name)%`
 markers resolve to.
 
 ```sh
@@ -816,8 +815,8 @@ See [Configuration](29-services-yaml.md) for application wiring.
 ## `gebweb worker`
 
 Prefer a module entry exporting `main(list<string> args): int` and returning
-`gebweb.workerCli(app, args)` after building the app (the `jobs` section, or
-`useJobs` in code) and discovering handlers.
+`gebweb.workerCli(app, args)` after building the app (with its `jobs`
+section) and discovering handlers.
 Unlike the HTTP entry point, it passes worker arguments to `workerCli`, not
 `cli.checkArgs`. See [Background jobs](18-background-jobs.md) for setup.
 

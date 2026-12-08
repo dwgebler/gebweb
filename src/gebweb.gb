@@ -961,6 +961,16 @@ export func logger(appmod.GebwebApp app): any {
     return appmod.logger(app);
 }
 
+/** Deliver what the `logger:` section's queued sinks (database, s3, cloudwatch) hold now. */
+export func flushLogger(appmod.GebwebApp app): void {
+    appmod.flushLogger(app);
+}
+
+/** One counters dict per `logger:` sink: `driver`, and for queued sinks `queued`, `delivered`, `dropped`, `fallback` and `failures`. */
+export func loggerStats(appmod.GebwebApp app): list<dict<string, any>> {
+    return appmod.loggerStats(app);
+}
+
 /** True once gebweb.shutdown has started; long-running loops should
  *  exit when this flips. */
 export func isDraining(appmod.GebwebApp app): bool {
@@ -1477,7 +1487,7 @@ export func useSecurity(appmod.GebwebApp app, dict<string, any> opts = {}): appm
 export func flash(appmod.GebwebApp app, dict<string, any> request, dict<string, any> response, string category, string message, dict<string, any> options = {}): dict<string, any> {
     let store = appmod.session(app);
     if (store == null) {
-        throw errors.new("RuntimeError", "gebweb.flash: no session store; call gebweb.useSession first");
+        throw errors.new("RuntimeError", "gebweb.flash: no session store; add a session section to config/services.yaml or call gebweb.useSession(app)");
     }
     dict<string, any> merged = app.sessionCookieOptions.copy();
     for (name, value in options) {
@@ -1501,7 +1511,7 @@ export func flash(appmod.GebwebApp app, dict<string, any> request, dict<string, 
 export func view(appmod.GebwebApp app, string name, dict<string, any> context = {}, ?dict<string, any> request = null): string {
     let engine = appmod.views(app);
     if (engine == null) {
-        throw errorsmod.InternalServerError("no view engine registered; call gebweb.useViews(app)");
+        throw errorsmod.InternalServerError("no view engine registered; add a views section to config/services.yaml or call gebweb.useViews(app)");
     }
     if (request != null) {
         let injectors = appmod.viewContextInjectors(app);
@@ -1602,7 +1612,7 @@ export func workerCli(appmod.GebwebApp app, list<string> args): int {
 export func registerJobHandlers(appmod.GebwebApp app, list<any> instances): appmod.GebwebApp {
     let cfg = appmod.jobs(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app) first");
+        throw errorsmod.InternalServerError("no job queue registered; add a jobs section to config/services.yaml or call gebweb.useJobs(app)");
     }
     jobsmod.registerHandlers(cfg as jobsmod.JobConfig, instances);
     return app;
@@ -1616,7 +1626,7 @@ export func registerJobHandlers(appmod.GebwebApp app, list<any> instances): appm
 export func enqueue(appmod.GebwebApp app, string name, dict<string, any> payload, dict<string, any> opts = {}): string {
     let cfg = appmod.jobs(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app) first");
+        throw errorsmod.InternalServerError("no job queue registered; add a jobs section to config/services.yaml or call gebweb.useJobs(app)");
     }
     return jobsmod.enqueue(
         cfg as jobsmod.JobConfig,
@@ -1631,7 +1641,7 @@ export func enqueue(appmod.GebwebApp app, string name, dict<string, any> payload
 export func enqueueIn(appmod.GebwebApp app, db.Transaction tx, string name, dict<string, any> payload, dict<string, any> opts = {}): string {
     let cfg = appmod.jobs(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app) first");
+        throw errorsmod.InternalServerError("no job queue registered; add a jobs section to config/services.yaml or call gebweb.useJobs(app)");
     }
     jobsmod.open(cfg as jobsmod.JobConfig);
     if (!(tx._connection is (cfg as jobsmod.JobConfig).conn)) {
@@ -1655,7 +1665,7 @@ export func runWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     appmod.startup(app);
     let cfg = appmod.jobs(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no job queue registered; call gebweb.useJobs(app) first");
+        throw errorsmod.InternalServerError("no job queue registered; add a jobs section to config/services.yaml or call gebweb.useJobs(app)");
     }
     /* Plumb a scheduler tick into the worker loop if one is
      * registered. jobs.gb deliberately doesn't import scheduler. */
@@ -1767,7 +1777,7 @@ export func useScheduler(appmod.GebwebApp app, dict<string, any> opts = {}): app
 export func registerScheduledTasks(appmod.GebwebApp app, list<any> instances): appmod.GebwebApp {
     let cfg = appmod.scheduler(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no scheduler registered; call gebweb.useScheduler(app) first");
+        throw errorsmod.InternalServerError("no scheduler registered; add a scheduler section to config/services.yaml or call gebweb.useScheduler(app)");
     }
     schedmod.registerTasks(cfg as schedmod.ScheduleConfig, instances);
     return app;
@@ -1779,7 +1789,7 @@ export func tickScheduler(appmod.GebwebApp app): void {
     appmod.startup(app);
     let cfg = appmod.scheduler(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no scheduler registered; call gebweb.useScheduler(app) first");
+        throw errorsmod.InternalServerError("no scheduler registered; add a scheduler section to config/services.yaml or call gebweb.useScheduler(app)");
     }
     schedmod.tick(cfg as schedmod.ScheduleConfig);
 }
@@ -1793,7 +1803,7 @@ export func useEvents(appmod.GebwebApp app): appmod.GebwebApp {
 export func registerEventSubscribers(appmod.GebwebApp app, list<any> instances): appmod.GebwebApp {
     let cfg = appmod.events(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no event bus registered; call gebweb.useEvents(app) first");
+        throw errorsmod.InternalServerError("no event bus registered; add an events section to config/services.yaml or call gebweb.useEvents(app)");
     }
     eventsmod.registerSubscribers(cfg as eventsmod.EventConfig, instances);
     return app;
@@ -1807,7 +1817,7 @@ export func registerEventSubscribers(appmod.GebwebApp app, list<any> instances):
 export func publish(appmod.GebwebApp app, string name, dict<string, any> payload): void {
     let cfg = appmod.events(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no event bus registered; call gebweb.useEvents(app) first");
+        throw errorsmod.InternalServerError("no event bus registered; add an events section to config/services.yaml or call gebweb.useEvents(app)");
     }
     eventsmod.publish(cfg as eventsmod.EventConfig, app, name, payload);
 }
@@ -1844,7 +1854,7 @@ export func useMessageTopic(appmod.GebwebApp app, string name, any handle): appm
 export func registerMessageHandlers(appmod.GebwebApp app, list<any> instances): appmod.GebwebApp {
     let cfg = appmod.messaging(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no messaging config registered; call gebweb.useMessageQueue or gebweb.useMessageTopic first");
+        throw errorsmod.InternalServerError("no messaging config registered; add a messaging section to config/services.yaml or call gebweb.useMessageQueue or gebweb.useMessageTopic");
     }
     messagingmod.registerHandlers(cfg as messagingmod.MessagingConfig, instances);
     return app;
@@ -1862,7 +1872,7 @@ export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}):
     appmod.startup(app);
     let cfg = appmod.messaging(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no messaging config registered; call gebweb.useMessageQueue or gebweb.useMessageTopic first");
+        throw errorsmod.InternalServerError("no messaging config registered; add a messaging section to config/services.yaml or call gebweb.useMessageQueue or gebweb.useMessageTopic");
     }
     let effective = opts.copy();
     /* Honour GEBWEB_WORKER_HANDLES (from `gebweb worker --handle
@@ -2038,7 +2048,7 @@ export func sesMailer(dict<string, any> opts): mailingmod.SesMailer {
 export func send(appmod.GebwebApp app, mailingmod.Mailable mail): void {
     let transport = appmod.mailer(app);
     if (transport == null) {
-        throw errorsmod.InternalServerError("no mailer registered; call gebweb.useMailer(app, transport) first");
+        throw errorsmod.InternalServerError("no mailer registered; add a mailer section to config/services.yaml or call gebweb.useMailer(app, transport)");
     }
     let payload = mailingmod.renderPayload(
         app,
@@ -2090,7 +2100,7 @@ export func s3Storage(dict<string, any> opts): storagemod.S3Storage {
 export func put(appmod.GebwebApp app, string name, any content): void {
     let store = appmod.storage(app);
     if (store == null) {
-        throw errorsmod.InternalServerError("no storage registered; call gebweb.useStorage(app, backend) first");
+        throw errorsmod.InternalServerError("no storage registered; add a storage section to config/services.yaml or call gebweb.useStorage(app, backend)");
     }
     (store as storagemod.StorageContract).put(name, content);
 }
@@ -2099,7 +2109,7 @@ export func put(appmod.GebwebApp app, string name, any content): void {
 export func get(appmod.GebwebApp app, string name): ?bytes {
     let store = appmod.storage(app);
     if (store == null) {
-        throw errorsmod.InternalServerError("no storage registered; call gebweb.useStorage(app, backend) first");
+        throw errorsmod.InternalServerError("no storage registered; add a storage section to config/services.yaml or call gebweb.useStorage(app, backend)");
     }
     return (store as storagemod.StorageContract).get(name);
 }
@@ -2117,7 +2127,7 @@ export func storageExists(appmod.GebwebApp app, string name): bool {
 export func storageDelete(appmod.GebwebApp app, string name): void {
     let store = appmod.storage(app);
     if (store == null) {
-        throw errorsmod.InternalServerError("no storage registered; call gebweb.useStorage(app, backend) first");
+        throw errorsmod.InternalServerError("no storage registered; add a storage section to config/services.yaml or call gebweb.useStorage(app, backend)");
     }
     (store as storagemod.StorageContract).delete_(name);
 }
@@ -2128,7 +2138,7 @@ export func storageDelete(appmod.GebwebApp app, string name): void {
 export func storageUrl(appmod.GebwebApp app, string name): string {
     let store = appmod.storage(app);
     if (store == null) {
-        throw errorsmod.InternalServerError("no storage registered; call gebweb.useStorage(app, backend) first");
+        throw errorsmod.InternalServerError("no storage registered; add a storage section to config/services.yaml or call gebweb.useStorage(app, backend)");
     }
     return (store as storagemod.StorageContract).url(name);
 }
@@ -2137,7 +2147,7 @@ export func storageUrl(appmod.GebwebApp app, string name): string {
 export func viewsFilter(appmod.GebwebApp app, string name, callable filter): appmod.GebwebApp {
     let engine = appmod.views(app);
     if (engine == null) {
-        throw errorsmod.InternalServerError("no view engine registered; call gebweb.useViews(app) first");
+        throw errorsmod.InternalServerError("no view engine registered; add a views section to config/services.yaml or call gebweb.useViews(app)");
     }
     (engine as viewsmod.ViewEngine).addFilter(name, filter);
     return app;

@@ -3,8 +3,8 @@
 <!-- doctest:strict -->
 
 Storage separates application object names from their persistence backend.
-Choose one backend in the `storage` section of `config/services.yaml` (or pass
-one to `gebweb.useStorage` in code), then use the same `put`, `get`, existence, delete and URL
+Choose one backend in the `storage` section of `config/services.yaml`, then
+use the same `put`, `get`, existence, delete and URL
 helpers from controllers or services. Memory storage suits tests, local storage
 writes files, and S3 storage sends signed requests to an object service.
 
@@ -45,14 +45,10 @@ true
 ```
 
 The first storage call applies the section, so a script needs no startup
-step. In code, `gebweb.useStorage(app, gebweb.memoryStorage())` does the same.
-A call given a backend wins over the section, a bare `gebweb.useStorage(app)`
-reads it, and `gebweb doctor` reports a section that code overrides. The later
-examples pass their backend in code so each is complete on its own.
+step.
 
 | Operation | Result / behavior |
 |-----------|-------------------|
-| `gebweb.useStorage(app, backend)` | Configure the app's backend; return the app. |
 | `gebweb.put(app, name, content)` | Write string or bytes content under a name; return `void`. Existing names can be overwritten. |
 | `gebweb.get(app, name)` | Read `?bytes`; missing objects return `null`. |
 | `gebweb.storageExists(app, name)` | Ask the backend whether the name exists. Without a backend, return `false`. |
@@ -83,7 +79,9 @@ storage:
 ```
 
 See [Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
-In code, the factories build the same backends:
+The factories below build the same backends in code, for
+`gebweb.useStorage(app, backend)`, which replaces the section;
+`gebweb doctor` reports a section that code overrides:
 
 | Factory | Persistence / use |
 |---------|-------------------|
@@ -92,9 +90,9 @@ In code, the factories build the same backends:
 | `gebweb.s3Storage(opts)` | Path-style signed object requests to S3 or a compatible service. |
 | Custom `gebweb.StorageContract` | Application-defined persistence or read-only content. |
 
-In code, configure storage when building the app, before constructing a
-`TestClient` or starting the server. A custom backend is code-only: the section
-has no key that names a class. A controller needing the backend can take a
+A [custom backend](#custom-backends) is code-only: the section has no key that
+names a class. Register it when building the app, before constructing a
+`TestClient` or starting the server. A controller needing the backend can take a
 `gebweb.GebwebApp` constructor parameter and use the facade helpers. See
 [Getting started](01-getting-started.md) and
 [Dependency injection](06a-dependency-injection.md).
@@ -106,21 +104,25 @@ that listing is part of every storage backend's contract.
 
 ## Local files and URLs
 
-Local storage creates parent directories when writing. This example uses a
-private temporary root and a URL prefix:
+Local storage creates parent directories when writing. This configuration
+stores files under `var/storage` with a URL prefix:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+storage:
+  url: "file:var/storage"
+  urlPrefix: /uploads
+```
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
-import path;
 
-let root = io.tempDir("storage-example-");
 let app = gebweb.app();
-gebweb.useStorage(app, gebweb.localStorage(root).withUrlPrefix("/uploads"));
 gebweb.put(app, "reports/summary.txt", "ready");
 io.println((gebweb.get(app, "reports/summary.txt") as bytes).toString());
-io.println(io.exists(path.join(root, "reports/summary.txt")));
+io.println(io.exists("var/storage/reports/summary.txt"));
 io.println(gebweb.storageUrl(app, "reports/summary.txt"));
 gebweb.storageDelete(app, "reports/summary.txt");
 io.println(gebweb.storageExists(app, "reports/summary.txt"));
@@ -133,13 +135,14 @@ true
 false
 ```
 
-| Local configuration | Default | Effect |
-|---------------------|---------|--------|
-| `localStorage(dir)` | Required root | Resolve object names beneath this filesystem directory. |
-| `.withUrlPrefix(prefix)` | Empty prefix | Build `prefix + "/" + name` instead of a `file://` location. Trailing slashes are trimmed. |
+| Local key | Default | Effect |
+|-----------|---------|--------|
+| `url: "file:DIR"` or `dir` | Required root | Resolve object names beneath this filesystem directory. |
+| `urlPrefix` | Empty prefix | Build `prefix + "/" + name` instead of a `file://` location. Trailing slashes are trimmed. |
 
-`withUrlPrefix` (the section's `urlPrefix`) does not mount a server route. If
-these are public assets, configure a matching static-file mount separately:
+In code, `gebweb.localStorage(dir).withUrlPrefix(prefix)` builds the same
+backend. `urlPrefix` does not mount a server route. If these are public
+assets, configure a matching static-file mount separately:
 
 ```yaml
 storage:
@@ -148,14 +151,6 @@ storage:
 staticAssets:
   dir: /srv/public-uploads
   urlPrefix: /uploads
-```
-
-The same in code:
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useStorage(app, gebweb.localStorage("/srv/public-uploads").withUrlPrefix("/uploads"));
-gebweb.useStaticAssets(app, "/srv/public-uploads", {"urlPrefix": "/uploads"});
 ```
 
 See [Assets](26-assets.md). For private content, use an authorized controller
@@ -174,7 +169,8 @@ filesystem permissions and retention policy.
 backend. It is equivalent to `gebweb.put(app, name, upload.bytes())`.
 
 This controller requires an `avatar` part, uses a server-chosen name and returns
-a typed receipt. The demo deliberately replaces the same object on each upload:
+a typed receipt. It uses the file storage configured above, and deliberately
+replaces the same object on each upload:
 
 <!-- doctest:run -->
 ```gb
@@ -214,7 +210,6 @@ class AvatarController {
 }
 
 let app = gebweb.app();
-gebweb.useStorage(app, gebweb.memoryStorage());
 let response = gebweb.TestClient(app).multipart(
     "/avatar",
     {
@@ -264,7 +259,6 @@ import gebweb;
 import io;
 
 let app = gebweb.app();
-gebweb.useStorage(app, gebweb.memoryStorage());
 try {
     gebweb.put(app, "../outside.txt", "blocked");
 } catch (RuntimeError error) {
@@ -290,40 +284,31 @@ must define and enforce the name policy their persistence mechanism needs.
 
 ## S3 and compatible services
 
+Building the backend is local; object operations make the network requests.
+This example builds a location without contacting a service:
+
+<!-- doctest:file config/services.yaml -->
 ```yaml
 storage:
   url: "s3://uploads?region=us-east-1&endpoint=http://127.0.0.1:9000"
+  accessKey: EXAMPLE_ACCESS_KEY
+  secretKey: "%env(S3_SECRET_KEY:-example-only-secret)%"
   timeoutMs: 30000
 ```
-
-In code, `gebweb.s3Storage` takes the same options. Construction is local; object operations make the network requests. This
-example inspects configuration without contacting a service:
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
 
-let backend = gebweb.s3Storage({
-    "bucket": "uploads",
-    "region": "us-east-1",
-    "accessKey": "EXAMPLE_ACCESS_KEY",
-    "secretKey": "example-only-secret",
-    "endpoint": "http://127.0.0.1:9000/",
-    "timeoutMs": 30000,
-});
-io.println(backend.endpoint);
-io.println(backend.timeoutMs);
-io.println(backend.url("avatars/u-1.bin"));
+io.println(gebweb.storageUrl(gebweb.app(), "avatars/u-1.bin"));
 ```
 
 ```text
-http://127.0.0.1:9000
-30000
 http://127.0.0.1:9000/uploads/avatars/u-1.bin
 ```
 
-| S3 option | Default | Effect |
+| S3 key | Default | Effect |
 |-----------|---------|--------|
 | `bucket` | Required | Bucket used in path-style requests. |
 | `region` | Required | SigV4 signing region and default endpoint region. |
@@ -333,8 +318,9 @@ http://127.0.0.1:9000/uploads/avatars/u-1.bin
 | `timeoutMs` | `600000` | Deadline per object request in milliseconds; `0` disables it. |
 | `sessionToken` | `""` | Session token for temporary credentials. |
 
-The factory uses explicit credentials; the `storage` section reads the AWS
-environment variables instead. Neither discovers an SDK credential chain.
+Without `accessKey` and `secretKey`, the `storage` section reads the AWS
+environment variables; `gebweb.s3Storage(opts)`, which takes these options in
+code, needs them explicitly. Neither discovers an SDK credential chain.
 Keep credentials in the environment or the secrets vault. A local MinIO service can use a custom HTTP endpoint;
 remote services should use the HTTPS endpoint and signing region they require.
 Compatibility depends on support for these path-style SigV4 operations rather
@@ -359,9 +345,11 @@ complete signing protocol.
 
 ## Custom backends
 
-Implement `gebweb.StorageContract` with all five methods below. This runnable
-read-only catalog is a small example of a backend that does not accept writes:
+Implement `gebweb.StorageContract` with all five methods below and register
+an instance with `gebweb.useStorage(app, backend)`. This runnable read-only
+catalog is a small example of a backend that does not accept writes:
 
+<!-- doctest:code-config a custom backend has no section form -->
 <!-- doctest:run -->
 ```gb
 import bytes;
@@ -417,7 +405,8 @@ individually safe methods do not make a read-modify-write sequence transactional
 | API | Contract |
 |-----|----------|
 | `gebweb.StorageContract` | `put(string, any): void`, `get(string): ?bytes`, `exists(string): bool`, `delete_(string): void`, `url(string): string`. |
-| `gebweb.useStorage(app, backend = null)` | Configure a storage instance, or with none the `storage` section's. |
+| `storage` section | Choose the backend; see [Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency). |
+| `gebweb.useStorage(app, backend = null)` | Configure a storage instance in code, or with none the `storage` section's. |
 | `gebweb.memoryStorage()` | In-memory backend, with backend-specific `keys()`. |
 | `gebweb.localStorage(dir)` | Filesystem backend; optional `.withUrlPrefix(prefix)`. |
 | `gebweb.s3Storage(opts)` | Signed object-service backend; options listed above. |

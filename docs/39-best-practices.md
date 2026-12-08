@@ -186,14 +186,14 @@ class NotesTest extends test.Test {
 The framework opens the connection `DATABASE_URL` names at startup, injects
 it into `NoteRepository` and closes it at shutdown. Tests replace its URL
 without touching the environment, and `.env.test` supplies `CSRF_SECRET`
-when `GEBWEB_ENV` is `test`. When a dependency cannot come from
-configuration, `build` takes it as a parameter and registers it with
-`gebweb.registerInstance`; the entry point then owns its cleanup.
+when `GEBWEB_ENV` is `test`. Only a dependency that no section can describe
+belongs in code: `build` then takes it as a parameter and registers it with
+`gebweb.registerInstance`, and the entry point owns its cleanup.
 
 [Getting started](01-getting-started.md#a-first-api) shows the full shape:
-`app.gb` holds `build`, and `main.gb` calls it and serves. Register infrastructure-backed services in `build` before the first
-request, and import every module that holds controllers or handlers there,
-because discovery only sees loaded classes.
+`app.gb` holds `build`, and `main.gb` calls it and serves. Import every module
+that holds controllers or handlers from `app.gb`, because discovery only sees
+loaded classes.
 
 ## Choose a lifetime before choosing a binding
 
@@ -204,7 +204,7 @@ next request overwrites it while the first is still using it.
 
 | Value | Lifetime and owner |
 | --- | --- |
-| Database pool or reusable client | Created by the entry point; shared until shutdown. |
+| Database pool or reusable client | Built from its `config/services.yaml` section; shared until shutdown. |
 | Read-only configuration | Built at startup; shared, never mutated. |
 | Current request, user or route inputs | Handler parameters and locals. |
 | Mutable state for one request | A `registerPerRequest` service, resolved during the request. |
@@ -339,7 +339,7 @@ nothing else does. Code that only uses a resource never releases it.
 
 | Resource | Owner | Released by | Never |
 | --- | --- | --- | --- |
-| `db.Connection` (the pool) | The entry point that opened it | A `gebweb.onShutdown` hook | Closed by a repository, handler or job |
+| `db.Connection` (the pool) | The framework, from the `database` section | The framework, at shutdown | Closed by a repository, handler or job |
 | `db.Transaction` | The method that called `begin` | `commit` or `rollback` before that method returns | Stored in a field or left open across requests |
 | `db.Rows` (a cursor) | The function that ran the query | Reading it to the end, or `defer rows.close()` | Abandoned half-read on an early return |
 
@@ -384,11 +384,19 @@ first `finish` closes the pool for everyone.
 
 Prefer a transaction that begins and ends in one method, passed to anything
 that must take part in it. Here a transfer that fails halfway leaves both
-balances as they were:
+balances as they were. The examples from here on take a throwaway in-memory
+database from `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
 
 <!-- doctest:run -->
 ```gb
 import db;
+import gebweb;
 import io;
 
 class AccountRepository {
@@ -424,11 +432,11 @@ class AccountRepository {
     }
 }
 
-let conn = db.connect("sqlite", ":memory:");
-defer conn.close();
+let app = gebweb.app([], {"docs": false});
+let conn = gebweb.connection(app);
 conn.exec("CREATE TABLE accounts (id TEXT PRIMARY KEY, balance INTEGER NOT NULL)");
 conn.exec("INSERT INTO accounts (id, balance) VALUES ('alice', 100), ('bob', 0)");
-let accounts = AccountRepository(conn);
+let accounts = gebweb.resolve(app, AccountRepository) as AccountRepository;
 
 accounts.transfer("alice", "bob", 30);
 try {
@@ -473,15 +481,16 @@ func firstOverdue(db.Connection conn, int today): ?string {
 ```
 
 Without the `defer`, the early `return` would leave the cursor, and its
-connection, open. The pool itself is opened and closed by the entry point, as
-in [Getting started](01-getting-started.md#the-entry-point); see
+connection, open. The pool itself is opened and closed by the framework from
+the `database` section; see
 [Database connections and concurrency](06b-database-connections.md) for sizing
 it.
 
 Keep migration ids stable once applied and add a new migration for every
-schema change. Decide whether deployment or startup runs migrations: the
-bookmarks app calls `conn.migrate` in `build`, and
-[Database migrations](17-migrations.md) describes the CLI workflow.
+schema change. Decide whether deployment runs migrations, with
+`gebweb migrate up` as in [Getting started](01-getting-started.md#configuration),
+or startup does, with `conn.migrate`; [Database migrations](17-migrations.md)
+describes both.
 
 ## Separate identity, authorization and request integrity
 
@@ -519,7 +528,18 @@ class DocumentController extends gebweb.Controller {
 ```
 
 Every signed-in user can read every document by guessing ids. Prefer scoping
-the query to the caller:
+the query to the caller. The `auth` section names the user class and an
+API-key resolver class:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+auth:
+  user: Account
+  apiKey:
+    resolver: AccountKeys
+```
 
 <!-- doctest:run -->
 ```gb
@@ -571,20 +591,18 @@ class DocumentController extends gebweb.Controller {
     }
 }
 
-func accountForKey(string key): ?Account {
-    return key.startsWith("key-") ? Account(key.substring(4)) : null;
+class AccountKeys implements gebweb.ApiKeyResolver {
+    func findByKey(string key): ?any {
+        return key.startsWith("key-") ? Account(key.substring(4)) : null;
+    }
 }
 
-let conn = db.connect("sqlite", ":memory:");
-defer conn.close();
+let app = gebweb.app();
+let conn = gebweb.connection(app);
 conn.exec(
     "CREATE TABLE documents (id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL)"
 );
 conn.exec("INSERT INTO documents (id, owner_id, title) VALUES (1, 'alice', 'Alice plan')");
-
-let app = gebweb.app();
-gebweb.registerInstance(app, DocumentRepository, DocumentRepository(conn));
-gebweb.useApiKeyAuth(app, Account, accountForKey);
 let client = gebweb.TestClient(app);
 
 for (key in ["key-alice", "key-bob"]) {
@@ -605,8 +623,8 @@ rules that are more than "the owner may", write an authorization policy; see
 [Authentication](08-auth.md#authorization-policies).
 
 Browser requests carry cookies automatically, so a form or script on another
-site can make a signed-in user's browser send a write request. Turn on
-`gebweb.useCsrf` with a random, nonblank secret for every app that
+site can make a signed-in user's browser send a write request. Turn on CSRF
+protection, a `csrf` section with a random, nonblank secret, for every app that
 authenticates browsers with cookies, and keep it on for JSON routes those
 browsers call. Keep GET handlers free of changes. A route that must accept
 writes from elsewhere, such as a payment provider's webhook, can be marked
@@ -686,7 +704,7 @@ class FeedController extends gebweb.Controller {
 ```
 
 When one user can see different data in different contexts, such as per
-tenant, give the cache a scope that includes it with `gebweb.useUserScope`.
+tenant, give the cache a scope that includes it with a `userScope` section.
 Do not cache pages that carry a CSRF token, flash messages or a CSP nonce:
 the cached copy would hand one visitor's token or stale nonce to the next.
 Test invalidation through the route that changes the data, not only by
@@ -706,16 +724,9 @@ naming the variable, when the value does not convert; section keys are
 checked when the file loads. Rules a marker cannot express, such as a
 minimum secret length, belong in the entry point.
 
-Avoid using configuration straight from the environment:
-
-<!-- doctest:fragment context=entrypoint -->
-```gb
-let secret = sys.getenv("CSRF_SECRET") ?? "";
-gebweb.cli(build(secret), {"name": "myapp"});
-```
-
-Prefer checking every value at startup and refusing to start with a message
-that names the problem:
+Avoid trusting a value because it is present: `secret: "%env(CSRF_SECRET)%"`
+starts the app with `CSRF_SECRET=x`. Prefer checking every value at startup
+and refusing to start with a message that names the problem:
 
 <!-- doctest:fragment context=entrypoint -->
 ```gb
@@ -730,7 +741,7 @@ if (!poolSize.isInt() || poolSize.toInt() < 1) {
     io.stderrPrintln("myapp: DB_POOL_SIZE must be a positive whole number");
     return 2;
 }
-gebweb.cli(build(secret), {"name": "myapp"});
+gebweb.cli(build(), {"name": "myapp"});
 ```
 
 `gebweb.app()` loads `.env.local` and `.env` itself, but code that reads the

@@ -114,23 +114,28 @@ export class ProductRepository implements repository.Repository<Product> {
 }
 ```
 
-Mounting it takes the entity class and the repository instance:
+The `database` section supplies the connection the repository takes. These
+examples use a throwaway in-memory database:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
+
+Mounting it takes the entity class; the container builds the repository that
+`repositoryClass()` names and injects the connection:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import product;
 
-let conn = db.connect("sqlite", ":memory:");
-defer conn.close();
-conn.exec(
+let app = gebweb.app([product.Product]);
+gebweb.connection(app).exec(
     "CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price_cents INTEGER NOT NULL)"
 );
-
-let app = gebweb.app([product.Product]);
-gebweb.registerInstance(app, product.ProductRepository, product.ProductRepository(conn));
 let client = gebweb.TestClient(app);
 
 let created = client.post("/products", {"id": 99, "name": "Kettle", "priceCents": 2999});
@@ -163,7 +168,8 @@ Output:
 - `sort` is mapped through a whitelist of columns. A client can ask for any
   sort field, so never pass it to SQL unchecked.
 - The repository is a shared singleton holding only the connection pool, so
-  concurrent requests can use it safely.
+  concurrent requests can use it safely. Nothing registers it: the framework
+  opens the configured connection at startup and closes it at shutdown.
 
 ### Listing the resource or letting discovery mount it
 
@@ -176,19 +182,15 @@ app is enough:
 
 <!-- doctest:run -->
 ```gb
-import db;
+/** @allowUnusedImports */
 import gebweb;
 import io;
 import product;
 
-let conn = db.connect("sqlite", ":memory:");
-defer conn.close();
-conn.exec(
+let app = gebweb.app([], {"docs": false});
+gebweb.connection(app).exec(
     "CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price_cents INTEGER NOT NULL)"
 );
-
-let app = gebweb.app([], {"docs": false});
-gebweb.registerInstance(app, product.ProductRepository, product.ProductRepository(conn));
 io.print(gebweb.formatRouteTable(gebweb.routes(app)));
 let client = gebweb.TestClient(app);
 io.println(client.post("/products", {"name": "Kettle", "priceCents": 2999}).status);
@@ -435,7 +437,10 @@ including `find`, so keep them in the repository.
 ## Testing
 
 Tests build the app with an in-memory database and the real repository, so
-the SQL is exercised too; see [Testing](14-testing.md). To isolate a
+the SQL is exercised too: pass
+`{"connections": {"default": "sqlite::memory:"}}` to `gebweb.app`, or declare
+that URL in the test environment's configuration; see
+[Testing](14-testing.md). To isolate a
 controller from storage, register a hand-written stub with
 `gebweb.registerInstance(app, ProductRepository, stub)` before the first
 request.

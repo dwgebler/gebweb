@@ -1,5 +1,60 @@
 # Gebweb changelog
 
+## 1.13.1
+
+### Added
+
+- The `logger` section takes `sinks`, a list of destinations that each
+  receive every entry their own `level` admits: `stdout`, `stderr`, `file`,
+  `syslog`, `database`, `s3` and `cloudwatch`. A section `driver` with that
+  driver's keys is shorthand for one sink; without either the logger writes
+  to stdout and stderr as before. `level` and `format` set each sink's
+  defaults, markers work in every key, and an unknown driver, missing
+  required key, key of another driver or wrongly typed value fails when the
+  file loads, naming the sink.
+- The `file` sink opens its path for each write, so it follows a file that
+  logrotate moved or truncated.
+- The `database` sink writes `logged_at`, `level`, `message`, `context` and
+  `app` rows to `gebweb_logs` (or `table`) on the default or a named
+  `connection`, creating the table unless `install: false`.
+- The `s3` sink writes each batch as a newline-delimited JSON object under
+  `prefix/YYYY/MM/DD/`; the `cloudwatch` sink sends `PutLogEvents` batches
+  sorted by time and within the API's count, size and 24-hour limits, and
+  can create its log group and stream. Both take AWS credentials as the
+  `storage` section does, or from the `AWS_*` environment variables.
+- The `database`, `s3` and `cloudwatch` sinks never block a request: a
+  bounded queue (`bufferSize`) is delivered in batches (`batchSize`,
+  `flushMs`) by a background task. A full queue drops its oldest entry and
+  reports the drop count on stderr; a batch that keeps failing is reported
+  once and written to stderr. `gebweb.shutdown` delivers the database sink's
+  queue before closing connections and the others after its final message.
+- `gebweb.flushLogger(app)` delivers what the queued sinks hold;
+  `gebweb.loggerStats(app)` returns each sink's queued, delivered, dropped,
+  fallback and failure counts.
+
+### Changed
+
+- Errors about a missing database, view engine, session, job queue,
+  scheduler, event bus, broker, mailer, storage, authenticator and the other
+  configurable features now name the `config/services.yaml` section to add
+  first and the `use*` call second.
+- The `src/main.gb` that `gebweb new` generates calls `cli.checkArgs` before
+  building the app, so a mistyped option fails before any resource opens.
+- The authentication, bookmarks, server-rendered blog, services and feature
+  tour examples configure their features in `config/services.yaml`.
+
+### Fixed
+
+- The services example printed its service count by adding an int to a
+  string, which threw.
+- The bookmarks example's tests and README expected an anonymous visitor's
+  invalid form input to be kept; it is kept only when the session already
+  holds data, and the example now shows both cases.
+- The server-rendered blog example kept its posts in a list shared by
+  concurrent requests, which could lose posts. It now stores them in SQLite
+  through a migration, runs with `geblang -m main`, and ships tests,
+  including concurrent publishing.
+
 ## 1.13.0
 
 ### Added

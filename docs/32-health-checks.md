@@ -2,8 +2,8 @@
 
 <!-- doctest:strict -->
 
-A `health` section in `config/services.yaml`, or `gebweb.useHealth` in code,
-mounts GET endpoints for liveness and readiness. Each
+A `health` section in `config/services.yaml` mounts GET endpoints for
+liveness and readiness. Each
 request runs the registered probes of that kind and aggregates their results:
 200 when all pass, 503 when any fail. Configure your deployment's monitor paths
 and response policy explicitly; the framework does not configure an
@@ -12,17 +12,16 @@ orchestrator or load balancer.
 ## Wiring
 
 List the probe classes in the `health` section. Each is built through DI at
-startup, so its constructor can take the configured `db.Connection`:
+startup, so its constructor can take the configured `db.Connection`. This
+example uses a throwaway in-memory database:
 
+<!-- doctest:file config/services.yaml -->
 ```yaml
 database:
-  url: "sqlite:health.db"
+  url: "sqlite::memory:"
 health:
   checks: [SiteProbes]
 ```
-
-[Configuration](#configuration) runs this setup. The examples in this
-chapter register probes in code instead, so each is complete on its own.
 
 Put the probes in `src/site_probes.gb`. Liveness only checks that this code
 can run. Readiness checks the database and an application-owned queue state:
@@ -64,37 +63,27 @@ export class SiteProbes {
 }
 ```
 
-In code, `gebweb.useHealth(app, probes)` registers instances you construct.
-It scans their decorated methods; it does not discover probe classes on its
-own:
+The app imports the probe module so the class is loaded:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import site_probes;
 
-let conn = db.connect("sqlite", ":memory:");
-try {
-    let app = gebweb.app([], {"docs": false});
-    gebweb.useHealth(app, [site_probes.SiteProbes(conn)]);
-    let client = gebweb.TestClient(app);
-    io.println(client.get("/healthz").status);
-    let response = client.get("/readyz");
-    let body = response.json() as dict<string, any>;
-    let checks = body["checks"] as dict<string, any>;
-    io.println(response.status);
-    io.println(body["status"]);
-    io.println(checks["database"]["status"]);
-    io.println(checks["queue"]["status"]);
-    io.println(checks["database"]["details"]["dependency"]);
-    io.println(checks.contains("process"));
-    site_probes.queueState.set("queueReady", true);
-    io.println(client.get("/readyz").status);
-} finally {
-    conn.close();
-}
+let client = gebweb.TestClient(gebweb.app([], {"docs": false}));
+io.println(client.get("/healthz").status);
+let response = client.get("/readyz");
+let body = response.json() as dict<string, any>;
+let checks = body["checks"] as dict<string, any>;
+io.println(response.status);
+io.println(body["status"]);
+io.println(checks["database"]["status"]);
+io.println(checks["queue"]["status"]);
+io.println(checks["database"]["details"]["dependency"]);
+io.println(checks.contains("process"));
+site_probes.queueState.set("queueReady", true);
+io.println(client.get("/readyz").status);
 ```
 
 ```text
@@ -109,9 +98,11 @@ false
 ```
 
 The unset queue state fails readiness without affecting liveness. Setting it
-ready changes the next probe result; health results are not cached. A
-`useHealth` call with probes or options wins over the section, and
-`gebweb doctor` reports the section it overrides.
+ready changes the next probe result; health results are not cached.
+
+In code, `gebweb.useHealth(app, probes)` registers probe instances you
+construct, scanning their decorated methods; a call with probes or options
+wins over the section, and `gebweb doctor` reports the section it overrides.
 
 | `health` key / `useHealth` option | Default | Meaning |
 |--------------------|---------|---------|
@@ -164,8 +155,14 @@ repeated health polling must not accumulate permanently blocked work.
 
 Each matching check has `status` (`"ok"` or `"fail"`) and integer
 `duration_ms`. Nonempty `message` and `details` are included when supplied.
-Timings vary, so these examples assert stable fields rather than exact JSON
-with a guessed duration:
+Timings vary, so this example asserts stable fields rather than exact JSON
+with a guessed duration. Its probe class is declared in the program itself:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+health:
+  checks: [DiagnosticProbe]
+```
 
 <!-- doctest:run -->
 ```gb
@@ -180,7 +177,6 @@ class DiagnosticProbe {
 }
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useHealth(app, [DiagnosticProbe()]);
 let response = gebweb.TestClient(app).get("/readyz");
 let body = response.json() as dict<string, any>;
 let check = (body["checks"] as dict<string, any>)["dependency"] as dict<string, any>;
@@ -216,20 +212,25 @@ accordingly. Probe details may reveal internal state; expose only diagnostics
 appropriate for their audience. See [Middleware](09-middleware.md),
 [Multi-tenancy](31-multi-tenancy.md) and [Security](27-security.md).
 
-## The ops bundle: useOps
+## The ops bundle
 
-`useOps(app, instances = [], opts = {})` calls both `useHealth` and
-`useMetrics`. It passes the same flat options dictionary to each; `path`
-controls metrics, not the health paths:
+The `ops` section mounts both the health and the metrics endpoints. It takes
+the health paths and the metrics `path`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+ops:
+  livenessPath: /live
+  readinessPath: /ready
+  path: /observe
+```
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
 
-let app = gebweb.app([], {"docs": false});
-gebweb.useOps(app, [], {"livenessPath": "/live", "readinessPath": "/ready", "path": "/observe"});
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app([], {"docs": false}));
 io.println(client.get("/live").status);
 io.println(client.get("/ready").status);
 io.println(client.get("/observe").headers["Content-Type"]);
@@ -243,15 +244,22 @@ text/plain; version=0.0.4
 404
 ```
 
-Use `useHealth` and `useMetrics` separately when you want only one surface.
-Do not install the bundle and then register the same endpoints again.
+Use the `health` or `metrics` section alone when you want only one surface.
+Do not configure the bundle and then register the same endpoints again. The
+`ops` section takes no `checks`; `gebweb.useOps(app, probes, opts)` takes
+probe instances in code.
 
 ## Metrics
 
-`gebweb.useMetrics(app, {"path": "/metrics"})` mounts a Prometheus text
-endpoint; `/metrics` is the default. Controller-route adapters record requests
-while it is configured, including route-level auth/CSRF/rate-limit responses.
-Labels use route templates rather than per-record paths:
+The `metrics` section mounts a Prometheus text endpoint at its `path`,
+`/metrics` by default. Controller-route adapters record requests while it is
+configured, including route-level auth/CSRF/rate-limit responses. Labels use
+route templates rather than per-record paths:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+metrics: {}
+```
 
 <!-- doctest:run -->
 ```gb
@@ -266,9 +274,7 @@ class MetricsWidgets {
     }
 }
 
-let app = gebweb.app();
-gebweb.useMetrics(app);
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app());
 client.get("/widgets/one");
 client.get("/widgets/two");
 let response = client.get("/metrics");
@@ -320,17 +326,23 @@ terminate uncooperative workers or timed-out hooks, which may continue running.
 The readiness handler returns 503 `{"status":"draining"}` instead of running
 probes once draining begins. Liveness does not automatically become unhealthy.
 
-This in-process example checks the state change without opening a listener:
+This in-process example checks the state change without opening a listener.
+The `logger` section keeps the shutdown messages, written at `info`, out of
+its output:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+health: {}
+logger:
+  level: warn
+```
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
-import log;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useLogger(app, log.stderr());
-gebweb.useHealth(app, []);
 let client = gebweb.TestClient(app);
 io.println(client.get("/readyz").status);
 io.println(gebweb.shutdown(app, {"timeoutMs": 1000}));
@@ -356,55 +368,28 @@ worker loops. See [Deployment](37-deployment.md#shutdown-and-drain) and
 ## Configuration
 
 The `health:`, `metrics:` and `ops:` sections of `config/services.yaml` mount
-the endpoints at startup with the options of `useHealth`, `useMetrics` and
-`useOps`:
+the endpoints with the options of `useHealth`, `useMetrics` and `useOps`. The
+routes mount when the file loads, so `gebweb routes` lists them; the `health`
+section's `checks` classes are built through DI at startup, so a constructor
+can take a `db.Connection` or a repository:
 
-```yaml
-ops:
-  livenessPath: /livez
-  path: /internal/metrics
-```
-
-The `health` section's `checks` key lists probe classes by name. The
-endpoints still mount when the file loads; each class is built through DI at
-startup, so its constructor can take a `db.Connection` or a repository. This
-is the configuration from [Wiring](#wiring), with a custom readiness path:
-
-<!-- doctest:file config/services.yaml -->
 ```yaml
 database:
-  url: "sqlite:health.db"
+  url: "sqlite:app.db"
 health:
   checks: [SiteProbes]
   readinessPath: /ready
 ```
 
-<!-- doctest:run -->
-```gb
-import gebweb;
-import io;
-import site_probes;
-
-let client = gebweb.TestClient(gebweb.app([], {"docs": false}));
-site_probes.queueState.set("queueReady", true);
-let response = client.get("/ready");
-io.println(response.status);
-io.println((response.json()["checks"] as dict<string, any>).keys().sorted());
-```
-
-```text
-200
-["database", "queue"]
-```
-
 A `useHealth(app, probes)` or `useOps(app, probes)` call with probes or
-options replaces the section. The `ops` section takes no `checks`; pass probes
-to `useOps` in code. See [Hook sections](29-services-yaml.md#hook-sections).
+options replaces the section. See
+[Hook sections](29-services-yaml.md#hook-sections).
 
 ## Reference
 
-| Helper | Purpose |
+| Section or helper | Purpose |
 |--------|---------|
+| `health`, `metrics`, `ops` sections | Mount the health, metrics or both endpoints. |
 | `gebweb.useHealth(app, instances, opts = {})` | Register probe instances and mount health routes. |
 | `@HealthCheck(name: ..., kind: ..., timeout: ...)` | Mark a no-argument probe method. |
 | `gebweb.ProbeResult(ok, message = "", details = {})` | Structured result type. |

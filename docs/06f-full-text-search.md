@@ -103,16 +103,23 @@ returns them as `{"up": [...], "down": [...]}`.
 ## Searching
 
 `search(text, opts)` returns the matching entities, best match first, and
-`searchCount(text, opts)` how many match:
+`searchCount(text, opts)` how many match. The examples use a throwaway
+in-memory database declared in `config/services.yaml`, through the app's
+`gebweb.Database`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import blog;
 
-let database = gebweb.Database(db.Connection("sqlite", ":memory:"));
+let database = gebweb.database(gebweb.app([], {"docs": false}));
 blog.schema(database);
 let articles = blog.ArticleRepository(database);
 blog.add(articles, "Cooking with herbs", "A Geblang kitchen story");
@@ -172,14 +179,13 @@ raises the driver's error, so never pass user input in raw mode.
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import gebweb.query as q;
 import gebweb.repository as repository;
 import io;
 import blog;
 
-let database = gebweb.Database(db.Connection("sqlite", ":memory:"));
+let database = gebweb.database(gebweb.app([], {"docs": false}));
 blog.schema(database);
 let articles = blog.ArticleRepository(database);
 blog.add(articles, "Geblang one", null, "published", 30);
@@ -216,7 +222,6 @@ request transaction:
 <!-- doctest:file blog_app.gb -->
 ```gb
 module blog_app;
-import db;
 import gebweb.repository as repository;
 import gebweb;
 import blog;
@@ -241,27 +246,24 @@ class ArticleController extends gebweb.Controller {
     }
 }
 
-export func build(db.Connection conn): gebweb.GebwebApp {
-    let app = gebweb.app([], {"docs": false});
-    gebweb.registerInstance(app, db.Connection, conn);
+export func build(): gebweb.GebwebApp {
+    let app = gebweb.app([ArticleController], {"docs": false});
     blog.schema(gebweb.database(app));
     let articles = blog.ArticleRepository(gebweb.database(app));
     blog.add(articles, "Geblang notes", "first");
     blog.add(articles, "Other", "more geblang");
-    gebweb.addControllers(app, [ArticleController]);
     return app;
 }
 ```
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import blog;
 import blog_app;
 
-let app = blog_app.build(db.Connection("sqlite", ":memory:"));
+let app = blog_app.build();
 let client = gebweb.TestClient(app);
 io.println(client.get("/articles/search?q=geblang").text());
 io.println(client.get("/articles/search?q=%22%29%28NEAR").text());

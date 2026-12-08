@@ -95,10 +95,7 @@ export func build(): gebweb.GebwebApp {
 In deployment, use an application-owned persistent session directory and set
 `CSRF_SECRET`; the fallback secret is only for these tests. See
 [Session stores](24a-session-stores.md#choosing-the-store-in-configuration) for
-the session cookie policy and [CSRF](23-csrf.md) for token configuration. In
-code, `gebweb.useViews`, `gebweb.useSession(app, store)` and
-`gebweb.useCsrf(app, opts)` do the same; a call given a store or options wins
-over its section, and `gebweb doctor` reports the section it overrides.
+the session cookie policy and [CSRF](23-csrf.md) for token configuration.
 
 Enable `TestClient`'s browser cookie jar for form tests. It carries CSRF and
 session cookies, including updates and deletion, across requests. Redirects

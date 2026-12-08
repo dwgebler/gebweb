@@ -67,6 +67,7 @@ import gebweb.resource as resource;
 import gebweb.authz as authzmod;
 import gebweb.events as eventsmod;
 import gebweb.logging as loggingmod;
+import gebweb.logsinks as logsinksmod;
 import log;
 import gebweb.jobs as jobsmod;
 import gebweb.locks as locksmod;
@@ -233,6 +234,7 @@ class GebwebApp {
     /* Resources built from configuration, closed after the shutdown hooks in reverse order. */
     list<dict<string, any>> ownedResources;
     syncmod.Mutex resourceLock;
+    ?logsinksmod.SinkSet logSinks;
     /* Controllers listed by class; built, and their routes mounted, at startup. */
     list<dict<string, any>> lazyControllers;
     syncmod.Mutex controllerLock;
@@ -315,6 +317,7 @@ class GebwebApp {
         this.messagingSpecs = {};
         this.ownedResources = [];
         this.resourceLock = syncmod.Mutex();
+        this.logSinks = null;
         this.lazyControllers = [];
         this.controllerLock = syncmod.Mutex();
         this.sectionLock = syncmod.Mutex();
@@ -478,7 +481,7 @@ func resolveParamToken(GebwebApp app, string token, set<string> resolving): any 
             applySection(app, "secrets");
         }
         if (app.secretsProvider == null) {
-            throw RuntimeError("gebweb config: %secret(" + secretName + ")% requires a secrets provider (add a secrets section or call gebweb.useSecrets(app, provider))");
+            throw RuntimeError("gebweb config: %secret(" + secretName + ")% requires a secrets provider (add a secrets section to config/services.yaml or call gebweb.useSecrets(app, provider))");
         }
         return app.secretsProvider.getSecret(secretName);
     }
@@ -908,7 +911,7 @@ func buildSelfUrl(oidcmod.OidcConfig cfg, any request, string path): string {
 export func oidcLoginUrl(GebwebApp app, string providerName, any request): dict<string, any> {
     applySection(app, "oidc");
     if (app.oidcConfig == null) {
-        throw RuntimeError("oidcLoginUrl: app has no OIDC config; call useOidc first");
+        throw RuntimeError("oidcLoginUrl: no OIDC config; add an oidc section to config/services.yaml or call gebweb.useOidc");
     }
     let cfg = app.oidcConfig as oidcmod.OidcConfig;
     for (provider in cfg.providers) {
@@ -954,7 +957,7 @@ export func useWebhooks(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
 export func subscribeWebhook(GebwebApp app, string event, string url, string secret = ""): webhooksmod.WebhookSubscription {
     applySection(app, "webhooks");
     if (app.webhookConfig == null) {
-        throw RuntimeError("subscribeWebhook: app has no webhook config; call useWebhooks first");
+        throw RuntimeError("subscribeWebhook: no webhook config; add a webhooks section to config/services.yaml or call gebweb.useWebhooks");
     }
     return webhooksmod.subscribe(app.webhookConfig as webhooksmod.WebhookConfig, event, url, secret);
 }
@@ -980,7 +983,7 @@ export func dispatchWebhook(GebwebApp app, string event, dict<string, any> paylo
     }
     let queue = jobs(app);
     if (queue == null) {
-        throw RuntimeError("dispatchWebhook: app has no job queue; call useJobs first");
+        throw RuntimeError("dispatchWebhook: no job queue; add a jobs section to config/services.yaml or call gebweb.useJobs");
     }
     let cfg = app.webhookConfig as webhooksmod.WebhookConfig;
     let jobCfg = queue as jobsmod.JobConfig;
@@ -1970,7 +1973,7 @@ func attachAuthHooks(GebwebApp app, bool required): void {
     }
     if (app.auth == null) {
         if (required) {
-            throw RuntimeError("gebweb: " + app.authHooks.keys().sorted().join(", ") + " need an authenticator; call useAuth, useAuthenticator, useApiKeyAuth or useSessionAuth");
+            throw RuntimeError("gebweb: " + app.authHooks.keys().sorted().join(", ") + " need an authenticator; add an auth section to config/services.yaml or call gebweb.useAuth, useAuthenticator, useApiKeyAuth or useSessionAuth");
         }
         return;
     }
@@ -2310,7 +2313,7 @@ export func useViews(GebwebApp app, string dir = "", dict<string, any> options =
 export func preloadViews(GebwebApp app, list<string> names): GebwebApp {
     let engine = views(app);
     if (engine == null) {
-        throw errors.new("RuntimeError", "gebweb.preloadViews: call gebweb.useViews(app) first");
+        throw errors.new("RuntimeError", "gebweb.preloadViews: no view engine; add a views section to config/services.yaml or call gebweb.useViews(app)");
     }
     (engine as viewsmod.ViewEngine).preload(names);
     return app;
@@ -2447,7 +2450,7 @@ func buildScheduler(GebwebApp app, dict<string, any> request): schedmod.Schedule
     let queue = app.jobConfig;
     bool queued = (request["execution"] ?? "direct") == "queued";
     if (queued && queue == null) {
-        throw ValueError("gebweb: queued scheduler requires useJobs");
+        throw ValueError("gebweb: the queued scheduler needs a job queue; add a jobs section to config/services.yaml or call gebweb.useJobs");
     }
     if (queue != null && (queued || !request.contains("connection"))) {
         jobsmod.open(queue as jobsmod.JobConfig);
@@ -3153,7 +3156,7 @@ func bearerChallenge(): dict<string, any> {
  */
 export func requireAppAuth(GebwebApp app, list<string> requiredRoles = []): callable {
     if (app.auth == null) {
-        throw errors.new("RuntimeError", "requireAppAuth: app has no authenticator. Call useAuth / useAuthenticator / useSessionAuth before useDocsAuth.");
+        throw errors.new("RuntimeError", "requireAppAuth: no authenticator; add an auth section to config/services.yaml or call gebweb.useAuth, useAuthenticator or useSessionAuth before useDocsAuth");
     }
     let cfg = app.auth as authmod.AuthConfig;
     let roleExtractor = cfg.roleExtractor;
@@ -3293,7 +3296,7 @@ export func sessionStore(GebwebApp app): sessmod.SessionStore {
         applySection(app, "session");
     }
     if (app.sessionStore == null) {
-        throw RuntimeError("gebweb.sessionStore: no session store; add a session section or call gebweb.useSession(app, store)");
+        throw RuntimeError("gebweb.sessionStore: no session store; add a session section to config/services.yaml or call gebweb.useSession(app, store)");
     }
     if (!(app.sessionStore instanceof sessmod.SessionStore)) {
         throw RuntimeError("gebweb.sessionStore: the app's session store does not implement web.session.SessionStore");
@@ -3435,7 +3438,7 @@ export func featureStoreFromConfig(GebwebApp app, dict<string, any> config): fea
 export func flags(GebwebApp app): featuresmod.FeatureFlags {
     applySection(app, "features");
     if (app.featureFlags == null) {
-        throw RuntimeError("gebweb.flags: call gebweb.useFeatures(app) first");
+        throw RuntimeError("gebweb.flags: no feature flags; add a features section to config/services.yaml or call gebweb.useFeatures(app)");
     }
     return app.featureFlags as featuresmod.FeatureFlags;
 }
@@ -3479,7 +3482,7 @@ export func lockStoreFromConfig(GebwebApp app, dict<string, any> config): locksm
 export func locks(GebwebApp app): locksmod.Locks {
     applySection(app, "locks");
     if (app.lockService == null) {
-        throw RuntimeError("gebweb.locks: call gebweb.useLocks(app) first");
+        throw RuntimeError("gebweb.locks: no lock manager; add a locks section to config/services.yaml or call gebweb.useLocks(app)");
     }
     return app.lockService as locksmod.Locks;
 }
@@ -3492,7 +3495,7 @@ func wrapRouteFeatures(GebwebApp app, callable adapter, list<string> names): cal
     return func(dict<string, any> request): dict<string, any> {
         if (app.featureFlags == null) {
             return weberrors.problemResponse(
-                weberrors.InternalServerError("@Feature routes need gebweb.useFeatures(app)")
+                weberrors.InternalServerError("@Feature routes need feature flags; add a features section to config/services.yaml or call gebweb.useFeatures(app)")
             );
         }
         let service = app.featureFlags as featuresmod.FeatureFlags;
@@ -3644,7 +3647,7 @@ export func storeConnection(GebwebApp app, db.Connection conn): txmod.StoreConne
 export func database(GebwebApp app): txmod.Database {
     let cfg = transactionConfigFor(app);
     if (cfg == null) {
-        throw RuntimeError("gebweb.database: register a db.Connection with gebweb.registerInstance or call gebweb.useTransactions(app, conn)");
+        throw RuntimeError("gebweb.database: no database; add a database section to config/services.yaml, or register a db.Connection with gebweb.registerInstance");
     }
     return (cfg as txmod.TransactionConfig).database;
 }
@@ -4598,7 +4601,7 @@ func applyAuthSection(GebwebApp app): void {
     if (spec.contains("session")) {
         let options = (spec["session"] ?? {}) as dict<string, any>;
         if (app.sessionStore == null) {
-            throw RuntimeError("gebweb config: auth.session needs a session store; add a session section or call gebweb.useSession");
+            throw RuntimeError("gebweb config: auth.session needs a session store; add a session section to config/services.yaml or call gebweb.useSession");
         }
         let loader = buildHookClass(app, "auth.session.loader", options["loader"], "") as hooks.SessionUserLoader;
         chain.push(authentication.sessionAuthenticator(app.sessionStore, loader));
@@ -4617,7 +4620,7 @@ func applyAuthSection(GebwebApp app): void {
 
 func applySecuritySchemesSection(GebwebApp app): void {
     if (app.auth == null) {
-        throw RuntimeError("gebweb config: the securitySchemes section needs an authenticator; add an auth section or call useAuth, useAuthenticator, useApiKeyAuth or useSessionAuth");
+        throw RuntimeError("gebweb config: the securitySchemes section needs an authenticator; add an auth section to config/services.yaml or call useAuth, useAuthenticator, useApiKeyAuth or useSessionAuth");
     }
     for (name, raw in securitySchemeEntries(app)) {
         let definition = (raw as dict<string, any>).copy();
@@ -4994,7 +4997,7 @@ export func reindexSearch(GebwebApp app, any target = null): list<dict<string, a
 export func repositoryDatabase(GebwebApp app): txmod.Database {
     let cfg = transactionConfigFor(app);
     if (cfg == null) {
-        throw RuntimeError("gebweb: a SqlRepository needs a db.Connection registered with gebweb.registerInstance, or gebweb.useTransactions(app, conn)");
+        throw RuntimeError("gebweb: a SqlRepository needs a database; add a database section to config/services.yaml, or register a db.Connection with gebweb.registerInstance");
     }
     return (cfg as txmod.TransactionConfig).database;
 }
@@ -5043,7 +5046,7 @@ func signedUrlConfigFor(GebwebApp app): ?signedmod.SignedUrlConfig {
 func requireSignedUrlConfig(GebwebApp app, string caller): signedmod.SignedUrlConfig {
     let cfg = signedUrlConfigFor(app);
     if (cfg == null) {
-        throw RuntimeError(caller + ": no signing key; call gebweb.useSignedUrls(app, {\"keys\": [...]})");
+        throw RuntimeError(caller + ": no signing key; add a signedUrls section to config/services.yaml or call gebweb.useSignedUrls(app, {\"keys\": [...]})");
     }
     return cfg as signedmod.SignedUrlConfig;
 }
@@ -5313,7 +5316,7 @@ export func useRoleExtractor(GebwebApp app, callable extractor): GebwebApp {
  */
 export func useSecurityScheme(GebwebApp app, string name, dict<string, any> definition, bool setAsDefault): GebwebApp {
     if (app.auth == null) {
-        throw RuntimeError("useSecurityScheme requires a prior useAuthenticator call");
+        throw RuntimeError("useSecurityScheme needs an authenticator; add an auth section to config/services.yaml or call gebweb.useAuthenticator first");
     }
     markCodeOwned(app, "securitySchemes", "useSecurityScheme");
     let cfg = app.auth as authmod.AuthConfig;
@@ -5989,6 +5992,10 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
         return (app.opsStore.get("shutdownClean") ?? true) as bool;
     }
     problems += runShutdownHooks(app, deadline);
+    /* The database sink delivers while its connection is still open. */
+    if (app.logSinks != null) {
+        (app.logSinks as logsinksmod.SinkSet).flush(true);
+    }
     problems += closeOwnedResources(app);
     notifyLifecycle(app, "app.stopped", {});
     int total = time.monotonic() - started;
@@ -6005,6 +6012,9 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
         );
     }
     app.opsStore.set("shutdownClean", problems == 0);
+    if (app.logSinks != null) {
+        (app.logSinks as logsinksmod.SinkSet).close();
+    }
     app.opsStore.set("shutdownComplete", true);
     return problems == 0;
 }
@@ -6093,6 +6103,16 @@ export func useLogger(GebwebApp app, any logger = null): GebwebApp {
     if (logger == null) {
         app.opsStore.set("loggerOptions", settings);
         app.opsStore.set("logger", null);
+        if (settings.contains("sinks") || settings.contains("driver")) {
+            app.resourceLock.lock();
+            try {
+                if (app.logSinks == null) {
+                    app.logSinks = buildLogSinks(app, settings);
+                }
+            } finally {
+                app.resourceLock.unlock();
+            }
+        }
         return app;
     }
     app.opsStore.set("logger", logger);
@@ -6100,7 +6120,7 @@ export func useLogger(GebwebApp app, any logger = null): GebwebApp {
     return app;
 }
 
-/** The framework logger: text lines prefixed with the app name, or JSON with GEBWEB_LOG_FORMAT=json; the `logger:` section sets level and format. */
+/** The framework logger: text lines prefixed with the app name, or JSON with GEBWEB_LOG_FORMAT=json; the `logger:` section sets level, format and sinks. */
 export func logger(GebwebApp app): any {
     let existing = app.opsStore.get("logger");
     if (existing != null) {
@@ -6108,14 +6128,109 @@ export func logger(GebwebApp app): any {
     }
     applySection(app, "logger");
     let options = (app.opsStore.get("loggerOptions") ?? {}) as dict<string, any>;
-    let created = loggingmod.defaultLogger(
-        (app.opsStore.get("appName") ?? "gebweb") as string,
-        (options["level"] ?? "") as string,
-        (options["format"] ?? "") as string
-    );
+    any created = null;
+    if (app.logSinks != null) {
+        let sinks = app.logSinks as logsinksmod.SinkSet;
+        created = log.custom(sinks, {"level": sinks.minLevel()});
+    } else {
+        created = loggingmod.defaultLogger(
+            (app.opsStore.get("appName") ?? "gebweb") as string,
+            (options["level"] ?? "") as string,
+            (options["format"] ?? "") as string
+        );
+    }
     app.opsStore.set("logger", created);
     app.opsStore.set("loggerIsDefault", true);
     return created;
+}
+
+/** Delivers what the `logger:` section's queued sinks (database, s3, cloudwatch) hold now. */
+export func flushLogger(GebwebApp app): void {
+    if (app.logSinks != null) {
+        (app.logSinks as logsinksmod.SinkSet).flush(false);
+    }
+}
+
+/** Counters per sink of the `logger:` section: driver, and for queued sinks queued, delivered, dropped, fallback and failures. */
+export func loggerStats(GebwebApp app): list<dict<string, any>> {
+    return app.logSinks == null ? [] : (app.logSinks as logsinksmod.SinkSet).stats();
+}
+
+func logAppName(GebwebApp app): string {
+    return (app.opsStore.get("appName") ?? "gebweb") as string;
+}
+
+/* `sinks`, or the section's own `driver` as its only sink; `level` and `format` are defaults a sink may override. */
+func buildLogSinks(GebwebApp app, dict<string, any> settings): logsinksmod.SinkSet {
+    list<any> specs = [];
+    if (settings.contains("sinks")) {
+        specs = settings["sinks"] as list<any>;
+    } else {
+        dict<string, any> single = {};
+        for (key, value in settings) {
+            if (key != "level" && key != "format") {
+                single[key as string] = value;
+            }
+        }
+        specs = [single];
+    }
+    list<logsinksmod.Sink> sinks = [];
+    for (int i = 0; i < specs.length(); i += 1) {
+        string where = "gebweb config: section logger, sink " + (i as string);
+        if (!(specs[i] instanceof dict)) {
+            throw ValueError(where + " must be a mapping");
+        }
+        let spec = specs[i] as dict<string, any>;
+        configmod.checkLogSink(where, spec, true);
+        string level = (spec["level"] ?? settings["level"] ?? "debug") as string;
+        string format = (spec["format"] ?? settings["format"] ?? (loggingmod.wantsJson() ? "json" : "text")) as string;
+        sinks.push(buildLogSink(app, spec, where, logsinksmod.levelRank(level), format));
+    }
+    return logsinksmod.SinkSet(sinks, func(): string { return logAppName(app); });
+}
+
+func buildLogSink(GebwebApp app, dict<string, any> spec, string where, int rank, string format): logsinksmod.Sink {
+    string driver = spec["driver"] as string;
+    if (driver == "stdout" || driver == "stderr") {
+        return logsinksmod.StreamSink(driver, format, rank);
+    }
+    if (driver == "file") {
+        return logsinksmod.FileSink(spec["path"] as string, format, rank);
+    }
+    dict<string, any> options = {};
+    for (key, value in spec) {
+        options[key as string] = value;
+    }
+    if (driver == "syslog") {
+        if (!options.contains("app")) {
+            options["app"] = logAppName(app);
+        }
+        return logsinksmod.SyslogSink(options, rank);
+    }
+    if (driver == "database") {
+        string name = (spec["connection"] ?? "default") as string;
+        let deliver = logsinksmod.databaseDelivery(
+            func(): db.Connection { return connection(app, name); },
+            (spec["table"] ?? "gebweb_logs") as string,
+            (spec["install"] ?? true) as bool
+        );
+        return logsinksmod.QueuedSink("database", rank, deliver, spec);
+    }
+    awsCredentials(options, where);
+    if (driver == "s3") {
+        let storage = storagemod.s3Storage(options);
+        return logsinksmod.QueuedSink(
+            "s3",
+            rank,
+            logsinksmod.s3Delivery(storage, (spec["prefix"] ?? "") as string),
+            spec
+        );
+    }
+    let client = logsinksmod.CloudWatchClient(
+        options,
+        func(): string { return logsinksmod.defaultStreamName(logAppName(app)); }
+    );
+    return logsinksmod.QueuedSink("cloudwatch", rank, logsinksmod.cloudwatchDelivery(client), spec);
 }
 
 /* Resolved per message so a later app name or useLogger call still applies. */

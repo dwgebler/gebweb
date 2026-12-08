@@ -58,8 +58,8 @@ GET     /                             HomeController.index
 For normal execution, `gebweb.cli` discovers imported controllers and
 services, opens the configured listeners and waits until the server stops.
 It installs SIGINT and SIGTERM handlers for graceful shutdown. The `ops`
-section, or `gebweb.useOps(app)` in code, adds health and readiness
-endpoints; see [health checks](32-health-checks.md).
+section adds health and readiness endpoints; see
+[health checks](32-health-checks.md).
 
 ## Running the app and passing arguments
 
@@ -165,12 +165,14 @@ GET     /                             HomeController.index
 See [Database connections](06b-database-connections.md) and
 [Configuration](29-services-yaml.md#databases).
 
-An entry point can instead open a resource itself, register it for
-constructor injection and own its cleanup; a `db.Connection` registered in
-code replaces the configured default, which the framework then never opens.
-The controller borrows it. Framework logs go to stderr so stdout remains
-available for command output:
+The alternative, for a connection that configuration cannot describe, is an
+entry point that opens it, registers it for constructor injection and owns
+its cleanup. A `db.Connection` registered in code replaces the configured
+default, which the framework then never opens; the controller borrows it.
+This one also supplies its own framework logger in code, `log.stderr()`, so
+stdout remains available for command output:
 
+<!-- doctest:code-config shows the code alternative to the database section -->
 <!-- doctest:run file=main.gb -->
 ```gb
 module main;
@@ -205,7 +207,6 @@ export func main(list<string> args): int {
     });
     try {
         gebweb.registerInstance(app, db.Connection, conn);
-        gebweb.useOps(app);
         gebweb.cli(app, defaults);
     } finally {
         gebweb.shutdown(app);
@@ -240,7 +241,7 @@ A failed CLI startup ends that app's lifecycle; create a new app to retry.
 | Discover imported controllers and tagged services | Gebweb, when preparing the app. |
 | Start HTTP/TLS listeners and install signal handlers | `gebweb.cli`. |
 | Stop tracked listeners and drain requests | `gebweb.shutdown`, called by the CLI on a termination signal. |
-| Start and drain an enabled in-process job worker | Gebweb, when the `jobs` section sets `inProcessWorker: true` (or `useJobs(..., {"inProcessWorker": true})` does). |
+| Start and drain an enabled in-process job worker | Gebweb, when the `jobs` section sets `inProcessWorker: true`. |
 | Close a database, cache client or other resource you supplied | Your named `onShutdown` hook. DI registration does not transfer ownership. |
 | Stop your own background tasks | Your task's shutdown contract; observe `isDraining` and join the task before closing resources it uses. |
 
@@ -251,10 +252,11 @@ it again. It is not an after-listen notification. `app.stopping` and
 `app.stopped` observe shutdown; use `onShutdown` for resource cleanup. See
 [lifecycle events](19-events.md#framework-lifecycle-events).
 
-A reusable `build(conn)` factory is useful when tests and production share
-configuration. It should register or use the supplied connection and leave
-ownership with the caller, as in the [bookmarks application](examples/bookmarks/index.html).
-The minimal server above needs no factory or connection.
+A reusable `build(opts = {})` factory that passes `opts` to `gebweb.app`, as
+in [Getting started](01-getting-started.md#building-the-app), lets tests and
+production share configuration: a test passes
+`{"connections": {"default": "sqlite::memory:"}}` and the framework still owns
+the connection. The minimal server above needs no factory.
 
 ## Development mode
 
@@ -430,7 +432,7 @@ budget, then the shutdown hooks run. The process exits 0 when every phase
 finished in time, and 1 when a phase timed out or a hook failed (the last
 line then reads `stopped with N problem(s)`). A second Ctrl+C or SIGTERM
 during shutdown exits immediately with code 130. Pair with the `ops` section
-(or `gebweb.useOps(app)`) so the orchestrator actually polls `/readyz`.
+so the orchestrator actually polls `/readyz`.
 
 ### Shutdown hooks
 
@@ -469,8 +471,8 @@ shutdown and `onShutdown` to release resources.
 
 Long-running loops the entrypoint does not own (job workers,
 scheduler ticks) should poll `gebweb.isDraining(app)` and exit when
-it flips. The in-process job worker (`jobs: { inProcessWorker: true }`, or
-`useJobs(app, conn, {"inProcessWorker": true})`) does this itself, and
+it flips. The in-process job worker (`jobs: { inProcessWorker: true }`) does
+this itself, and
 shutdown waits up to the same deadline for its in-flight jobs.
 
 ## Logging
@@ -487,13 +489,72 @@ line on stdout, with structured fields such as `durationMs`, `status` and
 `hook`.
 
 A `logger` section sets the lowest level written and the format:
-`logger: { level: warn, format: json }` (see
-[Configuration](29-services-yaml.md#secrets-and-logging)).
+`logger: { level: warn, format: json }`. Its `sinks` send the same entries
+to several destinations at once, each with its own `level` and, for
+`stdout`, `stderr` and `file`, its own `format`:
 
-The section cannot choose a destination. Supply your own with
-`gebweb.useLogger(app, handle)`, which replaces the section, for
-example `log.file("/var/log/myapp.log")`, and log your own messages through
-the same handle with `gebweb.logger(app)`:
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+logger:
+  level: info
+  sinks:
+    - driver: stdout
+    - driver: database
+      level: warn
+```
+
+Log your own messages through the framework logger, `gebweb.logger(app)`.
+The database sink queues entries and writes them in batches off the
+request path; `gebweb.flushLogger(app)` delivers what is queued now and
+`gebweb.loggerStats(app)` reports each sink's counters:
+
+<!-- doctest:run file=main.gb -->
+```gb
+module main;
+import gebweb;
+import io;
+import log;
+
+export func main(list<string> args): int {
+    let app = gebweb.app([]);
+    let logger = gebweb.logger(app);
+    log.info(logger, "cache warmed", {"entries": 120});
+    log.warn(logger, "disk almost full", {"freePercent": 4});
+    gebweb.flushLogger(app);
+    let rows = gebweb.connection(app).query("SELECT level, message, context, app FROM gebweb_logs").all();
+    io.println(rows);
+    io.println(gebweb.loggerStats(app));
+    return 0;
+}
+```
+
+```text
+gebweb: cache warmed
+gebweb: disk almost full
+[{"level": "warn", "message": "disk almost full", "context": "{\"freePercent\":4}", "app": "gebweb"}]
+[{"driver": "stdout"}, {"driver": "database", "queued": 0, "delivered": 1, "dropped": 0, "fallback": 0, "failures": 0}]
+```
+
+The drivers are `stdout`, `stderr`, `file`, `syslog`, `database`, `s3` and
+`cloudwatch`; [Configuration](29-services-yaml.md#logger-sinks) lists their
+keys. A `file` sink follows external rotation: it opens the path for each
+write, so after `logrotate` moves or truncates the file the next line lands
+in the new one. Gebweb does not rotate files itself.
+
+The `database`, `s3` and `cloudwatch` sinks never block a request. Each
+keeps a bounded queue (`bufferSize`, 10000 entries) that a background task
+delivers whenever `batchSize` entries (100) are waiting or `flushMs` (1000)
+has passed. When the queue is full the oldest entry is dropped, and the
+drop count is reported on stderr every ten seconds. A batch that fails
+three times is reported once on stderr and its entries are written there
+as JSON lines. `gebweb.shutdown` delivers what the database sink holds
+before it closes the connections, and the other sinks after its final
+message.
+
+`gebweb.useLogger(app, handle)` replaces the section with a `log` handle
+built in code, for example `log.file("/var/log/myapp.log")`:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -523,5 +584,5 @@ middleware keeps its own access log instead, without the extra line.
   `GOGC=200` plus a `GOMEMLIMIT` below your container limit, then
   measure (`GOGC=200 GOMEMLIMIT=1GiB ./myapp`).
 - Request bodies are capped at 10 MB by default
-  (`gebweb.useMaxBodyBytes` / `@MaxBody` adjust; see the security
+  (the `maxBodyBytes` section and `@MaxBody` adjust it; see the security
   chapter).

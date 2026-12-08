@@ -66,15 +66,9 @@ false
 | `cspReportOnly` | `false` | Use the report-only CSP header instead of enforcement. |
 | `hsts` | Omitted | HSTS settings; omitted means no HSTS header. |
 
-The options are the section's keys. In code, `gebweb.useSecurity(app, opts)`
-takes the same options; a call given options wins over the section, a bare
-`gebweb.useSecurity(app)` reads it, and `gebweb doctor` reports a section that
-code overrides. A `useSecurity` call installs its middleware where the call is,
-so make it before any before-middleware gate. The later examples call
-`useSecurity` so each is complete on its own.
-
-Suppressing a header stops this middleware adding it; it does not remove a
-header already supplied elsewhere. For example, a same-origin framing policy:
+The options are the section's keys. Suppressing a header stops this
+middleware adding it; it does not remove a header already supplied elsewhere.
+For example, a same-origin framing policy:
 
 ```yaml
 security:
@@ -82,7 +76,11 @@ security:
   referrerPolicy: no-referrer
 ```
 
-The same in code:
+A test or a policy computed at runtime can pass the same options to
+`gebweb.useSecurity(app, opts)` instead. A call given options wins over the
+section, a bare `gebweb.useSecurity(app)` reads it, and `gebweb doctor`
+reports a section that code overrides. A `useSecurity` call installs its
+middleware where the call is, so make it before any before-middleware gate:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -94,6 +92,7 @@ gebweb.useSecurity(app, {"frameOptions": "SAMEORIGIN", "referrerPolicy": "no-ref
 The default application limit is 10 * 1024 * 1024 bytes. The `maxBodyBytes`
 section changes it:
 
+<!-- doctest:file config/services.yaml -->
 ```yaml
 maxBodyBytes:
   maxBytes: 1024
@@ -120,9 +119,7 @@ class SmallUpload {
     }
 }
 
-let app = gebweb.app();
-gebweb.useMaxBodyBytes(app, 1024);
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app());
 io.println(client.request("POST", "/upload", "four", {}).status);
 io.println(client.request("POST", "/upload", "larger", {}).status);
 ```
@@ -132,7 +129,7 @@ io.println(client.request("POST", "/upload", "larger", {}).status);
 413
 ```
 
-`useMaxBodyBytes(app, 0)` disables the app cap. A route cap can tighten a
+`maxBytes: 0` disables the app cap. A route cap can tighten a
 positive app/server cap; it cannot make an already rejected request acceptable.
 The WAF's optional body limit is separate and produces a WAF match/403; use
 server limits to bound the bytes accepted from a connection. In-process
@@ -154,9 +151,11 @@ Create `templates/secure.html`:
 <script nonce="{{ cspNonce }}">document.title = 'Ready';</script>
 ```
 
-In configuration, a policy with a script nonce is:
+Configure views and a policy with a script nonce:
 
+<!-- doctest:file config/services.yaml -->
 ```yaml
+views: {}
 security:
   csp:
     defaultSrc: ["'self'"]
@@ -165,9 +164,8 @@ security:
     baseUri: ["'self'"]
 ```
 
-This program sets the same policy in code and checks that the template nonce
-matches its response header and that another request gets a different nonce,
-without printing random values:
+This program checks that the template nonce matches its response header and
+that another request gets a different nonce, without printing random values:
 
 <!-- doctest:run -->
 ```gb
@@ -182,17 +180,7 @@ class SecurePage extends gebweb.Controller {
     }
 }
 
-let app = gebweb.app();
-gebweb.useViews(app, "templates");
-gebweb.useSecurity(app, {
-    "csp": {
-        "defaultSrc": ["'self'"],
-        "scriptSrc": ["'self'", "'nonce'"],
-        "objectSrc": ["'none'"],
-        "baseUri": ["'self'"],
-    },
-});
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app());
 let first = client.get("/secure");
 let second = client.get("/secure");
 string policy = first.headers["Content-Security-Policy"] as string;
@@ -227,8 +215,16 @@ by the corresponding directive.
 
 ### Report-only mode
 
-Trial a policy before enforcing it with `cspReportOnly: true` in the section,
-or in code:
+Trial a policy before enforcing it with `cspReportOnly: true`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+security:
+  csp:
+    defaultSrc: ["'self'"]
+    reportUri: ["/csp-report"]
+  cspReportOnly: true
+```
 
 <!-- doctest:run -->
 ```gb
@@ -236,10 +232,6 @@ import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useSecurity(app, {
-    "csp": {"defaultSrc": ["'self'"], "reportUri": ["/csp-report"]},
-    "cspReportOnly": true,
-});
 let response = gebweb.TestClient(app).get("/missing");
 io.println(response.headers.contains("Content-Security-Policy-Report-Only"));
 io.println(response.headers.contains("Content-Security-Policy"));
@@ -267,13 +259,6 @@ security:
     preload: false
 ```
 
-The same in code:
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useSecurity(app, {"hsts": {"maxAge": 31536000, "includeSubdomains": true, "preload": false}});
-```
-
 | HSTS key | Default when `hsts` is present | Meaning |
 |----------|--------------------------------|---------|
 | `maxAge` | `31536000` | Browser policy lifetime in seconds. |
@@ -286,15 +271,15 @@ especially for subdomains and preload deployments.
 ## Asset responses
 
 Assets run application middleware by default, including security headers and
-WAF checks. `middleware: false` on `useStaticAssets` bypasses those chains;
+WAF checks. `middleware: false` in the `staticAssets` section bypasses those chains;
 lifecycle notifications still run. Serve untrusted uploads from a separate
 origin with suitable content types and disposition. CSP on an HTML page does
 not make arbitrary same-origin uploaded content safe.
 
 ## Overriding the defaults
 
-Configure security once, in the section or with one `useSecurity` call. Set
-its options rather than stacking multiple installations. After-middleware runs in reverse registration
+Configure security once, in the section. Set its options rather than stacking
+multiple installations. After-middleware runs in reverse registration
 order; if another middleware also writes a header, ordering determines which
 value survives.
 
@@ -302,7 +287,7 @@ value survives.
 
 `gebweb.securityHeaders(opts)` is a separate lightweight middleware factory for
 the basic headers. It does not mint CSP nonces or publish view context. Prefer
-`useSecurity` when configuring CSP or HSTS.
+the `security` section when configuring CSP or HSTS.
 
 ## Configuration
 
@@ -323,7 +308,8 @@ the section, and `gebweb doctor` reports the section it overrides. See [Feature 
 
 ## Reference
 
-Use `gebweb.useSecurity(app, opts = {})` for browser headers and
-`gebweb.useMaxBodyBytes(app, maxBytes)` for the app body cap. Use the dedicated
+The `security` and `maxBodyBytes` sections configure browser headers and the
+app body cap; `gebweb.useSecurity(app, opts = {})` and
+`gebweb.useMaxBodyBytes(app, maxBytes)` are their code forms. Use the dedicated
 [WAF chapter](27a-waf.md) for payload rules and IP controls; authentication,
 CSRF and cookie policies remain separate setup steps.

@@ -1,0 +1,80 @@
+/**
+ * Server-rendered blog: CSRF, flash, form-state rehydration, the asset
+ * pipeline and a CSP nonce in one app, with posts kept in the database.
+ */
+module blog;
+import db;
+import gebweb;
+import migrations;
+
+export class Post {
+    string title;
+    string body;
+
+    func Post(string title, string body) {
+        this.title = title;
+        this.body = body;
+    }
+}
+
+export class PostForm {
+    @Assert.notBlank
+    @Assert.maxLength(120)
+    string title;
+
+    @Assert.notBlank
+    string body;
+
+    func PostForm(string title, string body) {
+        this.title = title;
+        this.body = body;
+    }
+}
+
+func toPost(dict<string, any> row): Post {
+    return Post(row["title"] as string, row["body"] as string);
+}
+
+export class PostRepository {
+    db.Connection conn;
+
+    func PostRepository(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    func all(): list<Post> {
+        return this.conn.query("SELECT title, body FROM posts ORDER BY id").all().map(toPost);
+    }
+
+    func add(PostForm form): void {
+        this.conn.exec("INSERT INTO posts (title, body) VALUES (?, ?)", form.title, form.body);
+    }
+}
+
+@Controller("")
+export class BlogController extends gebweb.Controller {
+    PostRepository posts;
+
+    func BlogController(PostRepository posts) {
+        parent();
+        this.posts = posts;
+    }
+
+    @Get("/")
+    func index(gebweb.Request request): gebweb.Response {
+        return this.view(request, "list.html", {"title": "Blog", "posts": this.posts.all()});
+    }
+
+    @Post("/posts")
+    func create(gebweb.Request request, @Body PostForm form): dict<string, any> {
+        this.posts.add(form);
+        return this.redirectWithFlash(request, "/", "success", "Post published.");
+    }
+}
+
+/* Tests pass {"connections": {"default": "sqlite::memory:"}} to run on a throwaway database. */
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    let app = gebweb.app([], opts);
+    gebweb.connection(app).migrate(migrations.all());
+    return app;
+}

@@ -5,7 +5,14 @@ loads the user from its subject, and protects `/me` and `/admin`. Password hashe
 and roles come from trusted server configuration and code. The example account
 has only `user`, so `/admin` returns 403 even after login.
 
-Use Geblang 1.47.0 or later and Gebweb 1.11.1.
+`config/services.yaml` turns on the JWT authenticator (its `auth` section names
+the user class and the `AccountClaims` resolver) and the security headers, and
+reads the account and signing key from the environment. `src/security_app.gb`
+holds the controller, the resolver and `build()`, the app factory the entry
+point and the tests share. It is the application of
+[Building authentication](../../docs/40-authentication.md).
+
+Use Geblang 1.49.0 or later and Gebweb 1.13.0 or later.
 
 From this directory, configure the account and signing key:
 
@@ -61,7 +68,9 @@ Login attempts are rate limited; production deployments should use a shared
 limiter and account-aware abuse controls.
 
 The five tests cover credentials, identity/role gates, invalid tokens and
-configuration.
+configuration. They set the three variables themselves and build the app with
+`security_app.build()`, so run them from this directory, where
+`config/services.yaml` is found.
 
 Run `GEBLANG_BIN=/path/to/geblang ./verify.sh` to verify both runtimes, cache
 reuse, imported custom authenticators, real HTTP requests and standalone builds.
@@ -73,6 +82,9 @@ For a standalone build:
 geblang build --entry main --out /tmp/gebweb-auth-example .
 /tmp/gebweb-auth-example
 ```
+
+Run the binary from a directory holding `config/services.yaml`; the
+configuration is read at startup, not compiled in.
 
 Use `--host`, `--port`, `GEBWEB_HOST` or `GEBWEB_PORT` to override
 `127.0.0.1:8080`. CLI help works before credentials are loaded. Use TLS at the server or trusted reverse

@@ -15,8 +15,10 @@ related rows load only when you ask for them.
 takes the column with its exact name, its snake_case name (`createdAt` reads
 `created_at`), or the name given by `@Column("name")`, and values are
 converted to the field types. The Geblang manual's database reference
-describes the rules in full.
+describes the rules in full. This example builds a `gebweb.Database` by hand
+around its own connection to show the mapper alone:
 
+<!-- doctest:code-config shows the row mapper on a hand-built gebweb.Database -->
 <!-- doctest:run -->
 ```gb
 import db;
@@ -50,8 +52,16 @@ first
 ```
 
 In an application, inject `gebweb.Database` rather than building one, so the
-queries join the request's transaction; see
-[Request transactions](06c-transactions.md).
+queries use the configured connection and join the request's transaction; see
+[Request transactions](06c-transactions.md). The rest of this chapter does
+that, with a throwaway in-memory database declared in
+`config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
 
 ## Declaring an entity
 
@@ -130,16 +140,17 @@ variant name.
 
 `gebweb.SqlRepository<T>(database, EntityClass)` takes a `gebweb.Database`
 (or a plain `db.Connection`, which never joins a request transaction). Use it
-directly, or subclass it to add your own queries, as `BookRepository` does:
+directly, or subclass it to add your own queries, as `BookRepository` does.
+`gebweb.database(app)` returns the app's `gebweb.Database` over the default
+connection:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import library;
 
-let database = gebweb.Database(db.Connection("sqlite", ":memory:"));
+let database = gebweb.database(gebweb.app([], {"docs": false}));
 library.schema(database);
 let books = library.BookRepository(database);
 
@@ -247,12 +258,11 @@ listing authors with their books never runs a query per author:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import library;
 
-let database = gebweb.Database(db.Connection("sqlite", ":memory:"));
+let database = gebweb.database(gebweb.app([], {"docs": false}));
 library.schema(database);
 database.exec("insert into authors (name) values ('Ada'), ('Grace')");
 database.exec(
@@ -294,15 +304,7 @@ such as `BookRepository` also needs no registration: it is built like any
 other class and gets `gebweb.Database` injected.
 `gebweb.repositoryFor(app, Entity)` returns the app's repository for an
 entity. Repositories use the app's `gebweb.Database`, so the app needs a
-default connection: a `database` section in `config/services.yaml`, or a
-`db.Connection` registered with `gebweb.registerInstance` before adding
-controllers that ask for one.
-
-<!-- doctest:file config/services.yaml -->
-```yaml
-database:
-  url: "sqlite::memory:"
-```
+default connection from its `database` section.
 
 Repositories run every statement through `gebweb.Database`, so their writes
 join a `@Transactional` request and roll back with it:

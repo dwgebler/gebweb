@@ -17,7 +17,6 @@ so concurrent requests cannot overwrite one another's increments. Put it in
 <!-- doctest:file metrics_app.gb -->
 ```gb
 import gebweb;
-import log;
 import store;
 
 export class Metrics {
@@ -58,17 +57,14 @@ class MetricsController {
     }
 }
 
-export func build(Metrics counters): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.useLogger(app, log.stderr());
-    gebweb.registerInstance(app, Metrics, counters);
-    return app;
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
 }
 ```
 
-Register the shared instance before the first request, when controllers are
-constructed. This runnable check exercises the route and then calls the same
-service from several tasks. Only the parent task modifies the task-handle list,
+The container builds one `Metrics` and injects it into the controller.
+This runnable check resolves that same instance, exercises the route and then
+calls the service from several tasks. Only the parent task modifies the task-handle list,
 and it observes every task's result before reading the final count:
 
 <!-- doctest:run -->
@@ -78,8 +74,8 @@ import gebweb;
 import io;
 import metrics_app;
 
-let counters = metrics_app.Metrics();
-let app = metrics_app.build(counters);
+let app = metrics_app.build();
+let counters = gebweb.resolve(app, metrics_app.Metrics) as metrics_app.Metrics;
 let response = gebweb.TestClient(app).request("POST", "/metrics/hit", null, {});
 io.println(response.status);
 io.println(counters.count("/metrics/hit"));

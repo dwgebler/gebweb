@@ -55,11 +55,8 @@ messaging:
 ```
 
 The handle opens when the app starts and closes at shutdown, and
-`MESSAGING_ORDERS_URL` overrides its URL. In code, the language's
-`messaging.connect` factory builds the same handle and
-`gebweb.useMessageQueue(app, "orders", queue)` registers it; the
-[connection example below](#handles-queues-and-topics) shows its options.
-Then start a dedicated worker with `gebweb.runMessageWorker(app)`, or the
+`MESSAGING_ORDERS_URL` overrides its URL; [Handles, queues and
+topics](#handles-queues-and-topics) lists the keys. Then start a dedicated worker with `gebweb.runMessageWorker(app)`, or the
 [CLI worker command](15-cli.md). The worker prepares discovery, consumes
 messages, acknowledges successful handling and closes its selected handles
 when it stops. Keep business effects idempotent because deliveries may repeat.
@@ -76,7 +73,8 @@ fixed batch, retains unacknowledged messages in a `store.Store`, and implements
 both the queue and cooperative-consumption contracts. It returns when its batch
 is empty, so examples need no sleeps or background service. A custom queue is
 code-only: the `messaging` section has no key that names a class, so the
-examples register the instance with `gebweb.useMessageQueue`.
+examples register the instance with `gebweb.useMessageQueue`, the code form
+of a section entry.
 
 Put it in `src/batch_queue.gb`:
 
@@ -140,6 +138,7 @@ export class BatchQueue implements messaging.MessageQueue, messaging.ManagedMess
 Register the handle before discovery. The tag lets discovery construct the
 handler through DI; constructor dependencies can be registered in the usual way:
 
+<!-- doctest:code-config a test fixture queue stands in for a broker and has no section form -->
 <!-- doctest:run -->
 ```gb
 /** @allowUnusedImports */
@@ -178,18 +177,22 @@ until it is stopped, rather than returning on an empty poll.
 
 ## Handles, queues and topics
 
+The `messaging` section declares the handles: each entry takes a URL
+(`amqp://`, `amqps://`, `stomp://`, `stomp+ssl://`, `kafka://`) or a `driver`
+with its keys, and `kind: topic` makes it a topic. `MESSAGING_<NAME>_URL`
+overrides a handle's URL. See
+[Configuration](29-services-yaml.md#message-broker-handles).
+
+In code, for handles a section cannot describe such as the fixture above:
+
 | Registration | Handle | Dispatch |
 |--------------|--------|----------|
 | `gebweb.useMessageQueue(app, name, handle)` | Queue from `messaging.connect(opts)` or a compatible custom queue | Drive its consume loop. |
 | `gebweb.useMessageTopic(app, name, handle)` | Topic from `messaging.topic(opts)` or a compatible custom topic | Drive its subscribe loop. |
 | `gebweb.registerMessageHandlers(app, instances)` | Already-constructed handler instances | Register decorated methods without DI construction. |
 
-The `messaging` section declares the handles: each entry takes a URL
-(`amqp://`, `amqps://`, `stomp://`, `stomp+ssl://`, `kafka://`) or a `driver`
-with its keys, and `kind: topic` makes it a topic. `MESSAGING_<NAME>_URL`
-overrides a handle's URL. Registering any handle in code replaces the whole
-section, and `gebweb doctor` reports the section it overrides. See
-[Configuration](29-services-yaml.md#message-broker-handles).
+Registering any handle in code replaces the whole section, and
+`gebweb doctor` reports the section it overrides.
 
 The registration name is an application label matched exactly by `@OnMessage`;
 it need not equal a broker queue, topic or consumer-group name. Registering a
@@ -222,22 +225,7 @@ messaging:
     durable: true
 ```
 
-The same handle in code:
-
-<!-- doctest:fragment context=app -->
-```gb
-import messaging;
-
-let queue = messaging.connect({
-    "driver": "rabbitmq",
-    "url": "amqp://localhost:5672/",
-    "queue": "orders",
-    "durable": true,
-});
-gebweb.useMessageQueue(app, "orders", queue);
-```
-
-Either form requires a running RabbitMQ service when the app starts. Provision
+The handle requires a running RabbitMQ service when the app starts. Provision
 credentials, broker permissions and the intended queue/exchange topology for
 your environment. Do not put real connection secrets in source examples.
 
@@ -271,6 +259,7 @@ special early-rejection mechanism here.
 This example shows a failed delivery remaining unacknowledged even though a
 peer handler ran:
 
+<!-- doctest:code-config a test fixture queue stands in for a broker and has no section form -->
 <!-- doctest:run -->
 ```gb
 import batch_queue;
@@ -343,10 +332,8 @@ export func main(list<string> args): int {
 }
 ```
 
-Without the section, build the handle in code before `workerCli`: call
-`messaging.connect`, register it with `gebweb.useMessageQueue(app, "orders",
-queue)` and close it in a `gebweb.onShutdown` hook, since the framework closes
-only the handles it opened.
+A handle registered in code is the caller's to close, in a
+`gebweb.onShutdown` hook; the framework closes only the handles it opened.
 
 Run it with the messaging mode explicitly selected:
 

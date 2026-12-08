@@ -38,38 +38,16 @@ declared connection, so a bad URL fails before the app serves, and
 precedence rules and a runnable example are in
 [Configuration](29-services-yaml.md#databases).
 
-Registering `db.Connection` from code, as the rest of this chapter does,
-replaces the configured default; the framework never opens the default then,
-and never closes a connection it did not build.
+Registering `db.Connection` from code replaces the configured default; the
+framework never opens the default then, and never closes a connection it did
+not build. See [Opening the pool in code](#opening-the-pool-in-code).
 
 ## One pool per process
 
 `db.Connection` is a pool. Each query borrows a connection and returns it when
 the query finishes, so concurrent requests using the same `db.Connection` run
-in parallel, up to the pool's `maxOpenConns`. Open it once, in `main`:
-
-<!-- doctest:fragment context=script -->
-```gb
-func build(db.Connection conn): gebweb.GebwebApp {
-    return gebweb.app();
-}
-
-export func main(list<string> args): int {
-    cli.checkArgs(args, {"name": "orders"});
-    let conn = db.Connection({
-        "driver": "postgres",
-        "dsn": sys.getenv("DATABASE_URL") ?? "postgres://localhost/orders",
-        "maxOpenConns": 16,
-        "connMaxLifetimeMs": 1800000,
-    });
-    let app = build(conn);
-    gebweb.onShutdown(app, "database", func(): void {
-        conn.close();
-    });
-    gebweb.cli(app, {"name": "orders"});
-    return 0;
-}
-```
+in parallel, up to the pool's `maxOpenConns`. Each connection of the
+`database` section is one pool for the whole process, sized by these keys:
 
 | Option | Effect |
 |--------|--------|
@@ -149,11 +127,64 @@ state is the pool. Never keep per-request state, such as "the current user" or
 "the open transaction", in a repository's fields; see
 [Give database resources an owner](39-best-practices.md#give-database-resources-an-owner).
 The `TestClient` starts the app, which opens the connection, and
-`gebweb.shutdown` closes it. To open the pool in code instead, register it with
-`gebweb.registerInstance(app, db.Connection, conn)`, or register the
-repository built around it; a registered connection replaces the configured
-default and stays yours to close. See
-[Dependency injection](06a-dependency-injection.md#instances-and-factories).
+`gebweb.shutdown` closes it.
+
+### Opening the pool in code
+
+When a connection cannot be described in configuration, for example because
+its settings are assembled at runtime, the entry point can open the pool,
+register it as `db.Connection` and own its cleanup. A registered connection
+replaces the configured default, which the framework then never opens, and
+stays yours to close:
+
+<!-- doctest:code-config shows the code alternative to the database section -->
+<!-- doctest:run file=main.gb -->
+```gb
+module main;
+import db;
+import gebweb;
+import gebweb.cli as cli;
+import sys;
+
+@Controller("/orders")
+class OrderController {
+    db.Connection conn;
+
+    func OrderController(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    @Get("/count")
+    func count(): dict<string, any> {
+        return this.conn.queryOne("SELECT count(*) AS n FROM orders") as dict<string, any>;
+    }
+}
+
+export func main(list<string> args): int {
+    cli.checkArgs(args, {"name": "orders"});
+    let conn = db.Connection({
+        "driver": "sqlite",
+        "dsn": sys.getenv("ORDERS_DB") ?? "orders.db",
+        "maxOpenConns": 4,
+    });
+    let app = gebweb.app();
+    gebweb.onShutdown(app, "database", func(): void {
+        conn.close();
+    });
+    gebweb.registerInstance(app, db.Connection, conn);
+    gebweb.cli(app, {"name": "orders"});
+    return 0;
+}
+```
+
+```text
+METHOD  PATH                          HANDLER
+GET     /orders/count                 OrderController.count
+```
+
+The shutdown hook closes the pool after the server stops taking requests.
+[Deployment](37-deployment.md#setup-and-resource-ownership) shows how to keep
+cleanup correct when setup fails before serving.
 
 ## Transactions
 
@@ -201,13 +232,13 @@ client
 server limit     maxConcurrent / queueSize / onOverload   (gebweb.cli "server" options)
   |              at the cap: reject with 503, queue, or drop
   v
-admission gate   gebweb.useAdmissionControl                (app setting)
+admission gate   maxConcurrent                             (admissionControl section)
   |              at the cap: 503 with Retry-After, no queue
   v
 handler
   |
   v
-database pool    maxOpenConns                              (db.Connection option)
+database pool    maxOpenConns                              (database section)
                  at the cap: wait for a free connection
 ```
 
@@ -233,12 +264,11 @@ reaches the app. A WebSocket connection holds a slot for its whole life.
 
 ### Admission gate
 
-An `admissionControl` section with `maxConcurrent: N`, or
-`gebweb.useAdmissionControl(app, {"maxConcurrent": N})` in code, counts
-requests inside the app. Above `N`, a request gets an immediate 503 with `Retry-After: 1`
+An `admissionControl` section with `maxConcurrent: N` counts requests inside
+the app. Above `N`, a request gets an immediate 503 with `Retry-After: 1`
 before any middleware or handler runs; an `onOverload` callable returning a
 response replaces that answer, and since it is a callable it is passed in
-code only. It never queues. Use it to shed load with your
+code only, to `gebweb.useAdmissionControl`. It never queues. Use it to shed load with your
 own response, or when a platform you do not control sets the server limit.
 When you set both, keep the admission limit below the server's
 `maxConcurrent`, or it never triggers. See
@@ -302,8 +332,7 @@ clients would rather wait.
 
 ## Workers and the connection budget
 
-A `jobs` section, like `gebweb.useJobs(app)`, keeps the job table in the
-default database. An in-process worker (`inProcessWorker: true`) shares the
+A `jobs` section keeps the job table in the default database. An in-process worker (`inProcessWorker: true`) shares the
 app's pool, so its
 jobs compete with requests for connections. A worker run as its own process
 (`gebweb worker`) opens its own pool. Count every pool against the database's
@@ -350,8 +379,11 @@ SQLite allows one writer at a time, whatever the pool size:
 
 ## Testing
 
-Tests pass an in-memory SQLite connection to the same `build` the entry point
-uses, so the wiring is exercised exactly as in production. An in-memory pool
+Tests build the same app as the entry point with
+`{"connections": {"default": "sqlite::memory:"}}` passed through to
+`gebweb.app`, or with `database: {url: "sqlite::memory:"}` in the test
+configuration, so the wiring is exercised exactly as in production. An
+in-memory pool
 has a single connection, so a test that holds a cursor or transaction open
 while issuing another query through the pool waits forever. Close cursors and
 finish transactions before the next query, which is the same discipline
@@ -359,6 +391,9 @@ production code needs.
 
 ## Reference
 
+- The `database` section: `url`, the pool and SQLite options below, and
+  `connections`; see [Configuration](29-services-yaml.md#databases).
+- `gebweb.connection(app, name = "default")`: a configured connection.
 - `db.Connection({...})` options: `driver`, `dsn`, `maxOpenConns`,
   `maxIdleConns`, `connMaxLifetimeMs`, `connMaxIdleTimeMs`; for SQLite also
   `wal`, `busyTimeoutMs`, `txLock` and the other pragmas in the Geblang

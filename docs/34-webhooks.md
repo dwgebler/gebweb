@@ -2,8 +2,7 @@
 
 <!-- doctest:strict -->
 
-A `webhooks` section in `config/services.yaml` (or `gebweb.useWebhooks` in
-code) adds an in-memory subscription registry and a dispatcher backed by the
+A `webhooks` section in `config/services.yaml` adds an in-memory subscription registry and a dispatcher backed by the
 [job queue](18-background-jobs.md). Dispatch writes one job per matching
 subscription. A worker later signs and POSTs each delivery; the HTTP request
 that enqueues it still pays for the database writes.
@@ -148,12 +147,9 @@ This runnable check exercises the receiver with valid and invalid signatures:
 import gebweb;
 import gebweb.webhooks as webhooks;
 import io;
-import log;
 import webhook_receiver;
 
-let app = gebweb.app();
-gebweb.useLogger(app, log.stderr());
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app());
 string body = '{"id":"u1"}';
 string signature = webhooks.defaultSign(body, "example-secret");
 io.println(client.request("POST", "/hooks/inbound", body, {

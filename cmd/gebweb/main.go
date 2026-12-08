@@ -206,7 +206,7 @@ func printNewHelp(w io.Writer) {
 	fmt.Fprintln(w, "  .env                   GEBWEB_PORT, DATABASE_URL (a URL such as")
 	fmt.Fprintln(w, "                         sqlite:./app.db) and, for app, a random CSRF_SECRET")
 	fmt.Fprintln(w, "  .env.test              the test DATABASE_URL, read when GEBWEB_ENV=test")
-	fmt.Fprintln(w, "  src/main.gb            entry point: gebweb.cli(app.build(), ...)")
+	fmt.Fprintln(w, "  src/main.gb            entry point: cli.checkArgs, then gebweb.cli(app.build(), ...)")
 	fmt.Fprintln(w, "  src/app.gb             build(opts): the app; connections come by injection")
 	fmt.Fprintln(w, "  src/main_test.gb       TestClient suite on an in-memory SQLite database")
 	fmt.Fprintln(w, "  a sample controller, model, repository and migration; for app a")

@@ -20,7 +20,7 @@ any enqueued jobs):
 
 ```sh
 cd examples/feature_tour
-gebweb worker
+gebweb worker --entry main.gb
 ```
 
 Tests:
@@ -34,7 +34,7 @@ geblang test tests/
 
 | Feature                       | Where                                                                |
 |-------------------------------|----------------------------------------------------------------------|
-| `gebweb.useApiKeyAuth`        | `main.gb`, `tests/tasks_test.gb` (X-API-Key header)                  |
+| API-key auth (`auth` section) | `DemoApiKeys` in `src/app.gb` (X-API-Key header)                     |
 | `@RequiresPermission`         | `TaskController.delete` requires `tasks.delete`                      |
 | Cursor pagination             | `TaskController.list` returns `nextCursor`                           |
 | Query DSL                     | `TaskRepo.listOwned`, `TaskRepo.purgeOldCompleted`                   |
@@ -52,7 +52,8 @@ geblang test tests/
 feature_tour/
     geblang.yaml
     README.md
-    main.gb                       # wiring (HTTP + worker branch)
+    config/services.yaml          # the features: database, auth, views, jobs, ...
+    main.gb                       # entry point (HTTP or worker)
     src/
         app.gb                    # controllers, repo, models
         handlers.gb               # event subscriber, job, scheduled task
@@ -90,12 +91,15 @@ curl -X POST localhost:8080/tasks/<id>/attachment \
 
 ## Notes
 
-- The app uses an in-memory SQLite database; restart wipes state.
-  Swap to a file-backed `db.connect("sqlite", "./app.db")` for
-  persistence.
-- Storage uses `gebweb.memoryStorage()`; swap to
-  `gebweb.localStorage("/srv/uploads").withUrlPrefix("/uploads")`
-  for disk persistence.
-- The mailer uses `gebweb.logMailer()`; swap to
-  `gebweb.smtpMailer({...})` for real delivery (see the mailer
-  chapter in `docs/`).
+- `config/services.yaml` turns every feature on; the code holds only
+  the application. Run the commands from this directory so the file is
+  found.
+- The `database` section uses in-memory SQLite; restart wipes state.
+  Set `url: "sqlite:app.db"` (or `DATABASE_URL`) for persistence.
+- The `storage` section uses the memory driver; use
+  `driver: file` with `dir` and `urlPrefix` for disk persistence.
+- The `mailer` section uses the log driver; use `driver: smtp` for
+  real delivery (see the mailer chapter in `docs/`). The tests swap
+  in `gebweb.memoryMailer()` to read what was sent.
+- The demo keys are `ada-key` (user, may delete), `carla-key` (admin)
+  and `guest-key` (user without the delete permission).

@@ -85,6 +85,9 @@ func TestScaffoldedProjectsPassTheirOwnTests(t *testing.T) {
 						t.Fatalf("main %s: %v\n%s", flag, err, out)
 					}
 				}
+				if out, err := run(nil, "run", "src/main.gb", "--prot", "1"); err == nil || !strings.Contains(out, "proj: unknown option --prot") {
+					t.Fatalf("main --prot: want an unknown-option error, got %v\n%s", err, out)
+				}
 				routes := []string{
 					"GET     /healthz                      gebweb.health\n",
 					"GET     /readyz                       gebweb.health\n",

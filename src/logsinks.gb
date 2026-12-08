@@ -1,0 +1,789 @@
+module gebweb.logsinks;
+
+/** The destinations of the `logger:` section's sinks and the fan-out handler that feeds them. */
+
+import async;
+import async.sync as sync;
+import bytes;
+import crypt;
+import datetime;
+import db;
+import io;
+import json;
+import log;
+import store;
+import sys;
+import time;
+import http;
+import gebweb.storage as storagemod;
+
+const LEVEL_RANKS = {"debug": 0, "info": 1, "warn": 2, "error": 3};
+const CLOUDWATCH_MAX_EVENTS = 10000;
+const CLOUDWATCH_MAX_BYTES = 1048576;
+const CLOUDWATCH_EVENT_OVERHEAD = 26;
+const CLOUDWATCH_MAX_EVENT_BYTES = 262144;
+const CLOUDWATCH_MAX_SPAN_MS = 86400000;
+const DROP_REPORT_MS = 10000;
+const MAX_ATTEMPTS = 3;
+
+export func levelRank(string level): int {
+    return (LEVEL_RANKS[level.lower()] ?? 0) as int;
+}
+
+/** One log entry, serialized once when it is logged. */
+export class Entry {
+    int timeMs;
+    string level;
+    string message;
+    string context;
+    string app;
+    string trace;
+
+    func Entry(int timeMs, string level, string message, string context, string app, string trace) {
+        this.timeMs = timeMs;
+        this.level = level;
+        this.message = message;
+        this.context = context;
+        this.app = app;
+        this.trace = trace;
+    }
+
+    func time(): string {
+        int ms = this.timeMs % 1000;
+        string frac = (ms as string).padStart(3, "0");
+        return datetime.format(this.timeMs // 1000, "2006-01-02T15:04:05") + "." + frac + "Z";
+    }
+
+    /** The JSON object remote sinks store: time, level, message, context and app. */
+    func record(): string {
+        return "{\"time\":"
+            + json.stringify(this.time())
+            + ",\"level\":"
+            + json.stringify(this.level)
+            + ",\"message\":"
+            + json.stringify(this.message)
+            + ",\"context\":"
+            + this.context
+            + ",\"app\":"
+            + json.stringify(this.app)
+            + "}";
+    }
+
+    /** The JSON line shape of the log module: level, message, fields and time. */
+    func logLine(): string {
+        return "{\"level\":"
+            + json.stringify(this.level)
+            + ",\"message\":"
+            + json.stringify(this.message)
+            + ",\"fields\":"
+            + this.context
+            + ",\"time\":"
+            + json.stringify(this.time())
+            + "}";
+    }
+
+    func textLine(bool stamped): string {
+        string line = this.app + ": " + this.message;
+        if (stamped) {
+            line = this.time() + " " + this.level.upper() + " " + line;
+        }
+        return this.trace.isEmpty() ? line : line + "\n" + this.trace;
+    }
+}
+
+export interface Sink {
+    func driver(): string;
+    func minRank(): int;
+    func accept(Entry entry): void;
+
+    /* Delivers what is queued; `seal` makes later entries go to stderr. */
+    func flush(bool seal): void;
+    func close(): void;
+    func stats(): dict<string, any>;
+}
+
+func fallbackLine(Entry entry): void {
+    io.stderrPrintln(entry.record());
+}
+
+/** Fans each entry out to every sink whose level admits it. */
+export class SinkSet implements log.LogInterface {
+    list<Sink> sinks;
+    callable appName;
+
+    func SinkSet(list<Sink> sinks, callable appName) {
+        this.sinks = sinks;
+        this.appName = appName;
+    }
+
+    func minLevel(): string {
+        int lowest = 3;
+        for (sink in this.sinks) {
+            if (sink.minRank() < lowest) {
+                lowest = sink.minRank();
+            }
+        }
+        return ["debug", "info", "warn", "error"][lowest];
+    }
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        int rank = levelRank(level);
+        ?Entry entry = null;
+        for (sink in this.sinks) {
+            if (rank < sink.minRank()) {
+                continue;
+            }
+            if (entry == null) {
+                entry = newEntry(level, message, fields, (this.appName)() as string);
+            }
+            try {
+                sink.accept(entry as Entry);
+            } catch (Error e) {
+                io.stderrPrintln(
+                    "gebweb logger: the " + sink.driver() + " sink failed: " + e.message
+                );
+                fallbackLine(entry as Entry);
+            }
+        }
+    }
+
+    func flush(bool sealDatabase): void {
+        for (sink in this.sinks) {
+            sink.flush(sealDatabase && sink.driver() == "database");
+        }
+    }
+
+    func close(): void {
+        for (sink in this.sinks) {
+            sink.close();
+        }
+    }
+
+    func stats(): list<dict<string, any>> {
+        list<dict<string, any>> out = [];
+        for (sink in this.sinks) {
+            out.push(sink.stats());
+        }
+        return out;
+    }
+}
+
+func newEntry(string level, string message, dict<string, any> fields, string app): Entry {
+    string context = "{}";
+    try {
+        context = json.stringify(fields);
+    } catch (Error e) {
+        context = json.stringify({"logError": "fields are not JSON-encodable: " + e.message});
+    }
+    let stack = fields["trace"] ?? "";
+    return Entry(
+        time.now(),
+        level.lower(),
+        message,
+        context,
+        app,
+        stack instanceof string ? stack as string : ""
+    );
+}
+
+/** stdout or stderr, as text or JSON lines. */
+export class StreamSink implements Sink {
+    string stream;
+    string format;
+    int rank;
+
+    func StreamSink(string stream, string format, int rank) {
+        this.stream = stream;
+        this.format = format;
+        this.rank = rank;
+    }
+
+    func driver(): string {
+        return this.stream;
+    }
+
+    func minRank(): int {
+        return this.rank;
+    }
+
+    func accept(Entry entry): void {
+        string line = this.format == "json" ? entry.logLine() : entry.textLine(false);
+        if (this.stream == "stderr") {
+            io.stderrPrintln(line);
+        } else {
+            io.println(line);
+        }
+    }
+
+    func flush(bool seal): void {}
+
+    func close(): void {}
+
+    func stats(): dict<string, any> {
+        return {"driver": this.stream};
+    }
+}
+
+/* Opened for each write, so an external rotation or truncation is followed and no handle outlives a request. */
+export class FileSink implements Sink {
+    string path;
+    string format;
+    int rank;
+    store.Store state;
+    sync.Mutex gate;
+
+    func FileSink(string path, string format, int rank) {
+        this.path = path;
+        this.format = format;
+        this.rank = rank;
+        this.state = store.Store();
+        this.gate = sync.Mutex();
+    }
+
+    func driver(): string {
+        return "file";
+    }
+
+    func minRank(): int {
+        return this.rank;
+    }
+
+    func accept(Entry entry): void {
+        string line = (this.format == "json" ? entry.logLine() : entry.textLine(true)) + "\n";
+        this.gate.lock();
+        try {
+            let handle = io.open(this.path, "a");
+            try {
+                io.write(handle, line);
+            } finally {
+                io.close(handle);
+            }
+            this.state.set("failing", false);
+        } catch (Error e) {
+            if (this.state.get("failing") != true) {
+                io.stderrPrintln(
+                    "gebweb logger: writing " + this.path + " failed: " + e.message + "; writing its entries to stderr"
+                );
+            }
+            this.state.set("failing", true);
+            io.stderrWrite(line);
+        } finally {
+            this.gate.unlock();
+        }
+    }
+
+    func flush(bool seal): void {}
+
+    func close(): void {}
+
+    func stats(): dict<string, any> {
+        return {"driver": "file", "path": this.path};
+    }
+}
+
+/** RFC 5424 records through the log module's syslog destination. */
+export class SyslogSink implements Sink {
+    any handle;
+    int rank;
+
+    func SyslogSink(dict<string, any> opts, int rank) {
+        dict<string, any> options = {};
+        for (key in ["network", "address", "facility", "app"]) {
+            if (opts.contains(key)) {
+                options[key] = opts[key];
+            }
+        }
+        this.handle = log.syslog(options);
+        this.rank = rank;
+    }
+
+    func driver(): string {
+        return "syslog";
+    }
+
+    func minRank(): int {
+        return this.rank;
+    }
+
+    func accept(Entry entry): void {
+        dict<string, any> fields = json.parse(entry.context) as dict<string, any>;
+        if (entry.level == "error") {
+            log.error(this.handle, entry.message, fields);
+        } else if (entry.level == "warn") {
+            log.warn(this.handle, entry.message, fields);
+        } else if (entry.level == "info") {
+            log.info(this.handle, entry.message, fields);
+        } else {
+            log.debug(this.handle, entry.message, fields);
+        }
+    }
+
+    func flush(bool seal): void {}
+
+    func close(): void {
+        log.close(this.handle);
+    }
+
+    func stats(): dict<string, any> {
+        return {"driver": "syslog"};
+    }
+}
+
+/** Buffers entries for a remote destination and delivers them in batches from a background task. */
+export class QueuedSink implements Sink {
+    string name;
+    int rank;
+    callable deliver;
+    int batchSize;
+    int flushMs;
+    int bufferSize;
+    /* Stores, because requests on other workers share this sink. */
+    store.Store state;
+    store.Store queue;
+    sync.Mutex gate;
+    sync.Mutex deliverLock;
+
+    func QueuedSink(string name, int rank, callable deliver, dict<string, any> opts) {
+        this.name = name;
+        this.rank = rank;
+        this.deliver = deliver;
+        this.batchSize = (opts["batchSize"] ?? 100) as int;
+        this.flushMs = (opts["flushMs"] ?? 1000) as int;
+        this.bufferSize = (opts["bufferSize"] ?? 10000) as int;
+        this.state = store.Store();
+        this.queue = store.Store();
+        this.gate = sync.Mutex();
+        this.deliverLock = sync.Mutex();
+        int now = time.monotonic();
+        for (key in ["head", "tail", "delivered", "dropped", "droppedReported", "fallback", "failures", "attempts"]) {
+            this.state.set(key, 0);
+        }
+        this.state.set("lastFlush", now);
+        this.state.set("lastDropReport", now);
+        let sink = this;
+        async.run(func(): void {
+            sink.run();
+        });
+    }
+
+    func driver(): string {
+        return this.name;
+    }
+
+    func minRank(): int {
+        return this.rank;
+    }
+
+    func accept(Entry entry): void {
+        bool toStderr = false;
+        this.gate.lock();
+        try {
+            if (this.state.get("sealed") == true) {
+                toStderr = true;
+            } else {
+                int head = this.state.get("head") as int;
+                int tail = this.state.incr("tail");
+                this.queue.set(tail, entry);
+                if (tail - head > this.bufferSize) {
+                    this.queue.delete(head + 1);
+                    this.state.set("head", head + 1);
+                    this.state.incr("dropped");
+                }
+            }
+        } finally {
+            this.gate.unlock();
+        }
+        if (toStderr) {
+            fallbackLine(entry);
+        }
+    }
+
+    func run(): void {
+        int tick = this.flushMs < 100 ? this.flushMs : 100;
+        if (tick < 5) {
+            tick = 5;
+        }
+        while (!this.isClosed()) {
+            time.sleep(tick);
+            if (this.isClosed()) {
+                return;
+            }
+            if (this.due()) {
+                this.flushOnce(false);
+            }
+            this.reportDrops(false);
+        }
+    }
+
+    func isClosed(): bool {
+        return this.state.get("closed") == true || this.state.get("sealed") == true;
+    }
+
+    func queued(): int {
+        return (this.state.get("tail") as int) - (this.state.get("head") as int);
+    }
+
+    func due(): bool {
+        int count = this.queued();
+        return this.state.has("pending")
+            || count >= this.batchSize
+            || (count > 0 && time.monotonic() - (this.state.get("lastFlush") as int) >= this.flushMs);
+    }
+
+    func take(): list<Entry> {
+        list<Entry> batch = [];
+        this.gate.lock();
+        try {
+            int head = this.state.get("head") as int;
+            int tail = this.state.get("tail") as int;
+            while (head < tail && batch.length() < this.batchSize) {
+                head += 1;
+                batch.push(this.queue.get(head) as Entry);
+                this.queue.delete(head);
+            }
+            this.state.set("head", head);
+            this.state.set("lastFlush", time.monotonic());
+        } finally {
+            this.gate.unlock();
+        }
+        return batch;
+    }
+
+    /* Returns false when nothing was left to deliver. */
+    func flushOnce(bool final): bool {
+        this.deliverLock.lock();
+        try {
+            list<Entry> batch = this.state.has("pending") ? this.state.get("pending") as list<Entry> : this.take();
+            if (batch.isEmpty()) {
+                return false;
+            }
+            try {
+                (this.deliver)(batch);
+                this.state.incr("delivered", batch.length());
+                this.state.set("failing", false);
+                this.state.delete("pending");
+                this.state.set("attempts", 0);
+            } catch (Error e) {
+                int attempts = this.state.incr("attempts");
+                if (final || attempts >= MAX_ATTEMPTS) {
+                    this.fallBack(batch, e.message);
+                    this.state.delete("pending");
+                    this.state.set("attempts", 0);
+                } else {
+                    this.state.set("pending", batch);
+                }
+            }
+            return true;
+        } finally {
+            this.deliverLock.unlock();
+        }
+    }
+
+    func fallBack(list<Entry> batch, string error): void {
+        this.state.incr("fallback", batch.length());
+        this.state.incr("failures");
+        if (this.state.get("failing") != true) {
+            io.stderrPrintln(
+                "gebweb logger: the " + this.name + " sink failed to deliver " + (batch.length() as string) + " entries (" + error + "); writing them to stderr"
+            );
+        }
+        this.state.set("failing", true);
+        for (entry in batch) {
+            fallbackLine(entry);
+        }
+    }
+
+    func reportDrops(bool force): void {
+        int fresh = 0;
+        this.gate.lock();
+        try {
+            int dropped = this.state.get("dropped") as int;
+            int reported = this.state.get("droppedReported") as int;
+            if (dropped > reported && (force || time.monotonic() - (this.state.get("lastDropReport") as int) >= DROP_REPORT_MS)) {
+                fresh = dropped - reported;
+                this.state.set("droppedReported", dropped);
+                this.state.set("lastDropReport", time.monotonic());
+            }
+        } finally {
+            this.gate.unlock();
+        }
+        if (fresh > 0) {
+            io.stderrPrintln(
+                "gebweb logger: the " + this.name + " sink dropped " + (fresh as string) + " entries (buffer of " + (this.bufferSize as string) + " full)"
+            );
+        }
+    }
+
+    func flush(bool seal): void {
+        while (this.flushOnce(true)) {}
+        this.reportDrops(true);
+        if (seal) {
+            this.gate.lock();
+            this.state.set("sealed", true);
+            this.gate.unlock();
+            while (this.flushOnce(true)) {}
+        }
+    }
+
+    func close(): void {
+        this.state.set("closed", true);
+        this.flush(true);
+    }
+
+    func stats(): dict<string, any> {
+        this.gate.lock();
+        try {
+            int pending = this.state.has("pending") ? (this.state.get("pending") as list<Entry>).length() : 0;
+            return {
+                "driver": this.name,
+                "queued": this.queued() + pending,
+                "delivered": this.state.get("delivered"),
+                "dropped": this.state.get("dropped"),
+                "fallback": this.state.get("fallback"),
+                "failures": this.state.get("failures"),
+            };
+        } finally {
+            this.gate.unlock();
+        }
+    }
+}
+
+/** Batches into one multi-row INSERT; `connection` resolves the connection at delivery time. */
+export func databaseDelivery(callable connection, string table, bool install): callable {
+    let installed = store.Store();
+    return func(list<Entry> batch): void {
+        let conn = connection() as db.Connection;
+        if (install && !installed.has("done")) {
+            conn.exec(
+                "CREATE TABLE IF NOT EXISTS " + table + " (logged_at VARCHAR(32) NOT NULL, level VARCHAR(8) NOT NULL, message TEXT NOT NULL, context TEXT NOT NULL, app VARCHAR(191) NOT NULL)"
+            );
+            installed.set("done", true);
+        }
+        list<string> rows = [];
+        list<any> params = [];
+        for (entry in batch) {
+            rows.push("(?, ?, ?, ?, ?)");
+            params.push(entry.time());
+            params.push(entry.level);
+            params.push(entry.message);
+            params.push(entry.context);
+            params.push(entry.app);
+        }
+        conn.exec(
+            "INSERT INTO " + table + " (logged_at, level, message, context, app) VALUES " + rows.join(", "),
+            params
+        );
+    };
+}
+
+/** One object per batch under `prefix/YYYY/MM/DD/`, newline-delimited JSON. */
+export func s3Delivery(storagemod.S3Storage storage, string prefix): callable {
+    string id = crypt.randomHex(4);
+    let sequence = store.Store();
+    string base = prefix.isEmpty() || prefix.endsWith("/") ? prefix : prefix + "/";
+    return func(list<Entry> batch): void {
+        int n = sequence.incr("n");
+        int seconds = batch[0].timeMs // 1000;
+        string key = base + datetime.format(seconds, "2006/01/02") + "/" + datetime.format(seconds, "20060102T150405Z") + "-" + id + "-" + (n as string) + ".jsonl";
+        list<string> lines = [];
+        for (entry in batch) {
+            lines.push(entry.record());
+        }
+        storage.put(key, lines.join("\n") + "\n");
+    };
+}
+
+/** CloudWatch Logs PutLogEvents client signed with SigV4. */
+export class CloudWatchClient {
+    string region;
+    string endpoint;
+    string accessKey;
+    string secretKey;
+    string sessionToken;
+    string group;
+    string stream;
+    callable defaultStream;
+    bool createGroup;
+    bool createStream;
+    store.Store state;
+
+    func CloudWatchClient(dict<string, any> opts, callable defaultStream) {
+        this.region = opts["region"] as string;
+        string endpoint = (opts["endpoint"] ?? "") as string;
+        this.endpoint = endpoint.isEmpty() ? "https://logs." + this.region + ".amazonaws.com" : endpoint.trimEnd("/");
+        this.accessKey = opts["accessKey"] as string;
+        this.secretKey = opts["secretKey"] as string;
+        this.sessionToken = (opts["sessionToken"] ?? "") as string;
+        this.group = opts["group"] as string;
+        this.stream = (opts["stream"] ?? "") as string;
+        this.defaultStream = defaultStream;
+        this.createGroup = (opts["createGroup"] ?? false) as bool;
+        this.createStream = (opts["createStream"] ?? false) as bool;
+        this.state = store.Store();
+    }
+
+    /* The default name is read at delivery time, after the app has its final name. */
+    func streamName(): string {
+        if (!this.stream.isEmpty()) {
+            return this.stream;
+        }
+        return this.state.getOrSet("stream", (this.defaultStream)()) as string;
+    }
+
+    func call(string target, dict<string, any> payload): dict<string, any> {
+        string body = json.stringify(payload);
+        int now = time.now() // 1000;
+        string amzDate = datetime.format(now, "20060102T150405Z");
+        string dateStamp = datetime.format(now, "20060102");
+        string payloadHash = crypt.sha256(body);
+        string host = this.endpoint.replace("https://", "").replace("http://", "").split("/")[0];
+        string amzTarget = "Logs_20140328." + target;
+        dict<string, string> signed = {
+            "content-type": "application/x-amz-json-1.1",
+            "host": host,
+            "x-amz-date": amzDate,
+            "x-amz-target": amzTarget,
+        };
+        dict<string, any> headers = {
+            "Content-Type": "application/x-amz-json-1.1",
+            "X-Amz-Date": amzDate,
+            "X-Amz-Target": amzTarget,
+        };
+        if (!this.sessionToken.isEmpty()) {
+            signed["x-amz-security-token"] = this.sessionToken;
+            headers["X-Amz-Security-Token"] = this.sessionToken;
+        }
+        let canonical = storagemod.canonicalRequest("POST", "/", "", signed, payloadHash);
+        let toSign = storagemod.stringToSignForSigv4(
+            amzDate,
+            dateStamp,
+            this.region,
+            "logs",
+            canonical
+        );
+        let key = storagemod.signingKey(this.secretKey, dateStamp, this.region, "logs");
+        string signature = bytes.toHex(crypt.hmacSha256Bytes(key, toSign));
+        list<string> names = signed.keys().sorted();
+        headers["Authorization"] = "AWS4-HMAC-SHA256 Credential="
+            + this.accessKey
+            + "/"
+            + dateStamp
+            + "/"
+            + this.region
+            + "/logs/aws4_request, SignedHeaders="
+            + names.join(";")
+            + ", Signature="
+            + signature;
+        let resp = http.requestWithOptions({
+            "url": this.endpoint + "/",
+            "method": "POST",
+            "headers": headers,
+            "body": body,
+            "timeoutMs": 10000,
+        });
+        int status = resp["status"] as int;
+        let text = resp["body"] instanceof string ? resp["body"] as string : "";
+        dict<string, any> parsed = {};
+        if (!text.trim().isEmpty()) {
+            let decoded = json.parse(text);
+            if (decoded instanceof dict) {
+                parsed = decoded as dict<string, any>;
+            }
+        }
+        if (status >= 400) {
+            string kind = (parsed["__type"] ?? "") as string;
+            if (kind.contains("#")) {
+                kind = kind.split("#")[1];
+            }
+            if (kind == "ResourceAlreadyExistsException") {
+                return parsed;
+            }
+            throw RuntimeError("cloudwatch " + target + " failed: " + (status as string) + " " + kind + " " + ((parsed["message"] ?? "") as string));
+        }
+        return parsed;
+    }
+
+    func prepare(): void {
+        if (this.state.has("prepared")) {
+            return;
+        }
+        if (this.createGroup) {
+            this.call("CreateLogGroup", {"logGroupName": this.group});
+        }
+        if (this.createStream) {
+            this.call("CreateLogStream", {
+                "logGroupName": this.group,
+                "logStreamName": this.streamName(),
+            });
+        }
+        this.state.set("prepared", true);
+    }
+
+    func put(list<Entry> events): void {
+        list<dict<string, any>> logEvents = [];
+        for (entry in events) {
+            logEvents.push({"timestamp": entry.timeMs, "message": entry.record()});
+        }
+        this.call("PutLogEvents", {
+            "logGroupName": this.group,
+            "logStreamName": this.streamName(),
+            "logEvents": logEvents,
+        });
+    }
+}
+
+/** Splits a batch into PutLogEvents calls within the count, size and 24-hour span limits, oldest first. */
+export func cloudwatchBatches(list<Entry> batch): list<list<Entry>> {
+    let sorted = batch.sortBy(func(Entry e): int { return e.timeMs; });
+    list<list<Entry>> out = [];
+    list<Entry> current = [];
+    int size = 0;
+    int first = 0;
+    for (entry in sorted) {
+        let event = truncateEvent(entry as Entry);
+        int bytesUsed = (event.record() as bytes).length() + CLOUDWATCH_EVENT_OVERHEAD;
+        if (!current.isEmpty() && (current.length() >= CLOUDWATCH_MAX_EVENTS || size + bytesUsed > CLOUDWATCH_MAX_BYTES || event.timeMs - first > CLOUDWATCH_MAX_SPAN_MS)) {
+            out.push(current);
+            current = [];
+            size = 0;
+        }
+        if (current.isEmpty()) {
+            first = event.timeMs;
+        }
+        current.push(event);
+        size += bytesUsed;
+    }
+    if (!current.isEmpty()) {
+        out.push(current);
+    }
+    return out;
+}
+
+/* An event over the per-event limit keeps a truncated message and says so in its context. */
+func truncateEvent(Entry entry): Entry {
+    int limit = CLOUDWATCH_MAX_EVENT_BYTES - CLOUDWATCH_EVENT_OVERHEAD;
+    if ((entry.record() as bytes).length() <= limit) {
+        return entry;
+    }
+    string cut = entry.message.substring(0, (limit - 1024) // 4);
+    return Entry(entry.timeMs, entry.level, cut, "{\"truncated\":true}", entry.app, "");
+}
+
+export func cloudwatchDelivery(CloudWatchClient client): callable {
+    let gate = sync.Mutex();
+    return func(list<Entry> batch): void {
+        gate.lock();
+        try {
+            client.prepare();
+            for (part in cloudwatchBatches(batch)) {
+                client.put(part);
+            }
+        } finally {
+            gate.unlock();
+        }
+    };
+}
+
+export func defaultStreamName(string app): string {
+    return app + "-" + sys.hostname();
+}

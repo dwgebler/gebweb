@@ -85,8 +85,9 @@ greeting test passed
 ```
 
 Use `tearDown` to close resources a case opened. For tests of repository SQL,
-use a real SQLite connection, often `:memory:`, or the intended database
-service; replacing the database with a mock cannot verify a query.
+use a real SQLite database, often in memory, or the intended database
+service; replacing the database with a mock cannot verify a query. See
+[A database for each test](#a-database-for-each-test).
 
 ## Request methods and bodies
 
@@ -579,6 +580,101 @@ The hash comparison catches a byte-to-string conversion that could corrupt
 non-UTF-8 content. For a raw binary or custom encoded request body, use
 `request` with a bytes value and explicit content-type headers. See
 [File uploads](12-file-uploads.md) for validation and storage policy.
+
+## A database for each test
+
+An app declares its database in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:notes.db"
+```
+
+A test builds the app with the same factory as the entry point and replaces
+the connection's URL with the `connections` option of `gebweb.app`, which
+wins over `DATABASE_URL` and the file. An in-memory SQLite database is
+private to its app, so every case starts empty and no case sees another's
+rows. The framework still opens, injects and closes the connection. This is
+the shape `gebweb new` generates; put the app in `src/notes.gb`:
+
+<!-- doctest:file notes.gb -->
+```gb
+module notes;
+import db;
+import gebweb;
+
+@Controller("/notes")
+export class NotesController {
+    db.Connection conn;
+
+    func NotesController(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    @Get("/count")
+    func count(): dict<string, any> {
+        return this.conn.queryOne("SELECT count(*) AS n FROM notes") as dict<string, any>;
+    }
+}
+
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
+}
+```
+
+The test creates the schema on the test connection before the first request:
+
+<!-- doctest:file notes_test.gb -->
+```gb
+import gebweb;
+import notes;
+import test;
+
+class NotesTest extends test.Test {
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.app = notes.build({"connections": {"default": "sqlite::memory:"}});
+        gebweb.connection(this.app).exec("CREATE TABLE notes (body TEXT NOT NULL)");
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.app);
+    }
+
+    @test
+    func startsEmpty(): void {
+        this.assertEquals(0, this.client.get("/notes/count").json()["n"]);
+    }
+}
+
+export func runNotesExample(): void {
+    let example = NotesTest();
+    example.setUp();
+    example.startsEmpty();
+}
+```
+
+<!-- doctest:run -->
+```gb
+import io;
+import notes_test;
+
+notes_test.runNotesExample();
+io.println("notes test passed");
+```
+
+```text
+notes test passed
+```
+
+`gebweb.shutdown` in `tearDown` closes the test connection. When
+`GEBWEB_ENV` is `test`, `gebweb.app()` reads `.env.test` instead of
+`.env.local`, and a `config/services_test.yaml` overlay can switch other
+sections for the tests; see [Configuration](29-services-yaml.md).
 
 ## What needs a real server
 

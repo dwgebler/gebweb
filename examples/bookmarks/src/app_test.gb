@@ -1,25 +1,31 @@
 import app;
-import db;
 import gebweb;
 import gebweb.testclient as clientmod;
 import io;
+import sys;
 import test;
 
+func memoryOptions(): dict<string, any> {
+    return {"connections": {"default": "sqlite::memory:"}};
+}
+
 class BookmarksTest extends test.Test {
-    db.Connection conn;
+    gebweb.GebwebApp application;
     gebweb.TestClient client;
     string sessionDir;
     dict<string, string> cookies;
 
     func setUp(): void {
-        this.conn = db.connect("sqlite", ":memory:");
         this.sessionDir = io.tempDir("bookmarks-sessions-*");
+        sys.setenv("SESSION_DIR", this.sessionDir);
+        sys.setenv("CSRF_SECRET", "test-secret");
         this.cookies = {};
-        this.client = gebweb.TestClient(app.build(this.conn, "test-secret", this.sessionDir));
+        this.application = app.build(memoryOptions());
+        this.client = gebweb.TestClient(this.application);
     }
 
     func tearDown(): void {
-        this.conn.close();
+        gebweb.shutdown(this.application);
         for (name in io.listDir(this.sessionDir)) {
             io.remove(this.sessionDir + "/" + (name as string));
         }
@@ -33,16 +39,27 @@ class BookmarksTest extends test.Test {
         }
         headers["Cookie"] = pairs.join("; ");
         let response = this.client.request(method, path, body, headers);
-        if (response.headers.contains("Set-Cookie")) {
-            let raw = response.headers["Set-Cookie"];
-            let values = raw instanceof list ? raw as list<any> : [raw];
-            for (value in values) {
-                let pair = (value as string).split(";")[0];
-                let eq = pair.indexOf("=");
-                this.cookies[pair.substring(0, eq)] = pair.substring(eq + 1);
-            }
-        }
+        this.keepCookies(response.headers);
         return response;
+    }
+
+    func keepCookies(dict<string, any> headers): void {
+        if (!headers.contains("Set-Cookie")) {
+            return;
+        }
+        let raw = headers["Set-Cookie"];
+        let values = raw instanceof list ? raw as list<any> : [raw];
+        for (value in values) {
+            let pair = (value as string).split(";")[0];
+            let eq = pair.indexOf("=");
+            this.cookies[pair.substring(0, eq)] = pair.substring(eq + 1);
+        }
+    }
+
+    /* Stands in for a sign-in: old input is kept only for a session that already holds data. */
+    func startSession(): void {
+        let saved = gebweb.sessionStore(this.application).save({}, {"user": "mara"}, {});
+        this.keepCookies(saved["headers"] as dict<string, any>);
     }
 
     func token(): string {
@@ -67,12 +84,12 @@ class BookmarksTest extends test.Test {
 
     @test
     func rejectsEmptyCsrfSecrets(): void {
-        this.assertThrowsOf(func(): void {
-            app.build(this.conn, "", this.sessionDir);
-        }, "ValueError");
-        this.assertThrowsOf(func(): void {
-            app.build(this.conn, "   ", this.sessionDir);
-        }, "ValueError");
+        for (secret in ["", "   "]) {
+            sys.setenv("CSRF_SECRET", secret);
+            this.assertThrowsOf(func(): void {
+                app.build(memoryOptions());
+            }, "ValueError");
+        }
     }
 
     @test
@@ -161,6 +178,7 @@ class BookmarksTest extends test.Test {
 
     @test
     func invalidFormRetainsEscapedInputAndErrorsForOneRender(): void {
+        this.startSession();
         let response = this.form(
             "url=not-a-url&title=%22%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E&_csrf=" + this.token()
         );
@@ -177,5 +195,17 @@ class BookmarksTest extends test.Test {
         this.assertFalse(next.text().contains("not-a-url"));
         this.assertFalse(next.text().contains("class=\"error\""));
         this.assertEquals(0, (this.request("GET", "/api/bookmarks/").json() as list<any>).length());
+    }
+
+    @test
+    func anonymousInvalidFormShowsErrorsOnceWithoutKeepingInput(): void {
+        let response = this.form("url=not-a-url&title=Anonymous&_csrf=" + this.token());
+
+        response.assertStatus(303);
+        let page = this.request("GET", "/");
+        this.assertContains(page.text(), "class=\"error\"");
+        this.assertFalse(page.text().contains("not-a-url"));
+        this.assertFalse(page.text().contains("Anonymous"));
+        this.assertFalse(this.request("GET", "/").text().contains("class=\"error\""));
     }
 }

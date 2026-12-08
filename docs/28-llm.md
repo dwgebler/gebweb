@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-`gebweb.llmClient(opts)` builds a stdlib `llm.Client` and `gebweb.useLlm`
+The `llm` section of `config/services.yaml` builds a stdlib `llm.Client` and
 registers it for constructor injection. Services depend on that interface,
 so application tests can supply a deterministic implementation without API
 keys or provider traffic. Provider selection does not make every operation or
@@ -10,23 +10,24 @@ model interchangeable; the supported combinations are listed below.
 
 ## Wiring
 
-An `llm` section in `config/services.yaml` builds the client without code;
-its keys are the options of `gebweb.llmClient`:
+An `llm` section builds the client without code; its keys are the options of
+`gebweb.llmClient`. The application's model is an ordinary parameter. These
+examples use a placeholder key; a real app reads it from the environment, as
+in [Picking a provider](#picking-a-provider):
 
+<!-- doctest:file config/services.yaml -->
 ```yaml
 llm:
-  provider: openai
-  apiKey: "%env(OPENAI_API_KEY)%"
+  provider: anthropic
+  apiKey: example-only-key
+  timeoutMs: 15000
+parameters:
+  llm.model: example-model
 ```
 
-`gebweb.useLlm(app, client)` replaces the section, and `gebweb doctor`
-reports the section it overrides; with no client it reads the section. See
-[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
-
-In code, `gebweb.llmClient(opts)` builds the client and `gebweb.useLlm`
-registers it. The factory selects an adapter and stores its configuration. Constructing it
-does not contact the provider or verify credentials/model access. This
-complete example makes no network calls:
+Building the client selects an adapter and stores its configuration. It does
+not contact the provider or verify credentials or model access, so this
+example makes no network calls:
 
 <!-- doctest:run -->
 ```gb
@@ -35,31 +36,21 @@ import io;
 import llm;
 
 let app = gebweb.app([], {"docs": false});
-io.println(gebweb.llm(app) == null);
-let client = gebweb.llmClient({
-    "provider": "anthropic",
-    "apiKey": "example-only-key",
-    "timeoutMs": 15000,
-});
-gebweb.useLlm(app, client);
 io.println(gebweb.llm(app) instanceof llm.Client);
 ```
 
 ```text
 true
-true
 ```
 
-Register the client before constructing consumers. Controllers, listed or
-discovered, are built when the app starts, so registration before the first
-request works. Replacing a client later does not update a client already held
-by a constructed service.
+`gebweb.llm(app)` returns the client, applying the section on first use. See
+[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
 
 ## Using the client in handlers
 
-Put this module in `src/summary_app.gb`. The service uses constructor injection;
-the controller reads the application-owned model parameter. Input validation
-bounds text length before a provider call:
+Put this module in `src/summary_app.gb`. The service receives the configured
+client by constructor injection; the controller reads the model parameter.
+Input validation bounds text length before a provider call:
 
 <!-- doctest:file summary_app.gb -->
 ```gb
@@ -113,15 +104,12 @@ class SummaryController {
     }
 }
 
-export func build(llm.Client client, string model): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.parameter(app, "llm.model", model);
-    gebweb.useLlm(app, client);
-    return app;
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
 }
 ```
 
-`useLlm` registers the `llm.Client` interface, including its canonical
+The section registers the `llm.Client` interface, including its canonical
 `llm.contract.Client` alias target. `Summariser` needs no explicit factory.
 See [Dependency injection](06a-dependency-injection.md).
 
@@ -171,17 +159,35 @@ export class SummaryStub implements llm.Client {
 }
 ```
 
+Tests build the same app and register the stub in code with
+`gebweb.useLlm(app, client)`, which replaces the section. Register it before
+constructing consumers: controllers are built when the app starts, and a
+client replaced later does not reach a service that already holds one. Put
+this helper in `src/summary_testing.gb`:
+
+<!-- doctest:code-config tests replace the configured client with a stub -->
+<!-- doctest:file summary_testing.gb -->
+```gb
+import gebweb;
+import summary_app;
+import summary_stub;
+
+export func build(string failure = ""): gebweb.GebwebApp {
+    let app = summary_app.build();
+    gebweb.useLlm(app, summary_stub.SummaryStub(failure));
+    return app;
+}
+```
+
 Drive the actual application route, including DI and DTO validation:
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
-import summary_app;
-import summary_stub;
+import summary_testing;
 
-let app = summary_app.build(summary_stub.SummaryStub(), "test-model");
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(summary_testing.build());
 let response = client.post("/summary", {"text": "A long article goes here."});
 io.println(response.status);
 io.println((response.json() as dict<string, any>)["summary"]);
@@ -205,10 +211,9 @@ For code that already owns the app, the getter avoids container lookup:
 import gebweb;
 import io;
 import llm;
-import summary_app;
-import summary_stub;
+import summary_testing;
 
-let app = summary_app.build(summary_stub.SummaryStub(), "test-model");
+let app = summary_testing.build();
 let client = gebweb.llm(app) as llm.Client;
 let response = client.chat([{"role": "user", "content": "Example text"}], {"model": "test-model"});
 io.println(response["content"]);
@@ -256,27 +261,9 @@ parameters:
 ```
 
 A missing `ANTHROPIC_API_KEY` fails startup, naming the variable; the
-`llm.model` parameter resolves when it is read. The same setup in code loads
-the credentials during construction. This module can supply the `build(conn)` function used by the
-[standard entry point](01-getting-started.md); it is type-checked without
-reading environment variables or contacting a provider during these examples:
-
-<!-- doctest:file live_summary.gb -->
-```gb
-import db;
-import gebweb;
-import secrets;
-import summary_app;
-
-export func build(db.Connection conn): gebweb.GebwebApp {
-    let client = gebweb.llmClient({
-        "provider": "anthropic",
-        "apiKey": secrets.requireEnv("ANTHROPIC_API_KEY"),
-        "timeoutMs": 15000,
-    });
-    return summary_app.build(client, secrets.requireEnv("LLM_MODEL"));
-}
-```
+`llm.model` parameter resolves when it is read. `summary_app.build()` needs no
+change: the [standard entry point](01-getting-started.md) serves it with this
+file in place.
 
 `LLM_MODEL` is application configuration, not a built-in variable read by the
 client. Keep the provider, endpoint and model under application control rather
@@ -333,12 +320,12 @@ bodies, credentials or private request information in Problem Details:
 ```gb
 import gebweb;
 import io;
-import summary_app;
-import summary_stub;
+import summary_testing;
 
 for (failure in ["provider", "transport"]) {
-    let app = summary_app.build(summary_stub.SummaryStub(failure), "test-model");
-    let response = gebweb.TestClient(app).post("/summary", {"text": "Example text"});
+    let response = gebweb.TestClient(summary_testing.build(failure)).post("/summary", {
+        "text": "Example text",
+    });
     io.println(response.status);
     io.println((response.json() as dict<string, any>)["detail"]);
     io.println(response.text().contains("private"));
@@ -367,7 +354,7 @@ use as executable instructions.
 | Framework API | Behavior |
 |---------------|----------|
 | `gebweb.llmClient(opts)` | Thin wrapper around `llm.client(opts)`; returns `llm.Client`. |
-| `gebweb.useLlm(app, client = null)` | Registers an implementation for DI and stores it on the app, or with none the `llm` section's; returns the app. |
+| `gebweb.useLlm(app, client = null)` | Registers an implementation for DI and stores it on the app, replacing the `llm` section, or with none applies the section; returns the app. |
 | `gebweb.llm(app)` | Returns that client or null before registration. |
 
 The underlying interface is `llm.Client`, an alias of `llm.contract.Client`.

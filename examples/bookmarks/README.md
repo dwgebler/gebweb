@@ -1,11 +1,11 @@
 # Bookmarks
 
 A small SQLite-backed app with a server-rendered form and a JSON API. It uses
-Geblang 1.47.0 or later and Gebweb 1.11.1. The manifest resolves the framework
-from this checkout using `path: ../..`.
+Geblang 1.49.0 or later and Gebweb 1.13.0 or later. The manifest resolves the
+framework from this checkout using `path: ../..`.
 
-Follow the [build-an-app tutorial](../../docs/38-building-bookmarks.md) for a
-walkthrough of the production files, request flow, tests and standalone build.
+`config/services.yaml` declares the database, views, file sessions and CSRF
+protection; the code holds only the application and its migration.
 
 Run the commands below from this directory, with `geblang` and `gebweb` on PATH.
 From the monorepo, `make build` builds `geblang` and `build/gebweb`.
@@ -24,9 +24,10 @@ geblang -m main
 ```
 
 Open <http://127.0.0.1:8080/>. Startup applies the migration automatically.
-`DATABASE_URL` is a SQLite filename; `SESSION_DIR` holds expiring file sessions.
-The app reads `.env` when present. Process environment values also work.
-Values loaded from `.env` overwrite matching environment values.
+`DATABASE_URL` (default `sqlite:bookmarks.db`) is the database URL;
+`SESSION_DIR` (default `sessions`) holds expiring file sessions. The app reads
+`.env` when present; a variable already set in the process environment wins.
+The framework opens the database at startup and closes it on shutdown.
 Use `GEBWEB_PORT` or `--port` to choose another port.
 
 ## Behavior
@@ -34,7 +35,7 @@ Use `GEBWEB_PORT` or `--port` to choose another port.
 | Route | Behavior |
 | --- | --- |
 | `GET /` | Render bookmarks, a CSRF-protected form and one-shot form/flash state. |
-| `POST /bookmarks` | Validate, save and redirect with a flash; invalid HTML input redirects with field errors and old input. |
+| `POST /bookmarks` | Validate, save and redirect with a flash; invalid HTML input redirects with field errors for one render. |
 | `GET /api/bookmarks/` | List bookmarks as JSON. |
 | `POST /api/bookmarks/` | Create a bookmark; return 201 and a Location header. |
 | `GET /api/bookmarks/{id}` | Return a bookmark, or 404. |
@@ -45,6 +46,11 @@ cookie. An API caller first fetches `/` with a cookie jar, then sends that
 cookie and its token in `X-CSRF-Token`. JSON clients receive 422 on validation
 failure. This example has no authentication or per-user ownership.
 
+The submitted values are kept for that one render only when the visitor's
+session already holds data, such as a signed-in user's. An anonymous visitor
+sees the errors with empty fields, so a request cannot make the server store an
+arbitrary body. See the [forms chapter](../../docs/25-forms.md).
+
 ## Test
 
 ```sh
@@ -53,9 +59,13 @@ geblang test src/
 geblang test --runtime=evaluator src/
 ```
 
-The tests use an in-memory database and a temporary session directory,
-closed and removed after each test. The test client explicitly carries cookies
-between requests, as a browser does.
+The tests build the app with `app.build({"connections": {"default":
+"sqlite::memory:"}})`, set `SESSION_DIR` to a temporary directory and
+`CSRF_SECRET` to a test value, and shut the app down and remove the directory
+after each test. Run them from this directory, where `config/services.yaml` is
+found. The test client explicitly carries cookies
+between requests, as a browser does. The kept-input test first saves session
+data through `gebweb.sessionStore(app)`, standing in for a sign-in.
 
 `bash verify.sh` also checks real HTTP on both runtimes, a second VM launch
 using its cache, persistence across restarts, and an isolated standalone binary.
@@ -73,19 +83,21 @@ gebweb build --no-swagger
 ```
 
 The binary embeds the application, framework and templates. SwaggerUI is unused,
-so `--no-swagger` avoids downloading it. Run the binary from any directory with
-`DATABASE_URL`, `SESSION_DIR` and `CSRF_SECRET` set, or supply a `.env` in that
-directory. Database files and sessions remain external to the binary.
+so `--no-swagger` avoids downloading it. Configuration is read at startup, not
+compiled in: run the binary from a directory holding `config/services.yaml`,
+with `CSRF_SECRET` set in the environment or a `.env` there. Database files and
+sessions remain external to the binary.
 
 ## Code layout
 
-- `src/app.gb`: builds an app from the connection, CSRF secret and session path.
+- `config/services.yaml`: the database, views, session and CSRF sections.
+- `src/app.gb`: `build(opts)`, the app factory; checks the CSRF secret and applies the migration.
 - `src/bookmark.gb`: output model and validated input type.
 - `src/bookmark_repository.gb`: parameterized SQL and row-to-model conversion.
 - `src/migrations.gb`: the initial schema migration.
 - `src/pages_controller.gb` and `templates/bookmarks.html`: HTML form flow.
 - `src/api_controller.gb`: JSON routes over the same repository.
-- `src/main.gb`: environment configuration, connection ownership and serving.
+- `src/main.gb`: checks the arguments, then serves `app.build()`.
 - `src/app_test.gb`: API and browser-flow tests.
 
 See the [forms chapter](../../docs/25-forms.md) and

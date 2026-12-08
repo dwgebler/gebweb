@@ -2,8 +2,8 @@
 
 <!-- doctest:strict -->
 
-A `staticAssets` section in `config/services.yaml` (or
-`gebweb.useStaticAssets` in code) serves a public directory and registers the
+A `staticAssets` section in `config/services.yaml` serves a public directory
+and registers the
 template `asset` filter. By default, setup hashes each file and indexes its URL once.
 A changed file gets a new URL after the application is rebuilt or restarted,
 so browsers can cache the old URL without checking it again.
@@ -82,16 +82,11 @@ including its trailing newline. Subdirectories are preserved:
 to `/assets/<name>`; it does not add a file to the production manifest. In the
 normal fingerprinted mode, an unhashed name returns 404.
 
-In code, `gebweb.useViews(app, "templates")` and
-`gebweb.useStaticAssets(app, "public")` do the same. A call wins over the
-section, and `gebweb doctor` reports the section it overrides. Create the asset
-directory before the app starts. The later examples call `useStaticAssets` so
-each is complete on its own.
+Create the asset directory before the app starts.
 
 ## Options
 
-The options are the `staticAssets` section's keys besides `dir`, or the
-optional third argument of `useStaticAssets`:
+The options are the `staticAssets` section's keys besides `dir`:
 
 | Option | Default | Behavior |
 |--------|---------|----------|
@@ -108,6 +103,7 @@ as `app-b697f407.css`, including its hash when that URL was requested.
 `dev` and `fingerprint: false` do not change the cache header. For editable,
 unversioned files, set an appropriate policy explicitly:
 
+<!-- doctest:file config/services.yaml -->
 ```yaml
 staticAssets:
   dir: public
@@ -115,16 +111,12 @@ staticAssets:
   cacheControl: no-cache
 ```
 
-The same in code:
-
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
 
-let app = gebweb.app([], {"docs": false});
-gebweb.useStaticAssets(app, "public", {"dev": true, "cacheControl": "no-cache"});
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app([], {"docs": false}));
 io.println(client.get("/assets/app.css").headers["Cache-Control"]);
 io.writeText("public/app.css", "body { color: red; }");
 io.println(client.get("/assets/app.css").text());
@@ -145,13 +137,18 @@ first response, then after middleware in reverse order. Login gates, rate
 limits and WAF checks therefore also cover CSS and JavaScript. For a public
 asset directory, a login gate can explicitly allow its prefix:
 
+<!-- doctest:file config/services.yaml -->
+```yaml
+staticAssets:
+  dir: public
+```
+
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
 
 let app = gebweb.app([], {"docs": false});
-gebweb.useStaticAssets(app, "public");
 gebweb.before(app, func(gebweb.Request request): any {
     if (request.path().startsWith("/assets/")) {
         return null;
@@ -173,8 +170,7 @@ io.println(client.get("/assets/missing.css").headers["X-Asset-Policy"]);
 applied
 ```
 
-Use `{"middleware": false}` in `useStaticAssets` to bypass those app middleware
-chains for assets. That also bypasses their security headers, rate limits and
+Set `middleware: false` to bypass those app middleware chains for assets. That also bypasses their security headers, rate limits and
 WAF checks. Request lifecycle hooks still apply. Middleware registered directly
 on the underlying stdlib router does not apply to assets. See
 [Middleware](09-middleware.md).
@@ -214,6 +210,15 @@ test to verify transport behavior such as an empty HEAD body or a 206 range.
 Generate `app.css.gz` after `app.css` during the build, then deploy both.
 Enable `precompressed` to serve the sidecar when the client accepts gzip:
 
+<!-- doctest:file config/services.yaml -->
+```yaml
+staticAssets:
+  dir: public
+  fingerprint: false
+  cacheControl: no-cache
+  precompressed: true
+```
+
 <!-- doctest:run -->
 ```gb
 import bytes;
@@ -224,13 +229,7 @@ import io;
 let original = bytes.fromString("body { color: navy; }");
 io.writeBytes("public/app.css", original);
 io.writeBytes("public/app.css.gz", compress.gzip(original));
-let app = gebweb.app([], {"docs": false});
-gebweb.useStaticAssets(app, "public", {
-    "fingerprint": false,
-    "cacheControl": "no-cache",
-    "precompressed": true,
-});
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app([], {"docs": false}));
 let packed = client.request("GET", "/assets/app.css", null, {"Accept-Encoding": "gzip"});
 io.println(packed.headers["Content-Encoding"]);
 io.println(packed.headers["Content-Type"]);
@@ -302,14 +301,6 @@ staticAssets:
   dir: build/assets
 ```
 
-The same in code:
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useViews(app, "templates");
-gebweb.useStaticAssets(app, "build/assets");
-```
-
 The same paths work from source and in a built binary, where the framework
 resolves embedded resources through `sys.bundleDir()`. `gebweb dev` compiles
 entry points once, unminified; restart it after editing asset sources. Its
@@ -328,9 +319,10 @@ staticAssets:
   urlPrefix: /assets
 ```
 
-A `useStaticAssets` call replaces the section, and `gebweb doctor` reports the
-overridden section. Assets and views may be set up
-in either order: `useViews` after `useStaticAssets` keeps the `asset()` helper.
+In code, `gebweb.useStaticAssets(app, dir, opts)` takes the same options and
+replaces the section; `gebweb doctor` reports the overridden section. Assets
+and views may be set up in either order: `useViews` after `useStaticAssets`
+keeps the `asset()` helper.
 See [Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference

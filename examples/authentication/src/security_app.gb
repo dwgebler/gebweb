@@ -15,6 +15,21 @@ export class CurrentUser {
     }
 }
 
+export class AccountClaims implements gebweb.JwtUserResolver {
+    string username;
+
+    func AccountClaims(@Param("auth.username") string username) {
+        this.username = username;
+    }
+
+    func fromClaims(dict<string, any> claims): ?any {
+        if (claims["sub"] != "account-1") {
+            return null;
+        }
+        return CurrentUser("account-1", this.username);
+    }
+}
+
 class LoginInput {
     string username;
     string password;
@@ -26,7 +41,7 @@ class AuthController {
     string passwordHash;
     string signingKey;
 
-    func AuthController(string username, string passwordHash, string signingKey) {
+    func AuthController(@Param("auth.username") string username, @Param("auth.passwordHash") string passwordHash, @Param("auth.signingKey") string signingKey) {
         this.username = username;
         this.passwordHash = passwordHash;
         this.signingKey = signingKey;
@@ -64,25 +79,14 @@ class AuthController {
     }
 }
 
-export func createApp(string username, string passwordHash, string signingKey): gebweb.GebwebApp {
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    let app = gebweb.app([], opts);
+    string username = gebweb.getParameter(app, "auth.username") as string;
+    string passwordHash = gebweb.getParameter(app, "auth.passwordHash") as string;
+    string signingKey = gebweb.getParameter(app, "auth.signingKey") as string;
     if (username.trim().isEmpty() || passwordHash.trim().isEmpty() || (signingKey as bytes).length() < 32) {
         throw ValueError("configure a username, password hash and signing key of at least 32 bytes");
     }
-    let app = gebweb.app();
-    gebweb.registerInstance(app, AuthController, AuthController(username, passwordHash, signingKey));
-    gebweb.useAuth(app, CurrentUser, [
-        gebweb.jwtAuthenticator(
-            signingKey,
-            func(dict<string, any> claims): ?CurrentUser {
-                if (claims["sub"] != "account-1") {
-                    return null;
-                }
-                return CurrentUser("account-1", username);
-            },
-            {"allowedAlgs": ["HS256"], "issuer": "example-auth", "audience": "example-api"}
-        ),
-    ]);
-    gebweb.useSecurity(app, {});
     gebweb.after(app, func(gebweb.Request request, http.Response response): http.Response {
         return response.withHeader("Cache-Control", "no-store");
     });

@@ -86,11 +86,6 @@ export func build(): gebweb.GebwebApp {
 }
 ```
 
-In code, `gebweb.useViews(app, "templates")` and
-`gebweb.useSession(app, session.fileSessionStore(directory, 3600), {"cookie":
-{"secure": true}})` (with `import web.session as session`) do the same. A call
-given a store or options wins over the section, a bare `gebweb.useSession(app)`
-reads it, and `gebweb doctor` reports a section that code overrides.
 For cookie-authenticated forms, also configure [CSRF protection](23-csrf.md);
 the test here isolates flash behavior.
 
@@ -157,8 +152,8 @@ and return the newest value on subsequent requests.
 
 ## Setup and controller helpers
 
-The `session` section, or `gebweb.useSession(app, store)` in code, installs the
-flash, old-input and validation-error view injectors and their response cleanup. `gebweb.useSessionAuth` performs the
+The `session` section installs the flash, old-input and validation-error view
+injectors and their response cleanup. `gebweb.useSessionAuth` performs the
 same setup when configuring legacy session authentication. Combining those
 setup calls does not install the response middleware twice.
 
@@ -232,9 +227,7 @@ Every session cookie the framework writes (flash, form state, their automatic
 consumption, OIDC sign-in) uses these defaults. The request scheme is the one
 the engine resolved, so behind a proxy listed in `trustedProxies` an
 `X-Forwarded-Proto: https` request gets `Secure`. For a persistent policy, set
-the `session` section's `cookie` mapping, or in code pass `{"cookie": {...}}` as
-the third argument of `gebweb.useSession` (or the fifth of `useSessionAuth`);
-those keys apply to every framework save, and a per-flash
+the `session` section's `cookie` mapping; those keys apply to every framework save, and a per-flash
 dictionary applies on top for that save only. In your own handlers, pass
 `gebweb.sessionCookieOptions(app, request)` as the options for the same
 attributes.

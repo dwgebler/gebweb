@@ -6,9 +6,9 @@ module feature_tour.app;
  * bits live here (controllers, repo, model); consumers (event
  * subscribers, scheduled cleanup, mail job) live in `handlers.gb`.
  *
- * Wiring is in `main.gb`; tests in `tests/tasks_test.gb` drive
- * the app through `gebweb.TestClient` and the in-memory backends
- * so the suite runs without a real DB / SMTP server.
+ * `config/services.yaml` turns the features on and `build` makes
+ * the app; tests in `tests/tasks_test.gb` drive it through
+ * `gebweb.TestClient` and the in-memory backends.
  */
 
 import gebweb;
@@ -291,4 +291,24 @@ export class DashboardController {
             })
         );
     }
+}
+
+/** Demo API keys; a real app would look keys up in a user table. */
+export class DemoApiKeys implements gebweb.ApiKeyResolver {
+    func findByKey(string key): ?any {
+        if (key == "ada-key") {
+            return CurrentUser("u-1", "ada", "user", ["tasks.delete"]);
+        }
+        if (key == "carla-key") {
+            return CurrentUser("u-2", "carla", "admin", ["tasks.delete", "tasks.audit"]);
+        }
+        if (key == "guest-key") {
+            return CurrentUser("u-3", "guest", "user", []);
+        }
+        return null;
+    }
+}
+
+export func build(dict<string, any> opts = {}): appmod.GebwebApp {
+    return gebweb.app([TaskController, AttachmentController, DashboardController], opts);
 }

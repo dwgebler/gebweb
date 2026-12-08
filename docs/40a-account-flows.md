@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.49.0 or later with Gebweb 1.13.0.
+Use Geblang 1.49.0 or later with Gebweb 1.13.1.
 
 Most applications with password sign-in need the same account flows. Gebweb's
 auth flows kit supplies them as services over your own user store:
@@ -13,8 +13,8 @@ auth flows kit supplies them as services over your own user store:
 - TOTP two-factor sign-in (RFC 6238) with recovery codes;
 - lockout after repeated failed sign-ins, per account and per client address.
 
-An `auth_flows` section in `config/services.yaml`, or `gebweb.authFlows` in
-code, configures them, and they can also mount ready-made `/auth/...` routes that answer
+An `auth_flows` section in `config/services.yaml` configures them, and they
+can also mount ready-made `/auth/...` routes that answer
 JSON to API clients and HTML forms to browsers. Read
 [Building authentication](40-authentication.md) and [Authentication and roles](08-auth.md)
 first; this chapter builds on sessions, [signed URLs](27b-signed-urls.md),
@@ -170,8 +170,10 @@ hash recovery codes; keep it out of source control, and keep it stable,
 because changing it invalidates enrolled authenticators. Without it, the CSRF
 secret is used.
 
-The same setup in code is a `build` function, here in `src/accounts_code.gb`:
+The alternative, for tests or setup that only code can do, is a `build`
+function that makes the same calls, here in `src/accounts_code.gb`:
 
+<!-- doctest:code-config the code alternative to the sections above -->
 <!-- doctest:file accounts_code.gb -->
 ```gb
 module accounts_code;
@@ -265,8 +267,10 @@ ends the earlier session.
 
 ## Routes
 
-`gebweb.useAuthFlows(app, opts)` mounts these routes. They are registered
-explicitly, never discovered, so an app that does not call it has none of them.
+The `auth_flows` section mounts these routes unless its `routes` key is
+`false`; in code, `gebweb.useAuthFlows(app, opts)` mounts them. They are
+registered explicitly, never discovered, so an app with neither has none of
+them.
 
 | Route | Purpose |
 |-------|---------|

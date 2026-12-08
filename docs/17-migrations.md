@@ -3,15 +3,16 @@
 <!-- doctest:strict -->
 
 Migrations bring a database schema up to the version the application needs.
-Gebweb applications can apply migrations through their existing `db.Connection`
-or use the `gebweb migrate` CLI to operate on versioned SQL files. Choose one
+Gebweb applications can apply migrations in process through the connection of
+their `database` section, or use the `gebweb migrate` CLI to operate on
+versioned SQL files, as a generated project does. Choose one
 owner for each schema change: the two runners have different file formats and
 independent migration ledgers.
 
 ## Applying application migrations in process
 
-For an app that owns its setup, keep the ordered migrations in a module and
-apply them in `build(conn)` before constructing repositories and handling
+For an app that owns its schema, keep the ordered migrations in a module and
+apply them to the configured connection in `build`, before the app handles
 requests. This also lets tests build the same schema on an in-memory database
 without starting another process.
 
@@ -33,16 +34,26 @@ export func all(): list<dict<string, any>> {
 }
 ```
 
-This SQLite example applies both migrations, inserts data, then runs setup
-again. The second call skips the recorded migrations and keeps the data:
+The examples use a throwaway in-memory database declared in
+`config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
+
+This example applies both migrations to the app's connection, inserts data,
+then runs setup again. The second call skips the recorded migrations and keeps
+the data:
 
 <!-- doctest:run -->
 ```gb
-import db;
+import gebweb;
 import io;
 import app_schema;
 
-let conn = db.connect("sqlite", ":memory:");
+let conn = gebweb.connection(gebweb.app([], {"docs": false}));
 let first = conn.migrate(app_schema.all());
 io.println(first["applied"].length());
 io.println(first["skipped"].length());
@@ -52,7 +63,6 @@ let second = conn.migrate(app_schema.all());
 io.println(second["applied"].length());
 io.println(second["skipped"].length());
 io.println(conn.queryOne("SELECT COUNT(*) AS total FROM widgets")["total"]);
-conn.close();
 ```
 
 ```text
@@ -80,11 +90,11 @@ records. Retrying the valid migrations then applies both from scratch:
 
 <!-- doctest:run -->
 ```gb
-import db;
+import gebweb;
 import io;
 import app_schema;
 
-let conn = db.connect("sqlite", ":memory:");
+let conn = gebweb.connection(gebweb.app([], {"docs": false}));
 let broken = app_schema.all();
 broken.push({"id": "003_bad_insert", "sql": "INSERT INTO missing_table VALUES (1)"});
 try {
@@ -95,7 +105,6 @@ try {
 let retry = conn.migrate(app_schema.all());
 io.println(retry["applied"].length());
 io.println(retry["skipped"].length());
-conn.close();
 ```
 
 ```text
@@ -104,12 +113,27 @@ migration failed
 0
 ```
 
-Keep the connection in the repositories that need it, register those instances
-before discovery, and close it through `gebweb.onShutdown` in the entry point.
+In an application, apply them in the `build` function that the entry point
+and the tests share. Repositories receive the same connection by injection,
+and the framework closes it at shutdown:
+
+<!-- doctest:file schema_app.gb -->
+```gb
+module schema_app;
+import app_schema;
+import gebweb;
+
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    let app = gebweb.app([], opts);
+    gebweb.connection(app).migrate(app_schema.all());
+    return app;
+}
+```
+
 See [Getting started](01-getting-started.md) for the complete
-`main(args)` -> `cli.checkArgs` -> `build(conn)` -> `gebweb.cli` pattern.
-Do not shell out to the CLI to prepare a private in-memory test database: a
-separate process opens a different database.
+`main(args)` -> `cli.checkArgs` -> `build()` -> `gebweb.cli` pattern. Do not
+shell out to the CLI to prepare a private in-memory test database: a separate
+process opens a different database.
 
 ## CLI quickstart
 
@@ -420,13 +444,11 @@ short-lived connection; one `DATABASE_URL` serves both the app and its
 migrations. PostgreSQL and other MySQL parameters reach the driver unchanged.
 Error messages mask the URL password.
 
-For the generated app, keep the driver's normal connection string in
-`DATABASE_URL` and its driver in `DB_DRIVER`: for example `DB_DRIVER=sqlite`
-with `DATABASE_URL=./app.db`, or a MySQL driver DSN with `DB_DRIVER=mysql`.
-The migration CLI accepts that pair directly. Existing scheme-prefixed URLs
-above remain supported and choose their own driver. Handwritten applications
-can share the same environment-file loading convention; `db.connect` takes
-either a driver and DSN or one of the scheme-prefixed URLs above.
+A generated project keeps a scheme-prefixed URL in `DATABASE_URL`, such as
+`sqlite:./app.db`, so the app and the CLI read one value. A connection string
+without a scheme takes its driver from `DB_DRIVER`: for example
+`DB_DRIVER=sqlite` with `DATABASE_URL=./app.db`, or a MySQL driver DSN with
+`DB_DRIVER=mysql`.
 
 Use SQL for the chosen database. The runner does not translate SQLite
 `AUTOINCREMENT`, PostgreSQL types, MySQL DDL or SQL dialect differences.

@@ -89,8 +89,9 @@ cache:
   ttl: 600
 ```
 
-In code, `gebweb.useCacheStore(app, store)` registers any store and replaces
-the section; `gebweb.useCacheStore(app)` with no store reads it.
+The file and database stores, or one of your own, have no section: register
+them in code with `gebweb.useCacheStore(app, store)`, which replaces the
+section, as `gebweb.useIdempotencyStore(app, store)` does for idempotency.
 `gebweb doctor` reports a section that code replaces. See
 [Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
 
@@ -116,7 +117,19 @@ the cached copy would hand one visitor's token to the next.
 ## Authenticated routes
 
 A cached route that requires a user is cached separately for each user, so
-one user's response is never served to another:
+one user's response is never served to another. This app adds an `auth`
+section that resolves API keys:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+cache:
+  ttl: 3600
+idempotency: {}
+auth:
+  user: Account
+  apiKey:
+    resolver: AccountKeys
+```
 
 <!-- doctest:run -->
 ```gb
@@ -141,12 +154,13 @@ class ProfileController {
     }
 }
 
-func accountForKey(string key): ?Account {
-    return key.startsWith("key-") ? Account(key.substring(4)) : null;
+class AccountKeys implements gebweb.ApiKeyResolver {
+    func findByKey(string key): ?any {
+        return key.startsWith("key-") ? Account(key.substring(4)) : null;
+    }
 }
 
 let app = gebweb.app();
-gebweb.useAuth(app, Account, [gebweb.apiKeyAuthenticator(accountForKey)]);
 let client = gebweb.TestClient(app);
 io.println(client.request("GET", "/me/feed", null, {"X-API-Key": "key-ada"}).text());
 io.println(client.request("GET", "/me/feed", null, {"X-API-Key": "key-lin"}).text());
@@ -186,14 +200,21 @@ class TenantScope implements gebweb.UserScopeExtractor {
 }
 ```
 
-The section needs an authenticator, from the `auth` section or code. In code,
-`gebweb.useUserScope(app, TenantScope())` or a function taking the user does
-the same and replaces the section.
+The section needs an authenticator, such as the `auth` section above.
 
 Returning an empty string leaves that user uncached. Two users with the same
 scope share entries, so the scope must change wherever the response does.
 
 ## Invalidating after a write
+
+The remaining examples use the stores alone, without the `auth` section:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+cache:
+  ttl: 3600
+idempotency: {}
+```
 
 Tag cached responses, then invalidate the tag when the data changes:
 
@@ -341,9 +362,6 @@ idempotency:
   connection: default
 ```
 
-In code, `gebweb.useIdempotencyStore(app, store)` registers a store and
-replaces the section.
-
 Idempotency guarantees the handler runs once per key, not that its effects
 are applied once if it fails halfway; keep writes inside a transaction as in
 [Repositories](06-repositories.md).
@@ -352,10 +370,11 @@ are applied once if it fails halfway; keep writes inside a transaction as in
 
 | API | Purpose |
 |-----|---------|
+| `cache`, `idempotency`, `userScope` sections | Configure the stores and the per-user scope. |
 | `gebweb.useCacheStore(app, store = null)` | Register the response cache store, or with none the `cache` section's. |
 | `@Cache(ttl: N, vary: [...], tags: [...])` | Cache a route or a controller's routes. |
 | `gebweb.cacheInvalidate(app, tag)` | Drop every entry with this tag. |
-| `gebweb.useUserScope(app, fn)` | Partition cached entries and idempotency keys per user. |
+| `gebweb.useUserScope(app, fn)` | The `userScope` section in code. |
 | `gebweb.redisCacheStore(opts)` / `gebweb.redisPool(opts)` | Redis-backed store and shared connection pool. |
 | `gebweb.useIdempotencyStore(app, store = null)` | Register the idempotency store, or with none the `idempotency` section's. |
 | `gebweb.databaseIdempotencyStore(conn, table = "gebweb_idempotency", install = true)` | Idempotency records in a database table. |

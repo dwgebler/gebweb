@@ -5,85 +5,20 @@
  * pagination with query DSL, attachment upload to storage,
  * task.completed event -> background-job mailer, scheduled
  * cleanup of stale completed rows, permission-gated delete.
+ *
+ * @allowUnusedImports
  */
 import test;
 import gebweb;
-import db;
-import json;
 import feature_tour.app as appmod;
 import feature_tour.handlers as handlers;
 
+/* The memory mailer replaces the configured log mailer so the test can read what was sent. */
 func buildApp(): dict<string, any> {
-    let conn = db.connect("sqlite", ":memory:");
-    let gw = gebweb.app([]);
-    gebweb.useApiKeyAuth(gw, appmod.CurrentUser, func(string key): ?appmod.CurrentUser {
-        if (key == "ada-key") {
-            return appmod.CurrentUser("u-1", "ada", "user", ["tasks.delete"]);
-        }
-        if (key == "guest-key") {
-            return appmod.CurrentUser("u-2", "guest", "user", []);
-        }
-        return null;
-    });
-    gebweb.useViews(gw, "templates");
-    gebweb.useJobs(gw, conn);
-    gebweb.useScheduler(gw);
-    gebweb.useEvents(gw);
+    let app = appmod.build({"connections": {"default": "sqlite::memory:"}});
     let mailer = gebweb.memoryMailer();
-    gebweb.useMailer(gw, mailer);
-    gebweb.useStorage(gw, gebweb.memoryStorage());
-
-    let repo = appmod.TaskRepo(conn);
-    let tasksCtrl = appmod.TaskController(repo, gw);
-    let attCtrl = appmod.AttachmentController(repo, gw);
-    let dashCtrl = appmod.DashboardController(repo, gw);
-
-    let app = gebweb.app([tasksCtrl, attCtrl, dashCtrl]);
-    /* Re-apply runtime services to the new app instance. */
-    gebweb.useApiKeyAuth(app, appmod.CurrentUser, func(string key): ?appmod.CurrentUser {
-        if (key == "ada-key") {
-            return appmod.CurrentUser("u-1", "ada", "user", ["tasks.delete"]);
-        }
-        if (key == "guest-key") {
-            return appmod.CurrentUser("u-2", "guest", "user", []);
-        }
-        return null;
-    });
-    gebweb.useViews(app, "templates");
-    gebweb.useJobs(app, conn);
-    gebweb.useScheduler(app);
-    gebweb.useEvents(app);
     gebweb.useMailer(app, mailer);
-    gebweb.useStorage(app, gebweb.memoryStorage());
-    gebweb.registerEventSubscribers(app, [handlers.TaskNotifier()]);
-    gebweb.registerJobHandlers(app, [handlers.TaskNotificationJob()]);
-    gebweb.registerScheduledTasks(app, [handlers.TaskCleanup(repo)]);
-
-    /* Rebuild controllers against the final app so the back-
-     * reference matches. */
-    let app2Tasks = appmod.TaskController(repo, app);
-    let app2Att = appmod.AttachmentController(repo, app);
-    let app2Dash = appmod.DashboardController(repo, app);
-    let app2 = gebweb.app([app2Tasks, app2Att, app2Dash]);
-    gebweb.useApiKeyAuth(app2, appmod.CurrentUser, func(string key): ?appmod.CurrentUser {
-        if (key == "ada-key") {
-            return appmod.CurrentUser("u-1", "ada", "user", ["tasks.delete"]);
-        }
-        if (key == "guest-key") {
-            return appmod.CurrentUser("u-2", "guest", "user", []);
-        }
-        return null;
-    });
-    gebweb.useViews(app2, "templates");
-    gebweb.useJobs(app2, conn);
-    gebweb.useScheduler(app2);
-    gebweb.useEvents(app2);
-    gebweb.useMailer(app2, mailer);
-    gebweb.useStorage(app2, gebweb.memoryStorage());
-    gebweb.registerEventSubscribers(app2, [handlers.TaskNotifier()]);
-    gebweb.registerJobHandlers(app2, [handlers.TaskNotificationJob()]);
-
-    return {"app": app2, "mailer": mailer, "repo": repo};
+    return {"app": app, "mailer": mailer, "repo": gebweb.resolve(app, appmod.TaskRepo)};
 }
 
 class Tasks13Test extends test.Test {

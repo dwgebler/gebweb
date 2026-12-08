@@ -2,66 +2,80 @@
 
 <!-- doctest:strict -->
 
-An `oidc` section in `config/services.yaml`, or `gebweb.useOidc` in code,
-mounts authorization-code callbacks with PKCE. The callback
-exchanges a code, resolves provider claims, calls your user resolver and saves
-its dictionary through the session store the app has when the callback runs,
-so `useSession` (or the `session` section) may come before or after `useOidc`.
-OIDC sign-in and session-backed route authentication are separate pieces of
-setup.
+An `oidc` section in `config/services.yaml` mounts authorization-code
+callbacks with PKCE. The callback exchanges a code, resolves provider claims,
+calls your user resolver and saves its dictionary through the app's session
+store. OIDC sign-in and session-backed route authentication are separate
+pieces of setup.
 
 ## Wiring
 
-In configuration, the `oidc` section names the providers, the state secret
-and a resolver class, and the `session` and `auth` sections supply the session
-store and the signed-in user; see [Configuration](#configuration). This
-chapter's example sets up the same pieces in code, because its programs build
-providers with placeholder credentials and wrap the session store in a
-cookie policy. A `useOidc` call wins over the section, and `gebweb doctor`
-reports the section it overrides.
+Three sections work together. `oidc` names the providers, the state secret
+and a resolver class that turns provider claims into session data; `session`
+supplies the store the callbacks save to; and `auth` names the signed-in user
+class and a loader class that rebuilds it from the session on later requests:
 
-Put this application in `src/oidc_app.gb`. It owns the app reference used by
-the login controller, applies a session cookie policy on every save, and
-allows only the configured public host:
+<!-- doctest:file config/services.yaml -->
+```yaml
+parameters:
+  auth.providers: [google]
+  auth.secure: true
+session:
+  driver: file
+  directory: "%env(APP_SESSION_DIRECTORY:-var/sessions)%"
+  cookie:
+    secure: true
+auth:
+  user: SignedInUser
+  session:
+    loader: SessionAccounts
+oidc:
+  stateSecret: "%env(OIDC_STATE_SECRET)%"
+  userResolver: AccountsFromClaims
+  successRedirect: /account
+  failureRedirect: /login
+  providers:
+    google:
+      clientId: "%env(GOOGLE_CLIENT_ID)%"
+      clientSecret: "%env(GOOGLE_CLIENT_SECRET)%"
+logger:
+  level: warn
+```
+
+The credentials come from the environment. For these examples a `.env` file
+supplies placeholders; a deployment sets real values instead:
+
+<!-- doctest:file .env -->
+```text
+OIDC_STATE_SECRET=example-only-state-secret
+GOOGLE_CLIENT_ID=example-client
+GOOGLE_CLIENT_SECRET=example-secret
+```
+
+Put this application in `src/oidc_app.gb`. The login controller starts the
+flow, and a before-middleware allows only the configured public host:
 
 <!-- doctest:file oidc_app.gb -->
 ```gb
 import gebweb;
-import log;
-import web.session as session;
 
-class BrowserSessions {
-    session.FileSessionStore inner;
-    string cookieName = "geb_sid";
-    bool secure;
-
-    func BrowserSessions(string directory, bool secure) {
-        this.inner = session.fileSessionStore(directory, 3600);
-        this.secure = secure;
-    }
-
-    func load(dict<string, any> request): dict<string, any> {
-        return this.inner.load(request);
-    }
-
-    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options): dict<string, any> {
-        let policy = options.copy();
-        policy["httpOnly"] = true;
-        policy["sameSite"] = "Lax";
-        policy["secure"] = this.secure;
-        return this.inner.save(response, data, policy);
-    }
-
-    func clear(dict<string, any> response, dict<string, any> request): dict<string, any> {
-        return this.inner.clear(response, request);
-    }
-}
-
-class SignedInUser {
+export class SignedInUser {
     string id;
 
     func SignedInUser(string id) {
         this.id = id;
+    }
+}
+
+export class AccountsFromClaims implements gebweb.OidcUserResolver {
+    func resolve(dict<string, any> claims, gebweb.OidcProvider provider): ?dict<string, any> {
+        return {"id": provider.name + ":" + (claims["sub"] as string)};
+    }
+}
+
+export class SessionAccounts implements gebweb.SessionUserLoader {
+    func load(dict<string, any> session): ?any {
+        return session.contains("id") ? SignedInUser(session["id"] as string) : null;
     }
 }
 
@@ -76,7 +90,7 @@ class AuthController extends gebweb.Controller {
 
     @Get("/login/{provider}")
     func login(string provider, gebweb.Request request): dict<string, any> {
-        let names = gebweb.getParameter(this.app, "auth.providers") as list<string>;
+        let names = gebweb.getParameter(this.app, "auth.providers") as list<any>;
         if (!names.contains(provider)) {
             this.notFound("Unknown sign-in provider");
         }
@@ -101,34 +115,14 @@ class AuthController extends gebweb.Controller {
     }
 }
 
-export func build(string directory, string stateSecret, list<gebweb.OidcProvider> providers, bool secureCookies = true): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.useLogger(app, log.stderr());
-    gebweb.parameter(app, "auth.secure", secureCookies);
-    gebweb.parameter(
-        app,
-        "auth.providers",
-        providers.map(func(gebweb.OidcProvider provider): string { return provider.name; })
-    );
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    let app = gebweb.app([], opts);
     gebweb.before(app, func(gebweb.Request request): any {
         string host = request.host();
         if (host.isEmpty()) {
             host = request.header("Host") ?? "";
         }
         return host == "app.example.test" ? null : gebweb.html("Unexpected host", 400);
-    });
-    let sessions = BrowserSessions(directory, secureCookies);
-    gebweb.useSessionAuth(app, sessions, SignedInUser, func(dict<string, any> data): ?SignedInUser {
-        return data.contains("id") ? SignedInUser(data["id"] as string) : null;
-    });
-    gebweb.useOidc(app, {
-        "providers": providers,
-        "stateSecret": stateSecret,
-        "successRedirect": "/account",
-        "failureRedirect": "/login",
-        "userResolver": func(dict<string, any> claims, gebweb.OidcProvider provider): dict<string, any> {
-            return {"id": provider.name + ":" + (claims["sub"] as string)};
-        },
     });
     return app;
 }
@@ -141,10 +135,10 @@ Do not link accounts or grant roles solely from a display name or an email
 address whose verification you have not established.
 
 The resolver must return a session-data dictionary or null to reject the user.
-`useSessionAuth` reconstructs the typed local user on later requests. OIDC does
-not register an authenticator automatically. Its callbacks use the session
-store the app has when they run. Without one, a successful callback redirects
-but does not persist sign-in.
+The `auth.session.loader` class reconstructs the typed local user on later
+requests. OIDC does not register an authenticator automatically. Its callbacks
+use the session store the app has when they run. Without one, a successful
+callback redirects but does not persist sign-in.
 
 ## Starting the flow
 
@@ -157,27 +151,19 @@ import gebweb;
 import io;
 import oidc_app;
 
-let directory = io.tempDir("manual-oidc-");
-try {
-    let app = oidc_app.build(directory, "example-only-state-secret", [
-        gebweb.oidcGoogle("example-client", "example-secret"),
-    ]);
-    let client = gebweb.TestClient(app);
-    let response = client.request("GET", "/login/google", null, {"Host": "app.example.test"});
-    string location = response.headers["Location"] as string;
-    string cookie = response.headers["Set-Cookie"] as string;
-    io.println(response.status);
-    io.println(location.startsWith("https://accounts.google.com/"));
-    io.println(location.contains("response_type=code"));
-    io.println(location.contains("code_challenge_method=S256"));
-    io.println(location.contains("%2Fauth%2Fgoogle%2Fcallback"));
-    io.println(
-        cookie.contains("; HttpOnly") && cookie.contains("; Secure") && cookie.contains("; SameSite=Lax")
-    );
-    io.println(client.request("GET", "/account", null, {"Host": "app.example.test"}).status);
-} finally {
-    io.remove(directory);
-}
+let client = gebweb.TestClient(oidc_app.build());
+let response = client.request("GET", "/login/google", null, {"Host": "app.example.test"});
+string location = response.headers["Location"] as string;
+string cookie = response.headers["Set-Cookie"] as string;
+io.println(response.status);
+io.println(location.startsWith("https://accounts.google.com/"));
+io.println(location.contains("response_type=code"));
+io.println(location.contains("code_challenge_method=S256"));
+io.println(location.contains("%2Fauth%2Fgoogle%2Fcallback"));
+io.println(
+    cookie.contains("; HttpOnly") && cookie.contains("; Secure") && cookie.contains("; SameSite=Lax")
+);
+io.println(client.request("GET", "/account", null, {"Host": "app.example.test"}).status);
 ```
 
 ```text
@@ -217,7 +203,7 @@ actual public callback URI, session store and proxy setup.
 
 ## Options
 
-| `oidc` key / `useOidc` option | Default | Meaning |
+| `oidc` key | Default | Meaning |
 |------------------|---------|---------|
 | `providers` | Required | In the section, a mapping of provider names to settings (see [Configuration](#configuration)); in code, a list of provider values. Use distinct stable names. |
 | `stateSecret` | Required | Server-owned HMAC secret for state cookies. Load a strong nonempty value from secrets configuration. |
@@ -233,34 +219,10 @@ allow the unauthenticated sign-in flow. Set success/failure destinations in
 application configuration rather than accepting arbitrary redirect targets
 from request input.
 
-For production, the `oidc` section reads credentials through `%env()%`
-markers (see [Configuration](#configuration)). In code, construct providers
-using configured credentials before calling the example builder from your
-normal `build(conn)` function. This module is checked without reading real
-secrets or contacting a provider:
-
-<!-- doctest:file live_oidc.gb -->
-```gb
-import db;
-import gebweb;
-import oidc_app;
-import secrets;
-
-export func build(db.Connection conn): gebweb.GebwebApp {
-    return oidc_app.build(
-        secrets.requireEnv("APP_SESSION_DIRECTORY"),
-        secrets.requireEnv("OIDC_STATE_SECRET"),
-        [
-            gebweb.oidcGoogle(
-                secrets.requireEnv("GOOGLE_CLIENT_ID"),
-                secrets.requireEnv("GOOGLE_CLIENT_SECRET")
-            ),
-        ]
-    );
-}
-```
-
-Use the [standard entry point](01-getting-started.md), persistent
+In production the same configuration reads the real credentials from the
+environment or the secrets vault, and a missing one fails startup, naming the
+variable. Serve `oidc_app.build()` through the
+[standard entry point](01-getting-started.md), with persistent
 application-owned session storage and appropriate shutdown/resource ownership.
 See [Session cookie policy](24-flash.md) and [Authentication](40-authentication.md).
 
@@ -299,14 +261,16 @@ issuer. `httpClient` names a client of the `httpClients` section.
 The callbacks save sign-in through the `session` section's store (see
 [Session stores](24a-session-stores.md#choosing-the-store-in-configuration)),
 and `auth.session.loader` names a `gebweb.SessionUserLoader` class that
-rebuilds the signed-in user on later requests, as `useSessionAuth` does in
-code.
+rebuilds the signed-in user on later requests.
 
 The callback routes mount when the file loads, so the route table lists
 them without starting the app; the providers and the resolver class are
-built at startup, through DI. A `useOidc` call replaces the section and its
-routes (`gebweb doctor` reports the overridden section), and `opts.userResolver` there may also be an `OidcUserResolver`
-instance. See [Hook sections](29-services-yaml.md#hook-sections).
+built at startup, through DI. In code, `gebweb.useOidc(app, opts)` takes the
+same options with `providers` as a list of provider values (from
+`oidcGoogle`, `oidcGithub` or `oidcGeneric`) and `userResolver` as an
+`OidcUserResolver` instance or a function; it replaces the section and its
+routes, and `gebweb doctor` reports the overridden section. See
+[Hook sections](29-services-yaml.md#hook-sections).
 
 ## Failed sign-in
 
@@ -319,22 +283,14 @@ import gebweb;
 import io;
 import oidc_app;
 
-let directory = io.tempDir("manual-oidc-fail-");
-try {
-    let app = oidc_app.build(directory, "example-only-state-secret", [
-        gebweb.oidcGoogle("example-client", "example-secret"),
-    ]);
-    let client = gebweb.TestClient(app);
-    for (query in ["error=access_denied", "", "code=example&state=wrong"]) {
-        let response = client.request("GET", "/auth/google/callback?" + query, null, {
-            "Host": "app.example.test",
-        });
-        io.println(response.status);
-        io.println(response.headers["Location"]);
-        io.println((response.headers["Set-Cookie"] as string).startsWith("geb_oidc=;"));
-    }
-} finally {
-    io.remove(directory);
+let client = gebweb.TestClient(oidc_app.build());
+for (query in ["error=access_denied", "", "code=example&state=wrong"]) {
+    let response = client.request("GET", "/auth/google/callback?" + query, null, {
+        "Host": "app.example.test",
+    });
+    io.println(response.status);
+    io.println(response.headers["Location"]);
+    io.println((response.headers["Set-Cookie"] as string).startsWith("geb_oidc=;"));
 }
 ```
 
@@ -472,9 +428,10 @@ expired claims rejected
 
 ## Reference
 
-| Helper | Purpose |
+| Section or helper | Purpose |
 |--------|---------|
-| `gebweb.useOidc(app, opts)` | Register providers and callback routes; return the app. |
+| `oidc` section | Register providers and callback routes. |
+| `gebweb.useOidc(app, opts)` | The same in code; return the app. |
 | `gebweb.oidcLoginUrl(app, name, requestDict)` | Generate `{url, stateCookie}`. |
 | `gebweb.oidcGoogle` / `oidcGithub` / `oidcGeneric` | Construct provider values. |
 | `gebweb.OidcProvider` | Alias of the provider class. |

@@ -8,8 +8,7 @@ synchronously unless a job queue is configured, in which case it enqueues the
 rendered message for a worker.
 
 The `mailer` section of `config/services.yaml` builds the transport, and the
-`views` section the template engine; `gebweb.useMailer` and `gebweb.useViews`
-do the same in code. Use the memory transport to test email content without an
+`views` section the template engine. Use the memory transport to test email content without an
 SMTP server or an external provider. The same mailable can then use SMTP, SES
 or a custom transport in the application.
 
@@ -96,11 +95,6 @@ Team <team@example.test>
 0
 ```
 
-In code, `gebweb.useViews(app, "templates")` and
-`gebweb.useMailer(app, gebweb.memoryMailer())` set up the same; a call given a
-directory or a transport wins over its section, and `gebweb doctor` reports
-the section it overrides.
-
 `parent()` initializes `to` and `fromOverride` to empty strings. Set `to` on
 every message; an empty recipient is rejected before delivery. A non-empty
 `fromOverride` takes precedence over the SMTP/SES transport's default sender.
@@ -132,39 +126,40 @@ transport with its own explicit contract.
 | Mailer, no job queue | Render and call the transport before returning. Transport errors propagate to the caller. |
 | Mailer and job queue | Render and enqueue `_gebweb_mailer_deliver`, then return. A worker later calls its configured transport. |
 
-The built-in delivery handler joins the job queue whichever of `useMailer` and
-`useJobs` (or the `jobs` section) comes first. Configure the mailer once,
-before any worker is prepared or started; calling `useMailer` again while the
-queue exists conflicts with the registered handler.
+The built-in delivery handler joins the job queue whether the `mailer` or the
+`jobs` section applies first. Configure the mailer once, before any worker is
+prepared or started.
 
-In an application, a `jobs` section (with the `database` it runs on) turns
-the queue on:
+A `jobs` section, with the `database` it runs on, turns the queue on. This
+configuration keeps the queue in an in-memory SQLite database for the
+example; an application points `url` at its real database:
 
+<!-- doctest:file config/services.yaml -->
 ```yaml
+views:
+  dir: templates
+mailer:
+  url: "memory:"
+  from: "Team <noreply@example.test>"
 database:
-  url: "%env(DATABASE_URL)%"
-jobs: {}
+  url: "sqlite::memory:"
+jobs:
+  pollIntervalMs: 1
 ```
 
-This example sets the queue up in code instead, on an in-memory SQLite
-database, with the same template and message. Nothing is delivered until the
+The same template and message are now queued. Nothing is delivered until the
 finite worker drain:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import gebweb.jobs as jobsmod;
 import io;
 import welcome_mail;
 
-let conn = db.connect("sqlite", ":memory:");
 let app = gebweb.app();
-let transport = gebweb.memoryMailer();
-gebweb.useViews(app, "templates");
-gebweb.useJobs(app, conn, {"pollIntervalMs": 1});
-gebweb.useMailer(app, transport);
 gebweb.send(app, welcome_mail.WelcomeMail("bea@example.test", "Bea"));
+let transport = gebweb.mailer(app) as gebweb.MemoryMailer;
 io.println(transport.sent.length());
 io.println(jobsmod.stats(app.jobConfig as jobsmod.JobConfig)["pending"]);
 
@@ -172,7 +167,6 @@ gebweb.runWorker(app, {"drainOnce": true});
 io.println(transport.sent.length());
 io.println(transport.sent[0]["subject"]);
 io.println(jobsmod.stats(app.jobConfig as jobsmod.JobConfig)["completed"]);
-conn.close();
 ```
 
 ```text
@@ -188,15 +182,14 @@ instance afterward does not change that queued content. Missing templates and
 other render failures occur in the producer's `send` call; transport failures
 occur in the worker and follow the job queue's retry/backoff policy.
 
-A separate worker process must configure the same queue and mailer before
-calling `gebweb.workerCli(app, args)`. The payload does not carry SMTP passwords
+A separate worker process must load the same configuration before calling
+`gebweb.workerCli(app, args)`. The payload does not carry SMTP passwords
 or a provider client: the worker uses its own configured transport. An embedded
 worker is another option; see [Background jobs](18-background-jobs.md#in-process-worker).
 A worker restricted by job name must select `_gebweb_mailer_deliver` to deliver
 these messages.
 
-In an application, the `views`, `jobs` and `mailer` sections configure all
-three, and the framework closes the database it opened at shutdown. Keep
+The framework closes the database it opened at shutdown. Keep
 provider credentials in configuration (`%env()%` or `%secret()%` markers)
 rather than a mailable or queued payload. See
 [Getting started](01-getting-started.md), [Configuration](29-services-yaml.md)
@@ -218,8 +211,9 @@ sender, and `MAILER_URL` overrides the URL. `gebweb.mailer(app)` returns the
 transport in use. See
 [Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
 
-In code, pass a transport from a factory to `gebweb.useMailer(app,
-transport)`; it replaces the section:
+Each transport also has a factory. A transport built in code, such as a
+[custom transport](#custom-transports), is passed to
+`gebweb.useMailer(app, transport)`, which replaces the section:
 
 | Factory | Behavior |
 |---------|----------|
@@ -240,19 +234,25 @@ while concurrent deliveries are changing it.
 Constructing the transport does not contact the server. This runnable example
 checks the configured sender and TLS mode without sending email:
 
+<!-- doctest:file config/services.yaml -->
+```yaml
+mailer:
+  driver: smtp
+  host: smtp.example.test
+  port: 587
+  username: noreply
+  password: "%env(SMTP_PASSWORD:-example-only)%"
+  from: "Team <noreply@example.test>"
+  startTLS: true
+```
+
 <!-- doctest:run -->
 ```gb
 import gebweb;
+import gebweb.mailing as mailing;
 import io;
 
-let transport = gebweb.smtpMailer({
-    "host": "smtp.example.test",
-    "port": 587,
-    "username": "noreply",
-    "password": "example-only",
-    "from": "Team <noreply@example.test>",
-    "startTLS": true,
-});
+let transport = gebweb.mailer(gebweb.app()) as mailing.SmtpMailer;
 io.println(transport.defaultFrom);
 io.println(transport.inner.transport.config["startTLS"]);
 io.println(transport.inner.transport.config["tls"]);
@@ -264,7 +264,7 @@ true
 false
 ```
 
-| SMTP option | Default | Effect |
+| SMTP key | Default | Effect |
 |-------------|---------|--------|
 | `host` | Required | SMTP hostname. |
 | `port` | Required | SMTP TCP port. |
@@ -275,27 +275,35 @@ false
 | `tls` | `false` | Connect using implicit TLS; setting it to `true` disables STARTTLS. |
 | `requireTLS` | `true` | Fail instead of sending over an unencrypted connection. Loopback hosts are exempt; set `false` for a plain-text relay elsewhere. |
 
-`gebweb.smtpMailer` forwards these listed options only. Select the TLS mode and
+`url: "smtp://user:pass@host:port"` (or `smtps://` for implicit TLS) carries
+the same settings; see
+[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
+`gebweb.smtpMailer(opts)` takes these options in code. Select the TLS mode and
 port required by your SMTP service; the port alone does not choose the mode.
 Configure a sender default or a per-message override before delivering.
 
 ### AWS SES
 
-SES uses an explicitly supplied access key and secret to sign a POST to
+SES uses an access key and secret to sign a POST to
 `/v2/email/outbound-emails`. The default host is regional. Construction is local,
 so this example does not contact AWS:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+mailer:
+  url: "ses://eu-west-2"
+  from: "Team <noreply@example.test>"
+  accessKey: EXAMPLE_ACCESS_KEY
+  secretKey: "%env(SES_SECRET_KEY:-example-only-secret)%"
+```
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
+import gebweb.mailing as mailing;
 import io;
 
-let transport = gebweb.sesMailer({
-    "region": "eu-west-2",
-    "accessKey": "EXAMPLE_ACCESS_KEY",
-    "secretKey": "example-only-secret",
-    "from": "Team <noreply@example.test>",
-});
+let transport = gebweb.mailer(gebweb.app()) as mailing.SesMailer;
 io.println(transport.endpoint);
 io.println(transport.defaultFrom);
 ```
@@ -305,7 +313,7 @@ https://email.eu-west-2.amazonaws.com
 Team <noreply@example.test>
 ```
 
-| SES option | Default | Effect |
+| `gebweb.sesMailer` option | Default | Effect |
 |------------|---------|--------|
 | `region` | Required | Signing region and default endpoint region. |
 | `accessKey` | Required | Signing access key. |
@@ -314,10 +322,10 @@ Team <noreply@example.test>
 | `endpoint` | `https://email.<region>.amazonaws.com` | Base endpoint; supply scheme and host without a trailing slash or API path. |
 | `sessionToken` | `""` | Security token of temporary credentials, sent with the signed request. |
 
-The factory does not discover AWS credentials; pass them explicitly. A
-`mailer` section with `url: "ses://REGION"` reads `AWS_ACCESS_KEY_ID`,
+A `mailer` section with `url: "ses://REGION"` reads `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` unless it sets `accessKey`
-and `secretKey`. Provision sender identities and service permissions
+and `secretKey`, as above; `endpoint` and `sessionToken` are keys too. The
+`gebweb.sesMailer` factory does not discover credentials; pass them explicitly. Provision sender identities and service permissions
 separately; the transport only performs the signed send request.
 
 Each delivery sends UTF-8 subject and HTML data in the SES v2 JSON shape.
@@ -336,8 +344,16 @@ An empty sender override means use its default sender, if it has one.
 
 This local transport emits one JSON log record instead of contacting a mail
 provider. It demonstrates the complete contract without credentials or network
-access:
+access. A transport object has no section form, so the app keeps only the
+`views` section and registers the transport in code:
 
+<!-- doctest:file config/services.yaml -->
+```yaml
+views:
+  dir: templates
+```
+
+<!-- doctest:code-config a custom transport has no section form -->
 <!-- doctest:run -->
 ```gb
 import gebweb;
@@ -359,7 +375,6 @@ class JsonLogMailer implements gebweb.MailerContract {
 }
 
 let app = gebweb.app();
-gebweb.useViews(app, "templates");
 gebweb.useMailer(app, JsonLogMailer());
 gebweb.send(app, welcome_mail.WelcomeMail("cy@example.test", "Cy"));
 ```
@@ -397,7 +412,8 @@ client you choose.
 |-----|----------|
 | `gebweb.Mailable` | Base message: recipient, sender override, subject, template and context. |
 | `gebweb.MailerContract` | Transport interface for four rendered string fields. |
-| `gebweb.useMailer(app, transport = null)` | Configure one transport, or with none the `mailer` section's; register the mail job when jobs are already configured. |
+| `mailer` section | Build the transport; see [Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency). |
+| `gebweb.useMailer(app, transport = null)` | Configure one transport in code, or with none the `mailer` section's; register the mail job when jobs are already configured. |
 | `gebweb.mailer(app)` | The transport in use, applying the `mailer` section on first use, or null. |
 | `gebweb.send(app, mail)` | Render then deliver or enqueue; returns `void`. |
 | `gebweb.memoryMailer()` | In-memory capture transport with `.sent` and `.clear()`. |

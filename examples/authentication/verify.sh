@@ -30,12 +30,11 @@ def run(args, cwd, env=None, expected=None):
 with tempfile.TemporaryDirectory(prefix="gebweb-auth-") as scratch:
     root = Path(scratch)
     project = root / "project"
-    shutil.copytree(example / "src", project / "src")
-    shutil.copytree(example / "tests", project / "tests")
-    (project / "geblang.yaml").write_text(
-        "name: authentication_verification\nversion: 0.0.0\nsource: src\n"
-        f"dependencies:\n  gebweb:\n    path: {framework}\n"
-    )
+    manifest = ("name: authentication_verification\nversion: 0.0.0\nsource: src\n"
+                f"dependencies:\n  gebweb:\n    path: {framework}\n")
+    for name in ["src", "tests", "config"]:
+        shutil.copytree(example / name, project / name)
+    (project / "geblang.yaml").write_text(manifest)
     run([engine, "check", "--strict", "src/"], project)
     for runtime in [[], ["--runtime=evaluator"]]:
         run([engine, "test", *runtime, "tests/"], project)
@@ -47,14 +46,17 @@ with tempfile.TemporaryDirectory(prefix="gebweb-auth-") as scratch:
         output = run([engine, *lane, "-m", "main", "--help"], project, env=help_environment)
         assert "authentication server options" in output
 
-    fixtures = project / "src" / "fixtures"
-    fixtures.mkdir()
+    # The probe wires its own authenticators, so it runs without the app's config.
+    probe_project = root / "probe-project"
+    fixtures = probe_project / "src" / "fixtures"
+    fixtures.mkdir(parents=True)
+    (probe_project / "geblang.yaml").write_text(manifest)
     shutil.copy(framework / "tests/fixtures/auth_extension.gb", fixtures)
-    shutil.copy(framework / "tests/fixtures/probe.gb", project / "src/probe.gb")
+    shutil.copy(framework / "tests/fixtures/probe.gb", probe_project / "src/probe.gb")
     for args in [["-m", "probe"], ["-m", "probe"], ["--disable-vm", "-m", "probe"]]:
-        run([engine, *args], project, expected="extensions-ok\n")
+        run([engine, *args], probe_project, expected="extensions-ok\n")
     probe = root / "extension-probe"
-    run([engine, "build", "--entry", "probe", "--out", str(probe), "."], project)
+    run([engine, "build", "--entry", "probe", "--out", str(probe), "."], probe_project)
     run([str(probe)], root, expected="extensions-ok\n")
 
     credentials = project / "credentials.gb"

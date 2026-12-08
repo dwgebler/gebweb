@@ -12,8 +12,7 @@ but an external effect can succeed before the worker records completion. Make
 handlers idempotent and keep request latency independent of that work.
 
 The `jobs` section of `config/services.yaml` turns the queue on; see
-[Queue configuration](#queue-configuration) for its keys and the
-`gebweb.useJobs` call that does the same in code.
+[Queue configuration](#queue-configuration) for its keys.
 
 ## A runnable application
 
@@ -155,8 +154,8 @@ Welcome, Ada
 
 Inside a Gebweb request transaction on the queue's connection,
 `gebweb.enqueue` joins that transaction: application rows and the queued job
-commit or roll back together. Register the connection and use `@Transactional`
-with transaction-aware `gebweb.Database` repositories. Outside that request
+commit or roll back together. Use `@Transactional` with transaction-aware
+`gebweb.Database` repositories. Outside that request
 transaction, enqueue commits independently. A different queue connection or an
 external broker cannot join it; use an outbox for those boundaries, or
 `enqueueIn` with an explicit transaction on the queue's connection. See
@@ -174,27 +173,17 @@ jobs:
   maxAttempts: 3
 ```
 
-In code, call `gebweb.useJobs(app, conn = null, opts = {})` once during
-construction; a call given a connection or options replaces the section, a
-bare `gebweb.useJobs(app)` reads it, and `gebweb doctor` reports a section
-that code overrides. The queue runs on `conn`, else on the `connection`
-option (a `db.Connection` in code, or the name of a connection declared in
-the [database section](29-services-yaml.md#databases)), else on the default
+The queue runs on the connection that `connection` names, declared in the
+[database section](29-services-yaml.md#databases), else on the default
 connection. The connection resolves at startup, where new queues initialize
 versioned `geblang_jobs_*` tables; `enqueue` and the workers resolve it first if
-they run before startup. The call order relative to the `database` section or
-`registerInstance(app, db.Connection, conn)` does not matter. An unknown name or
-a missing default fails startup with a message naming it. Producers and workers
-must use the same database, namespace and table prefix.
+they run before startup. An unknown name or a missing default fails startup
+with a message naming it. Producers and workers must use the same database,
+namespace and table prefix.
 
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useJobs(app, opts: {"connection": "default", "pollIntervalMs": 500});
-```
-
-| Option | Default | Effect |
-|--------|---------|--------|
-| `connection` | the default connection | A declared connection name, or in code a `db.Connection`; used when `conn` is not passed. |
+| Key | Default | Effect |
+|-----|---------|--------|
+| `connection` | the default connection | A declared connection name. |
 | `pollIntervalMs` | `1000` | Positive interval between empty queue polls. |
 | `maxAttempts` | `5` | Total attempt ceiling, including the initial attempt. |
 | `backoffMs` | `[1000, 5000, 30000, 120000, 600000]` | Retry delays in milliseconds; the last value is reused. |
@@ -208,6 +197,10 @@ gebweb.useJobs(app, opts: {"connection": "default", "pollIntervalMs": 500});
 Use a non-empty list of non-negative retry delays. A populated legacy
 `gebweb_jobs` table requires the explicit [maintenance migration](#maintenance-migration)
 before the queue starts; an empty legacy table is ignored.
+
+`gebweb.useJobs(app, conn, opts)` configures the queue in code on a
+connection the app opened itself, with the same options; it replaces the
+section, and `gebweb doctor` reports the section it overrides.
 
 ## Enqueuing and handlers
 
@@ -227,7 +220,6 @@ For example, schedule work an hour from now:
 ```gb
 import datetime;
 
-gebweb.useJobs(app, conn);
 gebweb.enqueue(app, "report", {"reportId": "r-1"}, {
     "runAt": datetime.nowUnix() + 3600,
     "priority": "reports",
@@ -295,11 +287,11 @@ resolved when attempts are claimed, including the final attempt; keep it fast
 and free of side effects.
 
 This deterministic example fails once, retries immediately and completes on
-attempt 2:
+attempt 2. Like the test above, it replaces the database with an in-memory
+one and keeps the `jobs` section:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import gebweb.jobs as jobsmod;
 import io;
@@ -313,16 +305,13 @@ class RetryHandler {
     }
 }
 
-let conn = db.connect("sqlite", ":memory:");
-let app = gebweb.app();
-gebweb.useJobs(app, conn, {"pollIntervalMs": 1});
+let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
 gebweb.registerJobHandlers(app, [RetryHandler()]);
 string id = gebweb.enqueue(app, "refresh", {});
 gebweb.runWorker(app, {"drainOnce": true});
 let row = jobsmod.get(app.jobConfig as jobsmod.JobConfig, id) as dict<string, any>;
 io.println(row["status"]);
 io.println(row["attempts"]);
-conn.close();
 ```
 
 ```text
@@ -343,6 +332,7 @@ Use a module entry that constructs the same app and returns
 not the HTTP `cli.checkArgs` parser. For the SQLite application above, put this
 in `src/welcome_worker.gb`:
 
+<!-- doctest:code-config the worker alone logs to stderr; the server shares the logger section -->
 <!-- doctest:file welcome_worker.gb -->
 ```gb
 module welcome_worker;
@@ -362,7 +352,8 @@ export func main(list<string> args): int {
 ```
 
 The worker sends framework diagnostics to stderr, keeping stdout available for
-operator-command results. `gebweb.shutdown` closes the configured connection. A finite smoke run on an empty queue returns without
+operator-command results; a destination is the one logger setting the `logger`
+section cannot express. `gebweb.shutdown` closes the configured connection. A finite smoke run on an empty queue returns without
 starting a listener:
 
 <!-- doctest:run -->
@@ -453,8 +444,8 @@ control. Its main options are:
 | `shutdownTimeoutMs` | `30000` | Worker shutdown budget. |
 | `maxStoreFailures` | `10` | Consecutive admission-store failures before the worker fails. |
 
-`pollIntervalMs` and lease/heartbeat settings come from the `jobs` section or
-`useJobs`, rather than worker-option overrides. `GEBWEB_WORKER_JOBS` supplies a comma-separated name
+`pollIntervalMs` and lease/heartbeat settings come from the `jobs` section,
+rather than worker-option overrides. `GEBWEB_WORKER_JOBS` supplies a comma-separated name
 filter only when `names` is absent. The module CLI's `--job` selections override
 its environment-derived default.
 
@@ -464,7 +455,6 @@ queue and leaves an unselected queue pending:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import gebweb.jobs as jobsmod;
 import io;
@@ -476,16 +466,13 @@ class RenderHandler {
     }
 }
 
-let conn = db.connect("sqlite", ":memory:");
-let app = gebweb.app();
-gebweb.useJobs(app, conn, {"pollIntervalMs": 1});
+let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
 gebweb.registerJobHandlers(app, [RenderHandler()]);
 gebweb.enqueue(app, "render", {}, {"priority": "reports"});
 gebweb.enqueue(app, "render", {}, {"priority": "high"});
 gebweb.enqueue(app, "render", {}, {"priority": "other"});
 gebweb.runWorker(app, {"drainOnce": true, "queues": ["high", "reports"]});
 io.println(jobsmod.stats(app.jobConfig as jobsmod.JobConfig)["pending"]);
-conn.close();
 ```
 
 ```text
@@ -512,19 +499,6 @@ jobs:
     maxConcurrency: 4
     queueConcurrency:
       reports: 1
-```
-
-The same in code:
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useJobs(app, conn, {
-    "inProcessWorker": {
-        "queues": ["default", "reports"],
-        "maxConcurrency": 4,
-        "queueConcurrency": {"reports": 1},
-    },
-});
 ```
 
 Register handlers before listening. The worker starts when the app first
@@ -586,7 +560,6 @@ This script demonstrates a terminal failure and explicit retry without sleeps:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import gebweb.jobs as jobsmod;
 import io;
@@ -598,9 +571,7 @@ class FailingHandler {
     }
 }
 
-let conn = db.connect("sqlite", ":memory:");
-let app = gebweb.app();
-gebweb.useJobs(app, conn, {"pollIntervalMs": 1});
+let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
 gebweb.registerJobHandlers(app, [FailingHandler()]);
 string id = gebweb.enqueue(app, "fail", {});
 gebweb.runWorker(app, {"drainOnce": true});
@@ -608,7 +579,6 @@ let config = app.jobConfig as jobsmod.JobConfig;
 io.println((jobsmod.get(config, id) as dict<string, any>)["status"]);
 io.println(gebweb.workerCli(app, ["dlq", "retry", id]));
 io.println((jobsmod.get(config, id) as dict<string, any>)["status"]);
-conn.close();
 ```
 
 ```text
@@ -620,11 +590,10 @@ pending
 
 ## Scheduled tasks
 
-A `scheduler` section turns the scheduler on at startup, as
-`gebweb.useScheduler(app, opts = {})` does in code (see
-[Configuration](#configuration)). It runs on the `connection` option (a
-declared connection name, or in code a `db.Connection`), else on the job
-queue's connection when jobs are configured, else on the default connection.
+A `scheduler` section turns the scheduler on at startup (see
+[Configuration](#configuration)). It runs on the connection that `connection`
+names, else on the job queue's connection when jobs are configured, else on
+the default connection.
 Like the queue, it resolves the connection and creates its tables at startup,
 so the queue and the scheduler may be set up in either order. Queued execution
 needs the job queue and the queue's connection. The `conn` option of earlier
@@ -650,11 +619,25 @@ Monday that is also the first of the month.
 The default `execution: "direct"` invokes the method in the scheduler. It
 coordinates through database leader and occurrence records, logs callback
 exceptions and continues, but does not retry or recover a callback lost after
-dispatch. This one-tick example uses an always-matching expression:
+dispatch. Add the `scheduler` section, and a `locks` section for the
+[runs that must not overlap](#runs-that-must-not-overlap) below:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:welcome.db"
+  txLock: immediate
+jobs:
+  pollIntervalMs: 1
+scheduler: {}
+locks:
+  driver: database
+```
+
+This one-tick example uses an always-matching expression:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 
@@ -665,13 +648,9 @@ class Maintenance {
     }
 }
 
-let conn = db.connect("sqlite", ":memory:");
-let app = gebweb.app();
-gebweb.useJobs(app, conn);
-gebweb.useScheduler(app);
+let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
 gebweb.registerScheduledTasks(app, [Maintenance()]);
 gebweb.tickScheduler(app);
-conn.close();
 ```
 
 ```text
@@ -680,9 +659,15 @@ maintenance
 
 ### Queued scheduled handlers
 
-Use `execution: "queued"` when scheduled work should run through durable job
+Use `execution: queued` when scheduled work should run through durable job
 claims, retries and worker concurrency. Publication and cursor advancement
 commit together; the worker executes the generated scheduled job later.
+
+```yaml
+jobs: {}
+scheduler:
+  execution: queued
+```
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -693,8 +678,6 @@ class Reports {
     }
 }
 
-gebweb.useJobs(app, conn);
-gebweb.useScheduler(app, {"execution": "queued"});
 gebweb.registerScheduledTasks(app, [Reports()]);
 ```
 
@@ -706,7 +689,7 @@ queue. Register scheduled handlers before starting either scheduler or worker.
 | Scheduler option | Default | Effect |
 |------------------|---------|--------|
 | `execution` | `"direct"` | Direct callbacks or durable queued publication. |
-| `connection` | Job queue's connection | Connection used by scheduling; queued mode must use that exact connection. |
+| `connection` | Job queue's connection | Declared connection used by scheduling; queued mode must use the queue's connection. |
 | `tickIntervalMs` | `30000` | Positive interval between checks. |
 | `leaseSec` | `60` | Direct scheduler's leader lease in seconds. |
 | `workerId` | `<hostname>:<pid>` | Direct scheduler's leader identity. |
@@ -736,8 +719,7 @@ gebweb worker --entry welcome_worker --scheduler-only
 ```
 
 That command requires the entry module's app to have a scheduler: add a
-`scheduler` section (or `useScheduler` in its factory) and register the
-scheduled handlers first.
+`scheduler` section and register the scheduled handlers first.
 
 ### Runs that must not overlap
 
@@ -749,7 +731,6 @@ even if its holder crashes, so set it above the longest expected run:
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 
@@ -760,16 +741,11 @@ class Rebuild {
     }
 }
 
-let conn = db.connect("sqlite", ":memory:");
-let app = gebweb.app();
-gebweb.useJobs(app, conn);
-gebweb.useScheduler(app);
-gebweb.useLocks(app, gebweb.DatabaseLockStore(conn));
+let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
 gebweb.registerScheduledTasks(app, [Rebuild()]);
 let busy = gebweb.locks(app).acquire("scheduler:Rebuild.run", 60);
 gebweb.tickScheduler(app);
 io.println(busy != null);
-conn.close();
 ```
 
 ```text
@@ -778,15 +754,15 @@ true
 ```
 
 The run was skipped because the lock was already held. The lock comes from
-`gebweb.useLocks` when the app calls it, and otherwise from a database store on
-the scheduler's connection. The `id` argument, when given, replaces
+the `locks` section when the app has one, and otherwise from a database store
+on the scheduler's connection. The `id` argument, when given, replaces
 `Class.method` in the lock name in both modes.
 
 ## Maintenance migration
 
 Migration from `gebweb_jobs` is an operator step, not normal request startup.
 Stop every old producer, worker and scheduler, and back up the database. Before
-calling `useJobs`, inspect a dry-run report:
+enabling the `jobs` section, inspect a dry-run report:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -825,10 +801,8 @@ have been checked.
 ## Configuration
 
 The `jobs` and `scheduler` sections of `config/services.yaml` turn the queue
-and the scheduler on at startup, with the options of `useJobs` and
-`useScheduler` as keys (`connection` names a declared database connection).
-This is the recommended setup; the examples above that call `useJobs` with a
-connection do so to stay self-contained:
+and the scheduler on at startup, with the options above as keys
+(`connection` names a declared database connection):
 
 ```yaml
 jobs:
@@ -839,8 +813,8 @@ scheduler:
   tickIntervalMs: 1000
 ```
 
-`gebweb.useJobs(app)` and `gebweb.useScheduler(app)` with no options read the
-sections; a call with options or a connection replaces them. Handlers
+`gebweb.useJobs` and `gebweb.useScheduler` given options or a connection
+replace the sections in code. Handlers
 registered before startup, and discovered `@Tag("job.handler")` classes, bind
 to the configured queue. See [Feature sections](29-services-yaml.md#feature-sections).
 
@@ -848,17 +822,18 @@ to the configured queue. See [Feature sections](29-services-yaml.md#feature-sect
 
 | API | Purpose |
 |-----|---------|
-| `gebweb.useJobs(app, conn = null, opts = {})` | Configure a durable queue on `conn`, `opts.connection` or the default connection. |
+| `jobs`, `scheduler` sections | Configure the queue and the scheduler. |
+| `gebweb.useJobs(app, conn = null, opts = {})` | The `jobs` section in code, on `conn`, `opts.connection` or the default connection. |
 | `gebweb.registerJobHandlers(app, instances)` | Register decorated methods on supplied instances. |
 | `gebweb.enqueue(app, name, payload, opts = {})` | Enqueue work or return an active deduplicated ID. |
 | `gebweb.runWorker(app, opts = {})` | Run a worker; finite options are useful in tests. |
 | `gebweb.workerCli(app, args)` | Worker/operator command surface; returns an exit code. |
 | `gebweb.Job` | Handler context, attempt number and cancellation access. |
 | `jobsmod.get(config, id)`, `jobsmod.stats(config)` | Compatibility inspection dictionaries. |
-| `gebweb.useScheduler(app, opts = {})` | Configure direct or queued scheduling. |
+| `gebweb.useScheduler(app, opts = {})` | The `scheduler` section in code. |
 | `gebweb.registerScheduledTasks(app, instances)` | Register decorated no-argument scheduled methods. |
 | `gebweb.tickScheduler(app)` | Execute one scheduler check. |
-| `gebweb.useLocks(app, store = null, opts = {})` | Configure the locks `withoutOverlapping` uses; see [Distributed locks](18a-distributed-locks.md). |
+| `locks` section | The locks `withoutOverlapping` uses; see [Distributed locks](18a-distributed-locks.md). |
 | `gebweb.scheduler.parseCron(text)` | Parse a supported numeric five-field expression. |
 | `gebweb.migrateJobs(conn, opts = {})` | Validate or migrate the legacy job table during maintenance. |
 

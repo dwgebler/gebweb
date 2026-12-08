@@ -193,11 +193,7 @@ io.println(conn.query("SELECT lock_key FROM gebweb_locks").all()[0]["lock_key"])
 nightly
 ```
 
-In code, `gebweb.useLocks(app, store)` or `gebweb.useLocks(app, options)`
-replaces the section entirely, and `gebweb doctor` reports the section it
-overrides; `gebweb.useLocks(app)` with neither reads the section, and with no
-section uses the database driver on the default connection. Without a section
-or a call, `gebweb.locks(app)` fails. An unknown driver or an option the driver does not
+Without a section, `gebweb.locks(app)` fails. An unknown driver or an option the driver does not
 accept raises an error naming it. `gebweb.lockStoreFromConfig(app, config)` builds a store from a
 dictionary shaped like the section without registering it.
 
@@ -209,7 +205,9 @@ owner's token and, where relevant, a TTL in milliseconds:
 `extend(key, token, ttlMs)`, each returning whether it succeeded. Acquire must
 succeed only when the key is free or its lease has expired, and release and
 extend only for the token that holds an unexpired lease. A store instance has
-no configuration key, so register it in code. This one, in
+no configuration key, so register it in code with
+`gebweb.useLocks(app, store)`, which replaces the section entirely;
+`gebweb doctor` reports the section it overrides. This one, in
 `src/audited_locks.gb`, logs each lock taken:
 
 <!-- doctest:file audited_locks.gb -->
@@ -243,6 +241,7 @@ export class AuditedLocks implements gebweb.LockStore {
 }
 ```
 
+<!-- doctest:code-config a custom lock store has no section form -->
 <!-- doctest:run -->
 ```gb
 import audited_locks;

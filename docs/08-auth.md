@@ -15,8 +15,7 @@ caller may do. Gebweb separates the two:
 Choose the credential to fit the client: sessions for a browser app, JWT
 bearer tokens for an API whose tokens come from an issuer, API keys for
 service accounts. An application declares its authenticators in the `auth`
-section of `config/services.yaml` ([Authenticators](#authenticators)); the
-examples here also build them in code so that each runs on its own. For a
+section of `config/services.yaml` ([Authenticators](#authenticators)). For a
 complete password-login application, see
 [Building authentication](40-authentication.md); for verification, password
 reset, remember-me and two-factor sign-in, see [Account flows](40a-account-flows.md).
@@ -28,11 +27,28 @@ A JWT is a signed set of claims, such as the account id (`sub`), the issuer
 issuer signs with a **private key** and APIs verify with the matching **public
 key**, so an API that only verifies tokens never holds the private key.
 
+The `auth` section names the user class handlers receive and a JWT
+authenticator. `JWT_PUBLIC_KEY` supplies the verification key, and the
+resolver class turns verified claims into a user:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+auth:
+  user: CurrentUser
+  jwt:
+    key: "%env(JWT_PUBLIC_KEY)%"
+    alg: RS256
+    issuer: "https://auth.example"
+    audience: orders-api
+    resolver: ClaimsUsers
+```
+
 <!-- doctest:run -->
 ```gb
 import crypt;
 import gebweb;
 import io;
+import sys;
 
 class CurrentUser {
     string id;
@@ -59,21 +75,16 @@ class AccountController {
     }
 }
 
-func userFromClaims(dict<string, any> claims): ?CurrentUser {
-    return claims["sub"] == "user-42" ? CurrentUser("user-42", ["editor"]) : null;
+class ClaimsUsers implements gebweb.JwtUserResolver {
+    func fromClaims(dict<string, any> claims): ?any {
+        return claims["sub"] == "user-42" ? CurrentUser("user-42", ["editor"]) : null;
+    }
 }
 
 let privatePem = crypt.generateRsaKey(3072);
-let publicPem = crypt.publicKey(privatePem);
+sys.setenv("JWT_PUBLIC_KEY", crypt.publicKey(privatePem));
 
 let app = gebweb.app();
-gebweb.useAuth(app, CurrentUser, [
-    gebweb.jwtAuthenticator(publicPem, userFromClaims, {
-        "allowedAlgs": ["RS256"],
-        "issuer": "https://auth.example",
-        "audience": "orders-api",
-    }),
-]);
 
 let claims = {"sub": "user-42", "iss": "https://auth.example", "aud": "orders-api"};
 let token = gebweb.jwtIssue(privatePem, claims, 900, {"alg": "RS256", "kid": "key-1"});
@@ -100,19 +111,21 @@ Output:
 1. Without credentials, the `@Auth` route answers 401.
 2. With the token, the authenticator checks the signature against the public
    key and the configured algorithm, issuer, audience and expiry, and only then
-   calls `userFromClaims`. The returned `CurrentUser` is injected into `me`.
+   calls `ClaimsUsers.fromClaims`. The returned `CurrentUser` is injected into
+   `me`.
 3. The same user lacks the `admin` role, so `/admin` answers 403.
 4. A token signed with any other key fails verification: 401.
 
-`userFromClaims` is where the application decides whether the account is
+The resolver is where the application decides whether the account is
 allowed in. In a real app it loads the account by the verified `sub`, rejects
 missing or disabled accounts, and takes the account's **current** roles from
 the database. Returning `null` rejects a token even with a valid signature.
 Never take roles from unverified claims or let a request choose them.
 
-The example generates keys on every run so that it is self-contained. A real
-issuer generates the key pair once, keeps the private key out of source
-control, and gives verifiers only the public key; `examples/rsa-auth` in the
+The example generates keys on every run and sets `JWT_PUBLIC_KEY` itself so
+that it is self-contained. A real issuer generates the key pair once, keeps
+the private key out of source control, and gives verifiers only the public
+key, here through the environment; `examples/rsa-auth` in the
 framework source shows that as three separate scripts. The JWT functions take
 PEM **contents**: read key files with `io.readText`.
 
@@ -178,16 +191,7 @@ jwks:
       kid: key-1
 ```
 
-In code, `gebweb.useJwks(app, keys)` does the same and replaces the section;
-see [Feature sections](29-services-yaml.md#feature-sections):
-
-<!-- doctest:fragment context=app -->
-```gb
-let publicPem = io.readText("keys/jwt-public.pem");
-gebweb.useJwks(app, [{"pem": publicPem, "kid": "key-1"}]);
-```
-
-`jwtVerify` and `jwtAuthenticator` also accept a JWKS dictionary instead of a
+The route mounts when the file loads, so `gebweb routes` lists it. `jwtVerify` and `jwtAuthenticator` also accept a JWKS dictionary instead of a
 PEM and pick the key matching the token's `kid`. Neither fetches it for you:
 load the key set from your configured issuer, refresh it on a schedule, and
 never from a URL the token names. To rotate keys, publish the new and old
@@ -199,54 +203,39 @@ private key. The `path` option changes the URL.
 
 The `auth` section of `config/services.yaml` names your user class and the
 authenticators. Each built-in scheme takes a lookup class by name, which DI
-builds at startup, so it can take a repository or a `db.Connection`. This is
-the JWT chain of the first example, with the public key from the environment:
+builds at startup, so it can take a repository or a `db.Connection`. The
+class's module must be imported before the app is built. A chain that accepts
+a session cookie, a bearer token and an API key:
 
 ```yaml
-parameters:
-  jwt.public_key: "%env(JWT_PUBLIC_KEY)%"
+session:
+  driver: file
+  directory: var/sessions
 auth:
   user: CurrentUser
+  apiKey:
+    resolver: KeyUsers
   jwt:
-    key: "%jwt.public_key%"
+    key: "%env(JWT_PUBLIC_KEY)%"
     alg: RS256
     issuer: "https://auth.example"
     audience: orders-api
     resolver: ClaimsUsers
+  session:
+    loader: SessionUsers
 ```
 
-The resolver implements `gebweb.JwtUserResolver`, and its module must be
-imported before the app is built:
+| Key | Reads | Class implements |
+|-----|-------|------------------|
+| `authenticators` | whatever each class reads | `gebweb.authentication.Authenticator`; see [Custom authenticators](#custom-authenticators) |
+| `apiKey` | `X-API-Key`; `header` changes it, `bearer: true` also accepts `Authorization: Bearer` | `gebweb.ApiKeyResolver`: `findByKey(string key): ?any` |
+| `jwt` | `Authorization: Bearer` | `gebweb.JwtUserResolver`: `fromClaims(dict<string, any> claims): ?any` |
+| `session` | the cookie of the `session` section's store (`geb_sid` by default) | `gebweb.SessionUserLoader`: `load(dict<string, any> session): ?any` |
 
-<!-- doctest:fragment context=script -->
-```gb
-class CurrentUser {
-    string id;
-    list<string> roles;
-
-    func CurrentUser(string id, list<string> roles) {
-        this.id = id;
-        this.roles = roles;
-    }
-}
-
-class ClaimsUsers implements gebweb.JwtUserResolver {
-    func fromClaims(dict<string, any> claims): ?any {
-        return claims["sub"] == "user-42" ? CurrentUser("user-42", ["editor"]) : null;
-    }
-}
-```
-
-`apiKey` (a `resolver` implementing `ApiKeyResolver`), `session` (a `loader`
-implementing `SessionUserLoader`) and a list of custom `authenticators`
-classes complete the chain; [Building authentication](40-authentication.md#configuration)
-lists every key.
-
-In code, `gebweb.useAuth(app, UserClass, authenticators, opts = {})` registers
-the user class and an ordered list of authenticator values, as the examples in
-this chapter do. A `useAuth` call replaces the `auth` section, and
-`gebweb doctor` reports the section it overrides. Each authenticator reports
-one of three outcomes for a request:
+The chain runs the listed `authenticators`, then `apiKey`, `jwt` and
+`session`; [Building authentication](40-authentication.md#configuration)
+lists every key. Each authenticator reports one of three outcomes for a
+request:
 
 | Outcome | Meaning | Chain |
 |---------|---------|-------|
@@ -259,56 +248,21 @@ rejected when any authenticator rejected, and absent otherwise. A rejected
 credential never grants anything, so an expired token does not block a valid
 API key in the same request.
 
-<!-- doctest:fragment context=script -->
-```gb
-import web.session as session;
-
-class CurrentUser {
-    string id;
-}
-
-func fromClaims(dict<string, any> claims): ?CurrentUser {
-    return null;
-}
-
-func fromKey(string key): ?CurrentUser {
-    return null;
-}
-
-func fromSession(dict<string, any> data): ?CurrentUser {
-    return null;
-}
-
-let app = gebweb.app();
-let sessions = session.fileSessionStore("var/sessions", 86400);
-gebweb.useSession(app, sessions);
-gebweb.useAuth(app, CurrentUser, [
-    gebweb.sessionAuthenticator(sessions, fromSession),
-    gebweb.jwtAuthenticator(io.readText("keys/jwt-public.pem"), fromClaims, {
-        "allowedAlgs": ["RS256"],
-        "issuer": "https://auth.example",
-        "audience": "orders-api",
-    }),
-    gebweb.apiKeyAuthenticator(fromKey),
-]);
-```
-
-| Authenticator | Reads | Notes |
-|---------------|-------|-------|
-| `jwtAuthenticator(key, fromClaims, opts)` | `Authorization: Bearer` | `fromClaims` receives verified claims. |
-| `apiKeyAuthenticator(fromKey, opts = {})` | `X-API-Key` | `opts.header` changes the header; `opts.bearer: true` also accepts `Authorization: Bearer`. Store keys hashed and look the account up by key. |
-| `sessionAuthenticator(store, fromSession)` | the session cookie | The store's `cookieName` (`geb_sid` by default). Register `useSession` too for flash messages and forms. |
-
 Each resolver returns your user class or `null`, loads the account itself, and
-rejects disabled or deleted accounts. Never log the raw credentials it
-receives.
+rejects disabled or deleted accounts. Store API keys hashed and look the
+account up by key. Never log the raw credentials a resolver receives.
+
+`gebweb.useAuth(app, UserClass, authenticators, opts = {})` builds the chain in
+code from authenticator values (`jwtAuthenticator`, `apiKeyAuthenticator`,
+`sessionAuthenticator`, see the [Reference](#reference)) in any order. It
+replaces the `auth` section, and `gebweb doctor` reports the section it
+overrides.
 
 [Account flows](40a-account-flows.md) add their own authenticator, which reads
 the session they sign users into and the remember-me cookie. Once the flows
 are configured it joins the chain without being listed: after the listed
-authenticators of an `auth` section, appended to a `useAuth` list that does
-not include `flows.authenticator()`, or on its own when the app configures no
-other authentication.
+`authenticators` of the `auth` section, or on its own when the app configures
+no other authentication.
 
 Authentication runs when a protected route needs it. On a public route, call
 `gebweb.authenticate(app, request)` to resolve an optional user;
@@ -317,9 +271,14 @@ request and shared by every gate and policy check in it.
 
 ### Custom authenticators
 
-Wrap a callable in `CallbackAuthenticator`, or implement the
-`gebweb.authentication.Authenticator` interface (`name()` and
-`authenticate(request)`):
+Implement the `gebweb.authentication.Authenticator` interface (`name()` and
+`authenticate(request)`) and list the class under `authenticators`:
+
+```yaml
+auth:
+  user: Device
+  authenticators: [DeviceTokens]
+```
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -333,22 +292,23 @@ class Device {
     }
 }
 
-func deviceForToken(string token): ?Device {
-    return token == "valid" ? Device("sensor-1") : null;
-}
-
-let devices = auth.CallbackAuthenticator("device-token", func(gebweb.Request request): auth.AuthResult {
-    let token = request.header("X-Device-Token");
-    if (token == null) {
-        return auth.AuthResult("absent");
+class DeviceTokens implements auth.Authenticator {
+    func name(): string {
+        return "device-token";
     }
-    let device = deviceForToken(token as string);
-    return device == null ? auth.AuthResult("rejected") : auth.AuthResult("authenticated", device);
-});
-gebweb.useAuth(gebweb.app(), Device, [devices]);
+
+    func authenticate(gebweb.Request request): auth.AuthResult {
+        let token = request.header("X-Device-Token");
+        if (token == null) {
+            return auth.AuthResult("absent");
+        }
+        return token == "valid" ? auth.AuthResult("authenticated", Device("sensor-1")) : auth.AuthResult("rejected");
+    }
+}
 ```
 
-Names must be unique within a chain. Return `rejected` for bad credentials,
+For a `useAuth` list in code, `auth.CallbackAuthenticator(name, callable)`
+wraps a function instead. Names must be unique within a chain. Return `rejected` for bad credentials,
 and throw for an infrastructure failure such as an unreachable database, so an
 outage can never be mistaken for "try the next authenticator".
 
@@ -356,8 +316,9 @@ outage can never be mistaken for "try the next authenticator".
 
 A protected route that fails authentication answers 401 Problem Details, with
 `WWW-Authenticate: Bearer` when a JWT authenticator is in the chain. The
-`challenge` option replaces that header; `onFailure` replaces the response,
-for example to send a browser to the login page:
+`auth` section's `challenge` key replaces that header. The `onFailure` option
+replaces the response, for example to send a browser to the login page; it is
+a callable, so it is the one case for building the chain in code:
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -374,8 +335,7 @@ func toLogin(gebweb.Request request, auth.AuthResult result): any {
 gebweb.useAuth(gebweb.app(), CurrentUser, [], {"onFailure": toLogin});
 ```
 
-`onFailure` is a callable, so it is set in code only; the `auth` section takes
-`challenge`. `onFailure` handles failed authentication only. A signed-in user who lacks a
+`onFailure` handles failed authentication only. A signed-in user who lacks a
 role or fails a policy still gets 403, never a login redirect. Redirect only
 to fixed or validated local paths.
 
@@ -383,8 +343,8 @@ to fixed or validated local paths.
 
 `useAuthenticator(app, UserClass, fromClaims)`, `useSessionAuth(app, store,
 UserClass, fromSession)` and `useApiKeyAuth(app, UserClass, fromKey)` each
-register a single strategy and replace any earlier configuration. They remain
-supported; use `useAuth` to combine strategies. `useApiKeyAuth` also accepts
+register a single strategy in code and replace the `auth` section. They remain
+supported; prefer the section. `useApiKeyAuth` also accepts
 `Authorization: Bearer <key>`.
 
 ## Gating routes
@@ -451,9 +411,6 @@ roleExtractor:
   extractor: UserRoles
 ```
 
-In code, `usePermissions` and `useRoleExtractor` take the extractor as a
-function or an instance:
-
 <!-- doctest:fragment context=script -->
 ```gb
 class CurrentUser {
@@ -461,24 +418,27 @@ class CurrentUser {
     list<string> roles;
 }
 
-func permissionsFor(any value): list<string> {
-    let user = value as CurrentUser;
-    if (user.roles.contains("admin")) {
-        return ["docs.write", "docs.publish"];
+class DocPermissions implements gebweb.PermissionExtractor {
+    func permissions(any user): list<string> {
+        let roles = (user as CurrentUser).roles;
+        if (roles.contains("admin")) {
+            return ["docs.write", "docs.publish"];
+        }
+        return roles.contains("editor") ? ["docs.write"] : [];
     }
-    return user.roles.contains("editor") ? ["docs.write"] : [];
 }
 
-let app = gebweb.app();
-gebweb.usePermissions(app, permissionsFor);
-gebweb.useRoleExtractor(app, func(any value): list<string> { return (value as CurrentUser).roles; });
+class UserRoles implements gebweb.RoleExtractor {
+    func roles(any user): list<string> {
+        return (user as CurrentUser).roles;
+    }
+}
 ```
 
 A user without a `permissions` field and no extractor has no permissions, so
-every permission gate denies. `usePermissions`, `useRoleExtractor` and
-`useUserScope` may come before or after the authenticator: the startup phase
-attaches them to whichever authenticator the app has, and fails, naming the
-calls, when it has none.
+every permission gate denies. The `permissions`, `roleExtractor` and
+`userScope` sections attach to whichever authenticator the app has, and
+startup fails, naming the section, when it has none.
 
 | Situation | Response |
 |-----------|----------|
@@ -491,7 +451,16 @@ calls, when it has none.
 ## Authorization policies
 
 A policy is a method returning `bool`, marked `@Policy("Type")`. The string
-names the subject type and the method name names the action:
+names the subject type and the method name names the action. This app
+authenticates API keys:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+auth:
+  user: CurrentUser
+  apiKey:
+    resolver: AccessKeys
+```
 
 <!-- doctest:run -->
 ```gb
@@ -590,15 +559,16 @@ class DocController extends gebweb.Controller {
     }
 }
 
-func userForKey(string key): ?CurrentUser {
-    if (key == "ada-key") {
-        return CurrentUser("ada", ["editor"]);
+class AccessKeys implements gebweb.ApiKeyResolver {
+    func findByKey(string key): ?any {
+        if (key == "ada-key") {
+            return CurrentUser("ada", ["editor"]);
+        }
+        return key == "rex-key" ? CurrentUser("rex", ["reader"]) : null;
     }
-    return key == "rex-key" ? CurrentUser("rex", ["reader"]) : null;
 }
 
 let app = gebweb.app();
-gebweb.useAuth(app, CurrentUser, [gebweb.apiKeyAuthenticator(userForKey)]);
 let client = gebweb.TestClient(app);
 let ada = {"X-API-Key": "ada-key"};
 let rex = {"X-API-Key": "rex-key"};
@@ -707,20 +677,7 @@ securitySchemes:
     default: true
 ```
 
-or in code:
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useSecurityScheme(
-    app,
-    "deviceToken",
-    {"type": "apiKey", "in": "header", "name": "X-Device-Token"},
-    true
-);
-```
-
-`default: true`, or the last argument, makes it the default for protected
-operations. Without any
+`default: true` makes it the default for protected operations. Without any
 scheme, protected operations carry `x-authentication-required: true`. See
 [OpenAPI and SwaggerUI](13-openapi.md).
 
@@ -728,7 +685,8 @@ scheme, protected operations carry `x-authentication-required: true`. See
 
 | API | Purpose |
 |-----|---------|
-| `gebweb.useAuth(app, UserClass, authenticators, opts = {})` | Register the user class and an authenticator chain; `opts`: `onFailure`, `challenge`, `securitySchemes`, `defaultScheme`. |
+| `auth`, `permissions`, `roleExtractor`, `userScope`, `jwks`, `securitySchemes` sections | Configure authentication; see [Hook sections](29-services-yaml.md#hook-sections). |
+| `gebweb.useAuth(app, UserClass, authenticators, opts = {})` | The `auth` section in code; `opts`: `onFailure`, `challenge`, `securitySchemes`, `defaultScheme`. |
 | `gebweb.jwtAuthenticator(key, fromClaims, opts)` | Bearer JWT; options as in the verification table. |
 | `gebweb.apiKeyAuthenticator(fromKey, opts = {})` | API key; `opts`: `header`, `bearer`. |
 | `gebweb.sessionAuthenticator(store, fromSession)` | Session cookie. |

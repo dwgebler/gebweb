@@ -83,9 +83,9 @@ Ada
 
 The empty controller list enables `@Controller` discovery. `TestClient` loads
 the registered routes and asks for the same spec the server serves. In an
-application, make these settings in `build(conn)` before calling `gebweb.cli`;
-see [Getting started](01-getting-started.md) for the entrypoint and resource
-cleanup pattern.
+application, make these settings in the `build` factory before calling `gebweb.cli`;
+see [Getting started](01-getting-started.md) for the entry point and configuration
+pattern.
 
 ## Customising the spec
 
@@ -187,102 +187,6 @@ response; do not serialize a bare Problem instance as an error body. See
 To verify that responses match these declarations, use
 [contract tests](14-testing.md#contract-tests-against-openapi).
 
-## Security schemes
-
-Schemes describe credentials to API clients; declaring a scheme does not
-install an authenticator. Configure authentication first, then name and
-describe the scheme in the `securitySchemes` section of
-`config/services.yaml` (see [Configuration](#configuration) below):
-
-```yaml
-securitySchemes:
-  serviceKey:
-    type: apiKey
-    in: header
-    name: X-API-Key
-    default: true
-```
-
-The same in code: this example installs an API-key authenticator, then gives
-its scheme a custom name with `useSecurityScheme`:
-
-<!-- doctest:run -->
-```gb
-import gebweb;
-import io;
-import json;
-
-class CurrentUser {
-    string id = "u1";
-}
-
-@Controller("/private")
-class PrivateController {
-    @Get("/me")
-    @Auth
-    func me(CurrentUser user): CurrentUser {
-        return user;
-    }
-}
-
-let app = gebweb.app([], {"docs": true});
-gebweb.useApiKeyAuth(
-    app,
-    CurrentUser,
-    func(string key): ?CurrentUser { return key == "example-only" ? CurrentUser() : null; }
-);
-gebweb.useSecurityScheme(
-    app,
-    "serviceKey",
-    {"type": "apiKey", "in": "header", "name": "X-API-Key"},
-    true
-);
-let client = gebweb.TestClient(app);
-let spec = client.get("/openapi.json").json();
-
-io.println(json.stringify(spec["paths"]["/private/me"]["get"]["security"]));
-io.println(spec["components"]["securitySchemes"]["serviceKey"]["in"]);
-io.println(client.get("/private/me").status);
-io.println(client.request("GET", "/private/me", null, {"X-API-Key": "example-only"}).json()["id"]);
-```
-
-Output:
-
-```text
-[{"serviceKey":[]}]
-header
-401
-u1
-```
-
-`useSecurityScheme(app, name, definition, setAsDefault)` registers or replaces
-that definition. `setAsDefault: true` selects the scheme used on authenticated
-operations; `false` leaves the current default alone. It requires a prior auth
-configuration. The definition is passed through as supplied.
-
-`useAuthenticator` starts with `bearerAuth` (HTTP bearer, JWT format),
-`useSessionAuth` uses `cookieAuth` with the session store's cookie name, and
-`useApiKeyAuth` uses `apiKeyAuth` for `X-API-Key`. With composed `useAuth`, no
-explicit default means the published schemes are alternatives. A composed
-custom authenticator without a scheme marks gated operations with
-`x-authentication-required` instead.
-
-### Configuration
-
-The `securitySchemes` section of `config/services.yaml` maps scheme names to
-their definitions, as `useSecurityScheme` takes them; `default: true` marks
-the default scheme, and more than one default fails when the file loads. The
-schemes are checked when the file loads and registered on the
-authenticator at startup, so the section needs an authenticator from the
-`auth` section or code. Any `useSecurityScheme` call replaces the whole
-section. See [Hook sections](29-services-yaml.md#hook-sections).
-
-Role, permission and policy gates mark an operation as requiring authentication;
-the required roles are not expressed as bearer scopes. The injected user is
-not documented as a client-supplied parameter. For the full authentication
-contracts, see [Authentication](40-authentication.md) and
-[Auth and permissions](08-auth.md).
-
 ## SwaggerUI mount
 
 SwaggerUI fetches the spec from `/openapi.json` and uses `info.title` as its page
@@ -349,6 +253,7 @@ the page, the JSON spec and the bundled assets. A guard class implements
 `gebweb.DocsGuard` and is named in the `docsAuth` section; DI builds it, so it
 can take its credentials as a parameter:
 
+<!-- doctest:file config/services.yaml -->
 ```yaml
 parameters:
   docs.key: "%env(DOCS_KEY)%"
@@ -356,8 +261,12 @@ docsAuth:
   guard: DocsKeyGuard
 ```
 
-<!-- doctest:fragment context=script -->
+<!-- doctest:run -->
 ```gb
+import gebweb;
+import io;
+import sys;
+
 class DocsKeyGuard implements gebweb.DocsGuard {
     string key;
 
@@ -372,38 +281,35 @@ class DocsKeyGuard implements gebweb.DocsGuard {
         return {"status": 403, "headers": {"Content-Type": "text/plain"}, "body": "Forbidden"};
     }
 }
-```
 
-The built-in guards are functions, so they are set in code with
-`useDocsAuth`, before `gebweb.cli` or the first request; a `useDocsAuth` call
-replaces the section:
-
-<!-- doctest:run -->
-```gb
-import encoding;
-import gebweb;
-import io;
-
-let app = gebweb.app([], {"docs": true});
-gebweb.useDocsAuth(app, gebweb.basicAuthGuard("docs", "example-only"));
-let client = gebweb.TestClient(app);
-let headers = {"Authorization": "Basic " + encoding.base64Encode("docs:example-only")};
-
+sys.setenv("DOCS_KEY", "example-only");
+let client = gebweb.TestClient(gebweb.app([], {"docs": true}));
 io.println(client.get("/docs").status);
-io.println(client.request("GET", "/docs", null, headers).status);
-io.println(client.request("GET", "/openapi.json", null, headers).json()["openapi"]);
+io.println(client.request("GET", "/docs", null, {"X-Docs-Key": "example-only"}).status);
+io.println(
+    client.request("GET", "/openapi.json", null, {"X-Docs-Key": "example-only"}).json()["openapi"]
+);
 ```
 
 Output:
 
 ```text
-401
+403
 200
 3.1.0
 ```
 
-The credentials above are only for the example. In an application, pass
-credentials loaded from configuration or secrets into the guard.
+The example sets `DOCS_KEY` itself; an application takes it from the
+environment or a `%secret(...)%` marker.
+
+The built-in guards are functions, which a section cannot name, so they are
+the case for `useDocsAuth` in code, before `gebweb.cli` or the first request.
+A `useDocsAuth` call replaces the section:
+
+<!-- doctest:fragment context=app -->
+```gb
+gebweb.useDocsAuth(app, gebweb.basicAuthGuard("docs", sys.getenv("DOCS_PASSWORD") ?? ""));
+```
 
 | Guard | Result when denied |
 |-------|--------------------|
@@ -411,22 +317,12 @@ credentials loaded from configuration or secrets into the guard.
 | `bearerTokenGuard(expected)` | 401 with a Bearer challenge for a missing or wrong shared token, compared in constant time. |
 | `requireAppAuth(app, requiredRoles = [])` | 401 without an authenticated user, 403 if none of the required roles match. Auth must already be configured. |
 
-A guard function in code receives a `gebweb.Request` and returns null to
-continue or a response dict to deny access, like a `DocsGuard`'s `deny`:
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useDocsAuth(app, func(gebweb.Request request): ?dict<string, any> {
-    if (request.header("X-Docs-Key") == "example-only") {
-        return null;
-    }
-    return {"status": 403, "headers": {"Content-Type": "text/plain"}, "body": "Forbidden"};
-});
-```
+A guard function receives a `gebweb.Request` and returns null to continue or
+a response dict to deny access, like a `DocsGuard`'s `deny`.
 
 ### SwaggerUI with CSRF protection
 
-With CSRF protection on (a `csrf` section or `gebweb.useCsrf`), a successful
+With CSRF protection on (a `csrf` section), a successful
 `/docs` request issues the CSRF cookie and embeds its token in the page's
 request interceptor. SwaggerUI sends
 `X-CSRF-Token` on "Try it out" requests; it does not need to read the HttpOnly
@@ -434,6 +330,12 @@ cookie in JavaScript. A rejected docs guard does not issue the token.
 
 The in-process client does not keep a browser cookie jar, so this test sends
 both the cookie and header explicitly:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+csrf:
+  secret: "%env(CSRF_SECRET:-example-only-csrf-secret)%"
+```
 
 <!-- doctest:run -->
 ```gb
@@ -452,9 +354,7 @@ class NoteController {
     }
 }
 
-let app = gebweb.app([], {"docs": true});
-gebweb.useCsrf(app, {"secret": "example-only-csrf-secret"});
-let client = gebweb.TestClient(app);
+let client = gebweb.TestClient(gebweb.app([], {"docs": true}));
 let page = client.get("/docs");
 let setCookie = page.headers["Set-Cookie"];
 string cookie = (setCookie instanceof list ? (setCookie as list<any>)[0] : setCookie) as string;
@@ -482,6 +382,94 @@ hi
 
 For forms and other clients, see [CSRF](23-csrf.md).
 
+## Security schemes
+
+Schemes describe credentials to API clients; declaring a scheme does not
+install an authenticator. Configure authentication first, then name and
+describe the scheme in the `securitySchemes` section of
+`config/services.yaml`. This app authenticates API keys and publishes their
+scheme as `serviceKey`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+auth:
+  user: CurrentUser
+  apiKey:
+    resolver: ServiceKeys
+securitySchemes:
+  serviceKey:
+    type: apiKey
+    in: header
+    name: X-API-Key
+    default: true
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import json;
+
+class CurrentUser {
+    string id = "u1";
+}
+
+class ServiceKeys implements gebweb.ApiKeyResolver {
+    func findByKey(string key): ?any {
+        return key == "example-only" ? CurrentUser() : null;
+    }
+}
+
+@Controller("/private")
+class PrivateController {
+    @Get("/me")
+    @Auth
+    func me(CurrentUser user): CurrentUser {
+        return user;
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app([], {"docs": true}));
+let spec = client.get("/openapi.json").json();
+
+io.println(json.stringify(spec["paths"]["/private/me"]["get"]["security"]));
+io.println(spec["components"]["securitySchemes"]["serviceKey"]["in"]);
+io.println(client.get("/private/me").status);
+io.println(client.request("GET", "/private/me", null, {"X-API-Key": "example-only"}).json()["id"]);
+```
+
+Output:
+
+```text
+[{"serviceKey":[]}]
+header
+401
+u1
+```
+
+A definition is passed through as supplied. Without a section, the `auth`
+section's schemes publish their own: `jwt` as `bearerAuth` (HTTP bearer, JWT
+format), `apiKey` as `apiKeyAuth` with its header name and `session` as
+`cookieAuth` with the session store's cookie name. With no default, the
+published schemes are alternatives. A custom authenticator without a scheme
+marks gated operations with `x-authentication-required` instead.
+
+### Configuration
+
+The `securitySchemes` section of `config/services.yaml` maps scheme names to
+their definitions, as `useSecurityScheme` takes them; `default: true` marks
+the default scheme, and more than one default fails when the file loads. The
+schemes are checked when the file loads and registered on the
+authenticator at startup, so the section needs an authenticator from the
+`auth` section or code. In code, `useSecurityScheme(app, name, definition,
+setAsDefault)` registers one scheme and replaces the whole section. See [Hook sections](29-services-yaml.md#hook-sections).
+
+Role, permission and policy gates mark an operation as requiring authentication;
+the required roles are not expressed as bearer scopes. The injected user is
+not documented as a client-supplied parameter. For the full authentication
+contracts, see [Authentication](40-authentication.md) and
+[Auth and permissions](08-auth.md).
+
 ## Spec access from code
 
 `gebweb.routes(app)` ensures controller discovery and returns the route
@@ -507,7 +495,7 @@ configured app you deploy, so auth schemes and discovered controllers agree.
 | `gebweb.setInfo(app, info): GebwebApp` | Merge OpenAPI `info` values. |
 | `gebweb.app(controllers = [], opts = null): GebwebApp` | Construct the app; `docs`, `openapi` and `swaggerUi` control mounts. |
 | `gebweb.useSecurityScheme(app, name, definition, setAsDefault): GebwebApp` | Register a security scheme after configuring authentication. |
-| `gebweb.useDocsAuth(app, guard): GebwebApp` | Protect `/docs`, `/openapi.json` and bundled assets; the `docsAuth` section names a `DocsGuard` class instead. |
+| `docsAuth` section / `gebweb.useDocsAuth(app, guard): GebwebApp` | Protect `/docs`, `/openapi.json` and bundled assets with a `DocsGuard` class, or a guard function in code. |
 | `gebweb.basicAuthGuard(user, password): callable` | Build an HTTP Basic docs guard. |
 | `gebweb.bearerTokenGuard(expected): callable` | Build a shared-token docs guard. |
 | `gebweb.requireAppAuth(app, requiredRoles = []): callable` | Reuse app authentication, optionally requiring any listed role. |

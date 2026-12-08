@@ -9,9 +9,8 @@ confirmation email job either all exist after the request or none do.
 Transactions are opt-in. Mark a controller method or a whole controller with
 `@Transactional`, or turn them on for every request with a `transactions`
 section (`all: true`) in `config/services.yaml`. Code that should join the
-transaction reaches the database through `gebweb.Database`. A default
-database connection, from the `database` section or registered in code, is
-the only setup a `@Transactional` route needs.
+transaction reaches the database through `gebweb.Database`. A `database`
+section is the only setup a `@Transactional` route needs.
 
 ## A complete example
 
@@ -112,11 +111,6 @@ io.println(client.get("/orders/count").json()["orders"]);
 1
 ```
 
-To supply the connection in code instead, register it with
-`gebweb.registerInstance(app, db.Connection, conn)` before
-`gebweb.addControllers` or discovery, so that controllers and repositories
-asking for `gebweb.Database` can be built. A registered connection replaces
-the configured default.
 
 ## Commit and rollback
 
@@ -132,41 +126,30 @@ passed, the request fails with the commit error and nothing is written.
 
 ## Choosing the connection
 
-Transactions use the default connection, from the `database` section or
-registered with `gebweb.registerInstance(app, db.Connection, conn)`, set up
-the first time they are needed. A `transactions` section chooses a different
-connection or any of the options below:
+Transactions use the default connection of the
+[database section](29-services-yaml.md#databases), set up the first time they
+are needed. A `transactions` section chooses a different connection or any of
+the options below:
 
 ```yaml
 transactions:
-  connection: default
+  connection: reports
   all: true
 ```
 
-In code, `gebweb.useTransactions(app, conn = null, opts = {})` takes the same
-options; a call given a connection or options wins over the section, and
-`gebweb doctor` reports the section it overrides. The connection is `conn`, else
-`opts.connection` (a `db.Connection` or the name of a connection declared in
-the [database section](29-services-yaml.md#databases)), else the registered
-default. A name or the default resolves at startup, so `useTransactions` may
-come before or after the configuration or `registerInstance` call; an unknown
-name or a missing default fails startup with a message naming it.
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.useTransactions(app, opts: {"connection": "default", "all": true});
-```
+The connection resolves at startup; an unknown name or a missing default
+fails startup with a message naming it.
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `connection` | the registered default | A `db.Connection` or a declared connection name. |
+| `connection` | `default` | The name of a connection declared in the `database` section. |
 | `all` | `false` | Run every routed request in a transaction, not only `@Transactional` routes. |
 | `methods` | all methods | With `all`, only these HTTP methods, such as `["POST", "PUT", "PATCH", "DELETE"]`. |
 | `timeoutMs` | none | A deadline for the whole transaction, passed to `conn.begin`. |
 | `isolation` | driver default | `readCommitted`, `repeatableRead` or `serializable`, passed to `conn.begin`. |
 
-A route marked `@Transactional` on an app with no registered connection and no
-`useTransactions` call fails with an error naming the route.
+A route marked `@Transactional` on an app with no default connection fails
+with an error naming the route.
 
 ## Joining the transaction
 
@@ -294,7 +277,8 @@ also run outside the test transaction.
 ## Configuration
 
 A `transactions:` section in `config/services.yaml` configures request
-transactions at startup with the options of `useTransactions`:
+transactions at startup with the options of
+[Choosing the connection](#choosing-the-connection):
 
 ```yaml
 transactions:
@@ -303,5 +287,7 @@ transactions:
   connection: reports
 ```
 
-`gebweb.useTransactions(app)` with no arguments reads the section; a call with
-a connection or options replaces it. See [Feature sections](29-services-yaml.md#feature-sections).
+The code alternative, `gebweb.useTransactions(app, conn = null, opts = {})`,
+takes the same options or a `db.Connection` and replaces the section;
+`gebweb doctor` reports the section it overrides. With no arguments it reads
+the section. See [Feature sections](29-services-yaml.md#feature-sections).

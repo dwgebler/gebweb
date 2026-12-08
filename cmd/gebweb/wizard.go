@@ -474,9 +474,12 @@ func mainContent(opts newOptions) string {
 	return fmt.Sprintf(`module main;
 import app as application;
 import gebweb;
+import gebweb.cli as cli;
 
 export func main(list<string> args): int {
-    gebweb.cli(application.build(), {"name": "%s", "port": %d});
+    let defaults = {"name": "%s", "port": %d};
+    cli.checkArgs(args, defaults);
+    gebweb.cli(application.build(), defaults);
     return 0;
 }
 `, opts.name, opts.port)

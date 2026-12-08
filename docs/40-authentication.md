@@ -2,49 +2,27 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.49.0 or later with Gebweb 1.13.0.
+Use Geblang 1.49.0 or later with Gebweb 1.13.1.
 
 Authentication has several steps: verify a credential, identify the account,
 check that it is still active, then enforce access rules. A JWT handles only
-part of that process. This guide walks through the runnable
-`examples/authentication` application, then shows asymmetric keys and extension
-hooks. See [Authentication and roles](08-auth.md) for the API reference.
+part of that process. This guide builds a JWT API with one configured account,
+then shows asymmetric keys and extension hooks. See
+[Authentication and roles](08-auth.md) for the API reference.
 
-## Run the complete example
+## The application
 
-The example contains:
+The application has a login route that verifies a password and issues a
+token, and two protected routes. Its configuration names the user class and
+a JWT authenticator whose resolver class turns verified claims into the
+account; the credentials come from the environment:
 
-- `src/security_app.gb`: account type, login and protected handlers, app factory.
-- `src/main.gb`: configuration and serving.
-- `tests/auth_test.gb`: login failure/success, authenticated identity and role denial.
-- `README.md`: credential generation, commands, HTTP requests and build instructions.
-
-From its directory, follow the README to configure `AUTH_USERNAME`,
-`AUTH_PASSWORD_HASH` and a random `JWT_SECRET` of at least 32 bytes. Then:
-
-```sh
-geblang check --strict src/
-geblang check --strict tests/
-geblang test tests/
-geblang test --runtime=evaluator tests/
-geblang -m main
-```
-
-Never place the password, hash or signing key in committed source or a public
-configuration file. The example uses one configured account to keep the entire
-flow visible. A real application supplies a user repository instead.
-
-The factory's complete implementation is below. It registers its configured
-controller instance before discovery and returns a fresh user object from each
-successful subject lookup. The password hash and signing key stay on the server.
-
-The example sets up authentication in code, so its tests can pass credentials
-straight to the factory. In an application configured through
-`config/services.yaml`, the same JWT setup is an `auth` section, with a class
-implementing `gebweb.JwtUserResolver` in place of the resolver function and
-the secret read from the environment; see [Configuration](#configuration):
-
+<!-- doctest:file config/services.yaml -->
 ```yaml
+parameters:
+  auth.username: "%env(AUTH_USERNAME)%"
+  auth.passwordHash: "%env(AUTH_PASSWORD_HASH)%"
+  auth.signingKey: "%env(JWT_SECRET)%"
 auth:
   user: CurrentUser
   jwt:
@@ -56,7 +34,18 @@ auth:
 security: {}
 ```
 
+Set `AUTH_USERNAME`, `AUTH_PASSWORD_HASH` (from `crypt.passwordHash`) and a
+random `JWT_SECRET` of at least 32 bytes, for example from
+`secrets.randomBase64(48)`. Never place the password, hash or signing key in
+committed source or a public configuration file; a missing variable fails
+startup, naming it. The application uses one configured account to keep the
+entire flow visible. A real application supplies a user repository instead.
+
 ### `src/security_app.gb`
+
+The controller and the resolver take their settings as `@Param` constructor
+arguments. `build` checks them before the app serves, and the password hash
+and signing key stay on the server:
 
 <!-- doctest:file security_app.gb -->
 ```gb
@@ -77,6 +66,21 @@ export class CurrentUser {
     }
 }
 
+export class AccountClaims implements gebweb.JwtUserResolver {
+    string username;
+
+    func AccountClaims(@Param("auth.username") string username) {
+        this.username = username;
+    }
+
+    func fromClaims(dict<string, any> claims): ?any {
+        if (claims["sub"] != "account-1") {
+            return null;
+        }
+        return CurrentUser("account-1", this.username);
+    }
+}
+
 class LoginInput {
     string username;
     string password;
@@ -88,7 +92,7 @@ class AuthController {
     string passwordHash;
     string signingKey;
 
-    func AuthController(string username, string passwordHash, string signingKey) {
+    func AuthController(@Param("auth.username") string username, @Param("auth.passwordHash") string passwordHash, @Param("auth.signingKey") string signingKey) {
         this.username = username;
         this.passwordHash = passwordHash;
         this.signingKey = signingKey;
@@ -126,25 +130,14 @@ class AuthController {
     }
 }
 
-export func createApp(string username, string passwordHash, string signingKey): gebweb.GebwebApp {
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    let app = gebweb.app([], opts);
+    string username = gebweb.getParameter(app, "auth.username") as string;
+    string passwordHash = gebweb.getParameter(app, "auth.passwordHash") as string;
+    string signingKey = gebweb.getParameter(app, "auth.signingKey") as string;
     if (username.trim().isEmpty() || passwordHash.trim().isEmpty() || (signingKey as bytes).length() < 32) {
         throw ValueError("configure a username, password hash and signing key of at least 32 bytes");
     }
-    let app = gebweb.app();
-    gebweb.registerInstance(app, AuthController, AuthController(username, passwordHash, signingKey));
-    gebweb.useAuth(app, CurrentUser, [
-        gebweb.jwtAuthenticator(
-            signingKey,
-            func(dict<string, any> claims): ?CurrentUser {
-                if (claims["sub"] != "account-1") {
-                    return null;
-                }
-                return CurrentUser("account-1", username);
-            },
-            {"allowedAlgs": ["HS256"], "issuer": "example-auth", "audience": "example-api"}
-        ),
-    ]);
-    gebweb.useSecurity(app, {});
     gebweb.after(app, func(gebweb.Request request, http.Response response): http.Response {
         return response.withHeader("Cache-Control", "no-store");
     });
@@ -152,24 +145,21 @@ export func createApp(string username, string passwordHash, string signingKey): 
 }
 ```
 
-This runnable check uses temporary test credentials, logs to stderr and never
-prints a token. It exercises the public login, identity and role gates:
+This runnable check sets temporary test credentials and never prints a token.
+It exercises the public login, identity and role gates:
 
 <!-- doctest:run -->
 ```gb
 import crypt;
 import gebweb;
 import io;
-import log;
 import security_app;
+import sys;
 
-let app = security_app.createApp(
-    "ada",
-    crypt.passwordHash("example-only-password"),
-    "example-only-signing-key-at-least-32-bytes"
-);
-gebweb.useLogger(app, log.stderr());
-let client = gebweb.TestClient(app);
+sys.setenv("AUTH_USERNAME", "ada");
+sys.setenv("AUTH_PASSWORD_HASH", crypt.passwordHash("example-only-password"));
+sys.setenv("JWT_SECRET", "example-only-signing-key-at-least-32-bytes");
+let client = gebweb.TestClient(security_app.build());
 io.println(client.get("/me").status);
 io.println(client.post("/login", {"username": "ada", "password": "wrong"}).status);
 let login = client.post("/login", {"username": "ada", "password": "example-only-password"});
@@ -198,9 +188,9 @@ ada
 401
 ```
 
-The entry point checks CLI arguments before reading secrets. Discovery runs
-before the CLI serves requests; use standard `--host` / `--port` flags or
-`GEBWEB_HOST` / `GEBWEB_PORT` to change the loopback address.
+The entry point checks CLI arguments before anything reads the credentials.
+Use the standard `--host` / `--port` flags or `GEBWEB_HOST` / `GEBWEB_PORT` to
+change the loopback address.
 
 ### `src/main.gb`
 
@@ -210,23 +200,21 @@ module main;
 import gebweb;
 import gebweb.cli as cli;
 import security_app;
-import secrets;
 
 export func main(list<string> args): int {
     cli.checkArgs(args, {"name": "authentication"});
-    let app = security_app.createApp(
-        secrets.requireEnv("AUTH_USERNAME"),
-        secrets.requireEnv("AUTH_PASSWORD_HASH"),
-        secrets.requireEnv("JWT_SECRET")
-    );
-    gebweb.cli(app, {"name": "authentication", "host": "127.0.0.1"});
+    gebweb.cli(security_app.build(), {"name": "authentication", "host": "127.0.0.1"});
     return 0;
 }
 ```
 
-`--help` and `--version` can exit before credentials are loaded. This example
-has no database or other application-owned handle to close. The CLI supplies
-graceful request draining; register shutdown hooks for resources you add.
+`--help` and `--version` can exit before credentials are loaded. This
+application has no database or other handle to close; the CLI supplies
+graceful request draining.
+
+The `examples/authentication` application in the framework repository is
+this application, with tests, a README covering credential generation and a
+`verify.sh` that exercises real HTTP and built binaries.
 
 ## What happens at login
 
@@ -262,22 +250,22 @@ a password or bearer token sent over unencrypted HTTP can be stolen.
 
 ## Verification is followed by account lookup
 
-The factory registers `CurrentUser` with `useAuth` and a `jwtAuthenticator`.
-Its verification policy is explicit:
+The `auth` section registers `CurrentUser` with a JWT authenticator. Its
+verification policy is explicit:
 
 | Setting | Example value | Effect |
 |---------|---------------|--------|
-| `allowedAlgs` | `["HS256"]` | Only accept this signature algorithm. Required by `jwtAuthenticator`. |
+| `alg` / `allowedAlgs` | `HS256` | Only accept this signature algorithm; `alg` becomes `allowedAlgs: [alg]`. Required. |
 | `issuer` | `example-auth` | Require this exact `iss`. |
 | `audience` | `example-api` | Require this `aud`, or membership in an audience list. |
 | `requiredClaims` | Default `["sub", "exp"]` | Require identity and expiry; keep these defaults for this flow. |
 | `leewaySeconds` | Default `0` | Tolerance for expiry and not-before checks. |
 
-For HS256, `verificationKey` is the same random secret used to sign. The
+For HS256, `key` is the same random secret used to sign. The
 allow-list, signature, claim types, issuer, audience, expiry and optional `nbf`
 checks run before the resolver. `iat` must be an integer if present; checking
 its age requires `maxAgeSeconds`, which this example does not configure. Expiry and subject are required by
-default. The resolver loads the account using `sub`, returns `null` for a deleted or disabled account, and returns
+default. The resolver class loads the account using `sub`, returns `null` for a deleted or disabled account, and returns
 an instance of `CurrentUser` otherwise.
 
 The example recognizes its configured account and obtains its roles from server
@@ -389,8 +377,8 @@ lockout.
 
 ## Hook into authentication and request handling
 
-Use a custom `Authenticator` or `CallbackAuthenticator` for another credential
-format, and compose it with built-ins through `useAuth`. Explicitly distinguish
+Use a custom `Authenticator` class for another credential format, and list it
+under the `auth` section's `authenticators` to compose it with the built-ins. Explicitly distinguish
 absent credentials from rejected ones. See the [custom authenticator contract](08-auth.md#custom-authenticators).
 
 Use `gebweb.authenticate(app, request)` when middleware or a public handler needs
@@ -451,10 +439,12 @@ instance of the interface in place of the callable. See
 
 ## Verify and extend the application
 
-The checked-out example has five tests covering credentials, no-store responses,
-identity/role gates, malformed signatures, issuer/audience/time policy failures,
-unknown accounts and incomplete configuration. Run both runtimes as shown above.
-Its `verify.sh` additionally tests real HTTP on the VM and evaluator, a second
+The `examples/authentication` application has five tests covering credentials,
+no-store responses, identity/role gates, malformed signatures,
+issuer/audience/time policy failures, unknown accounts and incomplete
+configuration; run them with `geblang test tests/` and
+`geblang test --runtime=evaluator tests/`. Its `verify.sh` additionally tests
+real HTTP on the VM and evaluator, a second
 VM launch, imported custom authenticators and standalone binaries with source
 files removed. It requires Bash and Python 3, uses temporary credentials and
 storage, and cleans up its server processes.
@@ -472,7 +462,8 @@ and [concurrency](35-concurrency.md).
 | `crypt.passwordVerify(password, hash)` | Verify the submitted password against a stored hash. |
 | `gebweb.jwtIssue(key, claims, ttlSeconds, opts = {})` | Sign trusted claims; does not perform account lookup. |
 | `gebweb.jwtAuthenticator(key, resolver, opts)` | Verify the bearer token before resolving an account. |
-| `gebweb.useAuth(app, UserType, authenticators)` | Configure identity resolution and injection for the app. |
+| `auth` section | Configure identity resolution and injection for the app. |
+| `gebweb.useAuth(app, UserType, authenticators)` | The same in code. |
 | `@Auth` / `@RequiresRole("admin")` | Require authentication / a trusted role. |
 | `gebweb.authenticate(app, request)` | Resolve an optional identity through the request's cached decision. |
 

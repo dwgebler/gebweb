@@ -20,7 +20,7 @@ The API covers:
 - a TypeScript page, built by the asset pipeline, that lists, adds and moves
   tasks with `fetch`.
 
-It targets Geblang 1.49.0 or later and Gebweb 1.13.0. Read
+It targets Geblang 1.49.0 or later and Gebweb 1.13.1. Read
 [Getting started](01-getting-started.md) and [Configuration](29-services-yaml.md)
 first.
 
@@ -984,10 +984,12 @@ export func apply(db.Connection conn): void {
 }
 ```
 
-`client.board()` builds the app with that database and an in-memory mailer.
-An `ApiUser` creates an account, signs in, and sends its token with every
-request:
+`client.board()` builds the app with that database. It is the one place the
+tutorial configures in code: a test swaps the mail transport for one that
+keeps messages in memory, and quiets the log. An `ApiUser` creates an
+account, signs in, and sends its token with every request:
 
+<!-- doctest:code-config tests keep mail in memory and quiet the log -->
 <!-- doctest:file client.gb -->
 ```gb
 module client;
@@ -1280,9 +1282,12 @@ The entry point is the template's own:
 module main;
 import app as application;
 import gebweb;
+import gebweb.cli as cli;
 
 export func main(list<string> args): int {
-    gebweb.cli(application.build(), {"name": "board", "port": 8080});
+    let defaults = {"name": "board", "port": 8080};
+    cli.checkArgs(args, defaults);
+    gebweb.cli(application.build(), defaults);
     return 0;
 }
 ```

@@ -2,33 +2,29 @@
 
 <!-- doctest:strict -->
 
-A `profilerBar` section in `config/services.yaml`, or
-`gebweb.useProfilerBar(app)` in code, adds a collapsible toolbar to in-memory
-HTML responses. Use it during development to inspect request elapsed time, recorded
+A `profilerBar` section in `config/services.yaml` adds a collapsible toolbar
+to in-memory HTML responses. Use it during development to inspect request elapsed time, recorded
 timings and process resource measurements. It is disabled unless the environment
 is explicitly development, or you enable it through an option.
 
 ## Mounting
 
-In configuration, `profilerBar: {}` mounts the bar when the environment
-allows it (see [When it runs](#when-it-runs)):
+`profilerBar: {}` mounts the bar when the environment allows it (see
+[When it runs](#when-it-runs)). `enabled` overrides the environment and takes
+a marker, so this configuration lets a variable force the bar on:
 
+<!-- doctest:file config/services.yaml -->
 ```yaml
-profilerBar: {}
+profilerBar:
+  enabled: "%env(bool:PROFILER_BAR:-false)%"
 ```
 
-The examples in this chapter mount it in code instead, so one program can
-force it on and off. A `useProfilerBar` call given options wins over the
-section, and `gebweb doctor` reports the section it overrides.
-
 Put this application in `src/profiler_app.gb`. The controller records timings
-on the current request. The build function accepts profiler options so tests
-can explicitly enable the bar without changing the process environment.
+on the current request:
 
 <!-- doctest:file profiler_app.gb -->
 ```gb
 import gebweb;
-import log;
 import time;
 
 class StatusReply {
@@ -52,26 +48,25 @@ class ReportController {
     }
 }
 
-export func build(dict<string, any> profilerOptions = {}): gebweb.GebwebApp {
-    let app = gebweb.app();
-    gebweb.useLogger(app, log.stderr());
-    gebweb.useProfilerBar(app, profilerOptions);
-    return app;
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
 }
 ```
 
 The following check forces the bar on, confirms it appears before `</body>`,
-and checks that JSON and explicitly disabled HTML remain unchanged. It checks
-stable behavior instead of machine-dependent timing values.
+and checks that JSON and explicitly disabled HTML remain unchanged. The
+section reads `PROFILER_BAR` when each app starts. It checks stable behavior
+instead of machine-dependent timing values.
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
 import profiler_app;
+import sys;
 
-let app = profiler_app.build({"enabled": true});
-let client = gebweb.TestClient(app);
+sys.setenv("PROFILER_BAR", "true");
+let client = gebweb.TestClient(profiler_app.build());
 let page = client.get("/reports");
 string body = page.text();
 io.println(page.status);
@@ -80,8 +75,10 @@ io.println(body.indexOf("id=\"gebweb-profiler-bar\"") < body.lastIndexOf("</body
 io.println(body.contains("report.load") && body.contains("report.render"));
 io.println(client.get("/reports/data").text());
 
-let disabled = profiler_app.build({"enabled": false});
-io.println(gebweb.TestClient(disabled).get("/reports").text().contains("gebweb-profiler-bar"));
+sys.setenv("PROFILER_BAR", "false");
+io.println(
+    gebweb.TestClient(profiler_app.build()).get("/reports").text().contains("gebweb-profiler-bar")
+);
 ```
 
 ```text
@@ -101,7 +98,7 @@ is open at a time.
 
 | Key / option | Default | Effect |
 |--------------|---------|--------|
-| `enabled` | Environment gate | Boolean override, evaluated when the middleware is mounted. |
+| `enabled` | Environment gate | Boolean override, evaluated when the bar is mounted at startup. |
 
 Without an override, only `GEBWEB_ENV=dev` and `GEBWEB_ENV=development` enable
 the bar, case-insensitively. Unset, production, staging and unknown values keep
@@ -154,17 +151,28 @@ background tasks. Labels are HTML-escaped when the bar renders them.
 
 The timeline is empty until application code records entries. The bar does not
 automatically trace database queries or template rendering. It shares its
-request timing list with `gebweb.useServerTiming(app)`, which separately emits
+request timing list with the `serverTiming` section, which separately emits
 a `Server-Timing` header; mounting the bar alone does not emit that header.
 
 ## Content Security Policy
 
-When the `security` section or `useSecurity` generates a request CSP nonce, the bar attaches that nonce
-to its inline `<style>` and `<script>`. Include the nonce source in both
+When the `security` section generates a request CSP nonce, the bar attaches
+that nonce to its inline `<style>` and `<script>`. Include the nonce source in both
 `styleSrc` and `scriptSrc`; a policy that disallows the tags can prevent the
 bar from working even though its HTML is present.
 
 This runnable check verifies that both tags use the nonce in the policy:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+profilerBar:
+  enabled: true
+security:
+  csp:
+    defaultSrc: ["'self'"]
+    scriptSrc: ["'self'", "'nonce'"]
+    styleSrc: ["'self'", "'nonce'"]
+```
 
 <!-- doctest:run -->
 ```gb
@@ -173,15 +181,7 @@ import io;
 import profiler_app;
 import re;
 
-let app = profiler_app.build({"enabled": true});
-gebweb.useSecurity(app, {
-    "csp": {
-        "defaultSrc": ["'self'"],
-        "scriptSrc": ["'self'", "'nonce'"],
-        "styleSrc": ["'self'", "'nonce'"],
-    },
-});
-let response = gebweb.TestClient(app).get("/reports");
+let response = gebweb.TestClient(profiler_app.build()).get("/reports");
 string policy = response.headers["Content-Security-Policy"] as string;
 let found = re.match("'nonce-([^']+)'", policy) as dict<string, any>;
 string nonce = found["groups"][1] as string;
@@ -210,26 +210,21 @@ monitoring, see [observability](32-health-checks.md) instead.
 ## Configuration
 
 A `profilerBar:` section in `config/services.yaml` mounts the bar at startup:
-`profilerBar: {}` follows the environment like `useProfilerBar(app)`, and
-`enabled: true` turns it on in any environment, like `{"enabled": true}`.
-`enabled` takes a marker, so a variable can switch it instead:
-
-```yaml
-profilerBar:
-  enabled: "%env(bool:PROFILER_BAR:-false)%"
-```
-
-A `useProfilerBar` call with options replaces the section. See
+`profilerBar: {}` follows the environment, and `enabled: true` turns it on in
+any environment. In code, `gebweb.useProfilerBar(app, opts)` takes the same
+`enabled` option; a call with options replaces the section, and
+`gebweb doctor` reports the section it overrides. See
 [Feature sections](29-services-yaml.md#feature-sections).
 
 ## Reference
 
-| Helper | Purpose |
+| Section or helper | Purpose |
 |--------|---------|
-| `gebweb.useProfilerBar(app, opts = {})` | Mount the development bar when enabled; return the app. |
+| `profilerBar` section | Mount the development bar when enabled. |
+| `gebweb.useProfilerBar(app, opts = {})` | The same in code; return the app. |
 | `gebweb.recordTiming(requestDict, label, durationMs)` | Append a timeline entry to the request. |
 | `gebweb.measureTiming(requestDict, label, callback)` | Time a successful callback and return its result. |
-| `gebweb.useServerTiming(app)` | Emit the shared timing entries as a response header. |
+| `serverTiming` section | Emit the shared timing entries as a response header. |
 
 See [security](27-security.md) for CSP configuration and
 [middleware](09-middleware.md) for response-hook ordering.

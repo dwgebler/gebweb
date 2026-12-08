@@ -18,7 +18,7 @@ The site covers:
 - a confirmation email through the mailer;
 - an organiser page that only the organiser role can open.
 
-It targets Geblang 1.49.0 or later and Gebweb 1.13.0. Read
+It targets Geblang 1.49.0 or later and Gebweb 1.13.1. Read
 [Getting started](01-getting-started.md) and [Configuration](29-services-yaml.md)
 first; this chapter links to the reference chapters instead of repeating them.
 
@@ -797,10 +797,12 @@ export func apply(db.Connection conn): void {
 }
 ```
 
-`visitor.site()` builds the app with the in-memory database and an in-memory
-mail transport. A `Visitor` keeps cookies like a browser and sends the CSRF
-token with every form:
+`visitor.site()` builds the app with the in-memory database. It is the one
+place the tutorial configures in code: a test swaps the mail transport for one
+that keeps messages in memory, and quiets the log. A `Visitor` keeps cookies
+like a browser and sends the CSRF token with every form:
 
+<!-- doctest:code-config tests keep mail in memory and quiet the log -->
 <!-- doctest:file visitor.gb -->
 ```gb
 module visitor;
@@ -1058,17 +1060,21 @@ geblang test src/
 
 ## Run it
 
-The entry point hands the app to `gebweb.cli`, which serves it, runs the
-startup and shutdown steps and answers the `routes` and `doctor` commands:
+The entry point checks the arguments, then hands the app to `gebweb.cli`,
+which serves it, runs the startup and shutdown steps and answers the `routes`
+and `doctor` commands:
 
 <!-- doctest:file main.gb -->
 ```gb
 module main;
 import app as application;
 import gebweb;
+import gebweb.cli as cli;
 
 export func main(list<string> args): int {
-    gebweb.cli(application.build(), {"name": "booking", "port": 8080});
+    let defaults = {"name": "booking", "port": 8080};
+    cli.checkArgs(args, defaults);
+    gebweb.cli(application.build(), defaults);
     return 0;
 }
 ```

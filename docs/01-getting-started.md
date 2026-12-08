@@ -10,11 +10,13 @@ A Gebweb app is a Geblang program built from a few kinds of parts:
   database. They are ordinary classes.
 - **Controllers** map HTTP routes to methods. Each method declares typed
   parameters and a typed return value, and Gebweb does the HTTP plumbing.
-- **A `build` function** wires those parts into an app from the dependencies
-  it is given, such as a database connection.
-- **An entry point**, `main`, reads configuration, calls `build`, and hands the
-  app to `gebweb.cli`, which serves it with production-ready flags, HTTPS and
-  graceful shutdown.
+- **Configuration** in `config/services.yaml` turns framework features on:
+  the database, sessions, CSRF protection, mail and the rest.
+- **A `build` function** creates the app, which reads that configuration and
+  discovers the controllers.
+- **An entry point**, `main`, checks the command line, calls `build`, and hands
+  the app to `gebweb.cli`, which serves it with production-ready flags, HTTPS
+  and graceful shutdown.
 
 This chapter installs Gebweb, then builds a small notes API from those parts.
 Every example in it runs as shown.
@@ -32,7 +34,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.13.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.13.1
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -51,8 +53,8 @@ framework package at the CLI's version; `geblang install` fetches it so
 `import gebweb;` resolves. Run `geblang test src/` and `geblang test --runtime evaluator src/` for the
 generated tests. Apply the generated migration before starting the app.
 
-The generated project is configuration-driven. `src/main.gb` only passes the
-app that `src/app.gb` builds to `gebweb.cli`. `config/services.yaml` turns on
+The generated project is configuration-driven. `src/main.gb` checks the
+arguments, then passes the app that `src/app.gb` builds to `gebweb.cli`. `config/services.yaml` turns on
 the database, request ids, security headers and health endpoints, plus
 sessions, CSRF protection, views and assets in an `app` project. `.env` holds
 `DATABASE_URL` (such as `sqlite:./app.db`) and, for an `app`, a random
@@ -60,14 +62,13 @@ sessions, CSRF protection, views and assets in an `app` project. `.env` holds
 the tests build the same app on an in-memory SQLite database. The
 [CLI chapter](15-cli.md) shows every generated file, and
 [Configuration](29-services-yaml.md) covers each section. The rest of this
-chapter builds an app by hand, wiring the database in code, to show the parts
-one at a time.
+chapter builds the same kind of app one part at a time.
 
 In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.13.0
+geblang install github.com/dwgebler/gebweb@v1.13.1
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is
@@ -130,8 +131,12 @@ notes/
     note.gb               the data the API accepts and returns
     note_repository.gb    SQL behind a small typed API
     notes_controller.gb   the HTTP routes
-    app.gb                build(): wires the app from its dependencies
-    main.gb               entry point: configuration, then gebweb.cli
+    app.gb                build(): creates the app
+    main.gb               entry point: checks the arguments, then gebweb.cli
+  config/
+    services.yaml         the database connection
+  migrations/
+    001_create_notes.sql  the notes table
 ```
 
 ### Data classes
@@ -170,7 +175,7 @@ for every `@Assert` rule.
 The repository owns the SQL and returns typed values, so nothing else in the
 app deals in database rows. It holds the shared `db.Connection`, which is a
 connection pool that every request can use at the same time, and no other
-state.
+state. The app builds that connection from configuration and injects it.
 
 <!-- doctest:file note_repository.gb -->
 ```gb
@@ -270,52 +275,69 @@ With `GEBWEB_ENV=dev`, every route also appears in the generated OpenAPI
 document at `/openapi.json` and in SwaggerUI at `/docs`, with `@Summary` as
 its title.
 
-### Wiring the app
+### Configuration
 
-`build` creates the app around the dependencies it receives. The entry point
-passes it a real database; tests pass an in-memory one. Nothing in `build`
-reads the environment, so the same wiring runs everywhere.
+`config/services.yaml` declares the database. The app opens the connection at
+startup, so a wrong URL fails before it serves; injects it into any
+constructor that takes a `db.Connection`, such as `NoteRepository`'s; and
+closes it at shutdown:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:notes.db"
+```
+
+`DATABASE_URL` in the environment or `.env` replaces the URL, so production
+points the same app at another database without a code change. The
+[Configuration](29-services-yaml.md#databases) chapter lists the URL forms and
+pool options, and
+[Database connections](06b-database-connections.md#configuring-connections)
+covers named connections.
+
+The schema is a migration that `gebweb migrate up` applies. It reads the same
+section and `DATABASE_URL`:
+
+<!-- doctest:file migrations/001_create_notes.sql -->
+```sql
+-- +gebweb up
+CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL);
+
+-- +gebweb down
+DROP TABLE notes;
+```
+
+See [Database migrations](17-migrations.md) for the file format and the other
+commands.
+
+### Building the app
 
 <!-- doctest:file app.gb -->
 ```gb
 /**
- * Builds the notes application around its database.
+ * Builds the notes application; configuration comes from config/services.yaml.
  * @allowUnusedImports
  */
 module app;
-import db;
 import gebweb;
-import note_repository as repo;
 import notes_controller;
 
-let migrations = [
-    {
-        "id": "001_create_notes",
-        "sql": "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)",
-    },
-];
-
-export func build(db.Connection conn): gebweb.GebwebApp {
-    conn.migrate(migrations);
-    let application = gebweb.setInfo(gebweb.app(), {"title": "Notes", "version": "0.1.0"});
-    gebweb.registerInstance(application, repo.NoteRepository, repo.NoteRepository(conn));
-    return application;
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.setInfo(gebweb.app([], opts), {"title": "Notes", "version": "0.1.0"});
 }
 ```
 
-- `conn.migrate` applies each migration once and records it, so `build` is
-  safe to run on every start. See [Database migrations](17-migrations.md).
-- `gebweb.app()` with no arguments discovers every loaded class marked
-  `@Controller` (or `@ApiResource`). Discovery only sees classes in modules that have been
-  imported, which is why `app.gb` imports `notes_controller` without naming
-  anything from it. The `@allowUnusedImports` tag in the file's doc block
-  tells `geblang check` that the import is deliberate.
-- `registerInstance` gives the container the one `NoteRepository` to share.
-  The container builds the controller with it on the first request.
-- A generated project declares the database in `config/services.yaml`
-  instead: the app opens the connection at startup, injects it into
-  `NoteRepository` with no `registerInstance`, and closes it at shutdown. See
-  [Database connections](06b-database-connections.md#configuring-connections).
+- `gebweb.app()` loads `config/services.yaml` and, with an empty controller
+  list, discovers every loaded class marked `@Controller` (or `@ApiResource`).
+  Discovery only sees classes in modules that have been imported, which is why
+  `app.gb` imports `notes_controller` without naming anything from it. The
+  `@allowUnusedImports` tag in the file's doc block tells `geblang check` that
+  the import is deliberate.
+- The container builds `NotesController`, then the `NoteRepository` it asks
+  for, then hands the repository the configured connection. Nothing is
+  registered by hand.
+- `opts` passes through to `gebweb.app`, so a test can build the same app on
+  another database.
 
 ### The entry point
 
@@ -323,19 +345,12 @@ export func build(db.Connection conn): gebweb.GebwebApp {
 ```gb
 module main;
 import app;
-import db;
 import gebweb;
 import gebweb.cli as cli;
-import sys;
 
 export func main(list<string> args): int {
     cli.checkArgs(args, {"name": "notes"});
-    let conn = db.connect("sqlite", sys.getenv("DATABASE_URL") ?? "notes.db");
-    let application = app.build(conn);
-    gebweb.onShutdown(application, "database", func(): void {
-        conn.close();
-    });
-    gebweb.cli(application, {"name": "notes", "port": 8080});
+    gebweb.cli(app.build(), {"name": "notes", "port": 8080});
     return 0;
 }
 ```
@@ -351,28 +366,30 @@ GET     /notes/{id}                   NotesController.show
 
 - `cli.checkArgs` answers `--help` and `--version` and rejects unknown flags
   before anything else happens, so a mistyped flag never opens the database.
-- The shutdown hook closes the database after the server has stopped taking
-  requests and the in-flight ones have finished.
-- `gebweb.cli` serves the app. Run `gebweb dev` (or `geblang run src/main.gb`)
-  and it listens on port 8080; `--port`, `--host`, `--self-signed`,
-  `--domain` and more are covered in [Deployment](37-deployment.md).
+- `gebweb.cli` serves the app. Run `gebweb migrate up`, then `gebweb dev` (or
+  `geblang run src/main.gb`), and it listens on port 8080; `--port`, `--host`,
+  `--self-signed`, `--domain` and more are covered in
+  [Deployment](37-deployment.md). On shutdown it finishes the in-flight
+  requests, then closes the database.
 
 ### Trying it
 
 `gebweb.TestClient` sends requests straight to the app without opening a
-port. This script builds the app on an in-memory database and exercises each
-route:
+port. This script builds the app with its default connection replaced by an
+in-memory SQLite database, as the generated tests do, creates the table and
+exercises each route:
 
 <!-- doctest:run -->
 ```gb
 import app;
-import db;
 import gebweb;
 import io;
 
-let conn = db.connect("sqlite", ":memory:");
-defer conn.close();
-let client = gebweb.TestClient(app.build(conn));
+let notes = app.build({"connections": {"default": "sqlite::memory:"}});
+gebweb.connection(notes).exec(
+    "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)"
+);
+let client = gebweb.TestClient(notes);
 
 let created = client.post("/notes", {"text": "buy milk"});
 io.println("${created.status} ${created.headers["Location"]} ${created.text()}");
@@ -451,11 +468,12 @@ that builds the app, as `app.gb` does above.
 The container builds each controller by resolving its constructor
 parameters. A parameter typed as a class is resolved recursively: the
 container constructs it from its own constructor, so a chain of services
-needs no registration. Register what the container cannot construct on its
-own, such as a service that needs a database connection, with
-`registerInstance` or a factory before the first request. See
-[Dependency injection](06a-dependency-injection.md) for factories,
-per-request services, configuration parameters and interfaces.
+needs no registration. A `db.Connection` parameter receives the connection of
+the `database` section, and the other sections supply their stores and
+backends the same way. Register only what neither the container nor
+configuration can build, with `registerInstance` or a factory before the
+first request. See [Dependency injection](06a-dependency-injection.md) for
+factories, per-request services, configuration parameters and interfaces.
 
 To mount only some controllers, pass them to `gebweb.app`. A nonempty list is
 the complete controller set; other `@Controller` classes are not mounted,
@@ -505,7 +523,7 @@ as `tls`, `maxConcurrent`, `queueSize`, `onOverload` and `trustedProxies`.
 - `gebweb.setInfo(GebwebApp app, dict<string, any> info): GebwebApp`
 - `gebweb.cli(GebwebApp app, dict<string, any> opts = {}): void`
 - `gebweb.cli.checkArgs(list<string> args, dict<string, any> opts = {}): dict<string, any>`
-- `gebweb.onShutdown(GebwebApp app, string name, callable hook, dict<string, any> opts = {}): GebwebApp`
+- `gebweb.connection(GebwebApp app, string name = "default"): db.Connection`
 - `gebweb.serve(GebwebApp app, string address, ?dict<string, any> opts = null): void`
 - `gebweb.listen(GebwebApp app, string address, ?dict<string, any> opts = null): int`
 - `gebweb.dispatcher(GebwebApp app): callable`

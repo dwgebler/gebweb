@@ -84,8 +84,6 @@ choose a file to upload
 
 `memory:` keeps files in the process, which suits tests; use `file:DIR` or an
 `s3://` URL in production, or set `STORAGE_URL` (see [Storage](21-storage.md)).
-In code, `gebweb.useStorage(app, gebweb.memoryStorage())` registers a backend
-and replaces the section.
 
 The text fields bind exactly like an urlencoded form: names match fields,
 values are converted to the declared types, and `@Assert` rules are checked,
@@ -118,8 +116,7 @@ is checked for upload forms as it is for any other form.
   the first bytes of `file.bytes()`).
 - **Cap the size.** Request bodies are limited to 10 MB by default.
   `@MaxBody(bytes)` lowers the limit for one route, and a `maxBodyBytes`
-  section (`maxBytes: N`) or `gebweb.useMaxBodyBytes(app, bytes)` changes it
-  for the app; a larger request answers 413 before the handler runs.
+  section (`maxBytes: N`) changes it for the app; a larger request answers 413 before the handler runs.
 - **Allow time for large uploads.** A request has 15 seconds by default to
   send its whole body, or it answers 408. Raise `readBodyTimeoutMs` in the
   server options (see [Deployment](37-deployment.md)) when clients upload
@@ -168,7 +165,7 @@ let r = client.multipart(
 
 - Files: a `dict<string, gebweb.UploadedFile>` handler parameter.
 - Text fields: a DTO parameter, bound and validated like an urlencoded form.
-- `@MaxBody(bytes)` / the `maxBodyBytes` section / `gebweb.useMaxBodyBytes(app, bytes)`: size limits.
+- `@MaxBody(bytes)` / the `maxBodyBytes` section: size limits.
 - `TestClient.multipart(path, parts, headers)`: send an upload in tests.
 - `web.parseMultipart(request)`: the low-level parser, returning
   `{"fields": ..., "files": ...}`.

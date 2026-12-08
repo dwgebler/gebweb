@@ -18,7 +18,7 @@ built by DI at startup:
 ```yaml
 tenant:
   resolver: HostTenants
-  required: true
+  required: "%env(bool:TENANT_REQUIRED:-true)%"
 auth:
   user: Member
   authenticators: [ExampleKeys]
@@ -101,20 +101,15 @@ export class MemberScope implements gebweb.UserScopeExtractor {
     }
 }
 
-export func build(bool required = true): gebweb.GebwebApp {
-    let app = gebweb.app();
-    if (!required) {
-        gebweb.useTenant(app, HostTenants(), {"required": false});
-    }
-    return app;
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
 }
 ```
 
-In code, `gebweb.useTenant(app, resolver, opts)` takes a `TenantResolver`
-instance or a function of the request; `build(false)` uses it to turn
-`required` off. A call wins over the whole section, and `gebweb doctor`
-reports the section it overrides. `gebweb.useAuth` and `gebweb.useUserScope`
-are the code forms of the other two sections.
+`required` comes from `TENANT_REQUIRED` and defaults to `true`. In code,
+`gebweb.useTenant(app, resolver, opts)` takes a `TenantResolver` instance or a
+function of the request; a call wins over the whole section, and
+`gebweb doctor` reports the section it overrides.
 
 Use the normal [application entry point](01-getting-started.md) in production.
 Resolve host names through application-owned configuration/database records;
@@ -180,16 +175,19 @@ These helpers require the request: they do not read a global current tenant.
 Pass the resolved, authorized tenant explicitly into repository/service calls.
 
 When tenants are optional, public endpoints must handle their absence. Setting
-`required: false` changes tenant resolution, not authentication requirements:
+`required: false` changes tenant resolution, not authentication requirements.
+The section reads `TENANT_REQUIRED` when the app starts:
 
 <!-- doctest:run -->
 ```gb
 import gebweb;
 import io;
+import sys;
 import tenant_app;
 
 let required = gebweb.TestClient(tenant_app.build());
-let optional = gebweb.TestClient(tenant_app.build(false));
+sys.setenv("TENANT_REQUIRED", "false");
+let optional = gebweb.TestClient(tenant_app.build());
 io.println(required.get("/status").status);
 io.println(optional.get("/status").text());
 io.println(optional.request("GET", "/status", null, {"Host": "beta.example.test"}).text());
@@ -317,41 +315,44 @@ of the automatic `@ApiResource` repository contract. The framework does not
 insert these tenant arguments into arbitrary repository methods.
 
 The following complete program checks two tenants using the same ID, plus a
-record belonging only to Beta:
+record belonging only to Beta. It takes a throwaway database from the
+configuration, and DI builds the repository with that connection:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+```
 
 <!-- doctest:run -->
 ```gb
-import db;
 import gebweb;
 import io;
 import widget_repo;
 
-let conn = db.connect("sqlite", ":memory:");
-try {
-    conn.exec(
-        "CREATE TABLE widgets (tenant_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (tenant_id, id))"
-    );
-    let repo = widget_repo.WidgetRepo(conn);
-    let acme = gebweb.Tenant("acme");
-    let beta = gebweb.Tenant("beta");
-    let created = widget_repo.Widget("shared", "Acme widget");
-    repo.insert(created, acme);
-    repo.insert(widget_repo.Widget("shared", "Beta widget"), beta);
-    repo.insert(widget_repo.Widget("beta-only", "Private widget"), beta);
-    io.println(created.tenant_id);
-    io.println(repo.list(acme).length());
-    io.println((repo.find("shared", acme) as widget_repo.Widget).name);
-    io.println(repo.find("beta-only", acme) == null);
-    io.println(repo.rename("shared", "Acme revised", acme));
-    io.println((repo.find("shared", beta) as widget_repo.Widget).name);
-    io.println(repo.rename("beta-only", "Wrong tenant", acme));
-    io.println(repo.delete("beta-only", acme));
-    io.println(gebweb.tenantOwns(repo.find("shared", beta), acme));
-    io.println(repo.delete("shared", acme));
-    io.println(repo.list(beta).length());
-} finally {
-    conn.close();
-}
+let app = gebweb.app([], {"docs": false});
+let conn = gebweb.connection(app);
+conn.exec(
+    "CREATE TABLE widgets (tenant_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (tenant_id, id))"
+);
+let repo = gebweb.resolve(app, widget_repo.WidgetRepo) as widget_repo.WidgetRepo;
+let acme = gebweb.Tenant("acme");
+let beta = gebweb.Tenant("beta");
+let created = widget_repo.Widget("shared", "Acme widget");
+repo.insert(created, acme);
+repo.insert(widget_repo.Widget("shared", "Beta widget"), beta);
+repo.insert(widget_repo.Widget("beta-only", "Private widget"), beta);
+io.println(created.tenant_id);
+io.println(repo.list(acme).length());
+io.println((repo.find("shared", acme) as widget_repo.Widget).name);
+io.println(repo.find("beta-only", acme) == null);
+io.println(repo.rename("shared", "Acme revised", acme));
+io.println((repo.find("shared", beta) as widget_repo.Widget).name);
+io.println(repo.rename("beta-only", "Wrong tenant", acme));
+io.println(repo.delete("beta-only", acme));
+io.println(gebweb.tenantOwns(repo.find("shared", beta), acme));
+io.println(repo.delete("shared", acme));
+io.println(repo.list(beta).length());
 ```
 
 ```text
@@ -379,7 +380,7 @@ See [Repositories](06-repositories.md) and
 ## Caches, idempotency and background work
 
 The example puts the selected tenant on a fresh per-request `Member` value and
-sets `useUserScope` after authentication setup. The composite user/tenant scope
+configures the `userScope` section beside the `auth` section. The composite user/tenant scope
 partitions authenticated `@Cache` entries and `@Idempotent` records. The scope
 extractor receives the user, not the request: populate that value through
 trusted authentication/resolution logic, not a shared mutable user object.

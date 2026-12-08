@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	doctestMarker = regexp.MustCompile(`^<!--\s*doctest:([a-z]+)\s*(.*?)\s*-->$`)
+	doctestMarker = regexp.MustCompile(`^<!--\s*doctest:([a-z-]+)\s*(.*?)\s*-->$`)
 	strictMarker  = "<!-- doctest:strict -->"
 )
 
@@ -29,6 +29,7 @@ type docExample struct {
 	files      map[string]string
 	malformed  bool
 	geblang    bool
+	codeConfig *string
 }
 
 type docProblem struct {
@@ -50,7 +51,7 @@ func parseDocExamples(src string) ([]docExample, []docProblem) {
 		}
 		indent := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))]
 		ex := docExample{line: i + 1, geblang: fence == "```gb" || fence == "```geblang"}
-		ex.kind, ex.arg = markerAbove(lines, i)
+		ex.kind, ex.arg, ex.codeConfig = markerAbove(lines, i)
 		body, end := fencedBody(lines, i+1, indent)
 		ex.code = body
 		i = end
@@ -75,18 +76,33 @@ func parseDocExamples(src string) ([]docExample, []docProblem) {
 	return examples, problems
 }
 
-func markerAbove(lines []string, fence int) (string, string) {
+// markerAbove reads the marker lines stacked directly above a fence: one kind marker and an optional code-config marker.
+func markerAbove(lines []string, fence int) (string, string, *string) {
+	var kind, arg string
+	var codeConfig *string
 	for j := fence - 1; j >= 0; j-- {
 		t := strings.TrimSpace(lines[j])
 		if t == "" {
 			continue
 		}
-		if m := doctestMarker.FindStringSubmatch(t); m != nil && m[1] != "strict" {
-			return m[1], m[2]
+		m := doctestMarker.FindStringSubmatch(t)
+		if m == nil || m[1] == "strict" {
+			break
 		}
-		return "", ""
+		if m[1] == "code-config" {
+			if codeConfig != nil {
+				break
+			}
+			reason := m[2]
+			codeConfig = &reason
+			continue
+		}
+		if kind != "" {
+			break
+		}
+		kind, arg = m[1], m[2]
 	}
-	return "", ""
+	return kind, arg, codeConfig
 }
 
 func fencedBody(lines []string, start int, indent string) (string, int) {
@@ -124,6 +140,14 @@ func outputBelow(lines []string, start int) (string, int, bool) {
 }
 
 func markerProblem(ex docExample, strict bool) string {
+	if ex.codeConfig != nil {
+		if strings.TrimSpace(*ex.codeConfig) == "" {
+			return "doctest:code-config needs a reason"
+		}
+		if !ex.geblang || (ex.kind != "run" && ex.kind != "file") {
+			return "doctest:code-config applies only to doctest:run and doctest:file gb blocks"
+		}
+	}
 	switch ex.kind {
 	case "":
 		if strict {

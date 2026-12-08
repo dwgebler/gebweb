@@ -2,11 +2,19 @@ import test;
 import crypt;
 import gebweb;
 import security_app;
+import sys;
+
+func createApp(string username, string passwordHash, string signingKey): gebweb.GebwebApp {
+    sys.setenv("AUTH_USERNAME", username);
+    sys.setenv("AUTH_PASSWORD_HASH", passwordHash);
+    sys.setenv("JWT_SECRET", signingKey);
+    return security_app.build();
+}
 
 class AuthenticationExampleTest extends test.Test {
     @test
     func loginAuthenticatesKnownUserAndEnforcesRoles(): void {
-        let app = security_app.createApp(
+        let app = createApp(
             "ada",
             crypt.passwordHash("correct-password"),
             "test-only-key-with-at-least-32-bytes"
@@ -27,7 +35,7 @@ class AuthenticationExampleTest extends test.Test {
 
     @test
     func credentialFailuresHaveTheSamePublicResponse(): void {
-        let app = security_app.createApp(
+        let app = createApp(
             "ada",
             crypt.passwordHash("correct-password"),
             "test-only-key-with-at-least-32-bytes"
@@ -47,7 +55,7 @@ class AuthenticationExampleTest extends test.Test {
     @test
     func invalidClaimsAndUnknownAccountsCannotAuthenticate(): void {
         string key = "test-only-key-with-at-least-32-bytes";
-        let app = security_app.createApp("ada", crypt.passwordHash("correct-password"), key);
+        let app = createApp("ada", crypt.passwordHash("correct-password"), key);
         let client = gebweb.TestClient(app);
         list<dict<string, any>> rejected = [
             {"sub": "account-1", "iss": "wrong", "aud": "example-api"},
@@ -76,7 +84,7 @@ class AuthenticationExampleTest extends test.Test {
 
     @test
     func malformedAndIncorrectlySignedTokensAreRejected(): void {
-        let app = security_app.createApp(
+        let app = createApp(
             "ada",
             crypt.passwordHash("correct-password"),
             "test-only-key-with-at-least-32-bytes"
@@ -97,13 +105,13 @@ class AuthenticationExampleTest extends test.Test {
         string key = "test-only-key-with-at-least-32-bytes";
 
         this.assertThrowsOf(func(): void {
-            security_app.createApp(" ", "configured-hash", key);
+            createApp(" ", "configured-hash", key);
         }, "ValueError");
         this.assertThrowsOf(func(): void {
-            security_app.createApp("ada", " ", key);
+            createApp("ada", " ", key);
         }, "ValueError");
         this.assertThrowsOf(func(): void {
-            security_app.createApp("ada", "configured-hash", "short");
+            createApp("ada", "configured-hash", "short");
         }, "ValueError");
     }
 }

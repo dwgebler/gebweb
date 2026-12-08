@@ -75,7 +75,7 @@ forbidden
 nosniff
 ```
 
-For deployment, call the setup from your normal `build(conn)` and serve through
+For deployment, install the WAF in your normal `build(opts)` and serve through
 [the standard entry point](01-getting-started.md). Construct middleware once
 at setup, not inside a handler: scanners and ban state belong to that instance.
 
