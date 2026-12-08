@@ -1,0 +1,224 @@
+/**
+ * @title Embedded configuration fallback
+ * @summary Each config file is read from the working directory when present, else from
+ * the built binary's embedded resources; overlays and imports resolve file by file.
+ */
+import test;
+import io;
+import path;
+import sys;
+import gebweb;
+import gebweb.config as configmod;
+
+func put(string root, string rel, string content): void {
+    string file = path.join(root, rel);
+    io.mkdir(path.dir(file), 493);
+    io.writeText(file, content);
+}
+
+func tier(string text): string {
+    return "parameters:\n  tier: " + text + "\n";
+}
+
+/* A working-directory-relative scratch root plus an embedded root; relative paths are what fall back. */
+class Roots {
+    string work;
+    string bundle;
+
+    func Roots() {
+        this.bundle = io.tempDir("gebweb-embed-");
+        this.work = "tests/.embed-" + path.base(this.bundle);
+    }
+
+    func cleanup(): void {
+        io.remove(this.work);
+        io.remove(this.bundle);
+        sys.setenv("GEBWEB_ENV", "");
+    }
+
+    func embed(): void {
+        string root = this.bundle;
+        test.mock("sys", {"bundleDir": func(): string { return root; }});
+    }
+
+    func base(): string {
+        return path.join(this.work, "config", "services.yaml");
+    }
+}
+
+func load(string file, dict<string, string> sources = {}): dict<string, any> {
+    let cfg = configmod.loadConfigDict(file, sources);
+    return cfg["parameters"] as dict<string, any>;
+}
+
+class ConfigEmbeddedTest extends test.Test {
+    @test
+    func workingDirectoryOnlyLoadsBaseAndOverlay(): void {
+        let r = Roots();
+        defer r.cleanup();
+        put(r.work, "config/services.yaml", "parameters:\n  tier: base\n  kept: yes\n");
+        put(r.work, "config/services_dev.yaml", tier("dev"));
+        sys.setenv("GEBWEB_ENV", "dev");
+        let params = load(r.base());
+        this.assertEquals("dev", params["tier"]);
+        this.assertEquals("yes", params["kept"]);
+    }
+
+    @test
+    func embeddedOnlyLoadsBaseAndOverlay(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        put(r.bundle, r.work + "/config/services.yaml", "parameters:\n  tier: base\n  kept: yes\n");
+        put(r.bundle, r.work + "/config/services_dev.yaml", tier("embedded-dev"));
+        sys.setenv("GEBWEB_ENV", "dev");
+        dict<string, string> sources = {};
+        let params = load(r.base(), sources);
+        this.assertEquals("embedded-dev", params["tier"]);
+        this.assertEquals("yes", params["kept"]);
+        this.assertTrue((sources["parameters"] as string).startsWith("embedded "));
+        this.assertTrue((sources["parameters"] as string).endsWith("services_dev.yaml"));
+    }
+
+    @test
+    func embeddedOverlayNameIgnoresCase(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        put(r.bundle, r.work + "/config/services.yaml", tier("base"));
+        put(r.bundle, r.work + "/config/services_dev.yaml", tier("embedded-dev"));
+        sys.setenv("GEBWEB_ENV", "DEV");
+        this.assertEquals("embedded-dev", load(r.base())["tier"]);
+    }
+
+    @test
+    func workingDirectoryWinsOverEmbedded(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        put(r.work, "config/services.yaml", "parameters:\n  tier: work\n");
+        put(
+            r.bundle,
+            r.work + "/config/services.yaml",
+            "parameters:\n  tier: embedded\n  onlyEmbedded: yes\n"
+        );
+        dict<string, string> sources = {};
+        let params = load(r.base(), sources);
+        this.assertEquals("work", params["tier"]);
+        this.assertFalse(params.contains("onlyEmbedded"));
+        this.assertEquals(r.base(), sources["parameters"]);
+    }
+
+    @test
+    func workingDirectoryOverlayWinsOverEmbeddedOverlay(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        put(r.bundle, r.work + "/config/services.yaml", tier("embedded"));
+        put(r.bundle, r.work + "/config/services_prod.yaml", tier("embedded-prod"));
+        put(r.work, "config/services_prod.yaml", tier("work-prod"));
+        this.assertEquals("work-prod", load(r.base())["tier"]);
+    }
+
+    @test
+    func embeddedOverlayAppliesOverWorkingDirectoryBase(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        put(r.work, "config/services.yaml", "parameters:\n  tier: work\n  kept: yes\n");
+        put(r.bundle, r.work + "/config/services_prod.yaml", tier("embedded-prod"));
+        let params = load(r.base());
+        this.assertEquals("embedded-prod", params["tier"]);
+        this.assertEquals("yes", params["kept"]);
+    }
+
+    @test
+    func importsResolveFileByFile(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        put(
+            r.bundle,
+            r.work + "/config/services.yaml",
+            "imports:\n  - shared.yaml\n  - local.yaml\nparameters:\n  own: embedded\n"
+        );
+        put(r.bundle, r.work + "/config/shared.yaml", "parameters:\n  shared: embedded\n");
+        put(r.bundle, r.work + "/config/local.yaml", "parameters:\n  local: embedded\n");
+        put(r.work, "config/local.yaml", "parameters:\n  local: work\n");
+        let params = load(r.base());
+        this.assertEquals("embedded", params["own"]);
+        this.assertEquals("embedded", params["shared"]);
+        this.assertEquals("work", params["local"]);
+    }
+
+    @test
+    func absolutePathsNeverFallBack(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        string absolute = path.abs(r.base());
+        put(r.bundle, absolute, tier("embedded"));
+        this.assertFalse(configmod.configFileExists(absolute));
+        this.assertThrows(func(): void {
+            load(absolute);
+        }, "not found in the working directory or the embedded resources");
+    }
+
+    @test
+    func missingEverywhereNamesBothSources(): void {
+        let r = Roots();
+        defer r.cleanup();
+        this.assertThrows(func(): void {
+            load(r.base());
+        }, "not found in the working directory");
+        r.embed();
+        this.assertThrows(func(): void {
+            load(r.base());
+        }, "or the embedded resources");
+    }
+
+    @test
+    func embeddedErrorsNameTheEmbeddedFile(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        put(r.bundle, r.work + "/config/services.yaml", "bogus: 1\n");
+        this.assertThrows(func(): void {
+            load(r.base());
+        }, "in embedded " + r.base());
+    }
+
+    @test
+    func appLoadsTheEmbeddedServicesFile(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        put(r.bundle, "config/services.yaml", tier("embedded-app"));
+        put(r.bundle, "config/services_test.yaml", "parameters:\n  overlay: test\n");
+        sys.setenv("GEBWEB_ENV", "test");
+        let app = gebweb.app([], {"docs": false, "env": false});
+        this.assertEquals("embedded-app", gebweb.getParameter(app, "tier"));
+        this.assertEquals("test", gebweb.getParameter(app, "overlay"));
+    }
+
+    @test
+    func secretsFileIsNotReadFromTheEmbeddedCopy(): void {
+        let r = Roots();
+        defer r.cleanup();
+        r.embed();
+        string secretsFile = r.work + "/config/secrets.enc";
+        put(
+            r.bundle,
+            r.work + "/config/services.yaml",
+            "secrets:\n  file: " + secretsFile + "\nparameters:\n  token: \"%secret(api.token)%\"\n"
+        );
+        put(r.bundle, secretsFile, "embedded copy");
+        sys.setenv("GEBWEB_SECRETS_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        defer sys.setenv("GEBWEB_SECRETS_KEY", "");
+        let app = gebweb.app([], {"docs": false, "env": false});
+        gebweb.loadConfig(app, r.base());
+        this.assertThrows(func(): void {
+            gebweb.getParameter(app, "token");
+        }, "secrets file not found at " + secretsFile);
+    }
+}

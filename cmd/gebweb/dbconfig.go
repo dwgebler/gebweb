@@ -162,12 +162,8 @@ func loadDatabaseSection(root string, values map[string]string) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
-	env := strings.TrimSpace(values["GEBWEB_ENV"])
-	if env == "" {
-		env = "prod"
-	}
 	ext := filepath.Ext(base)
-	overlay := strings.TrimSuffix(base, ext) + "_" + env + ext
+	overlay := strings.TrimSuffix(base, ext) + "_" + overlayEnv(values["GEBWEB_ENV"]) + ext
 	if _, statErr := os.Stat(overlay); statErr == nil {
 		layer, layerFound, err := loadDatabaseFile(overlay, map[string]bool{})
 		if err != nil {

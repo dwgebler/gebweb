@@ -68,18 +68,20 @@ export func loadEnvironment(string dir = ".", list<string> args = []): list<stri
 
 /**
  * Loads `configPath`, recursively pulls in any `imports:`, then
- * merges the sibling overlay `<stem>_${GEBWEB_ENV}.<ext>` on top
- * if present. Returns the combined dict; the caller decides what
- * to do with the parameters / services / bindings sections.
+ * merges the sibling overlay `<stem>_<lower-cased GEBWEB_ENV>.<ext>` on top
+ * if present. Each file comes from the working directory, else from the
+ * built binary's embedded resources. Returns the combined dict.
  * `sources`, when given, receives the file that last set each section.
  */
 export func loadConfigDict(string configPath = "config/services.yaml", ?dict<string, string> sources = null): dict<string, any> {
     dict<string, string> seen = sources ?? {};
     set<string> loaded = [] as set<string>;
+    if (resolveConfigFile(configPath).isEmpty()) {
+        throw RuntimeError("gebweb config: " + configPath + " not found in the working directory" + (sys.bundleDir().isEmpty() ? "" : " or the embedded resources"));
+    }
     dict<string, any> merged = loadFile(configPath, loaded, seen);
-    /* Overlay files keep the name exactly as configured, so existing services_<env> files still load. */
-    string overlayPath = overlayPathFor(configPath, rawEnv().isEmpty() ? DEFAULT_ENV : rawEnv());
-    if (io.exists(overlayPath)) {
+    string overlayPath = overlayPathFor(configPath, overlayEnv());
+    if (!resolveConfigFile(overlayPath).isEmpty()) {
         /* Overlay is a separate import root: a file legitimately
          * imported by both base and overlay is not a cycle. */
         loaded = [] as set<string>;
@@ -87,6 +89,37 @@ export func loadConfigDict(string configPath = "config/services.yaml", ?dict<str
         merged = mergeDicts(merged, overlay);
     }
     return merged;
+}
+
+/* Lower-cased but not aliased, so services_development.yaml still loads for development. */
+func overlayEnv(): string {
+    string env = rawEnv().lower();
+    return env.isEmpty() ? DEFAULT_ENV : env;
+}
+
+/** The working-directory file, else a relative path's copy embedded in a built binary, else "". */
+export func resolveConfigFile(string configPath): string {
+    if (io.exists(configPath)) {
+        return configPath;
+    }
+    string bundle = sys.bundleDir();
+    string clean = natpath.clean(configPath);
+    if (bundle.isEmpty() || natpath.abs(clean) == clean || clean == ".." || clean.startsWith("../")) {
+        return "";
+    }
+    string embedded = natpath.join(bundle, clean);
+    return io.exists(embedded) ? embedded : "";
+}
+
+/** `configPath` as errors show it: prefixed with "embedded" when only the embedded copy exists. */
+export func configLabel(string configPath): string {
+    string actual = resolveConfigFile(configPath);
+    return actual.isEmpty() || actual == configPath ? configPath : "embedded " + natpath.clean(configPath);
+}
+
+/** Whether `configPath` resolves in the working directory or the embedded resources. */
+export func configFileExists(string configPath): bool {
+    return !resolveConfigFile(configPath).isEmpty();
 }
 
 func overlayPathFor(string baseFile, string env): string {
@@ -97,14 +130,17 @@ func overlayPathFor(string baseFile, string env): string {
     return natpath.join(dir, stem + "_" + env + ext);
 }
 
-func loadFile(string filePath, set<string> loaded, dict<string, string> sources): dict<string, any> {
-    let abs = natpath.abs(filePath);
+func loadFile(string logicalPath, set<string> loaded, dict<string, string> sources): dict<string, any> {
+    let abs = natpath.abs(logicalPath);
     if (loaded.contains(abs)) {
         throw RuntimeError("gebweb config: cyclic import detected at " + abs);
     }
     loaded = loaded.add(abs);
+    string actual = resolveConfigFile(logicalPath);
+    bool embedded = actual != logicalPath;
+    string filePath = configLabel(logicalPath);
 
-    let document = yaml.parse(io.readText(filePath));
+    let document = yaml.parse(io.readText(actual));
     if (document != null && !(document instanceof dict)) {
         throw ValueError("gebweb config: ${filePath} must be a mapping of sections at the top level (got ${typeof(document)})");
     }
@@ -163,7 +199,8 @@ func loadFile(string filePath, set<string> loaded, dict<string, string> sources)
         if (!(importsRaw instanceof list)) {
             throw RuntimeError("gebweb config: 'imports' must be a list in " + filePath);
         }
-        let dir = natpath.dir(abs);
+        /* Imports resolve beside the logical path so each one can come from either source. */
+        let dir = natpath.dir(logicalPath);
         for (entry in importsRaw as list<any>) {
             string resource;
             bool optional = false;
@@ -182,7 +219,7 @@ func loadFile(string filePath, set<string> loaded, dict<string, string> sources)
                 throw RuntimeError("gebweb config: import entry must be a string or dict in " + filePath);
             }
             string importPath = natpath.join(dir, resource);
-            if (!io.exists(importPath)) {
+            if (resolveConfigFile(importPath).isEmpty()) {
                 if (optional) {
                     continue;
                 }
@@ -197,6 +234,9 @@ func loadFile(string filePath, set<string> loaded, dict<string, string> sources)
     string shown = natpath.rel(natpath.abs("."), abs);
     if (shown.startsWith("..")) {
         shown = abs;
+    }
+    if (embedded) {
+        shown = "embedded " + shown;
     }
     for (key, value in parsed.items()) {
         if (key == "imports") {

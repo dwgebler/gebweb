@@ -103,6 +103,16 @@ Pass `--help` directly, without an extra `--` separator. A built binary with
 flags are `--geblang-help`, `--geblang-version` and `--geblang-notices`
 (third-party licence notices), recognised as the first argument.
 
+A built binary does not need the project directory. `gebweb build` embeds
+`config/`, `templates/` and `public/`, so the binary can run from `/srv` or a
+distroless image with no files beside it. A `config/` file in the working
+directory still wins over its embedded copy, file by file, so a deployment can
+override one overlay such as `config/services_prod.yaml`. The secrets vault
+and key are never embedded: put them on the host, or pass the key in
+`GEBWEB_SECRETS_KEY`. A plain `geblang build` embeds only what `resources:`
+lists in `geblang.yaml`, so list `config/*.yaml` there. See
+[embedded configuration](29-services-yaml.md#embedded-configuration-in-a-built-binary).
+
 ## Setup and resource ownership
 
 Configuration declares the resources and features the app needs; setup code
@@ -568,7 +578,8 @@ middleware keeps its own access log instead, without the extra line.
 
 ## Operational notes
 
-- Build a deployable binary with `gebweb build` (or `geblang build`);
+- Build a deployable binary with `gebweb build` (or `geblang build`,
+  listing `config/*.yaml` and `templates` under `resources:`);
   the app's `main(args)` receives every argument, including `--help`
   and `--version`; the runtime answers `--geblang-help`,
   `--geblang-version` and `--geblang-notices` as the first argument.

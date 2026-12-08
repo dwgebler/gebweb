@@ -52,6 +52,15 @@ func normalisedEnv(raw string) string {
 	return env
 }
 
+// overlayEnv names the services_<env>.yaml overlay like gebweb.config: lower-cased, not aliased.
+func overlayEnv(raw string) string {
+	env := strings.ToLower(strings.TrimSpace(raw))
+	if env == "" {
+		return "prod"
+	}
+	return env
+}
+
 // parseDotenv follows the engine's dotenv rules; errors never echo the line, which may hold a secret.
 func parseDotenv(text, file string) (map[string]string, error) {
 	values := map[string]string{}

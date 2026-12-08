@@ -258,6 +258,37 @@ class ConfigYamlTest extends test.Test {
     }
 
     @test
+    func overlayNameIgnoresTheCaseOfGebwebEnv(): void {
+        let dir = io.tempDir("gebweb-cfg-");
+        defer io.remove(dir);
+        writeYaml(dir, "services.yaml", "parameters:\n  tier: \"base\"\n");
+        writeYaml(dir, "services_dev.yaml", "parameters:\n  tier: \"dev\"\n");
+        writeYaml(dir, "services_development.yaml", "parameters:\n  tier: \"development\"\n");
+        writeYaml(dir, "services_DEV.yaml", "parameters:\n  tier: \"upper\"\n");
+        for (pair in [["dev", "dev"], ["DEV", "dev"], ["Dev", "dev"], [" DEV ", "dev"], ["development", "development"], ["DEVELOPMENT", "development"], ["Development", "development"]]) {
+            sys.setenv("GEBWEB_ENV", pair[0] as string);
+            let app = gebweb.app([]);
+            gebweb.loadConfig(app, path.join(dir, "services.yaml"));
+            this.assertEquals(pair[1], gebweb.getParameter(app, "tier") as string);
+            this.assertEquals("dev", gebweb.currentEnv());
+        }
+        resetEnv();
+    }
+
+    @test
+    func developmentDoesNotLoadTheDevOverlay(): void {
+        let dir = io.tempDir("gebweb-cfg-");
+        defer io.remove(dir);
+        writeYaml(dir, "services.yaml", "parameters:\n  tier: \"base\"\n");
+        writeYaml(dir, "services_dev.yaml", "parameters:\n  tier: \"dev\"\n");
+        sys.setenv("GEBWEB_ENV", "DEVELOPMENT");
+        let app = gebweb.app([]);
+        gebweb.loadConfig(app, path.join(dir, "services.yaml"));
+        this.assertEquals("base", gebweb.getParameter(app, "tier") as string);
+        resetEnv();
+    }
+
+    @test
     func manualSetParameterAfterLoadOverrides(): void {
         let app = setupApp(
             "parameters:\n" +

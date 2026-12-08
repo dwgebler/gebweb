@@ -49,6 +49,20 @@ func TestResolveDatabaseReadsSectionImportsAndOverlay(t *testing.T) {
 	}
 }
 
+func TestResolveDatabaseOverlayIgnoresEnvCase(t *testing.T) {
+	root := t.TempDir()
+	writeProjectFile(t, root, "config/services.yaml", "database:\n  url: \"sqlite:base.db\"\n")
+	writeProjectFile(t, root, "config/services_dev.yaml", "database:\n  url: \"sqlite:dev.db\"\n")
+	writeProjectFile(t, root, "config/services_development.yaml", "database:\n  url: \"sqlite:development.db\"\n")
+	cases := map[string]string{"dev": "dev.db", "DEV": "dev.db", " Dev ": "dev.db", "development": "development.db", "DEVELOPMENT": "development.db"}
+	for env, want := range cases {
+		_, dsn, err := resolveDatabase(root, map[string]string{"GEBWEB_ENV": env}, "")
+		if err != nil || !strings.HasPrefix(dsn, "file:"+want+"?") {
+			t.Errorf("GEBWEB_ENV=%q: %q %v, want %s", env, dsn, err, want)
+		}
+	}
+}
+
 func TestResolveDatabaseEnvironmentWinsOverSection(t *testing.T) {
 	root := t.TempDir()
 	writeProjectFile(t, root, "config/services.yaml", "database:\n  url: \"sqlite:yaml.db\"\n  connections:\n    reports-db:\n      url: \"sqlite:yaml-reports.db\"\n    empty: {}\n")

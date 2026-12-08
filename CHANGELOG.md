@@ -54,6 +54,21 @@
   concurrent requests, which could lose posts. It now stores them in SQLite
   through a migration, runs with `geblang -m main`, and ships tests,
   including concurrent publishing.
+- A built binary read `config/services.yaml`, its imports and overlays only
+  from the working directory, so run from anywhere else it started with no
+  configuration. Each file now falls back to the copy embedded in the
+  binary; a working-directory file still wins, file by file. `gebweb build`
+  embeds `config/` like `templates/` and `public/`, leaving out the secrets
+  vault and key (`config/secrets.enc`, `config/secrets.key` and the
+  `secrets` section's `file` and `keyFile`), which are only ever read from
+  the working directory. It prints each file it leaves out and warns when a
+  `resources:` entry embeds one. A `geblang build` embeds `config/` when
+  `resources:` lists it.
+- `GEBWEB_ENV=DEV` turned development mode on but looked for a
+  `services_DEV.yaml` overlay, so `services_dev.yaml` was skipped. Overlay
+  names, in the app and in `gebweb migrate`, now use the lower-cased value:
+  `DEV` loads `services_dev.yaml` and `DEVELOPMENT` loads
+  `services_development.yaml`. An upper-case overlay file name no longer loads.
 
 ## 1.13.0
 

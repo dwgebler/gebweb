@@ -259,8 +259,10 @@ func printBuildHelp(w io.Writer) {
 	fmt.Fprintln(w, "`assets:` block in geblang.yaml, entry points are bundled and")
 	fmt.Fprintln(w, "minified (JS/TS/JSX via esbuild, SASS via dart-sass, CSS via")
 	fmt.Fprintln(w, "esbuild); HTML templates are minified; and the compiled output,")
-	fmt.Fprintln(w, "templates/, and public/ are embedded so the binary is")
-	fmt.Fprintln(w, "self-contained. The app reads them via sys.bundleDir().")
+	fmt.Fprintln(w, "templates/, public/ and config/ are embedded so the binary is")
+	fmt.Fprintln(w, "self-contained. The app reads them via sys.bundleDir(). A")
+	fmt.Fprintln(w, "working-directory config/ file still wins over its embedded")
+	fmt.Fprintln(w, "copy; the secrets vault and key are never embedded.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Options:")
 	fmt.Fprintln(w, "  --entry <path>    Entry file. Default: src/main.gb.")
@@ -814,6 +816,25 @@ func runBuild(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
 		return 1
+	}
+	configResource, skipped, err := stageConfig(filepath.Join(stageDir, configDir))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
+		return 1
+	}
+	if configResource != "" {
+		resources = append(resources, configResource)
+	}
+	for _, file := range skipped {
+		fmt.Printf("gebweb build: %s is not embedded; secrets files stay on the deploy host\n", file)
+	}
+	embedded, err := manifestSecretWarnings("geblang.yaml")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
+		return 1
+	}
+	for _, file := range embedded {
+		fmt.Fprintf(os.Stderr, "gebweb build: warning: geblang.yaml embeds the secrets file %s\n", file)
 	}
 
 	if !noSwagger {

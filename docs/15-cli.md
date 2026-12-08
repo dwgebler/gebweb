@@ -391,6 +391,14 @@ HTML templates are minified, and the compiled output, `templates/`, and
 resolves them at run time via `sys.bundleDir()`. See the
 [asset pipeline](26-assets.md) chapter for the full config.
 
+`config/` is embedded too, so the binary runs from any directory. The
+secrets vault and key are left out: `config/secrets.enc`,
+`config/secrets.key` and any file the `secrets` section names as `file` or
+`keyFile`. The build prints each file it leaves out, and warns when a
+`resources:` entry in `geblang.yaml` embeds one anyway. See
+[embedded configuration](29-services-yaml.md#embedded-configuration-in-a-built-binary)
+for the precedence rules.
+
 `--no-swagger` does not disable the documentation routes. Disable SwaggerUI
 in the app or provide its assets separately when using that flag; see
 [OpenAPI](13-openapi.md).

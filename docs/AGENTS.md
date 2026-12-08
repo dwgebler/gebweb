@@ -217,7 +217,9 @@ tags and overlays. A whole `%parameter%` marker preserves its type; embedding a
 marker in text produces a string. `%env(int:NAME:-4)%` converts to `int`,
 `bool` or `decimal` with an optional default. `gebweb.app()` loads
 `.env.local` (or `.env.test` when `GEBWEB_ENV=test`), then `.env`, never
-replacing a set variable; `{"env": false}` opts out. See
+replacing a set variable; `{"env": false}` opts out. In a built binary each
+config file falls back to the embedded copy when the working directory lacks
+it; `gebweb build` embeds `config/` without the secrets vault and key. See
 [configuration](29-services-yaml.md).
 
 ## Auth

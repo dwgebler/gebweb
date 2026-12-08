@@ -402,7 +402,7 @@ followed by `.env.local` (`.env.test` when `GEBWEB_ENV` is `test`), then
 empty one, and a malformed line is an error naming the file and line. The CLI
 does not run the app factory to obtain its connection; it reads only the
 `database` section of `config/services.yaml`, with that file's imports and the
-`services_<GEBWEB_ENV>.yaml` overlay. Unlike the app, which creates connections
+`services_<GEBWEB_ENV>.yaml` overlay (lower-cased). Unlike the app, which creates connections
 only when the section exists, the CLI also works without it: `DATABASE_URL`
 alone is enough for `gebweb migrate`.
 

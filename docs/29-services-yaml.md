@@ -451,19 +451,22 @@ counter used only for this single-threaded demonstration.
 
 ## Per-environment overlays
 
-`currentEnv()` normalizes the environment for framework behavior, but overlay
-filenames use the trimmed, case-preserved raw `GEBWEB_ENV` value for backwards
-compatibility. Unset or blank uses `prod`:
+`currentEnv()` normalizes the environment for framework behavior. Overlay
+filenames use the trimmed, lower-cased `GEBWEB_ENV` value without the
+`development` and `production` aliases, so an existing
+`services_development.yaml` still loads. Unset or blank uses `prod`:
 
 | `GEBWEB_ENV` | `currentEnv()` | Overlay for `services.yaml` |
 |--------------|----------------|-------------------------------|
 | Unset / blank | `prod` | `services_prod.yaml` |
-| `dev` | `dev` | `services_dev.yaml` |
-| `development` | `dev` | `services_development.yaml` |
+| `dev`, `DEV`, `Dev` | `dev` | `services_dev.yaml` |
+| `development`, `DEVELOPMENT` | `dev` | `services_development.yaml` |
 | `production` | `prod` | `services_production.yaml` |
-| `DEV` | `dev` | `services_DEV.yaml` |
 
-Use consistent short lowercase names in deployments. This example uses an
+Exactly one overlay loads. With both `services_dev.yaml` and
+`services_development.yaml` present, `GEBWEB_ENV=dev` reads only the first and
+`GEBWEB_ENV=development` only the second. Use consistent short lowercase
+names in deployments. This example uses an
 isolated base file so it does not change the earlier service registrations:
 
 <!-- doctest:file config/environment.yaml -->
@@ -545,6 +548,49 @@ io.println(gebweb.getParameter(app, "import.retained"));
 local
 true
 ```
+
+## Embedded configuration in a built binary
+
+A built binary often runs where there is no `config/` directory, such as
+`/srv` or a distroless image. When the binary embeds `config/`, the loader
+falls back to the embedded copy, so the app keeps its configuration in any
+working directory. Each file is resolved on its own: the base file, every
+import and the environment overlay are read from the working directory when
+that file exists there, and from the embedded copy otherwise.
+
+| Working directory | Embedded | File read |
+|-------------------|----------|-----------|
+| `config/services.yaml` | - | the working-directory file |
+| - | `config/services.yaml` | the embedded file |
+| `config/services.yaml` | `config/services.yaml` | the working-directory file |
+| - | - | none; `gebweb.app()` loads no configuration |
+
+The same rule applies to `services_<env>.yaml` and to each import, so a
+deployment can override a single file. A `config/services_prod.yaml` in the
+working directory replaces the embedded overlay but still merges onto the
+embedded `services.yaml`. Absolute paths given to `loadConfig` never fall
+back. `%env()%` and `%secret()%` markers resolve at run time, as they do for
+files on disk. Errors name an embedded file as
+`embedded config/services.yaml`.
+
+`gebweb build` embeds `config/` automatically, like `templates/` and
+`public/`. With a plain `geblang build`, list the files under `resources:` in
+`geblang.yaml`:
+
+```yaml
+resources:
+  - config/*.yaml
+  - templates
+```
+
+The secrets vault and key are never read from the embedded copy. The `file`
+and `keyFile` of the `secrets` section, and the `config/secrets.enc` and
+`config/secrets.key` defaults, resolve against the working directory only;
+supply them on the deploy host, or the key through `GEBWEB_SECRETS_KEY`.
+`gebweb build` leaves those files out of the binary and prints each one.
+`geblang build` embeds whatever `resources:` lists, so list `config/*.yaml`
+rather than `config` when the directory holds a key; `gebweb build` warns
+when a `resources:` entry would embed one.
 
 ## Secrets
 
@@ -1518,6 +1564,7 @@ handle in code replaces the whole section.
 | `cannot build` a hook class | Register what its constructor needs, or declare the connection it takes. |
 | Missing env/secret/parameter marker | Supply the value/provider before reading or resolving consumers. |
 | Cyclic parameter or import error | Remove the configuration dependency cycle. |
+| `not found in the working directory or the embedded resources` | Add the file to `config/`, embed it, or pass the path that exists. |
 | ID registered to a different class | Use distinct IDs; loading another file is not service replacement. |
 | Multiple interface implementations | Add the explicit `bindings` entry. |
 | Missing typed configuration field | Supply the named environment variable or correctly typed parameter. |
