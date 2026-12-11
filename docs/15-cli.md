@@ -110,21 +110,21 @@ HTTP flags and graceful shutdown; see [Deployment](37-deployment.md).
 
 ## Install
 
-Gebweb 1.14.0 requires Geblang 1.49.0 or later. Install the Geblang toolchain
+Gebweb 1.14.1 requires Geblang 1.49.0 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.14.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.14.1
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.14.0`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.14.1`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
@@ -993,13 +993,17 @@ when the app configures its own job engine.
 ## Claude Code skill
 
 Gebweb ships a Claude Code skill that equips Claude to build and operate Gebweb
-applications: controllers and routing decorators, parameter binding, dependency
-injection, views, validation, repositories and `@ApiResource`, auth, and the
-`gebweb` CLI commands documented above. It pairs with the `geblang` language
-skill.
+applications: configuration, controllers and routing, parameter binding,
+dependency injection, views, validation, entities and `@ApiResource`, every
+other framework feature, and the `gebweb` CLI commands documented above. It
+pairs with the `geblang` language skill.
 
-The skill is bundled at `.claude/skills/gebweb/` (a `SKILL.md` plus reference
-files for the app-authoring surface and the CLI/testing workflow). Claude Code
+The skill is bundled at `.claude/skills/gebweb/`: a `SKILL.md` with the
+framework's gotchas and workflow, plus reference files for the application
+model, data access, a catalogue of every feature, the CLI and testing, and
+complete recipes. Every example in it runs on both Geblang backends in the
+framework's test suite, and each section links its chapter of this manual.
+Claude Code
 loads it automatically as a project skill inside a checkout of this repo; to use
 it elsewhere, copy it into your user skills directory:
 

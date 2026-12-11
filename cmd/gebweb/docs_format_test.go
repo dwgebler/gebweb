@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,34 +24,47 @@ func TestManualCodeBlocksAreFormatted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	files = append(files, skillMarkdownFiles(t)...)
 	for _, path := range files {
-		raw, err := os.ReadFile(path)
+		problems, err := unformattedCodeBlocks(bin, path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		src := string(raw)
-		for _, m := range gbFence.FindAllStringSubmatchIndex(src, -1) {
-			indent := src[m[2]:m[3]]
-			code := src[m[4]:m[5]]
-			if indent != "" {
-				lines := strings.Split(code, "\n")
-				for i, l := range lines {
-					lines[i] = strings.TrimPrefix(l, indent)
-				}
-				code = strings.Join(lines, "\n")
-			}
-			cmd := exec.Command(bin, "fmt", "--stdin")
-			cmd.Stdin = strings.NewReader(code)
-			out, err := cmd.Output()
-			if err != nil {
-				continue
-			}
-			if got := strings.TrimRight(string(out), "\n") + "\n"; got != code {
-				line := strings.Count(src[:m[0]], "\n") + 1
-				t.Errorf("%s:%d: code block is not geblang fmt formatted; want:\n%s", path, line, got)
-			}
+		for _, problem := range problems {
+			t.Errorf("%s", problem)
 		}
 	}
+}
+
+func unformattedCodeBlocks(bin, path string) ([]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	src := string(raw)
+	var problems []string
+	for _, m := range gbFence.FindAllStringSubmatchIndex(src, -1) {
+		indent := src[m[2]:m[3]]
+		code := src[m[4]:m[5]]
+		if indent != "" {
+			lines := strings.Split(code, "\n")
+			for i, l := range lines {
+				lines[i] = strings.TrimPrefix(l, indent)
+			}
+			code = strings.Join(lines, "\n")
+		}
+		cmd := exec.Command(bin, "fmt", "--stdin")
+		cmd.Stdin = strings.NewReader(code)
+		out, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		if got := strings.TrimRight(string(out), "\n") + "\n"; got != code {
+			line := strings.Count(src[:m[0]], "\n") + 1
+			problems = append(problems, fmt.Sprintf("%s:%d: code block is not geblang fmt formatted; want:\n%s", path, line, got))
+		}
+	}
+	return problems, nil
 }
 
 // The manual is formatted with this geblang release's fmt rules; older formatters disagree.

@@ -1,186 +1,208 @@
-# Gebweb CLI and testing reference
+# Gebweb CLI, testing and deployment
 
-The `gebweb` command and how to run, build, and test an app. Verified against
-Gebweb 1.10.0. The `gebweb` binary shells out to `geblang`, so both must be on
-`$PATH`. Run `gebweb help <command>` for version-matched text.
+<!-- doctest:strict -->
 
-## Project layout (from `gebweb new`)
+The `gebweb` command, in-process testing with `TestClient`, and serving in
+production, for Gebweb 1.14.1. The `gebweb` binary runs `geblang`, so both
+must be on `$PATH`; `gebweb help <command>` prints version-matched help.
 
+## The gebweb CLI
+
+| Command | Use |
+|---|---|
+| `gebweb new [name] [--type app\|api] [--db sqlite\|postgres\|mysql\|pgvector] [--docker] [--port N] [--yes]` | Scaffold a project (interactive without flags). Run `geblang install` next. |
+| `gebweb doctor [--entry PATH] [--static] [--strict]` | Check manifest, toolchain and sources, then start the app in route-printing mode (opens connections, builds controllers, runs discovery). First stop for a missing route or failed startup. |
+| `gebweb dev [--entry PATH]` | Run with hot reload; restarts on source, config, env, template and asset changes. Sets `GEBWEB_ENV=dev` unless set. |
+| `gebweb routes [--entry PATH]` | Print the route table without serving. |
+| `gebweb build [--entry PATH] [--out build/app] [--no-minify] [--no-sass] [--no-swagger] [--docker]` | Process assets and templates, then `geblang build` a single binary with them embedded (plus the per-environment secret files). |
+| `gebweb docker` | Write a Dockerfile, `compose.yaml` and `.dockerignore`. |
+| `gebweb generate <kind> <Name>` | Starter files; kinds: `controller`, `test`, `dto`, `entity`, `repository`, `factory`, `seeder`, `migration`, `resource`, `job`, `listener`, `scheduled`, `message`, `middleware`, `plugin`, `mail`. Writes nothing if a target exists. |
+| `gebweb generate client <spec> <Name>` | A typed client from an OpenAPI document. |
+| `gebweb migrate create\|up\|down\|status\|diff` | SQL migrations; see [data.md](data.md#migrations). |
+| `gebweb db seed [--class NAME]` | Run the app's seeders in one transaction. |
+| `gebweb search reindex [Entity]` | Rebuild full-text indexes. |
+| `gebweb secrets init\|set\|get\|list\|rm\|edit [--env ENV]` | The encrypted secrets that `%secret(NAME)%` reads. |
+| `gebweb worker --entry MODULE [--once] [--max-jobs N] [stats\|dlq list\|retry\|purge]` | Run the job and message worker through a module entry point. |
+| `gebweb version`, `gebweb licenses` | CLI version, third-party notices. |
+
+- `dev`, `routes`, `doctor`, `migrate diff`, `db seed` and `search reindex`
+  run `src/main.gb` (or `--entry`) up to `gebweb.cli` / `gebweb.serve`, which
+  then print, seed or reindex instead of serving.
+- `generate` prints the import to add to `src/app.gb`; discovery only sees
+  imported modules. Generated `@ApiResource` starters keep data in a
+  `store.Store` and lose it on restart.
+- Secrets: `gebweb secrets init --env prod` creates `config/secrets/prod.key`
+  (never commit it) and `config/secrets/prod/` (commit the `.enc` files);
+  `gebweb secrets set NAME --stdin --env prod < file`.
+  `GEBWEB_SECRETS_KEY` supplies the key in production.
+
+Manual: [cli](https://geblang.com/gebweb/docs/cli.html).
+
+## Testing with TestClient
+
+`gebweb.TestClient(app, opts)` sends requests through the router in process:
+binding, DI, validation, auth, middleware and error rendering all run. Build
+the app with the same `build` function as the entry point, and give each test
+its own in-memory database:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:notes.db"
+logger:
+  level: warn
 ```
-myapp/
-  geblang.yaml               # name, source, gebweb dependency (+ assets: for apps)
-  .env                       # GEBWEB_PORT, DB_DRIVER, DATABASE_URL
-  README.md, .gitignore
-  src/
-    main.gb                  # entrypoint: export func main(list<string> args): int
-    main_test.gb             # TestClient suite (run: geblang test src/)
-    widget.gb                # sample model
-    widget_repository.gb     # sample repository over the injected db.Connection
-    widget_controller.gb     # --type api; home_controller.gb for --type app
-  templates/page.html        # --type app only
-  assets/app.ts, app.css     # --type app only
-```
 
-Run `geblang install` in the new project before anything else: it fetches the
-gebweb package the manifest declares.
+`gebweb.shutdown` logs its phases at info level to stdout; the `logger`
+section keeps test output to warnings and errors.
 
-## Commands
-
-### new
-```sh
-gebweb new <name> [--type app|api] [--db sqlite|postgres|mysql|pgvector] \
-                  [--docker] [--port <n>] [--yes|-y]
-```
-Scaffolds a project via an interactive wizard; flags skip the prompts.
-`--type api` omits view/template scaffolding. The manifest pins gebweb to the
-CLI's own version.
-
-### dev
-```sh
-gebweb dev [--entry src/main.gb]
-```
-Hot-reload dev server: watches `src/`, restarts on change (fsnotify, debounced).
-
-### routes
-```sh
-gebweb routes [--entry src/main.gb]
-```
-Prints the route table (method + path + handler) by running the entry with
-`GEBWEB_PRINT_ROUTES=1`; `gebweb.cli` and `gebweb.serve` print and return
-without binding. Code before them (e.g. required env reads) still runs, so set
-the variables it needs. Use it to confirm your decorators wired the routes.
-
-### generate (alias: gen)
-```sh
-gebweb generate controller <Name>
-gebweb generate dto        <Name>
-gebweb generate repository <Name>
-gebweb generate resource   <Name>
-gebweb generate client <openapi-spec> <Name>
-```
-Scaffolds boilerplate under `src/`. `generate client` builds a typed HTTP client
-from an OpenAPI 3.x spec.
-
-### migrate
-```sh
-gebweb migrate create <name>          # scaffold a timestamped migration
-gebweb migrate up [--target <ver>]    # apply pending migrations (optionally up to <ver>)
-gebweb migrate down [--steps <n>]     # roll back the most recent n migrations (default 1)
-gebweb migrate status                 # show applied / pending
-```
-Runs against `DATABASE_URL` (sqlite / postgres / mysql). A migration file uses
-`-- +gebweb up` / `-- +gebweb down` markers to separate the two directions. Note:
-`down` takes `--steps` (the count to roll back), not `--target`.
-
-### worker
-```sh
-gebweb worker [--entry src/main.gb] [--job <name>] [--handle <name>] \
-              [--jobs-only] [--messaging-only]
-gebweb worker dlq <list|retry|purge> [ids...] [--all]
-```
-Runs the background-job and message-handler worker with graceful SIGINT/SIGTERM
-drain. `--job` / `--handle` filter to specific names (repeatable). With a module
-entry (`gebweb worker --entry app.worker`), that module exports
-`main(args)` returning `gebweb.workerCli(app, args)`; a file entry instead sees
-`GEBWEB_RUN=worker` and calls `gebweb.runWorker(app)` /
-`gebweb.runMessageWorker(app)`. `worker dlq` lists, retries and purges failed
-jobs.
-
-### build
-```sh
-gebweb build [--entry src/main.gb] [--out build/app] [--db <driver>] \
-             [--port <n>] [--no-minify] [--no-sass] [--no-swagger] \
-             [--docker] [--force]
-```
-Produces a single self-contained binary via `geblang build`, embedding templates
-and static assets. `--docker` also emits a Dockerfile + compose.yaml.
-
-### docker / secrets / version / licenses
-```sh
-gebweb docker [--db <driver>] [--port <n>] [--out <dir>] [--force]
-gebweb secrets <init|edit|set|get|list> [--key-file <f>] [--file <f>] [--force]
-gebweb version          # or --version
-gebweb licenses
-```
-`secrets` manages an AES-256-GCM vault (`config/secrets.enc`) that
-`%secret(...)%` markers in `config/services.yaml` resolve through.
-
-## Serving in code
-
-The entrypoint exports `main`. Prefer `gebweb.cli` for deployables:
-
+<!-- doctest:file notes.gb -->
 ```gb
-export func main(list<string> args): int {
-    let app = gebweb.app();
-    gebweb.cli(app, {"name": "myapp", "port": "8080"});  # void; flags/env override opts
-    return 0;
-}
-```
-
-`gebweb.cli` reads `--port`, `--tls-port`, `--domain`, `--self-signed`,
-`--no-tls` and `GEBWEB_*` variables (`GEBWEB_PORT`, ...), handles TLS and drains
-in-flight requests on SIGINT/SIGTERM.
-
-`gebweb.serve(app, addr, opts?)` blocks; `gebweb.listen(app, addr, opts?): int`
-is non-blocking (use it for wire-level streaming tests).
-
-## Testing with TestClient (`testclient.gb`)
-
-Tests are `*_test.gb` files (the scaffold keeps them in `src/`; run
-`geblang test src/` from the app root) that drive the app in-process - no
-socket, fast, deterministic. Classes a test imports from another module must
-be `export`ed.
-
-```gb
-import test;
+module notes;
+import db;
 import gebweb;
-import main;
 
-class FakeUsers extends main.UserService {
-    func find(int id): ?dict<string, any> {
-        return {"id": id, "name": "Ada"};
+class NewNote {
+    @Assert.notBlank
+    string text;
+}
+
+@Controller("/notes")
+export class NotesController extends gebweb.Controller {
+    db.Connection conn;
+
+    func NotesController(db.Connection conn) {
+        parent();
+        this.conn = conn;
+    }
+
+    @Get("/count")
+    func count(): dict<string, any> {
+        return this.conn.queryOne("SELECT count(*) AS n FROM notes") as dict<string, any>;
+    }
+
+    @Post("")
+    func create(@Body NewNote input): gebweb.Response {
+        this.conn.exec("INSERT INTO notes (text) VALUES (?)", input.text);
+        return this.created({"text": input.text}, "/notes");
     }
 }
 
-class UserApiTest extends test.Test {
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
+}
+```
+
+<!-- doctest:file notes_test.gb -->
+```gb
+import gebweb;
+import notes;
+import test;
+
+export class NotesTest extends test.Test {
+    gebweb.GebwebApp app;
     gebweb.TestClient client;
 
-    func setup(): void {
-        let app = gebweb.app();                                   # discovery: controllers built on first request
-        gebweb.registerInstance(app, main.UserService, FakeUsers());  # so stubs registered now are used
-        this.client = gebweb.TestClient(app);
+    func setUp(): void {
+        this.app = notes.build({"connections": {"default": "sqlite::memory:"}});
+        gebweb.connection(this.app).exec("CREATE TABLE notes (text TEXT NOT NULL)");
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.app);
     }
 
     @test
-    func getsUser(): void {
-        let res = this.client.get("/users/1");
-        res.assertStatus(200);
-        this.assertEquals("Ada", res.json()["name"]);
+    func createsANote(): void {
+        let created = this.client.post("/notes", {"text": "milk"});
+        created.assertStatus(201);
+        this.assertEquals(1, this.client.get("/notes/count").json()["n"]);
     }
 
     @test
-    func createsUser(): void {
-        let res = this.client.post("/users", {"name": "Bo"});
-        res.assertStatus(201);
+    func rejectsABlankNote(): void {
+        let bad = this.client.post("/notes", {"text": ""});
+        this.assertEquals(422, bad.status);
+        this.assertEquals("notBlank", bad.json()["errors"][0]["code"]);
     }
 }
 ```
 
-`TestClient` methods: `get(path)`, `post(path, body)`, `put(path, body)`,
-`patch(path, body)`, `delete(path)`, `request(method, path, body, headers)`,
-`send(method, path, body, headers)`, `multipart(path, parts, extraHeaders)`.
-`TestResponse` exposes `status` / `headers` / `body` fields and `json()`,
-`text()`, `assertStatus(want)` methods. Stub dependencies with
-`gebweb.registerInstance` before any controller that needs them is built:
-`gebweb.app([Ctrl])` builds listed controllers immediately, so with an explicit
-list construct the controller yourself with its fakes
-(`gebweb.app([UserController(FakeUsers())])`). The `setup` / `teardown`
-methods run around each test.
+Run the tests with `geblang test src/` (VM) and
+`geblang test --runtime evaluator src/` (evaluator). This block runs the same
+cases by hand:
 
-`TestClient` does NOT drive live WebSocket / SSE / chunked-stream bodies (the
-handler returns its upgrade/stream object but the push body is not invoked) - for
-those, run a real `gebweb.listen` server and connect over the wire.
+<!-- doctest:run -->
+```gb
+import io;
+import notes_test;
 
-Note for framework contributors only: Gebweb's OWN test suite must run from the
-`gebweb/` directory (`cd gebweb && ../geblang test tests/`) because its fixtures
-use relative paths; this does not apply to your application's tests.
+let t = notes_test.NotesTest();
+for (name in ["createsANote", "rejectsABlankNote"]) {
+    t.setUp();
+    if (name == "createsANote") {
+        t.createsANote();
+    } else {
+        t.rejectsABlankNote();
+    }
+    t.tearDown();
+    io.println("${name} passed");
+}
+```
+
+```text
+createsANote passed
+rejectsABlankNote passed
+```
+
+- Requests: `get(path)`, `post(path, body)`, `put`, `patch`, `delete(path)`,
+  `request(method, path, body, headers)`, `form(path, fields, headers)`,
+  `multipart(path, parts, headers)`. A dict body is sent as JSON.
+- Responses: `status`, `headers`, `body`, `json()`, `text()`, `header(name)`,
+  `assertStatus(n)`, `assertMatchesSchema()`.
+- The client keeps cookies across requests (`cookie(name)`,
+  `cookieJar()`), so browser flows with sessions, CSRF and redirects work.
+- Options: `{"transaction": true}` runs the requests in one transaction that
+  `client.rollback()` discards; `{"validateSchemas": true}` checks every
+  response against the app's OpenAPI document; `{"clientIp": ...}`.
+- Replace collaborators before creating the client: `registerInstance` for a
+  class, `di.registerInterfaceInstance(app.container, "mod.Iface", fake)` for
+  an interface. Creating the client starts the app.
+- With `GEBWEB_ENV=test`, `gebweb.app()` reads `.env.test` and the
+  `config/services_test.yaml` overlay.
+- Build test rows with factories; see [data.md](data.md#factories-and-seeders).
+- `TestClient` does not cover TLS, the WebSocket handshake and handler, or
+  live streams. A wire-level test starts `gebweb.listen`, waits for
+  readiness and shuts the server down; never coordinate with sleeps.
+
+Manual: [testing](https://geblang.com/gebweb/docs/testing.html).
+
+## Deployment
+
+`gebweb.cli(app, opts)` is the production entry point:
+
+| Flag | Environment | `opts` key | Default |
+|---|---|---|---|
+| `--port N` | `GEBWEB_PORT` | `port` | 8080 |
+| `--host ADDR` | `GEBWEB_HOST` | `host` | all interfaces |
+| `--tls-port N` | `GEBWEB_TLS_PORT` | `tlsPort` | 443 |
+| `--domain HOST` | `GEBWEB_DOMAIN` | `domain` | LetsEncrypt autocert |
+| `--self-signed` | `GEBWEB_SELF_SIGNED` | `selfSigned` | local HTTPS |
+| `--trusted-proxies LIST` | `GEBWEB_TRUSTED_PROXIES` | `server.trustedProxies` | none |
+| `--dev` | `GEBWEB_ENV=dev` | - | off |
+
+- Flags win over the environment, which wins over `opts`. `server` passes
+  `http.listen` options (`maxConcurrent`, `queueSize`, `onOverload`).
+- On SIGINT/SIGTERM it stops accepting, drains in-flight requests, then runs
+  `gebweb.onShutdown` hooks and closes configured resources. Readiness
+  reports draining (`gebweb.isDraining(app)`).
+- An unset `GEBWEB_ENV` is production: no API docs, generic 500s. In `prod`,
+  loading a `.env` file logs a warning: supply real environment variables or
+  `NAME_FILE` paths instead (`%env(NAME)%` reads the file named by
+  `NAME_FILE` when `NAME` is unset).
+- Deploy the binary `gebweb build` produced and tested; it embeds templates,
+  assets, configuration and the per-environment secret files.
+
+Manual: [deployment](https://geblang.com/gebweb/docs/deployment.html),
+[best-practices](https://geblang.com/gebweb/docs/best-practices.html).

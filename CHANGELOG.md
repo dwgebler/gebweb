@@ -1,5 +1,16 @@
 # Gebweb changelog
 
+## 1.14.1
+
+### Changed
+
+- The Claude Code skill is rewritten for 1.14.1: configuration sections,
+  entities and transactions, a catalogue of every feature, recipes, and links
+  to each manual chapter. Its examples run on both Geblang backends in the
+  test suite. It corrects the JWT algorithm support, when listed controllers
+  are built, `throw gebweb.notFound(...)` outside controllers, and the
+  `@Tag` needed by job, event, scheduled and message handlers.
+
 ## 1.14.0
 
 ### Added

@@ -12,7 +12,7 @@ HTTP server on port 8080:
 
 ```sh
 cd examples/feature_tour
-geblang main.gb
+geblang -m main
 ```
 
 Background worker (separate process; runs scheduled cleanup and
@@ -20,7 +20,7 @@ any enqueued jobs):
 
 ```sh
 cd examples/feature_tour
-gebweb worker --entry main.gb
+gebweb worker
 ```
 
 Tests:
@@ -28,6 +28,17 @@ Tests:
 ```sh
 cd examples/feature_tour
 geblang test tests/
+```
+
+## Build
+
+`gebweb build` bundles the app into one binary and embeds
+`templates/` and `config/`, so it runs from any directory:
+
+```sh
+cd examples/feature_tour
+gebweb build
+./build/app
 ```
 
 ## What this exercises
@@ -53,8 +64,8 @@ feature_tour/
     geblang.yaml
     README.md
     config/services.yaml          # the features: database, auth, views, jobs, ...
-    main.gb                       # entry point (HTTP or worker)
     src/
+        main.gb                   # entry point (HTTP or worker)
         app.gb                    # controllers, repo, models
         handlers.gb               # event subscriber, job, scheduled task
     templates/

@@ -4,197 +4,238 @@ description: >-
   Building, running, testing, and deploying web applications with Gebweb, the
   Geblang web framework. Use this whenever you write or modify a Gebweb app -
   controllers, routes, request/parameter binding, views/templates, validation,
-  repositories, auth, middleware, background jobs, websockets - or operate the
-  `gebweb` CLI (new / dev / build / routes / generate / migrate / worker /
-  secrets). Trigger it on mentions of Gebweb, `import gebweb`, route decorators
-  (`@Get`, `@Post`, `@Controller`, `@ApiResource`, `@Auth`), `gebweb.app`,
-  `gebweb.serve`, the `TestClient`, or `.gb` web code. Gebweb has framework-
-  specific conventions (exact `@Assert.*` names, `repositoryClass()`,
-  `{name}` path params, shared-state concurrency rules) that are easy to get
-  wrong - use this skill to stay correct. Pair it with the `geblang` skill,
-  which covers the underlying language.
+  entities and repositories, config/services.yaml, auth, middleware, background
+  jobs, websockets - or operate the `gebweb` CLI (new / dev / build / routes /
+  doctor / generate / migrate / db seed / worker / secrets). Trigger it on
+  mentions of Gebweb, `import gebweb`, route decorators (`@Get`, `@Post`,
+  `@Controller`, `@ApiResource`, `@Auth`), `gebweb.app`, `gebweb.cli`, the
+  `TestClient`, or `.gb` web code. Gebweb has framework-specific conventions
+  (exact `@Assert.*` names, discovery through imports, `repositoryClass()`,
+  shared-state concurrency rules) that are easy to get wrong - use this skill
+  to stay correct. Pair it with the `geblang` skill, which covers the
+  underlying language.
 ---
 
 # Gebweb
 
-Gebweb is the web framework for Geblang: a decorator-driven, dependency-injected
-MVC framework for building HTTP APIs and server-rendered apps. An app is a set of
-controller classes whose methods are routes; the framework wires routing,
-parameter binding, DI, validation, serialization, auth, and OpenAPI around them.
+<!-- doctest:strict -->
 
-**This skill assumes the `geblang` skill** for the underlying language (syntax,
-types, the `geblang` CLI, the gotchas like `//` integer division and `parent()`).
-Read that first for anything language-level; this skill covers only the
-framework. The `gebweb` CLI shells out to the `geblang` binary, so both must be
-on `$PATH`.
+Gebweb is the web framework for Geblang: a typed, decorator-driven framework
+with constructor injection, validation, OpenAPI, HTML views, data access,
+background work and a CLI. An app is a set of controller classes whose methods
+are routes, plus `config/services.yaml` for the infrastructure. This skill
+covers Gebweb 1.14.1 on Geblang 1.51.0.
 
-## Ground before you write
+**This skill assumes the `geblang` skill** for the language itself (syntax,
+types, gotchas such as `//` being integer division and `parent()` instead of
+`super`, the `geblang` CLI). The `gebweb` CLI runs the `geblang` binary, so
+both must be on `$PATH`.
 
-The framework surface is large and versioned. The reference files here are a
-map; confirm exact signatures against the installed framework:
+## Looking things up
 
-- `geblang doc <gebweb-src-dir>` prints signatures from the framework source.
-- `gebweb help <command>` documents a CLI command.
-- `gebweb routes` prints the live route table for an app (verify your routing).
-- The framework's own chapter docs (`gebweb/docs/`) are the prose reference.
+Check facts in this order, and never assume a name from another framework
+(Symfony, Laravel, Spring, FastAPI):
 
-Do not assume a decorator or facade name from another framework (Symfony,
-Laravel, Spring, FastAPI). Gebweb's names are specific - verify, then write.
+1. **The installed framework.** `geblang doc <path-to-gebweb>/src/gebweb.gb`
+   prints the facade's signatures; `gebweb help <command>` documents a CLI
+   command; `gebweb routes` prints the route table the app really has;
+   `gebweb doctor` exercises configuration, DI and discovery without serving.
+2. **The online manual** at https://geblang.com/gebweb/docs/ (the Geblang
+   manual is at https://geblang.com/docs/). Every chapter has tested
+   examples; the reference files below link the chapter for each topic.
+
+| Topic | Manual page |
+|---|---|
+| A complete app, start to finish | [getting-started](https://geblang.com/gebweb/docs/getting-started.html) |
+| config/services.yaml, environment files, secrets | [services-yaml](https://geblang.com/gebweb/docs/services-yaml.html) |
+| House rules with avoid/prefer examples | [best-practices](https://geblang.com/gebweb/docs/best-practices.html) |
+| Shared state under concurrent requests | [concurrency](https://geblang.com/gebweb/docs/concurrency.html) |
+| Testing with `TestClient` | [testing](https://geblang.com/gebweb/docs/testing.html) |
+| The `gebweb` CLI | [cli](https://geblang.com/gebweb/docs/cli.html) |
+| Serving, shutdown and logging in production | [deployment](https://geblang.com/gebweb/docs/deployment.html) |
 
 ## The app in one glance
 
-```gb
-module main;
-import gebweb;
-import http;
+Input and output classes, a service, a controller, and an in-process request
+through `TestClient`:
 
-export class CreateUser {
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class NewUser {
     @Assert.notBlank
+    @Assert.maxLength(80)
     string name;
+
+    @Assert.email
+    string email;
 }
 
-@Service
-export class UserService {
-    func find(int id): ?dict<string, any> {
-        return id == 1 ? {"id": 1, "name": "Ada"} : null;
+class User {
+    int id;
+    string name;
+
+    func User(int id, string name) {
+        this.id = id;
+        this.name = name;
+    }
+}
+
+class UserService {
+    func find(int id): ?User {
+        return id == 1 ? User(1, "Ada") : null;
     }
 
-    func add(CreateUser dto): dict<string, any> {
-        return {"id": 2, "name": dto.name};
+    func add(NewUser input): User {
+        return User(2, input.name);
     }
 }
 
 @Controller("/users")
-export class UserController extends gebweb.Controller {
+class UserController extends gebweb.Controller {
     UserService users;
 
-    func UserController(UserService users) {   # constructor injection
+    func UserController(UserService users) {
         parent();
         this.users = users;
     }
 
-    @Get("/{id}")                                # {id} binds to the int param
-    func show(int id): http.Response {
+    @Get("/{id}")
+    func show(int id): User {
         let user = this.users.find(id);
         if (user == null) {
-            this.notFound("no user ${id}");      # throws a 404; returns void
+            this.notFound("no user ${id}");
         }
-        return this.json(user);
+        return user as User;
     }
 
-    @Post("")                                    # "" = the prefix itself; "/" adds a trailing slash
-    func create(CreateUser body): http.Response {  # user-class param = JSON body, validated
-        let user = this.users.add(body);
-        return this.created(user, "/users/${user["id"]}");
+    @Post("")
+    func create(@Body NewUser input): gebweb.Response {
+        let user = this.users.add(input);
+        return this.created(user, "/users/${user.id}");
     }
 }
 
-export func main(list<string> args): int {
-    gebweb.cli(gebweb.app(), {"name": "users", "port": "8080"});  # cli returns void
-    return 0;
-}
+let client = gebweb.TestClient(gebweb.app());
+io.println(client.get("/users/1").text());
+io.println(client.get("/users/7").json()["detail"]);
+let made = client.post("/users", {"name": "Grace", "email": "grace@example.com"});
+io.println("${made.status} ${made.headers["Location"]}");
+let bad = client.post("/users", {"name": "", "email": "nope"});
+io.println("${bad.status} ${bad.json()["errors"].length()}");
 ```
 
-An invalid body never reaches `create`: it becomes a 422 Problem Details
-response. Classes a test imports must be `export`ed.
+```text
+{"id":1,"name":"Ada"}
+no user 7
+201 /users/2
+422 2
+```
 
-## Discovery and lifetimes
+- `{id}` binds to the `int id` parameter; a non-number is a 400.
+- The `@Body` parameter is bound and validated before the method runs; an
+  invalid body is a 422 Problem Details response listing every failure.
+- `UserService` needs no registration: the container builds a concrete class
+  from its constructor.
+- A returned class instance, dict or list is encoded as JSON.
 
-The entrypoint's import graph determines loaded classes. Gebweb walks
-`reflect.classes()` and reads stored decorator/constructor metadata; it does
-not scan directories or inspect unloaded files. Import component modules before
-starting dispatch. Reflection needs no instance, but importing a module can run
-its top-level code. Discovery then constructs controllers/tagged handlers via DI.
+In a real project the app is built by a `build` function in `src/app.gb` and
+served by `src/main.gb`; see the project layout in
+[references/app.md](references/app.md).
 
-`app()` auto-mounts loaded controllers; an explicit controller list limits that
-set. Discovery runs once per app. Concrete class constructor dependencies can
-autowire without `@Service`; the marker registers a named service. A unique
-registered interface implementation can be selected; ambiguity needs a binding.
+## Gotchas
 
-Controllers and ordinary services are shared across requests. Prefer stateless
-services, Store/atomic operations or durable storage. Store operations are
-individually safe and copy values; a sequence of operations is not a transaction.
-Discovery caching is opt-in and fingerprints class names, not decorator values;
-remove its manifest after decorator-only changes. It does not replace imports.
+1. **Discovery sees loaded classes, not files.** `gebweb.app()` mounts every
+   `@Controller` / `@ApiResource` class in a module the program has imported.
+   A new controller file does nothing until `src/app.gb` imports it (mark the
+   module doc block `@allowUnusedImports` for imports used only for this).
+   Confirm with `gebweb routes`.
+2. **Controllers and services are shared by parallel requests.** Never keep
+   per-request state in their fields or mutate a shared `dict`/`list`/object.
+   Use `store.Store` atomic operations (`incr`, `update`, `compareAndSet`),
+   a database, or a `registerPerRequest` service resolved during the request.
+   A `get` followed by a `set` is two operations, not one.
+3. **Infrastructure belongs in `config/services.yaml`**, not top-level code:
+   the `database` section builds the pool, injects it as `db.Connection` and
+   closes it at shutdown. `DATABASE_URL` overrides the URL; a test passes
+   `{"connections": {"default": "sqlite::memory:"}}` to `gebweb.app`. An
+   unknown top-level section fails at load.
+4. **Register fakes before creating the `TestClient`.** Creating the client
+   (or calling `cli`, `serve`, `listen`, `dispatcher`) starts the app, which
+   runs discovery and builds the controllers. An interface dependency takes
+   `di.registerInterfaceInstance(...)`; class-keyed `registerInstance` does
+   not satisfy it.
+5. **The error helpers throw.** `this.notFound(detail)`, `badRequest`,
+   `unauthorized`, `forbidden`, `conflict`, `unprocessable(detail, errors)`
+   return `void`: call them as statements, never `return this.notFound(...)`.
+   Outside a controller the factories only build the exception: write
+   `throw gebweb.notFound(detail)` (or `throw errors.HttpException(status,
+   detail, title)` with `import gebweb.errors as errors;`).
+6. **`@Assert.*` names are exact** (`notBlank`, `email`, `maxLength(n)`,
+   `range(min: 1, max: 5)`, `choice([...])`, ...). An unknown name fails at
+   the first request with `UnknownAssertionError`. Every rule except the
+   presence rules skips `null`, so add `@Assert.notNull` or `notBlank` to make
+   a field required.
+7. **One body parameter per handler**: a parameter typed as one of your
+   classes (or a `list` of one), or marked `@Body`. Keep input classes
+   separate from output classes so a client can never set fields such as `id`.
+8. **`@ApiResource` needs `static func repositoryClass(): any`** on the
+   decorated class, returning the repository class (or
+   `gebweb.SqlRepository`). Without it startup fails.
+9. **There is no `gebweb.redirect`.** Use `this.redirect(location, status)`;
+   after a form post use 303.
+10. **Templates are Twig-style with differences**: `{% elseif %}` (not
+    `elif`), `{% for item in items %}` takes one loop variable, and a name
+    missing from the context prints as an empty string.
+11. **API docs mount only in dev or test.** `/openapi.json` and `/docs` exist
+    when `GEBWEB_ENV` is `dev` or `test`; an unset `GEBWEB_ENV` counts as
+    production. `gebweb dev` sets `dev`.
+12. **JWT algorithms are explicit.** `gebweb.jwtIssue(key, claims, ttl, opts)`
+    defaults to HS256 even with an RSA key: pass `{"alg": "RS256"}`.
+    `jwtAuthenticator` requires `allowedAlgs`.
+13. **`TestClient` does not drive live streams.** It skips TLS, the WebSocket
+    handshake and handler, and chunked streams; a buffered `@Sse` return can
+    be checked in-process. Wire-level tests own a real server.
+14. **Background handlers need a tag.** Job, event, scheduled and message
+    handler classes are discovered only with `@Tag("job.handler")`,
+    `@Tag("event.subscriber")`, `@Tag("scheduled")` or
+    `@Tag("message.handler")` on the class.
+15. **Close the app in tests**: `gebweb.shutdown(app)` in `tearDown` closes
+    configured connections. With `GEBWEB_ENV=test`, `gebweb.app()` reads
+    `.env.test` instead of `.env.local`.
 
-## CLI workflow
+## Workflow
 
-| Command | Use |
-|---|---|
-| `gebweb new <name> [--type app\|api] [--db sqlite\|postgres\|mysql\|pgvector]` | Scaffold a project; its `geblang.yaml` already depends on gebweb, so run `geblang install` next. |
-| `gebweb dev [--entry src/main.gb]` | Hot-reload dev server (watches `src/`). |
-| `gebweb build [--out build/app] [--docker]` | Bundle a self-contained binary (embeds templates/assets). |
-| `gebweb routes` | Print the route table without serving (apps using `gebweb.cli` or `gebweb.serve`). |
-| `gebweb generate <controller\|dto\|repository\|resource> <Name>` | Scaffold boilerplate. Also `generate client <spec> <Name>`. |
-| `gebweb migrate <create\|up\|down\|status>` | Versioned SQL migrations against `DATABASE_URL`. |
-| `gebweb worker [--entry app.worker] [--job n] [--handle n]` | Run the job + messaging worker (`worker dlq` for dead letters). |
-| `gebweb secrets <init\|edit\|set\|get\|list>` | Manage the encrypted secrets vault. |
-| `gebweb docker` | Generate Dockerfile + compose.yaml. |
-
-Standard loop: `gebweb new` -> `geblang install` -> write controllers ->
-`gebweb dev` -> `gebweb routes` to confirm wiring -> `geblang test src/` ->
-`gebweb build`. In an existing project, add the framework with
-`geblang install github.com/dwgebler/gebweb@v<version>`.
-
-## Critical gotchas (framework-specific)
-
-1. **`@Assert.*` names are case-sensitive registry keys.** Startup checks DTOs
-   bound by routes/resources and nested `@Valid` fields; unknown names throw
-   UnknownAssertionError. Use the current validation manual for names. Presence
-   constraints such as `notBlank` are needed because many other rules skip null.
-2. **`@ApiResource` requires a static `repositoryClass()`** on the decorated
-   class returning the repository class - not `repository()`. A missing one
-   throws at startup.
-3. **There is no `gebweb.redirect(...)`.** Redirect with the controller method
-   `this.redirect(location, status)` or `http.redirect(url, status)`.
-4. **`gebweb.view` arg order is `(app, name, ctx, request?)`** - `request` is the
-   optional 4th argument. In a controller prefer `this.view(request, name, ctx)`.
-5. **Concurrency: requests run on separate goroutines and controllers/services/
-   singletons are shared.** Never mutate a plain shared `dict`/`list`/`set`/
-   object across requests - use a `store.Store` singleton or
-   `gebweb.registerPerRequest`. Unsynchronized shared mutation can crash the
-   process. Read-only data shared by every request (a compiled config, lookup
-   tables) can be built once, frozen with `freeze.deep` and kept in a
-   `store.Store`, which hands deep-frozen values out without copying.
-6. **Path parameters use `{name}`**, matched to a handler parameter of the same
-   name (or `@PathParam("name")`).
-7. **A handler returns an `http.Response`** (built via `this.json`/`this.html`/
-   `this.view`/...) or a response dict whose contract is exactly
-   `{"status", "headers", "body"}`. The error helpers (`this.notFound(detail)`,
-   `badRequest`, `forbidden`, ...) THROW and return `void`: call them as a
-   statement, never `return this.notFound()`. Each takes a detail string.
-8. **`TestClient` does not drive live WebSocket/SSE/chunked streams** - use a
-   real `gebweb.listen` server for wire-level streaming tests.
-9. **`gebweb.jwt` / `gebweb.jwtIssue` / `jwtVerify` are HS256-only.** For
-   RS/ES tokens use the language's `crypt.jwtSign` / `crypt.jwtVerify`, and
-   publish public keys with `gebweb.useJwks(app, [...])`.
-10. **Templates use `{% elseif %}`, not `elif`, and `{% for %}` takes ONE
-    loop variable** (`{% for row in rows %}`; there is no `for k, v in d`).
-    Pass lists of dicts from the controller for tables.
-11. **Stub services before controllers are built.** `gebweb.app([Ctrl])` and
-    `addControllers` construct controllers immediately, so register stubs
-    first. With `gebweb.app()` (discovery), controllers are built on first
-    dispatch: `let app = gebweb.app(); gebweb.registerInstance(app, Svc, fake);`
-    then create the `TestClient`.
-12. **Decorator arguments can be types and functions** (Geblang 1.44.0):
-    `@ApiResponse(404, "Missing", schema: errors.Problem)` (with
-    `import gebweb.errors as errors;`),
-    `@Job("charge", retry: (int attempt) => attempt * 2000)`. Only on
-    module-level classes, functions and their members.
-13. **`@ApiResource` list `limit` must be 1..100 and `offset` >= 0**; other
-    values get a 400. A repository with `listCursor(Cursor): CursorPage<T>`
-    gets cursor pagination (`?after=...`) automatically.
-14. **Run the framework's own Geblang test suite from the `gebweb/` directory**
-    (relative fixture/i18n paths). Your own app's tests run from your app root.
+1. `gebweb new myapp --type api --db sqlite --yes`, then `cd myapp` and
+   `geblang install`. In an existing project add the framework with
+   `geblang install github.com/dwgebler/gebweb@v1.14.1`.
+2. Write input/output classes, a repository or entity, a controller; import
+   the controller module from `src/app.gb`.
+3. Configure infrastructure in `config/services.yaml`; write migrations with
+   `gebweb migrate create <name>` (or `gebweb migrate diff` from entities)
+   and apply with `gebweb migrate up`.
+4. `gebweb routes` to confirm routing; `gebweb doctor` if startup fails.
+5. Test with `TestClient`: `geblang test src/`, then
+   `geblang test --runtime evaluator src/` for parity.
+6. `gebweb dev` to run with hot reload; `gebweb build` for a release binary.
 
 ## Reference files
 
-- **`references/app-authoring.md`** - the full programming model: facade +
-  entrypoint, controllers and helpers, routing + handler decorators, parameter
-  binding, dependency injection, validation, repositories + `@ApiResource` +
-  query DSL, serialization groups, auth + JWT, middleware, caching, views,
-  websockets/SSE, jobs/events/scheduler/messaging, uploads, OpenAPI, i18n,
-  multi-tenancy, and the rest of the facade.
-- **`references/cli-and-testing.md`** - the full `gebweb` CLI reference, project
-  layout, dev/build/deploy, migrations, workers and the DLQ, secrets, and
-  in-process testing with `TestClient`.
+- **[references/app.md](references/app.md)** - project layout and entry
+  point, configuration, discovery and DI lifetimes, routing, binding,
+  responses and errors, validation, views, OpenAPI.
+- **[references/data.md](references/data.md)** - connections, raw SQL with
+  `gebweb.Database`, entities and `SqlRepository`, request transactions,
+  migrations, factories and seeders, `@ApiResource`, the query builder.
+- **[references/features.md](references/features.md)** - a catalogue of every
+  other feature (auth, sessions, CSRF, security, WAF, caching, jobs, events,
+  messaging, mail, storage, i18n, tenancy, health, ...) with its setup call,
+  configuration section and manual chapter.
+- **[references/cli-and-testing.md](references/cli-and-testing.md)** - every
+  `gebweb` command, testing with `TestClient` and a database per test,
+  deployment.
+- **[references/recipes.md](references/recipes.md)** - complete, tested
+  patterns: a database-backed JSON API, an `@ApiResource`, a form with
+  validation, a background job, JWT auth.
