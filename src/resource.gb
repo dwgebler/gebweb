@@ -235,10 +235,10 @@ export func buildRoutes(any app, ResourceInfo info, callable repoLookup, validat
     list<dict<string, any>> routes = [];
 
     if (operationEnabled(info.operations, "LIST") && !isRegistered(existing, "GET", base)) {
-        routes = routes.push(listRoute(info, repoLookup, base));
+        routes = routes.push(listRoute(app, info, repoLookup, base));
     }
     if (operationEnabled(info.operations, "CREATE") && !isRegistered(existing, "POST", base)) {
-        routes = routes.push(createRoute(info, repoLookup, assertions, base));
+        routes = routes.push(createRoute(app, info, repoLookup, assertions, base));
     }
     if (operationEnabled(info.operations, "READ") && !isRegistered(existing, "GET", idPath)) {
         routes = routes.push(readOneRoute(app, info, repoLookup, idPath));
@@ -279,28 +279,57 @@ func resourceWriteGroups(ResourceInfo info): list<string> {
     return defaultWriteGroups;
 }
 
-func listRoute(ResourceInfo info, callable repoLookup, string path): dict<string, any> {
+/** True when the resource writes entities but neither the options nor any field's `@Groups` names a write group, so every field is mass-assignable. */
+export func acceptsEveryField(ResourceInfo info): bool {
+    if (info.explicitWriteGroups) {
+        return false;
+    }
+    bool writes = operationEnabled(info.operations, "CREATE") || operationEnabled(info.operations, "REPLACE") || operationEnabled(info.operations, "PATCH");
+    if (!writes) {
+        return false;
+    }
+    let groups = resourceWriteGroups(info);
+    for (field in serialization.fields(info.entityClass)) {
+        if (serialization.fieldWritable(field, groups)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func listRoute(any app, ResourceInfo info, callable repoLookup, string path): dict<string, any> {
     let reads = resourceReadGroups(info);
+    let visible = visibleFieldNames(info);
     let handler = func(dict<string, any> request): dict<string, any> {
         let repo = repoLookup();
         dict<string, string> query = binding.parseQueryString((request["query"] ?? "") as string);
-        /* Optional `?filter=field:value&filter=other:value` query
-         * params route through repo.findBy(criteria) when the repo
-         * exposes that method via reflection. */
         let filterDict = parseFilterQuery((request["query"] ?? "") as string);
-        bool filteredQuery = filterDict.length() > 0 && repoHasMethod(repo, "findBy");
+        for (name in filterDict.keys()) {
+            requireVisible(visible, name as string, "filter");
+        }
+        bool filteredQuery = filterDict.length() > 0 && (repoHasMethod(repo, "findPage") || repoHasMethod(repo, "findBy"));
+        /* The repository count includes rows the policy hides, so it would leak their number. */
+        bool policed = authz.hasPolicy(app, info.entityName, "view");
         if (!filteredQuery && repoHasMethod(repo, "listCursor")) {
-            let page = repo.listCursor(repository.cursorFromQuery(query));
+            let cursor = repository.cursorFromQuery(query);
+            requireVisible(visible, cursor.sort, "sort");
+            let page = repo.listCursor(cursor);
             list<dict<string, any>> items = [];
-            for (item in page.items) {
+            for (item in authz.filterAuthorized(app, request, "view", page.items as list<any>)) {
                 items.push(serialization.serialize(item, reads));
             }
             return jsonResponse(200, {"items": items, "nextCursor": page.nextCursor});
         }
         let page = repository.pageFromQuery(query);
+        requireVisible(visible, page.sort, "sort");
         list<any> items = [];
         ?int total = null;
-        if (filteredQuery) {
+        if (filteredQuery && repoHasMethod(repo, "findPage")) {
+            items = (repo.findPage(filterDict, page)) as list<any>;
+            if (repoHasMethod(repo, "count")) {
+                total = repo.count(filterDict);
+            }
+        } else if (filteredQuery) {
             let matches = (repo.findBy(filterDict)) as list<any>;
             total = matches.length();
             int end = page.offset + page.size < matches.length() ? page.offset + page.size : matches.length();
@@ -312,7 +341,7 @@ func listRoute(ResourceInfo info, callable repoLookup, string path): dict<string
             }
         }
         list<dict<string, any>> filtered = [];
-        for (item in items) {
+        for (item in authz.filterAuthorized(app, request, "view", items)) {
             filtered = filtered.push(serialization.serialize(item, reads));
         }
         dict<string, any> body = {
@@ -320,7 +349,7 @@ func listRoute(ResourceInfo info, callable repoLookup, string path): dict<string
             "offset": page.offset,
             "size": page.size,
         };
-        if (total != null) {
+        if (total != null && !policed) {
             body["total"] = total;
         }
         return jsonResponse(200, body);
@@ -333,6 +362,26 @@ func listRoute(ResourceInfo info, callable repoLookup, string path): dict<string
         "list" + info.entityName,
         "List " + info.entityName + "s (paginated)"
     );
+}
+
+/* Field names the read groups expose; filtering or sorting on any other field would reveal hidden values. */
+func visibleFieldNames(ResourceInfo info): list<string> {
+    let reads = resourceReadGroups(info);
+    list<string> out = [];
+    for (field in serialization.fields(info.entityClass)) {
+        if (serialization.fieldVisible(field, reads)) {
+            out.push(field["name"] as string);
+        }
+    }
+    return out;
+}
+
+/* A leading `-` is a descending sort, so it names the same field. */
+func requireVisible(list<string> visible, string raw, string param): void {
+    string name = param == "sort" && raw.startsWith("-") ? raw.substring(1) : raw;
+    if (!name.isEmpty() && !visible.contains(name)) {
+        throw errors.BadRequestError("cannot ${param} by unknown field '${name}'");
+    }
 }
 
 /* Repository capability probe: returns true when the repo instance
@@ -371,7 +420,7 @@ func parseFilterQuery(string raw): dict<string, string> {
     return out;
 }
 
-func createRoute(ResourceInfo info, callable repoLookup, validation.AssertionRegistry assertions, string path): dict<string, any> {
+func createRoute(any app, ResourceInfo info, callable repoLookup, validation.AssertionRegistry assertions, string path): dict<string, any> {
     let entityClass = info.entityClass;
     let reads = resourceReadGroups(info);
     let writes = resourceWriteGroups(info);
@@ -384,6 +433,7 @@ func createRoute(ResourceInfo info, callable repoLookup, validation.AssertionReg
         let entity = entityClass();
         dict<string, any> body = readJsonBodyAsDict(request);
         serialization.applyInput(entity, body, writes, {"strict": info.explicitWriteGroups});
+        authz.authorizeSubjectIfPolicy(app, request, "create", entity);
         validateEntity(assertions, entity, info.explicitWriteGroups ? writes : null);
         let saved = repo.save(entity);
         return jsonResponse(201, serialization.serialize(saved, reads));
@@ -440,6 +490,9 @@ func replaceRoute(any app, ResourceInfo info, callable repoLookup, validation.As
         /* Force the URL id onto the entity even when the client
          * omitted it or the id field isn't in writeGroups. */
         reflect.setField(entity, "id", typedId(entity, id));
+        if (current == null) {
+            authz.authorizeSubjectIfPolicy(app, request, "create", entity);
+        }
         validateEntity(assertions, entity, info.explicitWriteGroups ? writes : null);
         let saved = repo.save(entity);
         return jsonResponse(200, serialization.serialize(saved, reads));

@@ -9,7 +9,6 @@ import bytes;
 import io;
 import path;
 import gebweb;
-import gebweb.storage as storage;
 
 class StorageTest extends test.Test {
     @test
@@ -98,6 +97,99 @@ class StorageTest extends test.Test {
         this.assertThrows(func(): void {
             gebweb.put(app, "/etc/passwd", "x");
         });
+    }
+
+    @test
+    func localBackslashNameRejected(): void {
+        let dir = io.tempDir("");
+        defer io.remove(dir);
+        let backend = gebweb.localStorage(dir);
+
+        this.assertThrows(func(): void {
+            backend.put("a\\..\\escape.txt", "x");
+        });
+        this.assertThrows(func(): void {
+            backend.get("a\\b.txt");
+        });
+    }
+
+    @test
+    func localReadThroughSymlinkOutsideRootRejected(): void {
+        let dir = io.tempDir("");
+        let outside = io.tempDir("");
+        defer io.remove(dir);
+        defer io.remove(outside);
+        io.writeText(path.join(outside, "secret.txt"), "secret");
+        io.symlink(path.join(outside, "secret.txt"), path.join(dir, "link.txt"));
+        io.symlink(outside, path.join(dir, "linkdir"));
+        let backend = gebweb.localStorage(dir);
+
+        this.assertThrows(func(): void {
+            backend.get("link.txt");
+        });
+        this.assertThrows(func(): void {
+            backend.get("linkdir/secret.txt");
+        });
+        this.assertThrows(func(): void {
+            backend.exists("linkdir/secret.txt");
+        });
+        this.assertThrows(func(): void {
+            backend.delete_("linkdir/secret.txt");
+        });
+        this.assertTrue(io.exists(path.join(outside, "secret.txt")));
+    }
+
+    @test
+    func localWriteThroughSymlinkOutsideRootRejected(): void {
+        let dir = io.tempDir("");
+        let outside = io.tempDir("");
+        defer io.remove(dir);
+        defer io.remove(outside);
+        io.symlink(outside, path.join(dir, "linkdir"));
+        io.symlink(path.join(outside, "planted.txt"), path.join(dir, "dangling.txt"));
+        let backend = gebweb.localStorage(dir);
+
+        this.assertThrows(func(): void {
+            backend.put("linkdir/new.txt", "x");
+        });
+        this.assertThrows(func(): void {
+            backend.put("linkdir/deeper/new.txt", "x");
+        });
+        this.assertThrows(func(): void {
+            backend.put("dangling.txt", "x");
+        });
+        this.assertFalse(io.exists(path.join(outside, "new.txt")));
+        this.assertFalse(io.exists(path.join(outside, "deeper")));
+        this.assertFalse(io.exists(path.join(outside, "planted.txt")));
+    }
+
+    @test
+    func localSymlinkInsideRootStillWorks(): void {
+        let dir = io.tempDir("");
+        defer io.remove(dir);
+        io.mkdir(path.join(dir, "real"), 493);
+        io.symlink(path.join(dir, "real"), path.join(dir, "alias"));
+        let backend = gebweb.localStorage(dir);
+
+        backend.put("alias/file.txt", "inside");
+        let stored = backend.get("alias/file.txt");
+
+        this.assertEquals("inside", (stored as bytes).toString());
+        this.assertTrue(io.exists(path.join(dir, "real", "file.txt")));
+        backend.delete_("alias/file.txt");
+        this.assertFalse(io.exists(path.join(dir, "real", "file.txt")));
+    }
+
+    @test
+    func localStorageCreatesAMissingRoot(): void {
+        let parentDir = io.tempDir("");
+        defer io.remove(parentDir);
+        let backend = gebweb.localStorage(path.join(parentDir, "fresh"));
+
+        this.assertNull(backend.get("nothing.txt"));
+        backend.put("a/b.txt", "made");
+
+        this.assertEquals("made", (backend.get("a/b.txt") as bytes).toString());
     }
 
     @test

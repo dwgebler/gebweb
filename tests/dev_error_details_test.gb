@@ -3,12 +3,14 @@
  * @summary In the dev environment an unhandled handler error becomes a 500
  * problem response carrying the exception class, message and stack frames;
  * in any other environment the error still escapes to the server's generic
- * 500.
+ * 500, and every 5xx Problem response carries a generic detail while the
+ * original is logged.
  */
 import test;
 import sys;
 import json;
 import gebweb;
+import fixtures.log_capture as logcap;
 
 class PaymentFailed extends RuntimeError {
     func PaymentFailed(string message) {
@@ -30,6 +32,42 @@ class FailingController {
     @Get("/denied")
     func denied(): string {
         throw gebweb.forbidden("no");
+    }
+
+    @Get("/internal")
+    func internal(): string {
+        throw gebweb.internalServerError("dsn postgres://admin:hunter2@db/app refused");
+    }
+
+    @Get("/unavailable")
+    func unavailable(): dict<string, any> {
+        string body = json.stringify({
+            "type": "about:blank",
+            "title": "Service Unavailable",
+            "status": 503,
+            "detail": "replica db-7 lagging",
+        });
+        return {
+            "status": 503,
+            "headers": {"content-type": "application/problem+json"},
+            "body": body,
+        };
+    }
+}
+
+func problemIn(string env, string path, ?logcap.Capture capture = null): dict<string, any> {
+    sys.setenv("GEBWEB_ENV", env);
+    try {
+        let app = gebweb.app([FailingController()]);
+        if (capture != null) {
+            gebweb.useLogger(app, (capture as logcap.Capture).handle);
+        }
+        let response = gebweb.dispatcher(app)({"method": "GET", "path": path, "query": "", "headers": {}, "body": ""}) as dict<string, any>;
+        let body = json.parse(response["body"] as string) as dict<string, any>;
+        body["_status"] = response["status"];
+        return body;
+    } finally {
+        sys.setenv("GEBWEB_ENV", "");
     }
 }
 
@@ -81,6 +119,41 @@ class DevErrorDetailsTest extends test.Test {
     func httpExceptionsAreUnchangedInDev(): void {
         let response = dispatchIn("dev", "/denied") as dict<string, any>;
         this.assertEquals(403, response["status"]);
-        this.assertFalse((json.parse(response["body"] as string) as dict<string, any>).contains("exception"));
+        this.assertFalse(
+            (json.parse(response["body"] as string) as dict<string, any>).contains("exception")
+        );
+    }
+
+    @test
+    func serverErrorDetailsAreGenericOutsideDev(): void {
+        let capture = logcap.Capture();
+
+        let internal = problemIn("prod", "/internal", capture);
+        let unavailable = problemIn("staging", "/unavailable");
+
+        this.assertEquals(500, internal["_status"]);
+        this.assertEquals("The server could not complete the request.", internal["detail"]);
+        this.assertEquals(503, unavailable["_status"]);
+        this.assertEquals("The server could not complete the request.", unavailable["detail"]);
+        let logged = capture.messages().filter(
+            func(string m): bool { return m.contains("hunter2"); }
+        );
+        this.assertEquals(1, logged.length());
+        this.assertEquals("error", capture.levelOf(logged[0]));
+    }
+
+    @test
+    func serverErrorDetailsAreKeptInDev(): void {
+        let internal = problemIn("dev", "/internal");
+
+        this.assertEquals("dsn postgres://admin:hunter2@db/app refused", internal["detail"]);
+    }
+
+    @test
+    func clientErrorDetailsAreKeptOutsideDev(): void {
+        let denied = problemIn("prod", "/denied");
+
+        this.assertEquals(403, denied["_status"]);
+        this.assertEquals("no", denied["detail"]);
     }
 }

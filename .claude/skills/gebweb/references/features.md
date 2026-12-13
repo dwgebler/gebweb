@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Every Gebweb 1.14.1 feature beyond routing, binding and data. Most features
+Every Gebweb 1.15.0 feature beyond routing, binding and data. Most features
 turn on with a section in `config/services.yaml` (the section is the `use*`
 function name without `use`, so `session:` equals `gebweb.useSession(app)`),
 and the same `use*` call works in code. Read the linked chapter before using a

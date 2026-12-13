@@ -16,6 +16,16 @@ class FormController {
         return {"status": 200, "body": "submitted"};
     }
 
+    @Route(["PURGE", "PROPPATCH"], "/form")
+    func customVerb(): dict<string, any> {
+        return {"status": 200, "body": "custom"};
+    }
+
+    @Route(["OPTIONS", "TRACE"], "/form")
+    func safeVerb(): dict<string, any> {
+        return {"status": 200, "body": "safe"};
+    }
+
     @Post("/webhook")
     @CsrfExempt
     func webhook(): dict<string, any> {
@@ -153,5 +163,40 @@ class CsrfTest extends test.Test {
             "X-CSRF-Token": token,
         });
         post.assertStatus(200);
+    }
+
+    @test
+    func customMethodsWithoutTokenAreRejected(): void {
+        let client = gebweb.TestClient(this.makeApp());
+
+        let purge = client.request("PURGE", "/form", "", {});
+        let proppatch = client.request("proppatch", "/form", "", {});
+
+        purge.assertStatus(403);
+        proppatch.assertStatus(403);
+    }
+
+    @test
+    func customMethodWithMatchingTokenSucceeds(): void {
+        let client = gebweb.TestClient(this.makeApp());
+        let token = this.tokenFrom(client.get("/form").headers["Set-Cookie"], "geb_csrf");
+
+        let r = client.request("PURGE", "/form", "", {
+            "Cookie": "geb_csrf=" + token,
+            "X-CSRF-Token": token,
+        });
+
+        r.assertStatus(200);
+    }
+
+    @test
+    func safeMethodsNeedNoToken(): void {
+        let client = gebweb.TestClient(this.makeApp());
+
+        let options = client.request("OPTIONS", "/form", "", {});
+        let traced = client.request("TRACE", "/form", "", {});
+
+        options.assertStatus(200);
+        traced.assertStatus(200);
     }
 }

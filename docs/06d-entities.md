@@ -207,6 +207,7 @@ as a UUID string, set it before `save`.
 | `delete(entityOrId)` | `bool` | Deletes one row; `false` when nothing matched. |
 | `deleteBy(criteria)` | `int` | Deletes the matches; returns how many. |
 | `list(page)` | `list<T>` | One `gebweb.Page`, ordered by `page.sort` (a field name) and then id. |
+| `findPage(criteria, page)` | `list<T>` | One page of the matches, ordered like `list`, with the limit and offset in the query. |
 | `listByCursor(cursor)` | `CursorPage<T>` | Keyset paging, below. |
 | `query(sql, args...)` | `list<T>` | Your SQL, each row mapped onto `T`. |
 | `queryOne(sql, args...)` | `T` or `null` | Your SQL, the first row mapped onto `T`. |
@@ -437,7 +438,9 @@ io.println(client.get("/products?sort=secret").status);
 400
 ```
 
-`sort` and `filter` name entity fields, and an unknown one is a 400. The
+`sort` and `filter` name entity fields that the read groups expose, and any
+other name is a 400. A filtered list runs `findPage` and `count(criteria)`, so
+the database returns only the requested page. The
 generated routes use the entity's `id` field for the path id, so name the
 `@Id` field `id` on a resource.
 

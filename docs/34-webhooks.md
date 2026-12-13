@@ -191,8 +191,9 @@ false
 ```
 
 The helper uses a constant-time comparison. It verifies only the default
-signature format, without freshness or replay protection. Empty secret and empty
-header compare equal, so a receiver must require a configured nonempty secret.
+signature format, without freshness or replay protection. It returns `false`
+when the secret or the header value is empty, so a receiver with no configured
+secret rejects every request instead of accepting unsigned ones.
 The timestamp header is not part of the HMAC input. `timestampSkewSeconds` is
 stored configuration but is not enforced by either delivery or verification.
 Implement a receiver policy using authenticated event data and durable replay
@@ -249,7 +250,7 @@ See [Feature sections](29-services-yaml.md#feature-sections).
 | `gebweb.subscribeWebhook(app, event, url, secret = "")` | Append and return a `WebhookSubscription`, applying the `webhooks` section on first use; throws without webhook setup. |
 | `gebweb.unsubscribeWebhook(app, event, url)` | Remove all matches; false without setup. |
 | `gebweb.dispatchWebhook(app, event, payload)` | Enqueue one delivery per match and return the count. |
-| `gebweb.verifyWebhookSignature(body, secret, headerValue)` | Compare the default HMAC signature. |
+| `gebweb.verifyWebhookSignature(body, secret, headerValue)` | Compare the default HMAC signature; `false` for an empty secret or header. |
 | `webhooks.deliverNow(cfg, sub, event, payload)` | Return `http.Response` on success; throw on delivery failure. Import `gebweb.webhooks as webhooks`. |
 
 | `useWebhooks` option | Default | Purpose |

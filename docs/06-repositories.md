@@ -46,7 +46,7 @@ export class Product {
     }
 }
 
-let sortColumns = {"name": "name", "price": "price_cents", "": "id"};
+let sortColumns = {"name": "name", "priceCents": "price_cents", "": "id"};
 
 export class ProductRepository implements repository.Repository<Product> {
     db.Connection conn;
@@ -143,7 +143,7 @@ io.println("${created.status} ${created.text()}");
 client.post("/products", {"name": "Toaster", "priceCents": 1999});
 client.post("/products", {"name": "Teapot", "priceCents": 1500});
 
-io.println(client.get("/products?sort=price&limit=2").text());
+io.println(client.get("/products?sort=priceCents&limit=2").text());
 io.println(client.get("/products?filter=name:pot").text());
 io.println(client.request("PATCH", "/products/1", {"priceCents": 2499}, {}).text());
 io.println(client.post("/products", {"name": "", "priceCents": -1}).status);
@@ -165,8 +165,9 @@ Output:
   clients cannot write it.
 - `@Assert` rules on the entity are checked on create, replace and update,
   so the invalid product is a 422.
-- `sort` is mapped through a whitelist of columns. A client can ask for any
-  sort field, so never pass it to SQL unchecked.
+- `sort` is mapped through a whitelist of columns. Gebweb already rejects a
+  `sort` or `filter` field the read groups hide, but the repository must
+  still never pass the name to SQL unchecked.
 - The repository is a shared singleton holding only the connection pool, so
   concurrent requests can use it safely. Nothing registers it: the framework
   opens the configured connection at startup and closes it at shutdown.
@@ -219,7 +220,7 @@ resource only when it carries its own `@ApiResource`.
 
 | Operation | Name in `operations` | Route | Repository call |
 |-----------|----------------------|-------|-----------------|
-| List | `LIST` (or `GET`) | `GET /products` | `list(page)`, or `findBy(criteria)` with a filter, or `listCursor(cursor)` |
+| List | `LIST` (or `GET`) | `GET /products` | `list(page)`, or `findPage(criteria, page)` or `findBy(criteria)` with a filter, or `listCursor(cursor)` |
 | Create | `CREATE` (or `POST`) | `POST /products` | `save(entity)`, 201 |
 | Read | `READ` (or `GET_ONE`) | `GET /products/{id}` | `find(id)`, 404 when null |
 | Replace | `REPLACE` (or `PUT`) | `PUT /products/{id}` | `find(id)` then `save(entity)`; fields not sent are cleared |
@@ -257,6 +258,14 @@ Fields without `@Groups` are read and written in every group. Tag fields the
 server controls, such as `id` or timestamps, with read groups only. See
 [Serialization groups](07-serialization-groups.md).
 
+A resource that creates or updates entities, sets no `writeGroups` and has no
+field in a write group accepts every field from a request body. Outside the
+dev environment, startup logs a warning naming each such resource. Tag the
+writable fields with `@Groups("write")`, or set `writeGroups`, to restrict the
+input; a `create` policy (see
+[Policies on `@ApiResource` routes](08-auth.md#policies-on-apiresource-routes))
+can also check each new entity.
+
 ## The repository interface
 
 `gebweb.repository.Repository<T>` has four methods:
@@ -277,6 +286,7 @@ Gebweb also uses these methods when the repository has them:
 |--------|--------|
 | `count(): int` | Adds `total` to unfiltered list responses. |
 | `findBy(dict<string, string> criteria): list<T>` | Handles `?filter=field:value` (repeat for several fields). Gebweb pages the matches by `offset` and `limit` and reports their number as `total`. Only honour fields you expect, as `findBy` above does. |
+| `findPage(dict<string, string> criteria, Page page): list<T>` | Handles a filtered list in place of `findBy`, returning only the requested page so the database applies the limit. The repository's `count(criteria)` then gives `total`. `SqlRepository` has both. |
 | `listCursor(Cursor cursor): CursorPage<T>` | Switches listing to cursor pagination, below. |
 
 ## Paging
@@ -287,6 +297,17 @@ negative `offset` or a non-number is a 400, so a client cannot ask for an
 unbounded page. The response is
 `{"items": [...], "offset": 0, "size": 25, "total": 3}`, with `total` present
 when the repository has `count` or the request was filtered.
+
+`filter` and `sort` (also `-field` with cursor paging) may name only fields
+the resource's read groups expose. Any other name, including a field that
+exists but is hidden, is a 400 Problem response, so a client cannot probe
+hidden values by filtering or ordering on them.
+
+When the entity has a `view` policy, the list leaves out the items the caller
+may not view and omits `total`: the repository counts rows the policy hides,
+so reporting it would reveal how many there are. A page can then hold fewer
+items than `size`; keep paging by `offset` (or `nextCursor`) until a page is
+empty. Scoping the query in the repository avoids short pages.
 
 ### Cursor pagination
 
@@ -329,7 +350,7 @@ class ProductRepository {
 The response is `{"items": [...], "nextCursor": "..."}`, with `nextCursor`
 null on the last page. `limit` sets `cursor.size` as before; `offset`,
 `direction` and `count` are not used. A filtered request still goes to
-`findBy`. The repository decodes and validates the cursor, and clients must
+`findPage` or `findBy`. The repository decodes and validates the cursor, and clients must
 treat it as opaque. The [cursor resources example](examples/cursor_resources.html)
 shows validation of a malformed cursor.
 

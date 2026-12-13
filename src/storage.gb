@@ -103,7 +103,8 @@ export class MemoryStorage implements StorageContract {
 
 /** Backs storage with a directory on the local filesystem. Names
  *  are joined onto the root and rejected if they try to escape
- *  via `..`. Sub-directories are created on demand. */
+ *  via `..`, a backslash or a symlink resolving outside the root.
+ *  Sub-directories are created on demand. */
 export class LocalStorage implements StorageContract {
     string root;
     string urlPrefix;
@@ -125,8 +126,16 @@ export class LocalStorage implements StorageContract {
         validateName(name);
         let full = path.join(this.root, name);
         let dir = path.dir(full);
-        if (!io.exists(dir)) {
-            io.mkdir(dir, 493); /* 0o755 */
+        io.mkdir(this.root, 493); /* 0o755 */
+        string ancestor = dir;
+        while (!io.exists(ancestor)) {
+            ancestor = path.dir(ancestor);
+        }
+        this.requireInside(ancestor, name);
+        io.mkdir(dir, 493);
+        this.requireInside(dir, name);
+        if (pathPresent(full)) {
+            this.requireInside(full, name);
         }
         io.writeBytes(full, toBytes(content));
     }
@@ -137,19 +146,39 @@ export class LocalStorage implements StorageContract {
         if (!io.exists(full)) {
             return null;
         }
+        this.requireInside(full, name);
         return io.readBytes(full);
     }
 
     func exists(string name): bool {
         validateName(name);
-        return io.exists(path.join(this.root, name));
+        let full = path.join(this.root, name);
+        if (!io.exists(full)) {
+            return false;
+        }
+        this.requireInside(full, name);
+        return true;
     }
 
     func delete_(string name): void {
         validateName(name);
         let full = path.join(this.root, name);
-        if (io.exists(full)) {
+        if (pathPresent(full)) {
+            /* The link itself is removed, so only its directory must stay inside. */
+            this.requireInside(path.dir(full), name);
             io.remove(full);
+        }
+    }
+
+    func requireInside(string target, string name): void {
+        string realRoot = realPath(this.root);
+        string realTarget = realPath(target);
+        if (realRoot.isEmpty() || realTarget.isEmpty()) {
+            throw errors.new("RuntimeError", "storage: name resolves outside the storage root: " + name);
+        }
+        let rel = path.rel(realRoot, realTarget);
+        if (rel == ".." || rel.startsWith("../") || rel.startsWith("..\\")) {
+            throw errors.new("RuntimeError", "storage: name resolves outside the storage root: " + name);
         }
     }
 
@@ -188,11 +217,32 @@ func validateName(string name): void {
     if (name.startsWith("/")) {
         throw errors.new("RuntimeError", "storage: name must be relative: " + name);
     }
+    if (name.contains("\\")) {
+        throw errors.new("RuntimeError", "storage: name must not contain a backslash: " + name);
+    }
     for (segment in name.split("/")) {
         let s = segment as string;
         if (s == ".." || s == ".") {
             throw errors.new("RuntimeError", "storage: name segment '" + s + "' is not allowed: " + name);
         }
+    }
+}
+
+func realPath(string p): string {
+    try {
+        return path.real(p);
+    } catch (Error e) {
+        return "";
+    }
+}
+
+/* True for a dangling symlink too, which io.exists reports as missing. */
+func pathPresent(string p): bool {
+    try {
+        io.lstat(p);
+        return true;
+    } catch (Error e) {
+        return false;
     }
 }
 

@@ -321,8 +321,12 @@ caller's authorization before invoking any application capability.
 
 Provider HTTP failures and unsupported operations can raise `RuntimeError`.
 Transport failures, including `TimeoutError`, belong to the `IOError` family.
-The example service maps both to a generic 503; it does not expose upstream
-bodies, credentials or private request information in Problem Details:
+The example service maps both to a 503 with its own detail; it does not
+expose upstream bodies, credentials or private request information in Problem
+Details. Outside the dev environment Gebweb also replaces the detail of every
+5xx Problem response with a generic one and logs the original (see
+[Server error details](04-responses.md#server-error-details)), so the test run
+below prints the generic text:
 
 <!-- doctest:run -->
 ```gb
@@ -342,10 +346,10 @@ for (failure in ["provider", "transport"]) {
 
 ```text
 503
-Summary service unavailable
+The server could not complete the request.
 false
 503
-Summary service unavailable
+The server could not complete the request.
 false
 ```
 

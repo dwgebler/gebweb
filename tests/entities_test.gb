@@ -185,6 +185,34 @@ class GadgetRepository extends gebweb.SqlRepository<Gadget> {
     }
 }
 
+@Entity("sprockets")
+@ApiResource("/sprockets")
+class Sprocket {
+    @Id
+    ?int id = null;
+
+    string name = "";
+
+    int size = 0;
+
+    @Groups("internal")
+    string secret = "";
+
+    static func repositoryClass(): any {
+        return SprocketRepository;
+    }
+}
+
+class SprocketRepository extends gebweb.SqlRepository<Sprocket> {
+    func SprocketRepository(gebweb.Database database) {
+        parent(database, Sprocket);
+    }
+
+    func findBy(any criteria): list<Sprocket> {
+        throw RuntimeError("the list route must not load every match");
+    }
+}
+
 class NewBook {
     int authorId;
     string title;
@@ -535,6 +563,45 @@ class EntitiesTest extends test.Test {
         let rest = client.get("/gadgets?limit=2&after=${first["nextCursor"]}").json();
         this.assertEquals("c", rest["items"][0]["name"]);
         this.assertNull(rest["nextCursor"]);
+    }
+
+    @test
+    func findPageAppliesCriteriaSortAndLimitInTheQuery(): void {
+        let members = gebweb.SqlRepository<Member>(memberConn(), Member);
+        for (name in ["Dee", "Ada", "Cy", "Bea"]) {
+            members.save(member(name, Plan.Pro));
+        }
+        members.save(member("Eve"));
+
+        let page = members.findPage({"plan": "pro"}, repository.makePage(1, 2, "name", "asc"));
+
+        this.assertEquals(["Bea", "Cy"], names(page));
+        this.assertEquals(4, members.count({"plan": "pro"}));
+    }
+
+    @test
+    func apiResourceFiltersPageInTheDatabase(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        conn.exec(
+            "create table sprockets (id integer primary key autoincrement, name text not null, size integer not null, secret text not null)"
+        );
+        conn.exec(
+            "insert into sprockets (name, size, secret) values ('d', 2, 'x'), ('a', 2, 'y'), ('c', 1, 'x'), ('b', 2, 'z')"
+        );
+        let app = gebweb.app([Sprocket], {"docs": false});
+        gebweb.useTransactions(app, conn);
+        let client = gebweb.TestClient(app);
+
+        let response = client.get("/sprockets?filter=size:2&sort=name&offset=1&limit=2");
+        let hidden = client.get("/sprockets?filter=secret:x");
+
+        response.assertStatus(200);
+        let page = response.json();
+        this.assertEquals(3, page["total"]);
+        this.assertEquals("b", page["items"][0]["name"]);
+        this.assertEquals("d", page["items"][1]["name"]);
+        this.assertFalse((page["items"][0] as dict<string, any>).contains("secret"));
+        hidden.assertStatus(400);
     }
 
     @test

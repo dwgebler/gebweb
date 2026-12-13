@@ -2,8 +2,10 @@
  * @title @ApiResource per-row authorization
  * @summary When a policy is registered for a resource's type, the auto-CRUD
  * routes enforce it per row: the framework loads the row and authorizes the
- * action (view/update/delete), returning 403 when the policy denies. A resource
- * with no policy is unaffected.
+ * action (view/update/delete), returning 403 when the policy denies. The list
+ * route omits rows the view policy denies and drops `total`; create (POST, and
+ * PUT to a missing id) consults the create policy. A resource with no policy is
+ * unaffected.
  */
 import test;
 import gebweb;
@@ -15,7 +17,9 @@ class Doc {
     string ownerId;
     string title;
 
-    static func repositoryClass(): any { return DocRepo; }
+    static func repositoryClass(): any {
+        return DocRepo;
+    }
 }
 
 class DocRepo implements repository.Repository<Doc> {
@@ -81,12 +85,146 @@ class DocPolicy {
     func delete(CurrentUser user, Doc doc): bool {
         return user.id == doc.ownerId;
     }
+
+    @Policy("Doc")
+    func create(CurrentUser user, Doc doc): bool {
+        return user.id == doc.ownerId;
+    }
+}
+
+@ApiResource("/notes")
+class Note {
+    string id;
+    string ownerId;
+    string text;
+
+    func Note(string id = "", string ownerId = "", string text = "") {
+        this.id = id;
+        this.ownerId = ownerId;
+        this.text = text;
+    }
+
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+class NoteRepo {
+    list<Note> notes;
+
+    func NoteRepo() {
+        this.notes = [
+            Note("n1", "u1", "mine"),
+            Note("n2", "u2", "theirs"),
+            Note("n3", "u1", "also mine"),
+        ];
+    }
+
+    func find(string id): ?Note {
+        for (n in this.notes) {
+            if (n.id == id) {
+                return n;
+            }
+        }
+        return null;
+    }
+
+    func list(repository.Page page): list<Note> {
+        return this.notes;
+    }
+
+    func count(): int {
+        return this.notes.length();
+    }
+
+    func findBy(dict<string, string> criteria): list<Note> {
+        return this.notes;
+    }
+}
+
+class CursorNoteRepo extends NoteRepo {
+    func listCursor(repository.Cursor cursor): repository.CursorPage<Note> {
+        return repository.CursorPage<Note>(this.notes, null);
+    }
+}
+
+class NotePolicy {
+    @Policy("Note")
+    func view(CurrentUser user, Note note): bool {
+        return user.id == note.ownerId;
+    }
+}
+
+@ApiResource("/memos")
+@Can("create", "Memo")
+class Memo {
+    string id;
+    string text;
+
+    static func repositoryClass(): any {
+        return MemoRepo;
+    }
+}
+
+class MemoRepo {
+    dict<string, Memo> store;
+
+    func MemoRepo() {
+        this.store = {};
+    }
+
+    func find(string id): ?Memo {
+        return this.store.contains(id) ? this.store[id] : null;
+    }
+
+    func list(repository.Page page): list<Memo> {
+        return [];
+    }
+
+    func save(Memo m): Memo {
+        this.store[m.id] = m;
+        return m;
+    }
+}
+
+/* A type-level rule in the one-argument shape @Can calls. */
+class MemoPolicy {
+    @Policy("Memo")
+    func create(CurrentUser user): bool {
+        return user.id == "admin";
+    }
+}
+
+func memoAppAs(string uid): any {
+    let app = gebweb.app([Memo]);
+    gebweb.registerInstance(app, MemoRepo, MemoRepo());
+    gebweb.useAuthenticator(app, CurrentUser, authAs(uid));
+    gebweb.registerPolicies(app, [MemoPolicy()]);
+    return app;
+}
+
+func noteAppAs(string uid, bool cursor = false): any {
+    let app = gebweb.app([Note]);
+    if (cursor) {
+        gebweb.registerInstance(app, NoteRepo, CursorNoteRepo());
+    } else {
+        gebweb.registerInstance(app, NoteRepo, NoteRepo());
+    }
+    gebweb.useAuthenticator(app, CurrentUser, authAs(uid));
+    gebweb.registerPolicies(app, [NotePolicy()]);
+    return app;
+}
+
+func noteTexts(dict<string, any> body): list<string> {
+    list<string> out = [];
+    for (item in body["items"] as list<any>) {
+        out.push((item as dict<string, any>)["text"] as string);
+    }
+    return out;
 }
 
 func authAs(string uid): callable {
-    return func(any request): any {
-        return CurrentUser(uid);
-    };
+    return func(any request): any { return CurrentUser(uid); };
 }
 
 func appAs(string uid): any {
@@ -127,5 +265,87 @@ class ResourcePolicyTest extends test.Test {
         /* No @Policy view method, so reads are not gated even for a non-owner. */
         let client = gebweb.TestClient(appAs("u2"));
         client.get("/docs/d1").assertStatus(200);
+    }
+
+    @test
+    func ownerCanCreateTheirOwnDoc(): void {
+        let client = gebweb.TestClient(appAs("u1"));
+
+        let response = client.post("/docs", {"id": "d2", "ownerId": "u1", "title": "New"});
+
+        response.assertStatus(201);
+    }
+
+    @test
+    func createForAnotherOwnerIsForbidden(): void {
+        let client = gebweb.TestClient(appAs("u2"));
+
+        let response = client.post("/docs", {"id": "d3", "ownerId": "u1", "title": "Forged"});
+
+        this.assertEquals(403, response.status);
+    }
+
+    @test
+    func aOneArgumentCreatePolicyGatesGeneratedCreatesThroughCan(): void {
+        let admin = gebweb.TestClient(memoAppAs("admin"));
+        let other = gebweb.TestClient(memoAppAs("u1"));
+
+        let allowed = admin.post("/memos", {"id": "m1", "text": "hello"});
+        let replaced = admin.put("/memos/m2", {"text": "new"});
+        let denied = other.post("/memos", {"id": "m3", "text": "nope"});
+
+        allowed.assertStatus(201);
+        replaced.assertStatus(200);
+        this.assertEquals(403, denied.status);
+    }
+
+    @test
+    func putToAMissingIdConsultsTheCreatePolicy(): void {
+        let client = gebweb.TestClient(appAs("u2"));
+
+        let forged = client.put("/docs/d4", {"ownerId": "u1", "title": "Forged"});
+        let own = client.put("/docs/d5", {"ownerId": "u2", "title": "Mine"});
+
+        this.assertEquals(403, forged.status);
+        own.assertStatus(200);
+    }
+
+    @test
+    func listOmitsRowsTheViewPolicyDenies(): void {
+        let client = gebweb.TestClient(noteAppAs("u1"));
+
+        let body = client.get("/notes").json() as dict<string, any>;
+
+        this.assertEquals(["mine", "also mine"], noteTexts(body));
+        this.assertFalse(body.contains("total"));
+    }
+
+    @test
+    func filteredListOmitsRowsTheViewPolicyDenies(): void {
+        let client = gebweb.TestClient(noteAppAs("u2"));
+
+        let body = client.get("/notes?filter=text:theirs").json() as dict<string, any>;
+
+        this.assertEquals(["theirs"], noteTexts(body));
+        this.assertFalse(body.contains("total"));
+    }
+
+    @test
+    func cursorListOmitsRowsTheViewPolicyDenies(): void {
+        let client = gebweb.TestClient(noteAppAs("u2", true));
+
+        let body = client.get("/notes").json() as dict<string, any>;
+
+        this.assertEquals(["theirs"], noteTexts(body));
+    }
+
+    @test
+    func listWithoutAViewPolicyKeepsEveryRowAndTotal(): void {
+        let client = gebweb.TestClient(appAs("u2"));
+
+        let body = client.get("/docs").json() as dict<string, any>;
+
+        this.assertEquals(1, (body["items"] as list<any>).length());
+        this.assertEquals(1, body["total"]);
     }
 }

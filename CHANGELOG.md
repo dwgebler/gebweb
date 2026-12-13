@@ -1,5 +1,50 @@
 # Gebweb changelog
 
+## 1.15.0
+
+### Added
+
+- An `@ApiResource` consults a `create(user, entity)` policy method before it
+  creates an entity, on POST and on a PUT to an id with no row. The policy
+  sees the entity with the request body applied. A one-argument
+  `create(user)`, the shape `@Can("create", ...)` calls, is not called here.
+- `SqlRepository.findPage(criteria, page)` returns one page of the matches,
+  with the limit and offset in the query.
+- `gebweb.signedUrl` takes `opts.methods`, the HTTP methods a link may be used
+  with. The list is signed as the `signedMethods` query parameter.
+
+### Security
+
+- The `@ApiResource` list route applies the `view` policy to each item and
+  leaves out the items it denies, as the single-item route already did. With
+  a `view` policy the list omits `total`, which would count hidden rows.
+- `@ApiResource` `filter` and `sort` accept only fields the read groups
+  expose; any other field is a 400. A client could previously filter or order
+  on a hidden field to learn its values.
+- A filtered `@ApiResource` list runs `findPage` and `count(criteria)` when the
+  repository has them (a repository may define `findPage` without `findBy`), so the database returns only the requested page. It
+  previously loaded every match and paged in memory.
+- CSRF protection covers every method except GET, HEAD, OPTIONS and TRACE.
+  Custom verbs such as `PURGE` or WebDAV methods registered with `@Route`
+  previously needed no token.
+- Outside the dev environment, startup logs a warning for each writable
+  `@ApiResource` that sets no `writeGroups` and has no field in a write group,
+  since every field of the entity can then be set from a request body.
+- `gebweb.verifyWebhookSignature` returns `false` for an empty secret or an
+  empty header value. With no secret configured, an unsigned request
+  previously verified.
+- Signed URLs are valid only for GET and HEAD unless signed with
+  `opts.methods`. Links signed before this release keep working for GET and
+  HEAD. A link could previously be replayed with any method on the same path.
+- Outside the dev environment, 5xx Problem Details responses carry a generic
+  detail and the original is logged at error level. Details such as
+  connection strings in `gebweb.internalServerError(detail)` previously
+  reached clients.
+- `LocalStorage` resolves symbolic links and rejects a read, existence check,
+  delete or write that resolves outside its root, and every storage backend
+  rejects names containing a backslash. A symbolic link beneath the root could
+  previously reach other files.
+
 ## 1.14.1
 
 ### Changed

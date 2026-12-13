@@ -88,8 +88,9 @@ report 7
 `gebweb.signedUrl(app, routeOrPath, params = {}, ttlSeconds = 3600, opts = {})`
 returns the link as a string.
 
-- `routeOrPath` is a path such as `"/reports/{id}/download"`, or a GET route
-  named as `"ReportController.download"`, whose path template is used.
+- `routeOrPath` is a path such as `"/reports/{id}/download"`, or a route
+  named as `"ReportController.download"`, whose path template is used. The
+  named route must answer GET, or one of the `methods` below.
 - `params` fill the `{name}` segments of the path. A path value must be a
   non-empty string or number without `/`. The remaining entries become query
   parameters; a list value repeats the parameter.
@@ -99,9 +100,14 @@ returns the link as a string.
 - The link is absolute when a `publicBaseUrl` is configured, and a path
   otherwise. `{"absolute": false}` asks for a path anyway, and
   `{"absolute": true}` without a `publicBaseUrl` raises an error.
+- A link is valid only for GET and HEAD requests unless `opts.methods` lists
+  the HTTP methods it may be used with, as one name or a list, such as
+  `{"methods": ["POST"]}`. Names are case-insensitive, and listing GET also
+  allows HEAD. A link for an unsafe method still needs whatever CSRF or
+  authentication checks the route applies.
 
-`expires` and `signature` are added to the query and cannot be used as
-parameter names.
+`expires`, `signature` and `signedMethods` are added to the query and cannot
+be used as parameter names.
 
 ## Configuration
 
@@ -153,15 +159,18 @@ ways to check a request:
 | `gebweb.requireValidSignature(app)` | A `before` middleware that answers 403 for any request without a valid signature. Register it with `gebweb.before` when every route of the app is a signed link. |
 
 A request is rejected when the signature is missing or repeated, when the
-path, a query parameter or `expires` was changed, added or removed, when the
+path, a query parameter, `expires` or `signedMethods` was changed, added or
+removed, when the request method is not one the link allows, when the
 signature was made with a key that is not configured, or when the expiry has
-passed. Signatures are compared in constant time.
+passed. A wrong method is reported as `"invalid"`. Signatures are compared in constant time.
 
 ## What is signed
 
 The signature is a hex HMAC-SHA256 over the decoded path, the query
-parameters sorted by name and value (including `expires`, excluding
-`signature`), and a fixed version label. The host is not signed, so a link
+parameters sorted by name and value (including `expires` and
+`signedMethods`, excluding `signature`), and a fixed version label. A link
+without `signedMethods`, including every link signed before the parameter
+existed, is valid for GET and HEAD only. The host is not signed, so a link
 built as a path and the same link made absolute verify alike, and so do links
 served under more than one host name.
 

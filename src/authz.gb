@@ -102,6 +102,42 @@ export func authorizeIfPolicy(any app, any request, string action, any subject):
     }
 }
 
+/* Like authorizeIfPolicy, but a one-argument method is a type-level @Can rule and is skipped here. */
+export func authorizeSubjectIfPolicy(any app, any request, string action, any subject): void {
+    let entry = policyEntry(app, reflect.className(subject) as string, action);
+    if (entry != null && reflect.parameters((entry as PolicyEntry).method).length() >= 2) {
+        authorizeIfPolicy(app, request, action, subject);
+    }
+}
+
+/** True when a policy method covers (type name, action). */
+export func hasPolicy(any app, string typeName, string action): bool {
+    return policyEntry(app, typeName, action) != null;
+}
+
+/* The subjects the caller may act on; a subject whose type has no policy for the action is kept, like authorizeIfPolicy. */
+export func filterAuthorized(any app, any request, string action, list<any> subjects): list<any> {
+    list<any> out = [];
+    bool resolved = false;
+    any user = null;
+    for (subject in subjects) {
+        let entry = policyEntry(app, reflect.className(subject) as string, action);
+        if (entry == null) {
+            out.push(subject);
+            continue;
+        }
+        if (!resolved) {
+            user = resolveUser(app, request);
+            resolved = true;
+        }
+        let m = (entry as PolicyEntry).method;
+        if (m(user, subject) as bool) {
+            out.push(subject);
+        }
+    }
+    return out;
+}
+
 /* True when a policy covers (subject type, action) and grants it. Never throws;
  * use for conditional logic (e.g. hiding a UI action). */
 export func can(any app, any request, string action, any subject): bool {

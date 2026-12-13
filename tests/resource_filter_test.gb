@@ -2,7 +2,8 @@
  * @title @ApiResource filtering
  * @summary ?filter=field:value criteria are URL-decoded before reaching
  * findBy, and filtered matches are paged by offset/limit with total equal to
- * the number of matches.
+ * the number of matches. Filtering and sorting accept only fields the read
+ * groups expose; any other field is a 400 Problem response.
  */
 import test;
 import gebweb;
@@ -75,6 +76,162 @@ class BookRepo implements repository.Repository<Book> {
             }
         }
         return out;
+    }
+}
+
+@ApiResource("/accounts")
+class Account {
+    string id;
+    string name;
+
+    @Groups("internal")
+    string apiKey;
+
+    func Account(string id, string name, string apiKey) {
+        this.id = id;
+        this.name = name;
+        this.apiKey = apiKey;
+    }
+
+    static func repositoryClass(): any {
+        return AccountRepo;
+    }
+}
+
+class AccountRepo {
+    list<Account> accounts;
+
+    func AccountRepo() {
+        this.accounts = [Account("1", "ada", "k1"), Account("2", "bob", "k2")];
+    }
+
+    func find(string id): ?Account {
+        return null;
+    }
+
+    func listCursor(repository.Cursor cursor): repository.CursorPage<Account> {
+        return repository.CursorPage<Account>(this.accounts, null);
+    }
+
+    func findBy(dict<string, string> criteria): list<Account> {
+        list<Account> out = [];
+        for (a in this.accounts) {
+            if ((criteria.contains("name") && a.name == criteria["name"]) || (criteria.contains("apiKey") && a.apiKey == criteria["apiKey"])) {
+                out.push(a);
+            }
+        }
+        return out;
+    }
+}
+
+@ApiResource("/tickets")
+class Ticket {
+    string id;
+    string status;
+
+    func Ticket(string id = "", string status = "") {
+        this.id = id;
+        this.status = status;
+    }
+
+    static func repositoryClass(): any {
+        return TicketRepo;
+    }
+}
+
+/* Implements findPage without findBy. */
+class TicketRepo {
+    list<Ticket> tickets;
+
+    func TicketRepo() {
+        this.tickets = [Ticket("1", "open"), Ticket("2", "closed"), Ticket("3", "open")];
+    }
+
+    func find(string id): ?Ticket {
+        return null;
+    }
+
+    func list(repository.Page page): list<Ticket> {
+        return this.tickets;
+    }
+
+    func findPage(dict<string, string> criteria, repository.Page page): list<Ticket> {
+        return this.matching(criteria);
+    }
+
+    func count(?dict<string, string> criteria = null): int {
+        return criteria == null ? this.tickets.length() : this.matching(criteria).length();
+    }
+
+    func matching(dict<string, string> criteria): list<Ticket> {
+        list<Ticket> out = [];
+        for (t in this.tickets) {
+            if (t.status == criteria["status"]) {
+                out.push(t);
+            }
+        }
+        return out;
+    }
+}
+
+class FindPageOnlyFilterTest extends test.Test {
+    @test
+    func aRepositoryWithOnlyFindPageStillFilters(): void {
+        let client = gebweb.TestClient(gebweb.app([Ticket]));
+
+        let body = client.get("/tickets?filter=status:open").json() as dict<string, any>;
+        list<string> ids = [];
+        for (item in body["items"] as list<any>) {
+            ids.push((item as dict<string, any>)["id"] as string);
+        }
+
+        this.assertEquals(2, body["total"]);
+        this.assertEquals(["1", "3"], ids);
+    }
+}
+
+class HiddenFieldFilterTest extends test.Test {
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.client = gebweb.TestClient(gebweb.app([Account]));
+    }
+
+    @test
+    func filterOnAHiddenFieldIsABadRequest(): void {
+        let response = this.client.get("/accounts?filter=apiKey:k1");
+
+        response.assertStatus(400);
+        this.assertEquals("application/problem+json", response.headers["Content-Type"]);
+        this.assertContains(response.json()["detail"] as string, "apiKey");
+    }
+
+    @test
+    func filterOnAnUnknownFieldIsABadRequest(): void {
+        let response = this.client.get("/accounts?filter=nope:1");
+
+        response.assertStatus(400);
+    }
+
+    @test
+    func sortOnAHiddenFieldIsABadRequest(): void {
+        let cursorSort = this.client.get("/accounts?sort=apiKey");
+        let descending = this.client.get("/accounts?sort=-apiKey");
+        let offsetSort = this.client.get("/accounts?filter=name:ada&sort=apiKey");
+
+        cursorSort.assertStatus(400);
+        descending.assertStatus(400);
+        offsetSort.assertStatus(400);
+    }
+
+    @test
+    func visibleFieldsStillFilterAndSort(): void {
+        let filtered = this.client.get("/accounts?filter=name:bob&sort=name").json() as dict<string, any>;
+        let sorted = this.client.get("/accounts?sort=-name");
+
+        this.assertEquals(1, filtered["total"]);
+        this.assertEquals("bob", (filtered["items"] as list<any>)[0]["name"]);
+        sorted.assertStatus(200);
     }
 }
 

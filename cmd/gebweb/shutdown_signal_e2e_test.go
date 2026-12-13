@@ -119,8 +119,9 @@ func runUntilSignals(t *testing.T, bin, dir string, lane []string, hookMs string
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	waitErr := cmd.Wait()
+	// Wait closes the stdout pipe, so the reader must reach EOF first.
 	<-done
+	waitErr := cmd.Wait()
 	code := 0
 	var exit *exec.ExitError
 	if errors.As(waitErr, &exit) {

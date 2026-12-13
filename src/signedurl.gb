@@ -2,8 +2,9 @@ module gebweb.signedurl;
 
 /**
  * Expiring signed links. The signature is a hex HMAC-SHA256 over the decoded
- * path, the sorted query parameters and the `expires` timestamp. The first
- * key signs; every key verifies, so keys can rotate.
+ * path, the sorted query parameters, the `expires` timestamp and the optional
+ * `signedMethods` list. A link without `signedMethods` is valid for GET and
+ * HEAD only. The first key signs; every key verifies, so keys can rotate.
  */
 
 import crypt;
@@ -122,8 +123,26 @@ func canonical(string path, list<list<string>> pairs): string {
     return "GEBWEB-SIGNED-URL-V1\n" + path + "\n" + encoded.join("&");
 }
 
-/** Fills `{name}` segments from `params`; the rest become query parameters. */
-export func sign(SignedUrlConfig cfg, string template, dict<string, any> params, int ttlSeconds, bool absolute): string {
+/** The upper-cased, sorted, de-duplicated method list; GET implies HEAD. */
+export func normalizeMethods(list<any> methods): list<string> {
+    list<string> out = [];
+    for (m in methods) {
+        if (!(m instanceof string) || (m as string).trim().isEmpty() || (m as string).contains(",")) {
+            throw ValueError("gebweb.signedUrl: methods must be non-empty HTTP method names");
+        }
+        string upper = (m as string).trim().upper();
+        if (!out.contains(upper)) {
+            out.push(upper);
+        }
+    }
+    if (out.contains("GET") && !out.contains("HEAD")) {
+        out.push("HEAD");
+    }
+    return out.sorted();
+}
+
+/** Fills `{name}` segments from `params`; the rest become query parameters. An empty `methods` signs a GET/HEAD-only link. */
+export func sign(SignedUrlConfig cfg, string template, dict<string, any> params, int ttlSeconds, bool absolute, list<string> methods = []): string {
     if (ttlSeconds <= 0) {
         throw ValueError("gebweb.signedUrl: ttlSeconds must be positive");
     }
@@ -159,7 +178,7 @@ export func sign(SignedUrlConfig cfg, string template, dict<string, any> params,
     }
     list<list<string>> pairs = [];
     for (name, value in rest) {
-        if (name == "expires" || name == "signature") {
+        if (name == "expires" || name == "signature" || name == "signedMethods") {
             throw ValueError("gebweb.signedUrl: '" + name + "' is reserved for the signature");
         }
         let values = value instanceof list ? value as list<any> : [value];
@@ -170,6 +189,9 @@ export func sign(SignedUrlConfig cfg, string template, dict<string, any> params,
     # Rounded up so a link is valid for at least ttlSeconds, never cut short by second truncation.
     int expiresAt = (cfg.nowMillis() + ttlSeconds * 1000 + 999) // 1000;
     pairs.push(["expires", expiresAt as string]);
+    if (!methods.isEmpty()) {
+        pairs.push(["signedMethods", normalizeMethods(methods).join(",")]);
+    }
     string signature = crypt.hmacSha256(cfg.keys[0], canonical(path, pairs));
     list<string> query = [];
     for (pair in pairs) {
@@ -186,7 +208,7 @@ export func sign(SignedUrlConfig cfg, string template, dict<string, any> params,
     return cfg.publicBaseUrl + relative;
 }
 
-/** Returns "valid", "missing", "invalid" or "expired" for the request's path and query. */
+/** Returns "valid", "missing", "invalid" or "expired" for the request's method, path and query. */
 export func verify(SignedUrlConfig cfg, dict<string, any> request): string {
     let req = reqmod.Request(request);
     string path = (request["path"] ?? "") as string;
@@ -197,6 +219,7 @@ export func verify(SignedUrlConfig cfg, dict<string, any> request): string {
     list<list<string>> pairs = [];
     list<string> signatures = [];
     ?string expires = null;
+    ?string methods = null;
     for (raw in req.rawQuery().split("&")) {
         let p = raw as string;
         if (p.isEmpty()) {
@@ -215,6 +238,12 @@ export func verify(SignedUrlConfig cfg, dict<string, any> request): string {
             }
             expires = value;
         }
+        if (key == "signedMethods") {
+            if (methods != null) {
+                return "invalid";
+            }
+            methods = value;
+        }
         pairs.push([key, value]);
     }
     if (signatures.isEmpty()) {
@@ -231,6 +260,10 @@ export func verify(SignedUrlConfig cfg, dict<string, any> request): string {
         }
     }
     if (!matched) {
+        return "invalid";
+    }
+    list<string> allowed = methods == null ? ["GET", "HEAD"] : (methods as string).split(",");
+    if (!allowed.contains(((request["method"] ?? "GET") as string).upper())) {
         return "invalid";
     }
     int at = 0;

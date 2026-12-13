@@ -250,8 +250,8 @@ objects you intend to handle.
 ## Names and path safety
 
 Use forward-slash-separated relative names that the application controls.
-Built-in `put` and `get` reject an empty name, a leading `/`, and any slash
-segment exactly `.` or `..`:
+Built-in `put` and `get` reject an empty name, a leading `/`, a backslash, and
+any slash segment exactly `.` or `..`:
 
 <!-- doctest:run -->
 ```gb
@@ -277,10 +277,13 @@ Validate keys at the application boundary instead of treating a successful
 `storageUrl` call as a path-validation check. Prefer simple URL-safe object
 names when exposing generated locations.
 
-These are lexical checks, not a filesystem sandbox. Keep the local root and
-its directory structure under trusted control, including symbolic links. Do not
-allow another actor to replace directories beneath that root. Custom backends
-must define and enforce the name policy their persistence mechanism needs.
+Local storage also resolves symbolic links. A read, existence check or delete
+whose path resolves outside the root, and a write whose directory or existing
+target resolves outside it, raises an error, so a symbolic link beneath the
+root cannot reach other files. Links that stay inside the root work as usual.
+The check runs before each operation, so do not let another actor replace
+directories beneath the root while the app runs. Custom backends must define
+and enforce the name policy their persistence mechanism needs.
 
 ## S3 and compatible services
 

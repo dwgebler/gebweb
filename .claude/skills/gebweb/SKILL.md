@@ -24,7 +24,7 @@ Gebweb is the web framework for Geblang: a typed, decorator-driven framework
 with constructor injection, validation, OpenAPI, HTML views, data access,
 background work and a CLI. An app is a set of controller classes whose methods
 are routes, plus `config/services.yaml` for the infrastructure. This skill
-covers Gebweb 1.14.1 on Geblang 1.51.0.
+covers Gebweb 1.15.0 on Geblang 1.51.0.
 
 **This skill assumes the `geblang` skill** for the language itself (syntax,
 types, gotchas such as `//` being integer division and `parent()` instead of
@@ -210,7 +210,7 @@ served by `src/main.gb`; see the project layout in
 
 1. `gebweb new myapp --type api --db sqlite --yes`, then `cd myapp` and
    `geblang install`. In an existing project add the framework with
-   `geblang install github.com/dwgebler/gebweb@v1.14.1`.
+   `geblang install github.com/dwgebler/gebweb@v1.15.0`.
 2. Write input/output classes, a repository or entity, a controller; import
    the controller module from `src/app.gb`.
 3. Configure infrastructure in `config/services.yaml`; write migrations with

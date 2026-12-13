@@ -3,18 +3,23 @@
  * @summary `@ApiResource(path, {operations, readGroups, writeGroups})`
  * second-arg options dict; Repository.count() surfaces as `total` in
  * list responses; Repository.findBy(criteria) handles
- * `?filter=field:value` queries.
+ * `?filter=field:value` queries. Outside dev, startup warns about each
+ * writable resource whose entity names no write group.
  */
 import test;
+import sys;
 import gebweb;
 import gebweb.repository as repository;
+import fixtures.log_capture as logcap;
 
 @ApiResource("/widgets", {"operations": ["GET", "GET_ONE"]})
 class Widget {
     string id;
     string name;
 
-    static func repositoryClass(): any { return WidgetRepo; }
+    static func repositoryClass(): any {
+        return WidgetRepo;
+    }
 }
 
 class WidgetRepo implements repository.Repository<Widget> {
@@ -33,7 +38,9 @@ class WidgetRepo implements repository.Repository<Widget> {
     }
 
     func find(string id): ?Widget {
-        if (!this.store.contains(id)) { return null; }
+        if (!this.store.contains(id)) {
+            return null;
+        }
         return this.store[id];
     }
 
@@ -80,10 +87,72 @@ class WidgetRepo implements repository.Repository<Widget> {
 
 func buildApp(): any {
     let app = gebweb.app([Widget]);
-    gebweb.register(app, WidgetRepo, func(): WidgetRepo {
-        return WidgetRepo();
-    });
+    gebweb.register(app, WidgetRepo, func(): WidgetRepo { return WidgetRepo(); });
     return app;
+}
+
+@ApiResource("/open-records")
+class OpenRecord {
+    string id;
+    string name;
+
+    static func repositoryClass(): any {
+        return WidgetRepo;
+    }
+}
+
+@ApiResource("/tagged-records")
+class TaggedRecord {
+    string id;
+
+    @Groups("read", "write")
+    string name;
+
+    static func repositoryClass(): any {
+        return WidgetRepo;
+    }
+}
+
+@ApiResource("/configured-records", {"writeGroups": ["input"]})
+class ConfiguredRecord {
+    string id;
+    string name;
+
+    static func repositoryClass(): any {
+        return WidgetRepo;
+    }
+}
+
+func startupWarnings(string env): list<string> {
+    sys.setenv("GEBWEB_ENV", env);
+    try {
+        let app = gebweb.app([Widget, OpenRecord, TaggedRecord, ConfiguredRecord], {"docs": false});
+        let capture = logcap.Capture();
+        gebweb.useLogger(app, capture.handle);
+        gebweb.TestClient(app);
+        return capture.messages().filter(
+            func(string m): bool { return m.startsWith("@ApiResource"); }
+        );
+    } finally {
+        sys.setenv("GEBWEB_ENV", "");
+    }
+}
+
+class PermissiveWriteWarningTest extends test.Test {
+    @test
+    func productionStartupWarnsAboutResourcesWithoutWriteGroups(): void {
+        let warnings = startupWarnings("prod");
+
+        this.assertEquals(1, warnings.length());
+        this.assertContains(warnings[0], "/open-records (OpenRecord) accepts every field");
+    }
+
+    @test
+    func devStartupDoesNotWarn(): void {
+        let warnings = startupWarnings("dev");
+
+        this.assertEquals(0, warnings.length());
+    }
 }
 
 class ResourceOptionsTest extends test.Test {

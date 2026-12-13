@@ -23,6 +23,12 @@ class FileController extends gebweb.Controller {
         return this.text("file " + id);
     }
 
+    @Post("/{id}/download")
+    @ValidSignature
+    func replace(string id): gebweb.Response {
+        return this.text("replaced " + id);
+    }
+
     @Get("/open")
     func open(): gebweb.Response {
         return this.text("open");
@@ -151,10 +157,22 @@ class SignedUrlTest extends test.Test {
         let client = gebweb.TestClient(app);
         now[0] = 1700000000999;
         client.get(url).assertStatus(200);
-        this.assertEquals("valid", gebweb.verifySignedUrl(app, {"path": "/account/verify", "query": url.substring(url.indexOf("?") + 1)}));
+        this.assertEquals(
+            "valid",
+            gebweb.verifySignedUrl(app, {
+                "path": "/account/verify",
+                "query": url.substring(url.indexOf("?") + 1),
+            })
+        );
         now[0] = 1700000001000;
         client.get(url).assertStatus(403);
-        this.assertEquals("expired", gebweb.verifySignedUrl(app, {"path": "/account/verify", "query": url.substring(url.indexOf("?") + 1)}));
+        this.assertEquals(
+            "expired",
+            gebweb.verifySignedUrl(app, {
+                "path": "/account/verify",
+                "query": url.substring(url.indexOf("?") + 1),
+            })
+        );
     }
 
     @test
@@ -239,8 +257,82 @@ class SignedUrlTest extends test.Test {
     }
 
     @test
+    func linksWithoutAMethodListOnlyAllowGetAndHead(): void {
+        let app = signedApp({"keys": keyA});
+        let client = gebweb.TestClient(app);
+        string url = gebweb.signedUrl(app, "/files/{id}/download", {"id": "4"}, 60);
+        string query = url.substring(url.indexOf("?") + 1);
+
+        let post = client.post(url, "");
+        string head = gebweb.verifySignedUrl(app, {
+            "method": "HEAD",
+            "path": "/files/4/download",
+            "query": query,
+        });
+        string delete = gebweb.verifySignedUrl(app, {
+            "method": "DELETE",
+            "path": "/files/4/download",
+            "query": query,
+        });
+
+        client.get(url).assertStatus(200);
+        post.assertStatus(403);
+        this.assertEquals("valid", head);
+        this.assertEquals("invalid", delete);
+    }
+
+    @test
+    func aMethodListIsSignedAndEnforced(): void {
+        let app = signedApp({"keys": keyA});
+        let client = gebweb.TestClient(app);
+        string url = gebweb.signedUrl(app, "/files/{id}/download", {"id": "5"}, 60, {
+            "methods": ["post"],
+        });
+
+        let post = client.post(url, "");
+        let get = client.get(url);
+        let widened = client.get(replaceParam(url, "signedMethods", "GET%2CPOST"));
+        let doubled = client.post(url + "&signedMethods=POST", "");
+
+        this.assertContains(url, "signedMethods=POST");
+        post.assertStatus(200);
+        this.assertEquals("replaced 5", post.text());
+        get.assertStatus(403);
+        widened.assertStatus(403);
+        doubled.assertStatus(403);
+    }
+
+    @test
+    func getInAMethodListAlsoAllowsHead(): void {
+        let app = signedApp({"keys": keyA});
+        string url = gebweb.signedUrl(app, "FileController.replace", {"id": "6"}, 60, {
+            "methods": ["GET", "POST"],
+        });
+        string query = url.substring(url.indexOf("?") + 1);
+
+        string head = gebweb.verifySignedUrl(app, {
+            "method": "HEAD",
+            "path": "/files/6/download",
+            "query": query,
+        });
+
+        this.assertContains(url, "signedMethods=GET%2CHEAD%2CPOST");
+        this.assertEquals("valid", head);
+        gebweb.TestClient(app).post(url, "").assertStatus(200);
+    }
+
+    @test
     func badArgumentsFailClearly(): void {
         let app = signedApp({"keys": keyA});
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "/x", {"signedMethods": "POST"}, 60);
+        });
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "/x", {}, 60, {"methods": [""]});
+        });
+        this.assertThrows(func(): void {
+            gebweb.signedUrl(app, "/x", {}, 60, {"methods": 3});
+        });
         this.assertThrows(func(): void {
             gebweb.signedUrl(app, "/files/{id}/download", {}, 60);
         });

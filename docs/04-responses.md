@@ -245,7 +245,19 @@ and its stack trace are logged through the
 ```
 
 Every other environment, including an unset `GEBWEB_ENV`, keeps the generic
-500. Responses for `HttpException`s are the same in every environment.
+500.
+
+### Server error details
+
+Outside the dev environment, every 5xx Problem Details response leaves the app
+with the detail `The server could not complete the request.`, whether it came
+from `gebweb.internalServerError(detail)`, another 5xx `HttpException`, a
+framework configuration error or a Problem body a handler built itself. The
+original detail is logged at error level through the framework logger, with
+the method, path and status, so messages that name hosts, credentials or
+internal state stay on the server. The type, title and status are unchanged.
+In the dev environment the detail is sent as written. Responses for 4xx
+`HttpException`s are the same in every environment.
 
 ## HTML
 

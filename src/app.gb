@@ -1785,6 +1785,13 @@ func registerResourceRoutes(GebwebApp app, any resourceClass): void {
     if (info.repoClass == entitiesmod.SqlRepository) {
         repoLookup = func(): any { return repositoryFor(app, info.entityClass); };
     }
+    if (resource.acceptsEveryField(info)) {
+        list<string> permissive = (app.opsStore.get("permissiveResources") ?? []) as list<string>;
+        app.opsStore.set(
+            "permissiveResources",
+            permissive.copy().push(info.path + " (" + info.entityName + ")")
+        );
+    }
     let routes = resource.buildRoutes(app, info, repoLookup, app.assertions, app.routeMetadata);
     for (r in routes) {
         let route = r as dict<string, any>;
@@ -4788,6 +4795,7 @@ export func startup(GebwebApp app): void {
                 run(app);
             }
         }
+        warnPermissiveResources(app);
     } catch (Error error) {
         app.opsStore.set("startup", "failed");
         app.opsStore.set("startupError", error.message);
@@ -4799,6 +4807,20 @@ export func startup(GebwebApp app): void {
         throw error;
     }
     app.opsStore.set("startup", "done");
+}
+
+func warnPermissiveResources(GebwebApp app): void {
+    if (configmod.isDevEnv()) {
+        return;
+    }
+    for (name in (app.opsStore.get("permissiveResources") ?? []) as list<string>) {
+        logAt(
+            app,
+            "warn",
+            "@ApiResource " + name + " accepts every field on create and update; tag writable fields with @Groups(\"write\") or set the writeGroups option",
+            {"resource": name}
+        );
+    }
 }
 
 func startDatabase(GebwebApp app): void {
@@ -5047,8 +5069,8 @@ func requireSignedUrlConfig(GebwebApp app, string caller): signedmod.SignedUrlCo
     return cfg as signedmod.SignedUrlConfig;
 }
 
-/* "Controller.method" names a GET route registered on the app. */
-func routeTemplate(GebwebApp app, string routeOrPath): string {
+/* "Controller.method" names a route registered on the app for one of `methods`. */
+func routeTemplate(GebwebApp app, string routeOrPath, list<string> methods): string {
     if (routeOrPath.startsWith("/")) {
         return routeOrPath;
     }
@@ -5061,11 +5083,11 @@ func routeTemplate(GebwebApp app, string routeOrPath): string {
     for (entry in app.routeMetadata) {
         string declared = (entry["controller"] ?? "") as string;
         bool sameClass = declared == controller || declared.endsWith("." + controller);
-        if (sameClass && entry["handler"] == handler && entry["method"] == "GET") {
+        if (sameClass && entry["handler"] == handler && methods.contains(entry["method"] as string)) {
             return entry["path"] as string;
         }
     }
-    throw ValueError("gebweb.signedUrl: no GET route " + routeOrPath);
+    throw ValueError("gebweb.signedUrl: no " + methods.join("/") + " route " + routeOrPath);
 }
 
 /** The flow options of the `auth_flows:` section, with markers resolved. */
@@ -5100,12 +5122,20 @@ func wrapRequiresVerified(GebwebApp app, callable adapter, string routeName): ca
 export func signedUrl(GebwebApp app, string routeOrPath, dict<string, any> params = {}, int ttlSeconds = 3600, dict<string, any> opts = {}): string {
     let cfg = requireSignedUrlConfig(app, "gebweb.signedUrl");
     let absolute = opts["absolute"] ?? !cfg.publicBaseUrl.isEmpty();
+    let given = opts["methods"] ?? [];
+    if (!(given instanceof string) && !(given instanceof list)) {
+        throw ValueError("gebweb.signedUrl: methods must be a method name or a list of them");
+    }
+    list<string> methods = signedmod.normalizeMethods(
+        given instanceof string ? [given] : given as list<any>
+    );
     return signedmod.sign(
         cfg,
-        routeTemplate(app, routeOrPath),
+        routeTemplate(app, routeOrPath, methods.isEmpty() ? ["GET"] : methods),
         params,
         ttlSeconds,
-        absolute as bool
+        absolute as bool,
+        methods
     );
 }
 
@@ -5473,9 +5503,11 @@ export func validateInstance(GebwebApp app, any instance): list<validation.Valid
  */
 export func dispatcher(GebwebApp app): callable {
     bool logRequests = configmod.isDevEnv() && app.opsStore.get("requestLogInstalled") != true;
+    bool redact = !configmod.isDevEnv();
     return func(dict<string, any> request): dict<string, any> {
         if (!logRequests) {
-            return dispatchInScope(app, request);
+            let response = dispatchInScope(app, request);
+            return redact ? redactServerProblem(app, request, response) : response;
         }
         int started = time.monotonic();
         let response = dispatchInScope(app, request);
@@ -5496,6 +5528,56 @@ export func dispatcher(GebwebApp app): callable {
         );
         return response;
     };
+}
+
+const SERVER_ERROR_DETAIL = "The server could not complete the request.";
+
+/* Server-side failure text can name internals, so clients get a generic detail and the log keeps the original. */
+func redactServerProblem(GebwebApp app, dict<string, any> request, dict<string, any> response): dict<string, any> {
+    int status = (response["status"] ?? 200) as int;
+    let body = response["body"] ?? null;
+    if (status < 500 || !(body instanceof string) || !isProblemJson(response)) {
+        return response;
+    }
+    any parsed = null;
+    try {
+        parsed = json.parse(body as string);
+    } catch (Error e) {
+        return response;
+    }
+    if (!(parsed instanceof dict)) {
+        return response;
+    }
+    let problem = parsed as dict<string, any>;
+    let detail = problem["detail"] ?? null;
+    if (detail == null || detail == SERVER_ERROR_DETAIL) {
+        return response;
+    }
+    string method = (request["method"] ?? "") as string;
+    string path = (request["path"] ?? "") as string;
+    logAt(
+        app,
+        "error",
+        "${status} on ${method} ${path}: ${detail}",
+        {"method": method, "path": path, "status": status, "detail": detail}
+    );
+    problem["detail"] = SERVER_ERROR_DETAIL;
+    dict<string, any> out = response.copy();
+    out["body"] = json.stringify(problem);
+    return out;
+}
+
+func isProblemJson(dict<string, any> response): bool {
+    let headers = response["headers"] ?? null;
+    if (!(headers instanceof dict)) {
+        return false;
+    }
+    for (name, value in headers as dict<string, any>) {
+        if ((name as string).lower() == "content-type" && value instanceof string) {
+            return (value as string).lower().startsWith("application/problem+json");
+        }
+    }
+    return false;
 }
 
 func dispatchInScope(GebwebApp app, dict<string, any> request): dict<string, any> {

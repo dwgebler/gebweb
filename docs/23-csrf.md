@@ -7,9 +7,11 @@ state-changing request also supplies the application's CSRF token. Enable it
 with a `csrf` section in `config/services.yaml`. It is opt-in: without it, the
 CSRF wrapper passes requests through.
 
-Gebweb controller routes and generated resource routes check POST, PUT, PATCH
-and DELETE unless marked `@CsrfExempt`. GET, HEAD and OPTIONS do not require a
-submitted token. Keep state changes out of those safe methods.
+Gebweb controller routes and generated resource routes check every method
+except GET, HEAD, OPTIONS and TRACE unless marked `@CsrfExempt`, so custom
+verbs registered with `@Route` (such as `PURGE` or WebDAV methods) need a token
+too. The four safe methods do not require a submitted token. Keep state
+changes out of them.
 
 ## A protected form
 
@@ -171,7 +173,7 @@ Notebook
    current session. The token is available to that request as the
    view-context value `csrf`, and a successful wrapped response sets the new
    cookie.
-3. For POST/PUT/PATCH/DELETE, validation requires that existing cookie to be
+3. For any method other than GET, HEAD, OPTIONS and TRACE, validation requires that existing cookie to be
    valid for the current session, and a submitted token that verifies, has not
    expired and carries the same nonce. Comparisons are constant-time.
 4. A non-empty `X-CSRF-Token` header takes precedence. Otherwise validation
@@ -194,7 +196,7 @@ get a new nonce bound to the new id, and tokens rendered before them stop
 working:
 
 - sign-out is a response that deletes the session cookie;
-- sign-in is a POST/PUT/PATCH/DELETE whose new session holds different data
+- sign-in is a request with a method other than GET, HEAD and OPTIONS whose new session holds different data
   from the old one, ignoring flash messages and form state, a successful
   `useOidc` callback, or any request whose save Gebweb rotated because the
   signed-in identity changed (see

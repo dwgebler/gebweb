@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Databases in a Gebweb 1.14.1 app: connections, SQL, entities, transactions,
+Databases in a Gebweb 1.15.0 app: connections, SQL, entities, transactions,
 migrations, test data and generated CRUD. Data access stays close to SQL; the
 language's `db` module (see the `geblang` skill) does the work underneath.
 
@@ -357,12 +357,19 @@ io.println("${client.get("/products/9").status} ${client.get("/products?limit=50
   (default `["read"]`), `writeGroups` (default `["write"]`). Fields the server
   controls, such as `id`, get read groups only, so a client's `id` is ignored.
 - List query: `limit` 1..100 (default 25), `offset` >= 0, `sort=field`,
-  `filter=field:value`; anything else is a 400.
+  `filter=field:value`, naming only fields the read groups expose; anything
+  else is a 400.
+- `@Policy("Entity")` methods `view`, `create`, `update` and `delete` gate the
+  generated routes. The list drops items `view` denies and then omits `total`.
+  Generated creates call `create(user, entity)`; a one-argument `create(user)`
+  is the type-level rule `@Can("create", ...)` runs and is skipped there.
+- Without `writeGroups` or any field in a write group, every field is
+  writable; startup warns about such resources outside dev.
 - A repository with `listCursor(Cursor): CursorPage<T>` switches LIST to
   `?after=` cursor paging.
 - A hand-written repository implements
   `gebweb.repository.Repository<T>` (`find`, `list`, `save`, `delete`, plus
-  optional `count` and `findBy`).
+  optional `count`, `findBy` and `findPage(criteria, page)`).
 - A controller route on the same method and path replaces a generated one.
 
 Manual: [repositories](https://geblang.com/gebweb/docs/repositories.html),

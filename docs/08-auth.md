@@ -632,13 +632,20 @@ In addition, generated routes call instance policies on a loaded entity:
 | Generated operation | Policy method |
 |---------------------|---------------|
 | GET one entity | `view(user, entity)` |
-| PUT or PATCH | `update(user, entity)` |
+| GET the list | `view(user, entity)` for each item |
+| POST, or PUT to an id with no row | `create(user, entity)` |
+| PUT or PATCH an existing row | `update(user, entity)` |
 | DELETE | `delete(user, entity)` |
 
 Each is optional: a missing `view` policy leaves GET unrestricted even if
-`update` exists. Listing and creating are not checked per row, so scope list
-queries in the repository. A class-level `@Can("create", "Doc")` applies to
-every generated route, not only POST. The policy is looked up by the entity's
+`update` exists. The list leaves out the items `view` denies and then omits
+`total`; see [Paging](06-repositories.md#paging). `create` receives the new
+entity with the request body applied, before validation and before `save`, so
+it can check fields such as an owner id. Generated routes call `create` only
+when it takes the entity as well as the user: a one-argument `create(user)` is
+the type-level rule that `@Can("create", "Doc")` runs, so the two shapes do not
+conflict. A class-level `@Can("create", "Doc")` applies to every generated
+route, not only POST. The policy is looked up by the entity's
 class name; a policy for a base class does not cover subclasses.
 
 ## Browser sessions and CSRF

@@ -309,8 +309,9 @@ func serveScaffold(t *testing.T, bin, project, typ string) {
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	waitErr := cmd.Wait()
+	// Wait closes the stdout pipe, so the reader must reach EOF first.
 	<-done
+	waitErr := cmd.Wait()
 	if waitErr != nil {
 		t.Fatalf("server exit: %v\n%s\n%s", waitErr, out.String(), stderr.String())
 	}

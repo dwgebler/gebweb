@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Complete patterns for Gebweb 1.14.1, each tested on both Geblang backends.
+Complete patterns for Gebweb 1.15.0, each tested on both Geblang backends.
 They follow the manual's
 [best practices](https://geblang.com/gebweb/docs/best-practices.html): typed
 input at the boundary, decisions in services, SQL in repositories,
