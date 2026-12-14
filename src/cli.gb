@@ -208,7 +208,7 @@ export func redirectResponse(dict<string, any> request, string domain, string tl
  * one at startup) to `path` so it can be added to a local trust
  * store. Returns false when the server has no exportable certificate.
  */
-export func writeCertFile(int handle, string path): bool {
+export func writeCertFile(http.ServerHandle handle, string path): bool {
     let pemValue = http.serverCert(handle);
     if (pemValue == null || (pemValue as string).isEmpty()) {
         return false;
@@ -221,7 +221,7 @@ export func writeCertFile(int handle, string path): bool {
  * for graceful drain. */
 func startHttpSidecar(appmod.GebwebApp app, dict<string, any> cfg, string mode, string host, string httpPort, string tlsPort, string domain): string {
     if (mode == "redirect") {
-        int handle = http.listen(host + ":" + httpPort, func(dict<string, any> request): dict<string, any> {
+        http.ServerHandle handle = http.listen(host + ":" + httpPort, func(dict<string, any> request): dict<string, any> {
             return redirectResponse(request, domain, tlsPort);
         }, listenOpts(cfg));
         appmod.trackServerHandle(app, handle);
@@ -377,7 +377,7 @@ func serveConfigured(appmod.GebwebApp app, dict<string, any> cfg): void {
         }
         string sidecar = startHttpSidecar(app, cfg, httpMode == "" ? "redirect" : httpMode, host, httpPort, tlsPort, domain);
         string extra = sidecar == "" ? "" : "; " + sidecar;
-        int handle = appmod.listen(app, host + ":" + tlsPort, listenOpts(cfg, {"tls": tls}));
+        http.ServerHandle handle = appmod.listen(app, host + ":" + tlsPort, listenOpts(cfg, {"tls": tls}));
         appmod.logAt(app, "info", "serving https://" + domain + ":" + tlsPort + " (LetsEncrypt" + extra + ")" + bannerTail);
         waitUntilStopped(app, handle);
         return;
@@ -385,7 +385,7 @@ func serveConfigured(appmod.GebwebApp app, dict<string, any> cfg): void {
     if (selfSigned) {
         string sidecar = startHttpSidecar(app, cfg, httpMode, host, httpPort, tlsPort, "");
         string extra = sidecar == "" ? "" : "; " + sidecar;
-        int handle = appmod.listen(app, host + ":" + tlsPort, listenOpts(cfg, {"tls": {"selfSigned": true}}));
+        http.ServerHandle handle = appmod.listen(app, host + ":" + tlsPort, listenOpts(cfg, {"tls": {"selfSigned": true}}));
         string certOut = cfg["certOut"] as string;
         if (!certOut.isEmpty()) {
             if (writeCertFile(handle, certOut)) {
@@ -398,13 +398,13 @@ func serveConfigured(appmod.GebwebApp app, dict<string, any> cfg): void {
         waitUntilStopped(app, handle);
         return;
     }
-    int handle = appmod.listen(app, host + ":" + httpPort, listenOpts(cfg));
+    http.ServerHandle handle = appmod.listen(app, host + ":" + httpPort, listenOpts(cfg));
     appmod.logAt(app, "info", "serving http://" + shown + ":" + httpPort + bannerTail);
     waitUntilStopped(app, handle);
 }
 
 /* The banner follows the bind so it never announces a server that is not yet listening. */
-func waitUntilStopped(appmod.GebwebApp app, int handle): void {
+func waitUntilStopped(appmod.GebwebApp app, http.ServerHandle handle): void {
     http.wait(handle);
     appmod.awaitShutdown(app);
     if (app.opsStore.get("signalShutdown") == true) {

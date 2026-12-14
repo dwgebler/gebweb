@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Databases in a Gebweb 1.15.0 app: connections, SQL, entities, transactions,
+Databases in a Gebweb 1.15.1 app: connections, SQL, entities, transactions,
 migrations, test data and generated CRUD. Data access stays close to SQL; the
 language's `db` module (see the `geblang` skill) does the work underneath.
 

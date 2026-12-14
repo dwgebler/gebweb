@@ -24,7 +24,7 @@ Every example in it runs as shown.
 ## Install Gebweb
 
 Install the [Geblang toolchain](https://github.com/dwgebler/geblang), version
-1.49.0 or later, first.
+1.51.1 or later, first.
 Gebweb has two parts: the framework package that your program imports and an
 optional CLI for creating, developing, and building projects.
 
@@ -34,7 +34,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.15.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.15.1
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -75,7 +75,7 @@ In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.15.0
+geblang install github.com/dwgebler/gebweb@v1.15.1
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is
@@ -532,7 +532,7 @@ as `tls`, `maxConcurrent`, `queueSize`, `onOverload` and `trustedProxies`.
 - `gebweb.cli.checkArgs(list<string> args, dict<string, any> opts = {}): dict<string, any>`
 - `gebweb.connection(GebwebApp app, string name = "default"): db.Connection`
 - `gebweb.serve(GebwebApp app, string address, ?dict<string, any> opts = null): void`
-- `gebweb.listen(GebwebApp app, string address, ?dict<string, any> opts = null): int`
+- `gebweb.listen(GebwebApp app, string address, ?dict<string, any> opts = null): http.ServerHandle`
 - `gebweb.dispatcher(GebwebApp app): callable`
 - `gebweb.routes(GebwebApp app): list<dict<string, any>>`
 - `gebweb.TestClient(GebwebApp app): TestClient`

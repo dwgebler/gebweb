@@ -462,6 +462,11 @@ Inheritance and include chains are limited to 128 templates and may not form
 a cycle; a template that breaks a rule fails its own render without affecting
 others.
 
+Template names, including names given to `include` and `extends`, are paths
+inside the views directory. A name that is absolute, contains a `..` segment,
+or resolves through a symlink to a file outside the directory fails with a
+`RuntimeError`, so a name built from request data cannot read other files.
+
 ## Configuration
 
 The `views` section in `config/services.yaml` attaches the view engine at

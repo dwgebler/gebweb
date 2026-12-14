@@ -503,6 +503,34 @@ class LoggerSinksTest extends test.Test {
     }
 
     @test
+    func statsStayReadableWhileRetriesSetAndClearPendingBatches(): void {
+        let fake = startFakeAws();
+        let app = this.configured(
+            "logger:\n  driver: s3\n  bucket: logs\n  region: us-east-1\n  endpoint: \"" + (fake["url"] as string) + "/fail\"\n  accessKey: AKIDTEST\n  secretKey: secret\n  flushMs: 1\n  batchSize: 1\n"
+        );
+        let err = io.captureStderr();
+        int reads = 0;
+        int fellBack = 0;
+        try {
+            for (let i = 0; i < 20; i = i + 1) {
+                appmod.logAt(app, "info", "entry ${i}");
+            }
+            int deadline = time.monotonic() + 10000;
+            while ((this.stats(app, "s3")["fallback"] as int) < 20 && time.monotonic() < deadline) {
+                reads += 1;
+            }
+            fellBack = this.stats(app, "s3")["fallback"] as int;
+        } finally {
+            io.close(err);
+            http.close(fake["server"]);
+            gebweb.shutdown(app);
+        }
+
+        this.assertEquals(20, fellBack);
+        this.assertTrue(reads > 0);
+    }
+
+    @test
     func shutdownFlushesQueuedEntriesBeforeTheConnectionCloses(): void {
         string dbPath = this.dir + "/shutdown.db";
         let app = this.configured(

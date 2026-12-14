@@ -22,7 +22,7 @@ module gebweb.response;
  *
  *   @Get("/events")
  *   func events(): dict<string, any> {
- *       return gebweb.stream(func(int handle): void {
+ *       return gebweb.stream(func(http.StreamHandle handle): void {
  *           http.streamWrite(handle, "hello\n");
  *           http.streamFlush(handle);
  *           http.streamClose(handle);
@@ -38,6 +38,8 @@ import io;
 import path as natpath;
 import web;
 import web.http as http;
+import encoding;
+import re;
 
 const DEFAULT_MIME = "application/octet-stream";
 
@@ -102,6 +104,16 @@ export func html(any body, int status = 200, ?dict<string, any> headers = null):
     };
 }
 
+/** Builds an RFC 6266 attachment header: an escaped ASCII filename, plus filename* when the name is not ASCII. */
+func attachmentDisposition(string name): string {
+    string ascii = re.replace("[^\\x20-\\x7e]", "_", name);
+    string header = "attachment; filename=\"" + ascii.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    if (ascii == name) {
+        return header;
+    }
+    return header + "; filename*=UTF-8''" + encoding.urlEncode(name).replace("+", "%20");
+}
+
 /**
  * Build a response that serves the file at `path`. The engine streams
  * the file with HTTP conditional-request semantics (HEAD, Range,
@@ -140,7 +152,7 @@ export func file(string path, ?dict<string, any> opts = null): dict<string, any>
         if (o.contains("filename")) {
             name = o["filename"] as string;
         }
-        h["Content-Disposition"] = "attachment; filename=\"" + name + "\"";
+        h["Content-Disposition"] = attachmentDisposition(name);
     }
     if (o.contains("headers")) {
         h = mergeHeaders(h, o["headers"] as dict<string, any>);
@@ -154,7 +166,7 @@ export func file(string path, ?dict<string, any> opts = null): dict<string, any>
 
 /**
  * Build a streaming response. The `handler` is invoked by the
- * underlying HTTP server with a stream handle (int) usable with
+ * underlying HTTP server with an `http.StreamHandle` usable with
  * `http.streamWrite(handle, chunk)`, `http.streamFlush(handle)`,
  * and `http.streamClose(handle)`. The handler runs after the
  * status line + headers have been flushed.

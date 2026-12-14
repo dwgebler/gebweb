@@ -1,0 +1,62 @@
+/**
+ * @title OIDC state is bound to its provider
+ * @summary A state cookie issued for one provider fails another provider's
+ * callback with invalid_state before any code exchange.
+ */
+import test;
+import encoding;
+import gebweb;
+import gebweb.oidc as oidc;
+
+class OidcProviderStateTest extends test.Test {
+    func provider(string name): oidc.OidcProvider {
+        return oidc.generic({
+            "name": name,
+            "issuer": "https://" + name + ".example",
+            "authEndpoint": "https://" + name + ".example/auth",
+            "tokenEndpoint": "http://127.0.0.1:1/" + name + "/token",
+            "clientId": "cid-" + name,
+            "clientSecret": "cs",
+        });
+    }
+
+    func callbackLocation(string target): string {
+        let app = gebweb.app([]);
+        gebweb.useOidc(app, {
+            "providers": [this.provider("a"), this.provider("b")],
+            "userResolver": func(dict<string, any> claims, oidc.OidcProvider p): dict<string, any> {
+                return {"id": claims["sub"]};
+            },
+            "stateSecret": "test-secret",
+        });
+        let flow = gebweb.oidcLoginUrl(app, "a", {
+            "headers": {"Host": "app.example"},
+            "path": "/",
+            "query": "",
+        });
+        string cookie = flow["stateCookie"] as string;
+        string state = cookie.split(".")[0] as string;
+        let client = gebweb.TestClient(app);
+        let r = client.request(
+            "GET",
+            "/auth/" + target + "/callback?code=x&state=" + encoding.urlEncode(state),
+            null,
+            {"Cookie": "geb_oidc=" + cookie}
+        );
+        return r.headers["Location"] as string;
+    }
+
+    @test
+    func anotherProvidersCallbackRejectsTheState(): void {
+        string location = this.callbackLocation("b");
+
+        this.assertEquals("/login?error=invalid_state", location);
+    }
+
+    @test
+    func theIssuingProvidersCallbackAcceptsTheState(): void {
+        string location = this.callbackLocation("a");
+
+        this.assertEquals("/login?error=token_exchange_failed", location);
+    }
+}

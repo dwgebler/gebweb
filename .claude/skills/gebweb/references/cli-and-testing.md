@@ -3,7 +3,7 @@
 <!-- doctest:strict -->
 
 The `gebweb` command, in-process testing with `TestClient`, and serving in
-production, for Gebweb 1.15.0. The `gebweb` binary runs `geblang`, so both
+production, for Gebweb 1.15.1. The `gebweb` binary runs `geblang`, so both
 must be on `$PATH`; `gebweb help <command>` prints version-matched help.
 
 ## The gebweb CLI

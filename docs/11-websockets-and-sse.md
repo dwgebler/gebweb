@@ -67,7 +67,7 @@ they happen, stream them yourself:
 ```gb
 @Get("/ticks")
 func ticks(): dict<string, any> {
-    return this.stream(func(int handle): void {
+    return this.stream(func(http.StreamHandle handle): void {
         for (i in 1..4) {
             http.streamWrite(handle, "data: tick ${i}\n\n");
             http.streamFlush(handle);

@@ -435,7 +435,7 @@ expired claims rejected
 | `gebweb.oidcLoginUrl(app, name, requestDict)` | Generate `{url, stateCookie}`. |
 | `gebweb.oidcGoogle` / `oidcGithub` / `oidcGeneric` | Construct provider values. |
 | `gebweb.OidcProvider` | Alias of the provider class. |
-| `gebweb.oidc.verifyState(cookie, state, secret)` | Recover verifier on a valid state/signature; empty string otherwise. |
+| `gebweb.oidc.verifyState(provider, cookie, state, secret)` | Recover the verifier when the cookie was issued for `provider` and its state and signature are valid; empty string otherwise. |
 | `gebweb.oidc.exchangeCode(provider, code, redirectUri, verifier)` | Lower-level token exchange. |
 | `gebweb.oidc.resolveClaims(provider, tokens)` | Resolve/validate OIDC or GitHub claims. |
 | `gebweb.oidc.validateIdTokenClaims(provider, claims, nowSec)` | Claim checks only. |

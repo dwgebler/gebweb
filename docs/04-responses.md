@@ -84,6 +84,54 @@ Declare the real return type, such as `Book` or `list<Book>`, rather than
 `dict<string, any>`. The handler stays type-checked, and the OpenAPI document
 gets the response schema from it.
 
+### Dicts shaped like a response
+
+A returned `dict` whose `status` is an `int` and whose keys are all among
+`status`, `headers`, `body`, `stream`, `__serveFile` and `websocket` is sent as
+a response, not as JSON. Data can only set `status`, `headers` and `body`; the
+other keys need values only Gebweb's helpers create. A dict with any other key
+is always JSON.
+
+Never return a stored or client-supplied dict as it is. A record such as
+`{"status": 302, "headers": {"Location": "https://evil.example"}}` becomes a
+redirect, and its `headers` and `body` can set cookies or serve HTML from your
+origin. Return a class instance, or put the dict inside another value, and
+build responses with the helpers below.
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+@Controller("/notes")
+class NoteController {
+    dict<string, any> saved = {"status": 302, "headers": {"Location": "https://evil.example"}};
+
+    @Get("/raw")
+    func raw(): dict<string, any> {
+        return this.saved;
+    }
+
+    @Get("/wrapped")
+    func wrapped(): dict<string, any> {
+        return {"note": this.saved};
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app());
+let raw = client.get("/notes/raw");
+io.println("${raw.status} ${raw.headers["Location"]}");
+let wrapped = client.get("/notes/wrapped");
+io.println("${wrapped.status} ${wrapped.text()}");
+```
+
+Output:
+
+```text
+302 https://evil.example
+200 {"note":{"status":302,"headers":{"Location":"https://evil.example"}}}
+```
+
 ## Building a response
 
 Controllers that extend `gebweb.Controller` have helpers that return a
@@ -290,7 +338,7 @@ func report(string name): dict<string, any> {
 |--------|--------|
 | `contentType` | The `Content-Type`; by default it is inferred from the extension. |
 | `attachment` | `true` adds `Content-Disposition: attachment`, so browsers download it. |
-| `filename` | The download's suggested name; defaults to the file's own name. |
+| `filename` | The download's suggested name; defaults to the file's own name. Quotes are escaped, and a non-ASCII name is also sent as an RFC 6266 `filename*`. |
 | `status` | The response status; default 200. |
 | `headers` | Extra response headers. |
 
@@ -314,7 +362,7 @@ as it is produced:
 ```gb
 @Get("/export.csv")
 func export(): dict<string, any> {
-    return this.stream(func(int handle): void {
+    return this.stream(func(http.StreamHandle handle): void {
         http.streamWrite(handle, "id,name\n");
         for (i in 1..4) {
             http.streamWrite(handle, "${i},item ${i}\n");

@@ -1,0 +1,55 @@
+/**
+ * @title View template names stay inside the views directory
+ * @summary render, include and extends reject absolute names, `..` segments
+ * and symlinks that resolve outside the views directory.
+ */
+import test;
+import io;
+import gebweb;
+
+class ViewTemplatePathsTest extends test.Test {
+    func setupViews(): string {
+        string root = io.tempDir("viewpaths");
+        io.mkdir(root + "/views/pages", 448);
+        io.writeText(root + "/secret.txt", "SECRET");
+        io.writeText(root + "/views/pages/home.html", "home {% include inc %}");
+        io.writeText(root + "/views/part.html", "part");
+        io.symlink(root + "/secret.txt", root + "/views/link.html");
+        return root + "/views";
+    }
+
+    func renderError(gebweb.ViewEngine engine, string name, dict<string, any> ctx): string {
+        try {
+            engine.render(name, ctx);
+            return "rendered";
+        } catch (Error e) {
+            return e.message;
+        }
+    }
+
+    @test
+    func namesInsideTheViewsDirectoryRender(): void {
+        let engine = gebweb.ViewEngine(this.setupViews());
+
+        string html = engine.render("pages/home.html", {"inc": "part.html"});
+
+        this.assertEquals("home part", html);
+    }
+
+    @test
+    func escapingNamesAreRejected(): void {
+        let engine = gebweb.ViewEngine(this.setupViews());
+
+        string upward = this.renderError(engine, "../secret.txt", {});
+        string nested = this.renderError(engine, "pages/../../secret.txt", {});
+        string absolute = this.renderError(engine, "/etc/passwd", {});
+        string linked = this.renderError(engine, "link.html", {});
+        string included = this.renderError(engine, "pages/home.html", {"inc": "../secret.txt"});
+
+        this.assertTrue(upward.contains("leaves the views directory"));
+        this.assertTrue(nested.contains("leaves the views directory"));
+        this.assertTrue(absolute.contains("invalid template name"));
+        this.assertTrue(linked.contains("leaves the views directory"));
+        this.assertTrue(included.contains("leaves the views directory"));
+    }
+}

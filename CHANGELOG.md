@@ -1,5 +1,41 @@
 # Gebweb changelog
 
+## 1.15.1
+
+Requires Geblang 1.51.1 or later.
+
+### Changed
+
+- Breaking: `gebweb.listen` returns an `http.ServerHandle`, not an `int`, and
+  a `gebweb.stream` / `this.stream` handler receives an `http.StreamHandle`.
+  Geblang 1.51.1 makes resource handles opaque values. Replace
+  `int handle = gebweb.listen(...)` with `http.ServerHandle handle = ...` or
+  `let handle = ...`, and type a stream handler's parameter as
+  `http.StreamHandle` (or `any`).
+
+### Security
+
+- The OIDC state cookie is signed for the provider that issued it, and a
+  callback for any other provider rejects it with `invalid_state`.
+  `gebweb.oidc.verifyState` now takes the provider as its first argument.
+- View template names, including `include` and `extends` targets, must stay
+  inside the views directory. A name with `..`, an absolute path or a symlink
+  out of the directory fails, so a name built from request data cannot read
+  other files.
+- `gebweb.file` escapes quotes in the `filename` option and sends non-ASCII
+  names as `filename*`. A download name from data could add parameters to the
+  `Content-Disposition` header and change the saved name and extension.
+- The Responses chapter documents that a returned dict whose keys are all
+  response keys (`status`, `headers`, `body`, ...) with an `int` status is
+  sent as a response, not JSON. Returning a stored or client-supplied dict as
+  it is can let that data set the status, headers and body, for example a
+  redirect to another site. Return a class instance or wrap the dict.
+
+### Fixed
+
+- `gebweb.loggerStats` no longer fails with "cannot cast null to list" when a
+  queued log sink finishes retrying a batch while the stats are being read.
+
 ## 1.15.0
 
 ### Added

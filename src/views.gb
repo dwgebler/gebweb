@@ -1243,6 +1243,14 @@ func error(string message): any {
     return errors.new("RuntimeError", message);
 }
 
+func resolveRealPath(string p): string {
+    try {
+        return path.real(p);
+    } catch (Error e) {
+        return "";
+    }
+}
+
 /* --------------------------------------------------------------- *
  *  Renderer
  *
@@ -1977,9 +1985,30 @@ export class ViewEngine {
         this._cacheLock = sync.RWMutex();
     }
 
+    /** Resolves a template name to its path, rejecting absolute names and `..` segments. */
+    func templatePath(string name): string {
+        if (name.isEmpty() || name.startsWith("/") || name.contains("\\") || name.contains("\0")) {
+            throw error("views: invalid template name \"${name}\"");
+        }
+        for (segment in name.split("/")) {
+            if (segment == "..") {
+                throw error("views: template name \"${name}\" leaves the views directory");
+            }
+        }
+        return this.dir + "/" + name;
+    }
+
+    func requireContained(string name, string path): void {
+        string root = resolveRealPath(this.dir);
+        string real = resolveRealPath(path);
+        if (!real.isEmpty() && !root.isEmpty() && real != root && !real.startsWith(root + "/")) {
+            throw error("views: template name \"${name}\" leaves the views directory");
+        }
+    }
+
     /** Load and compile a template; in dev a changed source recompiles, in a built binary the cache is permanent. */
     func load(string name): View {
-        string path = this.dir + "/" + name;
+        string path = this.templatePath(name);
         any cached = null;
         bool hit = false;
         this._cacheLock.rLock();
@@ -1995,6 +2024,7 @@ export class ViewEngine {
             return cached as View;
         }
         /* Compile outside the lock; store under the write lock (production double-checks, dev refreshes). */
+        this.requireContained(name, path);
         int mtime = this._dev ? this.fileMtime(path) : 0;
         string source = io.readText(path);
         let tokens = tokenize(source);

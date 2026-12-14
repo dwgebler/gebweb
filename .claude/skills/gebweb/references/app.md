@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-The programming model of a Gebweb 1.15.0 application. Every example runs on
+The programming model of a Gebweb 1.15.1 application. Every example runs on
 both Geblang backends. Each section links its manual chapter, which has the
 full option tables.
 

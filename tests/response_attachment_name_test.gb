@@ -1,0 +1,47 @@
+/**
+ * @title Attachment download names are escaped
+ * @summary gebweb.file escapes quotes in the download name and adds an RFC 6266
+ * filename* for non-ASCII names, so a name cannot add header parameters.
+ */
+import test;
+import io;
+import gebweb;
+
+class AttachmentNameController {
+    string path;
+
+    func AttachmentNameController(string path) {
+        this.path = path;
+    }
+
+    @Get("/dl")
+    func dl(string name): dict<string, any> {
+        return gebweb.file(this.path, {"attachment": true, "filename": name});
+    }
+}
+
+class ResponseAttachmentNameTest extends test.Test {
+    func disposition(string encodedName): string {
+        string file = io.tempDir("dl") + "/data.txt";
+        io.writeText(file, "x");
+        let client = gebweb.TestClient(gebweb.app([AttachmentNameController(file)]));
+        return client.get("/dl?name=" + encodedName).headers["Content-Disposition"] as string;
+    }
+
+    @test
+    func quotesInTheNameAreEscaped(): void {
+        string header = this.disposition("a.txt%22%3B%20filename*%3DUTF-8%27%27evil.html");
+
+        this.assertEquals("attachment; filename=\"a.txt\\\"; filename*=UTF-8''evil.html\"", header);
+    }
+
+    @test
+    func nonAsciiNamesGetFilenameStar(): void {
+        string header = this.disposition("r%C3%A9sum%C3%A9%20v2.pdf");
+
+        this.assertEquals(
+            "attachment; filename=\"r_sum_ v2.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20v2.pdf",
+            header
+        );
+    }
+}

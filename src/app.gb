@@ -761,7 +761,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
         }
         let cookies = readCookies((request["headers"] ?? {}) as dict<string, any>);
         let stateCookie = cookies.contains("geb_oidc") ? (cookies["geb_oidc"] as string) : "";
-        let verifier = oidcmod.verifyState(stateCookie, query["state"] as string, cfg.stateSecret);
+        let verifier = oidcmod.verifyState(provider, stateCookie, query["state"] as string, cfg.stateSecret);
         if (verifier.isEmpty()) {
             return oidcFailure(
                 app,
@@ -5925,7 +5925,7 @@ func normalizeDispatchResponse(any response): dict<string, any> {
 
 /** Serve the app on `address`, blocking until shutdown completes. `opts` takes the `http.listen` options. */
 export func serve(GebwebApp app, string address, ?dict<string, any> opts = null): void {
-    int handle = listen(app, address, opts);
+    http.ServerHandle handle = listen(app, address, opts);
     http.wait(handle);
     awaitShutdown(app);
 }
@@ -5960,7 +5960,7 @@ func serverOpts(GebwebApp app, ?dict<string, any> opts): dict<string, any> {
 }
 
 /** Start the app on `address` in the background; returns an `http.shutdown` / `http.close` handle. `opts` matches `serve`. */
-export func listen(GebwebApp app, string address, ?dict<string, any> opts = null): int {
+export func listen(GebwebApp app, string address, ?dict<string, any> opts = null): http.ServerHandle {
     startup(app);
     if (app.opsStore.compareAndSet("started", null, true)) {
         try {
@@ -5970,7 +5970,7 @@ export func listen(GebwebApp app, string address, ?dict<string, any> opts = null
             throw error;
         }
     }
-    int handle = http.listen(address, dispatcher(app), serverOpts(app, opts));
+    http.ServerHandle handle = http.listen(address, dispatcher(app), serverOpts(app, opts));
     app.opsStore.set("serving", true);
     if (app.eventConfig != null) {
         (app.eventConfig as eventsmod.EventConfig).frozen = true;
@@ -5989,7 +5989,7 @@ export func listen(GebwebApp app, string address, ?dict<string, any> opts = null
  * calls this itself; register auxiliary listeners (HTTP-to-HTTPS
  * redirects, extra ports) here too.
  */
-export func trackServerHandle(GebwebApp app, int handle): void {
+export func trackServerHandle(GebwebApp app, http.ServerHandle handle): void {
     list<any> handles = [];
     let existing = app.opsStore.get("serverHandles");
     if (existing != null && existing instanceof list) {
@@ -6029,7 +6029,7 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
         int phase = time.monotonic();
         for (handle in handles as list<any>) {
             int remaining = deadline - time.monotonic();
-            http.shutdown(handle as int, remaining > 0 ? remaining : 1);
+            http.shutdown(handle as http.ServerHandle, remaining > 0 ? remaining : 1);
         }
         if (firstShutdown) {
             if (time.monotonic() >= deadline) {

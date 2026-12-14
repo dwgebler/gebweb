@@ -82,7 +82,7 @@ class StateVerificationTest extends test.Test {
         let url = r["url"] as string;
         let tail = url.substring(url.indexOf("state=") + 6, url.length());
         let state = tail.indexOf("&") >= 0 ? tail.substring(0, tail.indexOf("&")) : tail;
-        let verifier = oidc.verifyState(cookie, state, "s");
+        let verifier = oidc.verifyState(p, cookie, state, "s");
         this.assertFalse(verifier.isEmpty());
     }
 
@@ -93,7 +93,7 @@ class StateVerificationTest extends test.Test {
         let cookie = r["stateCookie"] as string;
         let parts = cookie.split(".");
         let state = parts[0] as string;
-        this.assertEquals("", oidc.verifyState(cookie, state, "wrong-secret"));
+        this.assertEquals("", oidc.verifyState(p, cookie, state, "wrong-secret"));
     }
 
     @test
@@ -102,7 +102,22 @@ class StateVerificationTest extends test.Test {
         let r = oidc.loginUrl(p, "https://a/cb", "s");
         let cookie = r["stateCookie"] as string;
         let tampered = cookie + "xxx";
-        this.assertEquals("", oidc.verifyState(tampered, "anything", "s"));
+        this.assertEquals("", oidc.verifyState(p, tampered, "anything", "s"));
+    }
+
+    @test
+    func verifyStateRejectsCookieIssuedForAnotherProvider(): void {
+        let google = oidc.google("cid", "cs");
+        let github = oidc.github("cid", "cs");
+        let r = oidc.loginUrl(google, "https://a/cb", "s");
+        let cookie = r["stateCookie"] as string;
+        let state = cookie.split(".")[0] as string;
+
+        string forGithub = oidc.verifyState(github, cookie, state, "s");
+        string forGoogle = oidc.verifyState(google, cookie, state, "s");
+
+        this.assertEquals("", forGithub);
+        this.assertFalse(forGoogle.isEmpty());
     }
 
     @test
@@ -110,7 +125,7 @@ class StateVerificationTest extends test.Test {
         let p = oidc.google("cid", "cs");
         let r = oidc.loginUrl(p, "https://a/cb", "s");
         let cookie = r["stateCookie"] as string;
-        this.assertEquals("", oidc.verifyState(cookie, "different-state", "s"));
+        this.assertEquals("", oidc.verifyState(p, cookie, "different-state", "s"));
     }
 }
 
