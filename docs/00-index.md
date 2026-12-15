@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.15.1 with Geblang 1.51.1 or later. Consult the
+This manual documents Gebweb 1.16.0 with Geblang 1.53.0 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 
@@ -73,6 +73,7 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | Chapter | Covers |
 |---------|--------|
 | [Getting started](01-getting-started.md) | Installation, a first API and application construction. |
+| [Project layout](01a-project-layout.md) | One file, flat modules, namespaced modules by concern, discovery and tests. |
 | [Configuration](29-services-yaml.md) | `config/services.yaml` sections, environment files, parameters, services, bindings and secrets. |
 | [Routing and decorators](02-routing.md) | HTTP methods, prefixes, path parameters and route metadata. |
 | [Parameter binding](03-parameter-binding.md) | Typed path, query, body and header inputs. |
@@ -87,7 +88,7 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | Chapter | Covers |
 |---------|--------|
 | [Repositories and `@ApiResource`](06-repositories.md) | Repository contracts, generated CRUD routes and pagination. |
-| [Database connections and concurrency](06b-database-connections.md) | Pool ownership, sizing, admission limits, workers and shutdown. |
+| [Database connections and concurrency](06b-database-connections.md) | Pool ownership, sizing, admission limits, workers, multiple databases and shutdown. |
 | [Request transactions](06c-transactions.md) | `@Transactional`, commit and rollback rules, joining repositories and jobs, test rollback. |
 | [Entities and repositories](06d-entities.md) | Raw SQL mapped to classes, `@Entity`, `SqlRepository<T>`, criteria, paging, relations, transactions and `@ApiResource`. |
 | [Factories and seeders](06e-factories-and-seeders.md) | `Factory<T>` definitions, states, sequences and related rows, seeders, `gebweb db seed` and test rollback. |
@@ -114,7 +115,7 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 |---------|--------|
 | [Authentication, JWTs and authorization](08-auth.md) | Authenticators, user injection, signed tokens, roles and policies. |
 | [Security](27-security.md) | Browser headers, CSP, HSTS, request limits and related security guides. |
-| [Web application firewall](27a-waf.md) | Rules, exclusions, body limits, client identity, logging and bans. |
+| [Web application firewall and abuse guard](27a-waf.md) | Request guards: rolling out, tuning, custom rules, bans and the abuse guard. |
 | [Signed URLs](27b-signed-urls.md) | Expiring HMAC-signed links, `@ValidSignature`, key rotation and absolute links. |
 | [Multi-tenancy](31-multi-tenancy.md) | Trusted tenant resolution, injection and repository scoping. |
 | [Feature flags](31a-feature-flags.md) | `@Feature` gating, rollout percentages, allow-lists, environment overrides, stores and the view helper. |

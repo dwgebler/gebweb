@@ -353,19 +353,34 @@ export func main(list<string> args): int {
 
 The worker sends framework diagnostics to stderr, keeping stdout available for
 operator-command results; a destination is the one logger setting the `logger`
-section cannot express. `gebweb.shutdown` closes the configured connection. A finite smoke run on an empty queue returns without
-starting a listener:
+section cannot express. `gebweb.shutdown` closes the configured connection.
+Like serving, the worker runs discovery first, so the `@Tag("job.handler")`
+class is registered before any job is claimed. A finite run drains the queued
+job and returns without starting a listener:
 
+<!-- doctest:code-config like the worker, the producer logs to stderr to keep stdout for the results -->
 <!-- doctest:run -->
 ```gb
+import gebweb;
 import io;
+import log;
+import welcome_app;
 import welcome_worker;
 
+let app = welcome_app.build();
+gebweb.useLogger(app, log.stderr());
+gebweb.enqueue(app, "welcome", {"userId": "u-2", "name": "Grace"});
+
 io.println(welcome_worker.main(["--once"]));
+
+let receipt = gebweb.connection(app).queryOne("SELECT message FROM receipts WHERE user_id = 'u-2'");
+io.println(receipt["message"]);
+gebweb.shutdown(app);
 ```
 
 ```text
 0
+Welcome, Grace
 ```
 
 ```sh
@@ -527,6 +542,19 @@ above database latency and heartbeat intervals. `reclaimAfterMs: 0` disables
 recovery and logs a warning; it does not make external effects exactly once.
 
 ## Inspection and dead-letter recovery
+
+The worker logs the queue events that need attention through the app's
+logger; successful work logs nothing. The message is the event name; the
+fields carry the job's `jobId`, `name`, `queue`, `sequence` (the attempt),
+`error` and `durationMs` where they apply:
+
+| Level | Events |
+|-------|--------|
+| `warn` | `job.retry`, `job.failed`, `job.lost`, `job.finish_failed`, `claim.lost`, `worker.store_error`, `schedule.failed`, and `worker.stopped` with an error. |
+| `info` | `claims.recovered`. |
+
+A failing handler therefore shows in the log on its first attempt; the
+helpers below show the stored history.
 
 Import `gebweb.jobs as jobsmod` for the compatibility inspection helpers:
 

@@ -1,0 +1,127 @@
+/**
+ * @title WAF scan limit
+ * @summary A body larger than `maxScanBytes` is not signature-scanned and is
+ * reported as a `scanLimit` match that logs by default; other targets are
+ * still scanned.
+ */
+import test;
+import store;
+import gebweb;
+
+class ScanLimitController {
+    @Post("/submit")
+    func submit(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func rejection(dict<string, any> opts): string {
+    try {
+        gebweb.waf(opts);
+    } catch (ValueError e) {
+        return e.message;
+    }
+    return "accepted";
+}
+
+class WafScanLimitTest extends test.Test {
+    store.Store seen;
+
+    func setUp(): void {
+        this.seen = store.Store();
+    }
+
+    func client(dict<string, any> opts): any {
+        let seen = this.seen;
+        opts["logger"] = func(string line): void {
+            seen.set("lines", ((seen.get("lines") ?? "") as string) + line + "\n");
+        };
+        opts["onBlock"] = func(any request, dict<string, any> hit): void {
+            string detail = hit["rule"] == "scanLimit" ? "/${hit["value"]}" : "";
+            seen.set("hits", ((seen.get("hits") ?? "") as string) + "${hit["rule"]}/${hit["action"]}${detail} ");
+        };
+        let app = gebweb.app([ScanLimitController()]);
+        gebweb.before(app, gebweb.waf(opts));
+        return gebweb.TestClient(app);
+    }
+
+    func post(any c, string path, string body): int {
+        return c.request("POST", path, body, {"Content-Type": "text/plain"}).status;
+    }
+
+    func hits(): string {
+        return ((this.seen.get("hits") ?? "") as string).trim();
+    }
+
+    @test
+    func oversizedBodyIsLoggedAndNotScanned(): void {
+        let c = this.client({"maxScanBytes": 64});
+        string payload = "<script>alert(1)</script>" + "x".repeat(60);
+
+        let status = this.post(c, "/submit", payload);
+        string lines = (this.seen.get("lines") ?? "") as string;
+
+        this.assertEquals(200, status);
+        this.assertEquals("scanLimit/log/${(payload as bytes).length()}", this.hits());
+        this.assertTrue(lines.contains("rule=scanLimit target=body action=log"));
+    }
+
+    @test
+    func bodiesWithinTheLimitAreScanned(): void {
+        let c = this.client({"maxScanBytes": 64});
+
+        let status = this.post(c, "/submit", "<script>alert(1)</script>");
+
+        this.assertEquals(403, status);
+        this.assertEquals("xss/block", this.hits());
+    }
+
+    @test
+    func otherTargetsAreScannedWhenTheBodyIsTooLarge(): void {
+        let c = this.client({"maxScanBytes": 64});
+
+        let status = this.post(c, "/submit?q=%3Cscript%3E", "y".repeat(100));
+
+        this.assertEquals(403, status);
+        this.assertEquals("scanLimit/log/100 xss/block", this.hits());
+    }
+
+    @test
+    func scanLimitCanBlockOrBeCounted(): void {
+        let blocking = this.client({"maxScanBytes": 64, "actions": {"scanLimit": "block"}});
+        let blocked = this.post(blocking, "/submit", "z".repeat(65));
+        string blockHits = this.hits();
+        this.seen.set("hits", "");
+        let counting = this.client({"maxScanBytes": 64, "mode": "count"});
+        let counted = this.post(counting, "/submit", "z".repeat(65));
+
+        this.assertEquals(403, blocked);
+        this.assertEquals("scanLimit/block/65", blockHits);
+        this.assertEquals(200, counted);
+        this.assertEquals("scanLimit/log/65", this.hits());
+    }
+
+    @test
+    func zeroDisablesTheLimitAndTheDefaultIsOneMebibyte(): void {
+        let unlimited = this.client({"maxScanBytes": 0});
+        let scanned = this.post(unlimited, "/submit", "<script>" + "x".repeat(2000000));
+        string unlimitedHits = this.hits();
+        this.seen.set("hits", "");
+        let defaults = this.client({});
+        let large = this.post(defaults, "/submit", "<script>" + "x".repeat(1048576));
+
+        this.assertEquals(403, scanned);
+        this.assertEquals("xss/block", unlimitedHits);
+        this.assertEquals(200, large);
+        this.assertEquals("scanLimit/log/1048584", this.hits());
+    }
+
+    @test
+    func invalidLimitsAreRejected(): void {
+        let negative = rejection({"maxScanBytes": -1});
+        let text = rejection({"maxScanBytes": "1MB"});
+
+        this.assertTrue(negative.contains("maxScanBytes"));
+        this.assertTrue(text.contains("maxScanBytes"));
+    }
+}

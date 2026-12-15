@@ -1,0 +1,159 @@
+/**
+ * @title The auth section's loginPath
+ * @summary A failed authentication redirects requests that prefer HTML to the
+ * local loginPath with 303 and keeps 401 for other clients; authorization
+ * failures stay 403; onFailure wins; a non-local path fails at load.
+ */
+import test;
+import http;
+import io;
+import gebweb;
+import gebweb.authentication as auth;
+import config_hooks_donor as donor;
+
+class AuthLoginPathTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-login-path-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string extra): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"sqlite:" + this.dir + "/app.db\"\nauth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\n" + extra
+        );
+        let app = gebweb.app([donor.Pages], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func client(gebweb.GebwebApp app): gebweb.TestClient {
+        let client = gebweb.TestClient(app);
+        donor.seed(gebweb.connection(app));
+        return client;
+    }
+
+    @test
+    func aBrowserIsRedirectedToTheLoginPath(): void {
+        let client = this.client(this.configured("  loginPath: /auth/login\n"));
+
+        let response = client.request("GET", "/me", null, {
+            "Accept": "text/html,application/xhtml+xml",
+        });
+
+        response.assertStatus(303);
+        this.assertEquals("/auth/login", response.header("Location"));
+    }
+
+    @test
+    func clientsThatDoNotPreferHtmlKeepTheProblemResponse(): void {
+        let client = this.client(this.configured("  loginPath: /auth/login\n"));
+
+        let jsonFirst = client.request("GET", "/me", null, {
+            "Accept": "application/json, text/html",
+        });
+        let bare = client.request("GET", "/me", null, {});
+
+        jsonFirst.assertStatus(401);
+        bare.assertStatus(401);
+        this.assertEquals(null, bare.header("Location"));
+    }
+
+    @test
+    func aSignedInUserWithoutTheRoleStillGetsForbidden(): void {
+        let client = this.client(this.configured("  loginPath: /auth/login\n"));
+
+        let response = client.request("GET", "/admin", null, {
+            "Accept": "text/html",
+            "X-API-Key": "key-lin",
+        });
+
+        response.assertStatus(403);
+    }
+
+    @test
+    func withoutLoginPathABrowserGetsTheProblemResponse(): void {
+        let client = this.client(this.configured(""));
+
+        let response = client.request("GET", "/me", null, {"Accept": "text/html"});
+
+        response.assertStatus(401);
+    }
+
+    @test
+    func onFailureWinsOverLoginPath(): void {
+        let app = gebweb.app([donor.Pages], {"docs": false});
+        let reject = auth.CallbackAuthenticator(
+            "reject",
+            func(gebweb.Request request): auth.AuthResult { return auth.AuthResult("rejected"); }
+        );
+        gebweb.useAuth(app, donor.Member, [reject], {
+            "loginPath": "/auth/login",
+            "onFailure": func(gebweb.Request request, auth.AuthResult result): any {
+                return http.redirect("/custom", 302);
+            },
+        });
+
+        let response = gebweb.TestClient(app).request("GET", "/me", null, {"Accept": "text/html"});
+
+        response.assertStatus(302);
+        this.assertEquals("/custom", response.header("Location"));
+    }
+
+    @test
+    func useAuthTakesLoginPathInCode(): void {
+        let app = gebweb.app([donor.Pages], {"docs": false});
+        let reject = auth.CallbackAuthenticator(
+            "reject",
+            func(gebweb.Request request): auth.AuthResult { return auth.AuthResult("absent"); }
+        );
+        gebweb.useAuth(app, donor.Member, [reject], {"loginPath": "/signin"});
+
+        let response = gebweb.TestClient(app).request("GET", "/me", null, {"Accept": "text/html"});
+
+        response.assertStatus(303);
+        this.assertEquals("/signin", response.header("Location"));
+    }
+
+    @test
+    func aLoginPathThatIsNotLocalFailsInTheSection(): void {
+        string message = "";
+        try {
+            this.client(this.configured("  loginPath: \"//evil.example/login\"\n"));
+        } catch (Error error) {
+            message = error.message;
+        }
+
+        this.assertContains(message, "loginPath must be a local path");
+    }
+
+    @test
+    func useAuthRejectsLoginPathsThatLeaveTheSite(): void {
+        let reject = auth.CallbackAuthenticator(
+            "reject",
+            func(gebweb.Request request): auth.AuthResult { return auth.AuthResult("absent"); }
+        );
+        list<string> messages = [];
+        for (path in ["//evil.example/login", "/\\evil.example/login", "https://evil.example/login", "login", "/login\r\nX: y"]) {
+            try {
+                gebweb.useAuth(gebweb.app([donor.Pages], {"docs": false}), donor.Member, [reject], {
+                    "loginPath": path,
+                });
+                messages.push("accepted " + path);
+            } catch (Error error) {
+                messages.push(error.message);
+            }
+        }
+
+        this.assertEquals(5, messages.length());
+        for (message in messages) {
+            this.assertContains(message, "loginPath must be a local path");
+        }
+    }
+}

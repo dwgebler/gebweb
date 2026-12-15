@@ -68,7 +68,7 @@ func TestManualExampleHarnessReportsMarkerProblems(t *testing.T) {
 		"<!-- doctest:excerpt src=file.gb -->", "```gb", "let d = 4;", "```",
 		"<!-- doctest:skip -->", "```gb", "let e = 5;", "```",
 		"<!-- doctest:maybe -->", "```gb", "let f = 6;", "```",
-		"<!-- doctest:file nested/path.gb -->", "```gb", "let g = 7;", "```",
+		"<!-- doctest:file ../escape.gb -->", "```gb", "let g = 7;", "```",
 		"<!-- doctest:file ../escape.html -->", "```html", "<p></p>", "```",
 	}, "\n")
 
@@ -85,11 +85,36 @@ func TestManualExampleHarnessReportsMarkerProblems(t *testing.T) {
 		"doctest:excerpt needs src=<path>#<region>",
 		"doctest:skip needs a reason",
 		`unknown doctest marker "maybe"`,
-		"doctest:file needs a module file name such as notes.gb",
+		"doctest:file needs a module path under src/ such as notes.gb or web/notes.gb",
 		"doctest:file needs a project-relative path such as templates/home.html",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestManualExampleHarnessRunsNamespacedModulesInSubdirectories(t *testing.T) {
+	tc := fixtureToolchain(t)
+	chapter := strings.Join([]string{
+		"<!-- doctest:package acme -->",
+		"<!-- doctest:file domain/greeting.gb -->", "```gb", "module acme.domain.greeting;", "", "export func hello(): string {", "    return \"hi\";", "}", "```",
+		"<!-- doctest:run -->", "```gb", "import acme.domain.greeting as greeting;", "import io;", "", "io.println(greeting.hello());", "```", "", "```text", "hi", "```",
+		"<!-- doctest:file tests/greeting_test.gb -->", "```gb", "import acme.domain.greeting as greeting;", "import test;", "", "class GreetingTest extends test.Test {", "    @test", "    func saysHi(): void {", "        this.assertEquals(\"hi\", greeting.hello());", "    }", "}", "```",
+	}, "\n")
+	examples, problems := parseDocExamples(chapter)
+	if len(problems) != 0 || len(examples) != 3 {
+		t.Fatalf("got %d examples, problems %v", len(examples), problems)
+	}
+
+	var failures []string
+	for _, ex := range examples {
+		if err := tc.verify(t, ex); err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+
+	if len(failures) != 0 {
+		t.Fatalf("namespaced examples failed:\n%s", strings.Join(failures, "\n"))
 	}
 }
 

@@ -210,10 +210,15 @@ func lookupHeader(dict<string, any> request, string name): ?any {
  * other body-shaped parameter is NOT raw - it gets auto-bound.
  */
 export func isRawHandler(list<dict<string, any>> params): bool {
-    if (params.length() != 1) {
+    if (params.length() != 1 || isExplicitBody(params[0])) {
         return false;
     }
     return types.isRawRequestType(params[0]["type"] as string);
+}
+
+func isExplicitBody(dict<string, any> param): bool {
+    let action = routingDecoratorAction(param);
+    return action != null && ((action as dict<string, any>)["kind"] as string) == "body";
 }
 
 /**
@@ -365,6 +370,9 @@ func parameterClass(dict<string, any> param, string key, string typeName): any {
  */
 func bindBody(dict<string, any> request, string declaredType, dict<string, any> param): any {
     request["_missingFields"] = [];
+    if (types.isRawRequestType(declaredType)) {
+        return untypedBody(request, types.baseTypeName(declaredType) != "any");
+    }
     let ctype = lookupHeader(request, "Content-Type");
     if (ctype != null && (ctype as string).lower().contains("application/x-www-form-urlencoded")) {
         let raw = request["body"] ?? "";
@@ -408,6 +416,29 @@ func bindBody(dict<string, any> request, string declaredType, dict<string, any> 
     } catch (Error e) {
         throw errors.BadRequestError("invalid JSON body: " + e.message);
     }
+}
+
+/* An `@Body` dict or any receives the parsed JSON, or the submitted form fields. */
+func untypedBody(dict<string, any> request, bool needObject): any {
+    let ctype = lookupHeader(request, "Content-Type");
+    if (ctype != null && (ctype as string).lower().contains("application/x-www-form-urlencoded")) {
+        let raw = request["body"] ?? "";
+        return parseFormUrlEncoded(raw instanceof string ? raw as string : "");
+    }
+    if (ctype != null && (ctype as string).lower().contains("multipart/form-data")) {
+        return parsedMultipart(request)["fields"];
+    }
+    string text = readJsonBody(request);
+    any parsed = null;
+    try {
+        parsed = json.parse(text);
+    } catch (Error e) {
+        throw errors.BadRequestError("invalid JSON body: " + e.message);
+    }
+    if (needObject && !(parsed instanceof dict)) {
+        throw errors.BadRequestError("request body must be a JSON object");
+    }
+    return parsed;
 }
 
 /* An unfilterable body is a server configuration error, not a bad request. */
@@ -622,7 +653,7 @@ export func bindingPlan(list<dict<string, any>> params, list<string> pathParamNa
             "isUser": injected == "user",
             "special": injected.startsWith("_") ? injected : "",
             "isRich": injected == "request",
-            "isRawNamed": injected == "rawRequest",
+            "isRawNamed": injected == "rawRequest" && i != bodyIdx,
             "isUploads": injected == "uploads",
             "isBody": i == bodyIdx,
             "param": p,

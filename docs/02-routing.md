@@ -146,7 +146,8 @@ dependencies before calling `routes`.
 | `@Route([methods], path)` | each method in the list |
 
 A `@Get` route also answers HEAD requests: the server sends the same status
-and headers without a body. `TestClient` returns the body for a HEAD request
+and headers without a body. So does every GET route gebweb mounts itself: API
+resources, `/openapi.json`, `/docs`, and the health and metrics endpoints. `TestClient` returns the body for a HEAD request
 too, so assert on status and headers there.
 
 The decorators can be written module-qualified, such as `@gebweb.Get`, which
@@ -189,7 +190,20 @@ Output:
 
 A request with a method the route does not list gets `405 Method Not
 Allowed`, with an `Allow` header naming the methods that path does serve
-(`Allow: GET, POST` here). A path no route matches gets `404`.
+(`Allow: GET, HEAD, OPTIONS, POST` here). A path no route matches gets `404`.
+
+### OPTIONS
+
+An `OPTIONS` request to a routed path gets `204 No Content` with the same
+`Allow` header, so clients can ask what a path supports. Gebweb answers it
+with its own route for each path, so middleware, logs and metrics see the 204
+like any other response. An `@Options` route on the path answers instead, and
+CORS preflights still go to `gebweb.cors` or `@Cors` (see
+[Middleware](09-middleware.md)). To answer `OPTIONS` with 405 as before, set
+`autoOptions: false` in the `server` section of `config/services.yaml`, or call
+`gebweb.useAutoOptions(app, false)`, which wins over the section. Both are read
+when the app starts. Routes added straight to `gebweb.router(app)` get no
+automatic answer.
 
 ## Path parameters
 

@@ -1,0 +1,108 @@
+/**
+ * @title HEAD on framework routes
+ * @summary Every GET route gebweb mounts itself (API resources, the OpenAPI
+ * spec and docs page, health and metrics endpoints) also answers HEAD, as
+ * @Get routes do.
+ */
+import test;
+import http;
+import gebweb;
+import gebweb.repository as repository;
+
+@ApiResource("/gadgets")
+class Gadget {
+    string id;
+    string name;
+
+    static func repositoryClass(): any {
+        return GadgetRepo;
+    }
+}
+
+class GadgetRepo implements repository.Repository<Gadget> {
+    dict<string, Gadget> store;
+
+    func GadgetRepo() {
+        this.store = {};
+        let a = Gadget();
+        a.id = "a";
+        a.name = "Alpha";
+        this.store["a"] = a;
+    }
+
+    func find(string id): ?Gadget {
+        return this.store.get(id);
+    }
+
+    func list(repository.Page page): list<Gadget> {
+        return this.store.values();
+    }
+
+    func save(Gadget g): Gadget {
+        this.store[g.id] = g;
+        return g;
+    }
+
+    func delete(string id): void {
+        this.store.remove(id);
+    }
+}
+
+class HeadFrameworkRoutesTest extends test.Test {
+    func app(): gebweb.GebwebApp {
+        let app = gebweb.app([Gadget], {"docs": true});
+        gebweb.register(app, GadgetRepo, func(): GadgetRepo { return GadgetRepo(); });
+        gebweb.useHealth(app, []);
+        gebweb.useMetrics(app);
+        return app;
+    }
+
+    @test
+    func everyFrameworkGetRouteAnswersHead(): void {
+        let client = gebweb.TestClient(this.app());
+        list<string> results = [];
+
+        for (path in ["/gadgets", "/gadgets/a", "/openapi.json", "/docs", "/healthz", "/readyz", "/metrics"]) {
+            let get = client.get(path);
+            let head = client.request("HEAD", path, null, {});
+            results.push("${path} ${get.status} ${head.status}");
+        }
+
+        this.assertEquals(
+            [
+                "/gadgets 200 200",
+                "/gadgets/a 200 200",
+                "/openapi.json 200 200",
+                "/docs 200 200",
+                "/healthz 200 200",
+                "/readyz 200 200",
+                "/metrics 200 200",
+            ],
+            results
+        );
+    }
+
+    @test
+    func aResourceMethodNotAllowedListsHead(): void {
+        let response = gebweb.TestClient(this.app()).request("PATCH", "/gadgets", null, {});
+
+        this.assertEquals(405, response.status);
+        this.assertEquals("GET, HEAD, OPTIONS, POST", response.headers["Allow"]);
+    }
+
+    @test
+    func aServedHeadHasHeadersAndNoBody(): void {
+        let server = gebweb.listen(this.app(), "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let response = http.request(base + "/gadgets/a").withMethod("HEAD").send();
+
+            this.assertEquals(200, response.status());
+            this.assertContains(response.header("Content-Type") ?? "", "application/json");
+            this.assertEquals("", response.text());
+        } finally {
+            http.close(server);
+        }
+    }
+}

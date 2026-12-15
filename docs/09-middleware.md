@@ -6,11 +6,12 @@ Middleware handles concerns that apply across routes: CORS, security
 headers, request ids, logging, compression, rate limiting, blocking attacks.
 It runs in two phases around routing and the handler:
 
-- **Request phase** (`gebweb.before`): runs before routing, in registration
-  order. Each function receives the request and returns `null` to continue or
-  a response to answer the request right there.
+- **Request phase** (`gebweb.before`): runs before routing, highest
+  [priority](#order-and-priority) first and in registration order within a
+  priority. Each function receives the request and returns `null` to continue
+  or a response to answer the request right there.
 - **Response phase** (`gebweb.use`, alias `gebweb.after`): runs after the
-  handler, in reverse registration order. Each function receives the request
+  handler, in the reverse order. Each function receives the request
   and the response and returns the response to send. For a WebSocket upgrade
   or a `gebweb.stream` response, headers it adds are kept along with the
   upgrade or stream, as long as it returns the same status; returning a
@@ -99,6 +100,129 @@ short-circuits, 404s, admission rejections and exceptions included. They
 cannot change the response. An exception in one is logged and the others still
 run. Register them during startup.
 
+## Order and priority
+
+`gebweb.before`, `gebweb.use` and `gebweb.after` take an optional options dict:
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `priority` | `0` | Higher runs earlier in the request phase and later in the response phase. Equal priorities keep registration order. |
+| `name` | none | Lets earlier middleware skip this one. |
+
+Framework middleware has fixed priorities, from `requestContext` at 1100 down
+to `profilerBar` at 100, listed under
+[middleware order](29-services-yaml.md#middleware-order). Application
+middleware without a priority runs inside all of it. A priority between two
+framework entries places middleware between them: 950 runs after
+`serverTiming` and before `security`.
+
+Request-phase middleware can skip named middleware that has not run yet with
+`req.skipMiddleware(...)`, for the rest of that request. It skips both phases
+of the named middleware, framework or application; the framework names are
+the section names, such as `security` or `etag`. Unnamed middleware always
+runs. Each skip is logged at debug level, as in the first output line
+below; set `logger.level` to `info` to silence it.
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import http;
+import io;
+
+@Controller("/status")
+class StatusController {
+    @Get("")
+    func status(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func trusted(gebweb.Request req): ?http.Response {
+    if (req.header("X-Internal") == "1") {
+        req.skipMiddleware("audit");
+    }
+    return null;
+}
+
+func audit(gebweb.Request req, http.Response res): http.Response {
+    return res.withHeader("X-Audited", "yes");
+}
+
+let app = gebweb.app();
+gebweb.use(app, audit, {"name": "audit"});
+gebweb.before(app, trusted, {"priority": 950});
+
+let client = gebweb.TestClient(app);
+let outside = client.get("/status");
+let internal = client.request("GET", "/status", null, {"X-Internal": "1"});
+io.println(outside.headers["X-Audited"] ?? "-");
+io.println(internal.headers["X-Audited"] ?? "-");
+```
+
+Output:
+
+```text
+gebweb: middleware skipped: audit
+yes
+-
+```
+
+An unknown option, a non-int `priority` or a non-string `name` raises
+`ValueError` when the middleware is registered.
+
+## Middleware classes
+
+`@Middleware` registers a class as application middleware. The class
+implements `gebweb.RequestMiddleware`, `gebweb.ResponseMiddleware` or both;
+each `handle` method is one phase:
+
+| Interface | Method |
+|-----------|--------|
+| `gebweb.RequestMiddleware` | `func handle(gebweb.Request request): ?gebweb.Response` |
+| `gebweb.ResponseMiddleware` | `func handle(gebweb.Request request, gebweb.Response response): gebweb.Response` |
+
+`gebweb.discover(app)` finds the classes, builds each once through the
+container, so its constructor can take services, and registers each phase it
+implements. The decorator takes the same `priority` and `name` options as
+`gebweb.before`:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+@Controller("/status")
+class StatusController {
+    @Get("")
+    func status(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+@Middleware({"priority": 50, "name": "poweredBy"})
+class PoweredBy implements gebweb.ResponseMiddleware {
+    func handle(gebweb.Request request, gebweb.Response response): gebweb.Response {
+        return response.withHeader("X-Powered-By", "gebweb");
+    }
+}
+
+let app = gebweb.app();
+gebweb.discover(app);
+
+let response = gebweb.TestClient(app).get("/status");
+io.println(response.headers["X-Powered-By"]);
+```
+
+Output:
+
+```text
+gebweb
+```
+
+A `@Middleware` class that implements neither interface fails discovery with
+`ValueError`. The same classes attach to individual routes; see
+[per-route overrides](#per-route-overrides).
+
 ## Built-in middleware
 
 | Middleware | Phase | Purpose |
@@ -118,8 +242,8 @@ run. Register them during startup.
 | `admissionControl` section | around dispatch | Shed load above a concurrency limit |
 
 The factories are also available from `gebweb.middleware` and are registered
-in code. The four sections go in `config/services.yaml`; see
-[Configuration](#configuration).
+in code. The sections go in `config/services.yaml`, and `cors`, `rateLimit`,
+`abuseGuard` and `waf` have sections too; see [Configuration](#configuration).
 
 ### CORS
 
@@ -173,15 +297,33 @@ Output:
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `origin` | `"*"` | The allowed origin, sent as `Access-Control-Allow-Origin`. |
+| `origin` | `"*"` | The allowed origin, sent as `Access-Control-Allow-Origin`, or a list of allowed origins. |
 | `methods` | `GET,POST,PUT,PATCH,DELETE,OPTIONS` | Allowed methods. |
 | `headers` | `Content-Type,Authorization` | Allowed request headers. |
 | `credentials` | `false` | Send `Access-Control-Allow-Credentials: true`, allowing cookies. |
 | `maxAge` | none | Seconds the browser may cache a preflight answer. |
 
-With `credentials: true`, set `origin` to a specific origin: browsers refuse
-credentials with `*`. For CORS on some routes only, see
-[Per-route overrides](#per-route-overrides).
+With a list, a request whose `Origin` is in the list gets it back as
+`Access-Control-Allow-Origin`; any other origin gets no CORS headers, so the
+browser blocks the call. Each listed origin is `scheme://host[:port]` without a
+path, as browsers send it. The response carries `Vary: Origin`, so caches keep
+one copy per origin. `credentials: true` needs explicit origins, since browsers
+refuse credentials with `*`. An unknown option, a wrong type or an invalid
+origin raises `ValueError` when `gebweb.cors` is called. For CORS on some
+routes only, see [Per-route overrides](#per-route-overrides).
+
+The `cors` section, or `gebweb.useCors(app, opts)`, installs the same policy
+ahead of the request guards, at priority 850: a preflight is answered before
+the abuse guard, rate limit and WAF see it, and their 403 and 429 refusals
+carry the CORS headers, so a browser client can read them. The origin can come
+from the environment:
+
+```yaml
+cors:
+  origin: "%env(CORS_ORIGIN:-*)%"
+  credentials: false
+  maxAge: 600
+```
 
 ### Security headers
 
@@ -296,7 +438,8 @@ gebweb.before(app, gebweb.rateLimit({"perSecond": 20, "burst": 40}));
 | `keyFn` | client IP | `func(gebweb.Request): string` choosing the bucket. |
 | `message` | `"rate limit exceeded"` | The 429 `detail`. |
 
-The default key is the client IP as resolved through `trustedProxies`, so a
+An unknown option or a value out of range raises `ValueError` when
+`gebweb.rateLimit` is called. The default key is the client IP as resolved through `trustedProxies`, so a
 direct client cannot spoof it with `X-Forwarded-For`; IPv6 clients share a
 bucket per /64 network, since one host usually controls a whole /64.
 `gebweb.middleware.rateLimitClientKey(ip)` returns that default key for a
@@ -327,67 +470,37 @@ gebweb.before(
 | `poolSize`, `password`, `db` | `8`, none, `0` | Connection settings when no `pool` is given. |
 | `logger` | none | `func(string): void` for warnings. |
 
+The `rateLimit` section, or `gebweb.useRateLimit(app, opts)`, installs either
+limiter at priority 700, between the abuse guard and the WAF. It takes
+`perSecond`, `burst` and `message`, a `hooks.keyFn` class implementing
+`gebweb.ClientKey`, and `driver`: `memory` (the default) or `redis`, which uses
+a client of the `redis` section (`client`, `default` unless named) with
+`prefix` and `failOpen`, and logs Redis errors through the app logger:
+
+```yaml
+redis:
+  url: "redis://localhost:6379/0"
+rateLimit:
+  driver: redis
+  perSecond: 20
+  burst: 40
+```
+
 ### Abuse guard
 
-Credential scanners and exploit bots request paths no real client asks for.
-`gebweb.abuseGuard` bans a client after repeated probes, before routing. This
-example bans on the first probe:
+`gebweb.abuseGuard(opts)`, or the `abuseGuard` section, bans clients that
+probe for credential files, VCS directories and admin panels, after 3 probes
+within 10 minutes by default:
 
-<!-- doctest:run -->
+<!-- doctest:fragment context=app -->
 ```gb
-import gebweb;
-import io;
-
-@Controller("/")
-class HomeController {
-    @Get("")
-    func home(): string {
-        return "welcome";
-    }
-}
-
-let app = gebweb.app();
 gebweb.before(app, gebweb.abuseGuard({"threshold": 1, "banSeconds": 3600}));
-let client = gebweb.TestClient(app);
-io.println(client.get("/").status);
-io.println(client.get("/.env").status);
-io.println(client.get("/").status);
 ```
 
-Output:
-
-```text
-200
-403
-403
-```
-
-The probe for `/.env` banned the client, so its next ordinary request was
-refused too. The built-in list covers credential files (`/.aws/credentials`,
-`.git-credentials`, `.netrc`), VCS directories (`/.git/`), `/.env`, admin
-panels such as `/wp-admin` and `/phpmyadmin`, path traversal and similar.
-
-By default a client is banned after 3 probes within 10 minutes. A request the
-browser marks as cross-site (`Sec-Fetch-Site: cross-site`) or as a subresource
-load (`Sec-Fetch-Dest` of `image`, `script`, `style`, `font`, `audio`,
-`video`, `track` or `embed`) never counts, so a third-party page that embeds a
-probe URL, such as `<img src="https://your.app/.env">`, cannot get its
-visitors banned. Such requests from an already banned client are still
-refused. Probe windows and bans are timed on the process's monotonic clock, so
-a system clock adjustment (NTP, VM time sync) cannot shorten or extend them;
-the same holds for the WAF `ban` option.
-
-| Option | Default | Meaning |
-|--------|---------|---------|
-| `threshold` | `3` | Probes within the window that trigger a ban. |
-| `windowSeconds` | `600` | Probes older than this stop counting. |
-| `banSeconds` | `3600` | Ban length. |
-| `badPaths` | `[]` | More probe paths to treat the same way. |
-| `allowIps` | `[]` | Addresses never banned. |
-| `keyFn` | client IP | As for `rateLimit`; IPv6 is banned per /64. |
-| `onBan` | none | `func(string key): void`, called when a client is banned. |
-| `blocklist` | none | A `net.IpSet` that bans are also added to; see below. |
-| `message` | `"forbidden"` | The 403 `detail`. |
+Probes match on path segment boundaries, against the path and the raw path
+decoded once; cross-site and subresource requests never count. See
+[The abuse guard](27a-waf.md#the-abuse-guard) for the matching rules, the
+options and the built-in probe list.
 
 ### Connection blocklist
 
@@ -402,6 +515,11 @@ gebweb.before(app, gebweb.abuseGuard({"blocklist": blocklist}));
 gebweb.before(app, gebweb.waf({"ban": {"threshold": 3, "banSeconds": 900}, "blocklist": blocklist}));
 gebweb.cli(app, {"name": "orders", "server": {"ipBlocklist": blocklist}});
 ```
+
+A guard installed by its section or by `useWaf` / `useAbuseGuard` with
+`blocklist: true` bans into the app's own set, `gebweb.blocklist(app)`, and
+`gebweb.cli`, `serve` and `listen` pass that set as `ipBlocklist` unless the
+server options name one.
 
 The server also checks each request on a kept-alive connection, so a client
 banned mid-connection is cut off at its next request. Behind a load balancer,
@@ -439,11 +557,8 @@ limit and the database pool is covered in
 
 ### Web application firewall
 
-See the dedicated [WAF chapter](27a-waf.md) for configuration, runnable
-examples, exclusions and operational limits.
-
-`gebweb.waf(opts)` inspects each request for attack payloads and answers 403
-Problem Details on a match:
+`gebweb.waf(opts)`, or the `waf` section, inspects each request for attack
+payloads and protocol anomalies and answers 403 Problem Details on a match:
 
 <!-- doctest:run -->
 ```gb
@@ -463,90 +578,26 @@ gebweb.before(app, gebweb.waf({"rules": ["sqli", "xss", "traversal"]}));
 let client = gebweb.TestClient(app);
 io.println(client.get("/search?q=garden+chairs").status);
 io.println(client.get("/search?q=1%27+UNION+SELECT+password+FROM+users--").status);
-io.println(client.get("/search?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E").status);
 ```
 
 Output:
 
 ```text
 200
-[waf] rule=sqli target=query ip=127.0.0.1 method=GET path=/search
-403
-[waf] rule=xss target=query ip=127.0.0.1 method=GET path=/search
+[waf] rule=sqli target=query action=block ip=127.0.0.1 method=GET path=/search
 403
 ```
 
-Each block is also logged with the rule, where the payload was found and the
-client address; `logger` and `onBlock` redirect or extend that. Rule sets: `sqli` (SQL injection), `xss` (script injection), `rce` (shell and
-command execution) and `traversal` (path traversal). Signatures are matched
-against the query string, the body and header values; query strings and form
-bodies are URL-decoded up to three times, so encoded payloads are caught. JSON
-bodies are scanned as sent.
-
-| Option | Default | Meaning |
-|--------|---------|---------|
-| `rules` | every set and check | Signature sets and custom checks to apply, by name. |
-| `ruleSets` | `{}` | Custom signature sets: name to a list of regex patterns. |
-| `customChecks` | `{}` | Custom checks: name to `func(any request): any`. |
-| `protocol` | all on | Settings for the protocol checks (null bytes, encoded traversal, bad encoding, method-override headers, header count and size). |
-| `mode` | `"block"` | `"block"` answers 403; `"log"` only reports matches, for trialling rules. |
-| `allowIps` | `[]` | Addresses or CIDRs that skip the WAF entirely. |
-| `denyIps` | `[]` | Addresses or CIDRs always blocked. |
-| `allowedMethods` | `[]` (all) | When set, only these methods are allowed. |
-| `blockedHeaders` | `[]` | Header names whose presence is blocked. |
-| `blockUserAgents` | `[]` | Case-insensitive `User-Agent` substrings to block. |
-| `maxBodyBytes` | `0` (off) | Block bodies larger than this. |
-| `exclusions` | `[]` | Inputs exempt from the signatures; see below. |
-| `onBlock` | none | `func(any request, dict<string, any> match)`, called on every match in both modes; `match` has `rule`, `target` and `value`. |
-| `ban` | none | `{"threshold": n, "banSeconds": s}`: ban repeat offenders. |
-| `blocklist` | none | A `net.IpSet` that bans are added to. |
-| `keyFn` | client IP | Key for bans; IPv6 per /64. |
-| `message` | `"forbidden"` | The 403 `detail`. |
-| `logger` | Print to stdout | Callback receiving the formatted match line. |
-
-Checks run in this order, and the first match decides: `allowIps`, `denyIps`,
-`allowedMethods`, `blockedHeaders`, the protocol checks, `maxBodyBytes`,
-`blockUserAgents`, the signatures, then the custom checks. A malformed address
-entry is logged once and never matches. The WAF chapter lists every check and
-pattern.
-
-Signature rules can match legitimate text, such as a code snippet in a support
-form. Trial new rules with `mode: "log"`, then exempt the affected inputs:
-
-<!-- doctest:fragment context=app -->
-```gb
-gebweb.before(
-    app,
-    gebweb.waf({
-        "exclusions": [
-            {"paths": ["/admin"]},
-            {"fields": ["password", "password_confirm"]},
-            {"paths": ["/contact"], "fields": ["message"]},
-            {"headers": ["Referer"], "rules": ["xss"]},
-        ],
-    })
-);
-```
-
-| Exclusion key | Meaning |
-|---------------|---------|
-| `paths` | Path prefixes, matched on `/` boundaries; omitted means every path. |
-| `fields` | Query, form and JSON field names whose values are not scanned; JSON keys match at any depth. |
-| `headers` | Header names whose values are not scanned. |
-| `rules` | Limit the exclusion to these rule sets. |
-
-An entry with `paths` alone exempts whole requests on those paths. Exclusions
-affect only the signatures and any custom checks named in `rules`; IP lists,
-bans and the other checks still apply.
-A malformed entry raises `ValueError` when `gebweb.waf` is called. The WAF and
-the abuse guard are independent: register both to catch both probe paths and
-payloads.
+Start it in `log` mode and tune it before blocking. The
+[WAF chapter](27a-waf.md) covers what is inspected, rolling out, targets,
+scopes and exclusions, custom rules and checks, bans and every option.
 
 ## Per-route overrides
 
 `@RateLimit(perSecond, burst)`, `@Cors({...})` and `@MaxBody(bytes)` apply a
 policy to one route, or to every route of a controller when placed on the
-class:
+class; [`@Waf({...})`](27a-waf.md#route-policies-with-waf) narrows the WAF the
+same way:
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -582,6 +633,52 @@ class AdminController {
 - They add to app-wide middleware: a global `rateLimit` of 100 per second and
   `@RateLimit(5, 10)` on `/login` both apply.
 
+`@Middleware(SomeClass, ...)` on a controller or method runs
+[middleware classes](#middleware-classes) for those routes only, after
+routing. Class-level middleware wraps method-level middleware, and both add to
+app-wide middleware. Each class is built once through the container on the
+first matching request. Request phases run in order until one answers; every
+response phase then runs in reverse, including for that answer:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class RequireKey implements gebweb.RequestMiddleware {
+    func handle(gebweb.Request request): ?gebweb.Response {
+        return request.header("X-Key") == "secret" ? null : gebweb.Response("missing key", 401);
+    }
+}
+
+@Controller("/reports")
+class ReportController {
+    @Get("/public")
+    func summary(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/private")
+    @Middleware(RequireKey)
+    func detail(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app([ReportController()]));
+io.println(client.get("/reports/public").status);
+io.println(client.get("/reports/private").status);
+io.println(client.request("GET", "/reports/private", null, {"X-Key": "secret"}).status);
+```
+
+Output:
+
+```text
+200
+401
+200
+```
+
 ## Middleware, events and authentication
 
 Middleware shapes requests and responses; events observe the request
@@ -608,10 +705,13 @@ admissionControl: { maxConcurrent: 200 }
 ```
 
 `requestContext` and `serverTiming` take no keys; `admissionControl` takes
-`maxConcurrent` (`onOverload` is a callable, so it stays in code). Middleware
-installed by a section runs ahead of all application middleware, in the
-[framework order](29-services-yaml.md#middleware-order); a `use*` call in code
-installs its middleware where the call is. A `use*` call with options replaces
+`maxConcurrent` (`onOverload` is a callable, so it stays in code). The
+[`cors`](#cors) and [`rateLimit`](#rate-limiting) sections are described with
+their middleware, and the `waf` and `abuseGuard` sections in
+[WAF configuration](27a-waf.md#configuration). Framework
+middleware runs at its [framework priority](29-services-yaml.md#middleware-order)
+whether a section or a `use*` call installs it; a `priority` key in the section
+moves it. A `use*` call with options replaces
 its section, and `gebweb doctor` reports the section it overrides. See
 [Feature sections](29-services-yaml.md#feature-sections).
 
@@ -619,12 +719,14 @@ its section, and `gebweb doctor` reports the section it overrides. See
 
 | API | Purpose |
 |-----|---------|
-| `gebweb.before(app, fn)` | Request phase: `fn(gebweb.Request): ?http.Response`. |
-| `gebweb.use(app, fn)` / `gebweb.after(app, fn)` | Response phase: `fn(gebweb.Request, http.Response): http.Response`. |
+| `gebweb.before(app, fn, opts = {})` | Request phase: `fn(gebweb.Request): ?http.Response`. `opts`: `priority`, `name`. |
+| `gebweb.use(app, fn, opts = {})` / `gebweb.after(app, fn, opts = {})` | Response phase: `fn(gebweb.Request, http.Response): http.Response`. `opts`: `priority`, `name`. |
+| `req.skipMiddleware(name, ...)` | Skips named middleware for the rest of the request. |
+| `gebweb.RequestMiddleware`, `gebweb.ResponseMiddleware` | Interfaces for `@Middleware` classes. |
 | `gebweb.onRequestEnd(app, fn)` | Finalizer after every request: `fn(dict<string, any> request)`. |
 | `requestContext`, `etag`, `serverTiming`, `admissionControl` sections | Framework middleware; the `use*` calls of the same names replace them in code. |
 | `gebweb.useAdmissionControl(app, opts)` | Concurrency limit in code: `maxConcurrent`, `onOverload`. |
 | `gebweb.requestLogger(req)` | Logger carrying the request id. |
 | `gebweb.measureTiming(request, label, fn)` / `gebweb.recordTiming(request, label, ms)` | Server timing entries; pass `req.toDict()`. |
 | Factories | `cors`, `securityHeaders`, `requestId`, `requestLog`, `compress`, `etag`, `rateLimit`, `redisRateLimit`, `abuseGuard`, `waf`, on `gebweb` and `gebweb.middleware`. |
-| Decorators | `@RateLimit(perSecond, burst)`, `@Cors(opts)`, `@MaxBody(bytes)`. |
+| Decorators | `@RateLimit(perSecond, burst)`, `@Cors(opts)`, `@MaxBody(bytes)`, `@Middleware(opts)` on a middleware class, `@Middleware(Class, ...)` on a controller or method. |

@@ -1,0 +1,254 @@
+/**
+ * @title Ban registry
+ * @summary `gebweb.bans(app)` lists, adds and lifts the bans of every guard
+ * given `bans: app`; bans are shared between guards, offence counts are kept
+ * per guard and expire with the ban window, IPv6 addresses are normalised to
+ * the /64 the guards ban, ban events reach the event bus, and shared stores
+ * resync each process's connection blocklist.
+ */
+import test;
+import net;
+import store;
+import gebweb;
+import gebweb.waf as wafmod;
+
+let events = store.Store();
+
+class BanListener {
+    @On("gebweb.ban")
+    func banned(gebweb.Event ev): void {
+        events.set("log", ((events.get("log") ?? "") as string) + "ban:${ev.payload["key"]}:${ev.payload["guard"]}:${ev.payload["rule"]}:${ev.payload["reason"]} ");
+    }
+
+    @On("gebweb.unban")
+    func lifted(gebweb.Event ev): void {
+        events.set("log", ((events.get("log") ?? "") as string) + "unban:${ev.payload["key"]}:${ev.payload["guard"]} ");
+    }
+}
+
+/** A store other processes would share: memory underneath, reported as shared. */
+class SharedMemoryStore implements gebweb.BanStore {
+    gebweb.MemoryBanStore inner;
+
+    func SharedMemoryStore() {
+        this.inner = gebweb.MemoryBanStore();
+    }
+
+    func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any> {
+        return this.inner.offend(key, guard, rule, threshold, windowMs, banMs);
+    }
+
+    func ban(string key, dict<string, any> entry, int banMs): void {
+        this.inner.ban(key, entry, banMs);
+    }
+
+    func get(string key): ?dict<string, any> {
+        return this.inner.get(key);
+    }
+
+    func unban(string key): bool {
+        return this.inner.unban(key);
+    }
+
+    func list(): list<dict<string, any>> {
+        return this.inner.list();
+    }
+
+    func shared(): bool {
+        return true;
+    }
+}
+
+class OkController {
+    @Get("/ok")
+    func ok(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func quiet(): callable {
+    return func(string line): void {};
+}
+
+func guarded(callable guard): any {
+    let app = gebweb.app([OkController()]);
+    gebweb.before(app, guard);
+    return gebweb.TestClient(app);
+}
+
+class BansTest extends test.Test {
+    func setUp(): void {
+        events.set("log", "");
+    }
+
+    @test
+    func guardBansAreListedWithTheirDetails(): void {
+        let registryApp = gebweb.app([]);
+        let c = guarded(gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60}, "bans": registryApp, "logger": quiet()}));
+
+        let attack = c.get("/ok?q=1+OR+1%3D1").status;
+        let entries = gebweb.bans(registryApp).list();
+
+        this.assertEquals(403, attack);
+        this.assertEquals(1, entries.length());
+        this.assertEquals("127.0.0.1", entries[0]["key"]);
+        this.assertEquals("waf", entries[0]["guard"]);
+        this.assertEquals("sqli", entries[0]["rule"]);
+        this.assertEquals(1, entries[0]["hits"]);
+        this.assertEquals(60, entries[0]["expiresIn"]);
+    }
+
+    @test
+    func aBanFromEitherGuardIsRefusedByBoth(): void {
+        let shared = gebweb.app([]);
+        let probing = guarded(gebweb.abuseGuard({"threshold": 1, "bans": shared}));
+        let filtered = guarded(gebweb.waf({"bans": shared, "logger": quiet()}));
+
+        let before = filtered.get("/ok").status;
+        probing.get("/.env");
+        let after = filtered.get("/ok").status;
+        gebweb.bans(shared).unban("127.0.0.1");
+        let lifted = filtered.get("/ok").status;
+
+        this.assertEquals(200, before);
+        this.assertEquals(403, after);
+        this.assertEquals(200, lifted);
+    }
+
+    @test
+    func offencesCountPerGuard(): void {
+        let shared = gebweb.app([]);
+        let probing = guarded(gebweb.abuseGuard({"threshold": 2, "bans": shared}));
+        let filtered = guarded(gebweb.waf({"ban": {"threshold": 2, "banSeconds": 60}, "bans": shared, "logger": quiet()}));
+
+        probing.get("/.env");
+        filtered.get("/ok?q=1+OR+1%3D1");
+        let mixed = gebweb.bans(shared).list().length();
+        filtered.get("/ok?q=1+OR+1%3D1");
+        let entry = gebweb.bans(shared).get("127.0.0.1");
+
+        this.assertEquals(0, mixed);
+        this.assertEquals("waf", (entry as dict<string, any>)["guard"]);
+        this.assertEquals(2, (entry as dict<string, any>)["hits"]);
+    }
+
+    @test
+    func manualBansAreRefusedAndLifted(): void {
+        let app = gebweb.app([OkController()]);
+        gebweb.before(app, gebweb.abuseGuard({"bans": app}));
+        let c = gebweb.TestClient(app);
+        let registry = gebweb.bans(app);
+
+        let entry = registry.ban("127.0.0.1", 120, "support ticket 42");
+        let refused = c.get("/ok").status;
+        let lifted = registry.unban("127.0.0.1");
+        let again = registry.unban("127.0.0.1");
+        let allowed = c.get("/ok").status;
+
+        this.assertEquals("manual", entry["guard"]);
+        this.assertEquals("support ticket 42", entry["reason"]);
+        this.assertEquals(120, entry["expiresIn"]);
+        this.assertEquals(403, refused);
+        this.assertTrue(lifted);
+        this.assertFalse(again);
+        this.assertEquals(200, allowed);
+        this.assertEquals(null, registry.get("127.0.0.1"));
+    }
+
+    @test
+    func ipv6AddressesNameTheirSlash64(): void {
+        let registry = gebweb.bans(gebweb.app([]));
+
+        let entry = registry.ban("2001:db8:1:2::a", 60);
+        let neighbour = registry.get("2001:db8:1:2::b");
+        let otherNetwork = registry.get("2001:db8:1:3::a");
+        let lifted = registry.unban("2001:db8:1:2::ffff");
+
+        this.assertEquals("2001:db8:1:2::/64", entry["key"]);
+        this.assertEquals("2001:db8:1:2::/64", (neighbour as dict<string, any>)["key"]);
+        this.assertEquals(null, otherNetwork);
+        this.assertTrue(lifted);
+    }
+
+    @test
+    func unbanClearsOffenceCounts(): void {
+        let shared = gebweb.app([]);
+        let c = guarded(gebweb.waf({"ban": {"threshold": 2, "banSeconds": 60}, "bans": shared, "logger": quiet()}));
+
+        c.get("/ok?q=1+OR+1%3D1");
+        gebweb.bans(shared).unban("127.0.0.1");
+        c.get("/ok?q=1+OR+1%3D1");
+        let afterClear = gebweb.bans(shared).list().length();
+        c.get("/ok?q=1+OR+1%3D1");
+        let afterThird = gebweb.bans(shared).list().length();
+
+        this.assertEquals(0, afterClear);
+        this.assertEquals(1, afterThird);
+    }
+
+    @test
+    func wafOffencesExpireWithTheBanWindow(): void {
+        list<int> now = [0];
+        let c = guarded(wafmod.wafWithClock({"ban": {"threshold": 2, "banSeconds": 60, "windowSeconds": 10}, "logger": quiet()}, func(): int { return now[0]; }));
+
+        c.get("/ok?q=1+OR+1%3D1");
+        now[0] = 11000;
+        c.get("/ok?q=1+OR+1%3D1");
+        let outsideWindow = c.get("/ok").status;
+        now[0] = 12000;
+        c.get("/ok?q=1+OR+1%3D1");
+        let withinWindow = c.get("/ok").status;
+
+        this.assertEquals(200, outsideWindow);
+        this.assertEquals(403, withinWindow);
+    }
+
+    @test
+    func banEventsReachTheEventBus(): void {
+        let app = gebweb.app([]);
+        gebweb.useEvents(app);
+        gebweb.registerEventSubscribers(app, [BanListener()]);
+        let c = guarded(gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60}, "bans": app, "logger": quiet()}));
+
+        c.get("/ok?q=%3Cscript%3E");
+        gebweb.bans(app).ban("192.0.2.9", 30, "manual");
+        gebweb.bans(app).unban("127.0.0.1");
+
+        this.assertEquals("ban:127.0.0.1:waf:xss: ban:192.0.2.9:manual::manual unban:127.0.0.1:waf", ((events.get("log") ?? "") as string).trim());
+    }
+
+    @test
+    func sharedStoresResyncEachProcessBlocklist(): void {
+        let banStore = SharedMemoryStore();
+        let first = gebweb.BanRegistry(banStore, 0);
+        let second = gebweb.BanRegistry(banStore, 0);
+        let firstList = net.ipSet();
+        let secondList = net.ipSet();
+        first.attach(firstList);
+        second.attach(secondList);
+
+        first.ban("203.0.113.7", 60);
+        let beforeSync = secondList.contains("203.0.113.7");
+        second.isBanned("unrelated");
+        let afterSync = secondList.contains("203.0.113.7");
+        first.unban("203.0.113.7");
+        let firstCleared = firstList.contains("203.0.113.7");
+        second.isBanned("unrelated");
+        let secondCleared = secondList.contains("203.0.113.7");
+
+        this.assertFalse(beforeSync);
+        this.assertTrue(afterSync);
+        this.assertFalse(firstCleared);
+        this.assertFalse(secondCleared);
+    }
+
+    @test
+    func invalidBanSettingsAreRejected(): void {
+        let registry = gebweb.bans(gebweb.app([]));
+
+        this.assertThrows(func(): void { registry.ban("192.0.2.1", 0); });
+        this.assertThrows(func(): void { gebweb.waf({"bans": "app"}); });
+        this.assertThrows(func(): void { gebweb.abuseGuard({"bans": 1}); });
+        this.assertThrows(func(): void { gebweb.waf({"ban": {"threshold": 1, "banSeconds": 1, "windowSeconds": 0}}); });
+    }
+}

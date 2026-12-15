@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,10 +27,12 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 		"myapp/config/services.yaml",
 		"myapp/README.md",
 		"myapp/src/main.gb",
-		"myapp/src/main_test.gb",
-		"myapp/src/widget.gb",
-		"myapp/src/widget_repository.gb",
-		"myapp/src/home_controller.gb",
+		"myapp/src/app.gb",
+		"myapp/tests/app_test.gb",
+		"myapp/src/domain/widget.gb",
+		"myapp/src/storage/widget_repository.gb",
+		"myapp/src/web/home_controller.gb",
+		"myapp/src/web/audit_middleware.gb",
 		"myapp/templates/page.html",
 		"myapp/assets/app.ts",
 		"myapp/assets/app.css",
@@ -39,7 +42,7 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 		}
 	}
 	main := readFile(t, filepath.Join(dir, "myapp/src/main.gb"))
-	for _, want := range []string{"module main;", "import gebweb.cli as cli;", `let defaults = {"name": "myapp", "port": 8080};`,
+	for _, want := range []string{"module main;", "import myapp.app as application;", "import gebweb.cli as cli;", `let defaults = {"name": "myapp", "port": 8080};`,
 		"cli.checkArgs(args, defaults);", "gebweb.cli(application.build(), defaults);"} {
 		if !strings.Contains(main, want) {
 			t.Errorf("main.gb lacks %q:\n%s", want, main)
@@ -71,10 +74,16 @@ func TestRunNewCreatesScaffold(t *testing.T) {
 	if !strings.Contains(manifest, "assets:") {
 		t.Errorf("app manifest should declare an assets block:\n%s", manifest)
 	}
+	if !strings.HasPrefix(manifest, "name: myapp\n") {
+		t.Errorf("manifest name should be the namespace:\n%s", manifest)
+	}
 	if !strings.Contains(manifest, "dependencies:\n  gebweb:\n    git: https://github.com/dwgebler/gebweb\n    version: v"+version+"\n") {
 		t.Errorf("manifest should depend on this gebweb version:\n%s", manifest)
 	}
-	repository := readFile(t, filepath.Join(dir, "myapp/src/widget_repository.gb"))
+	repository := readFile(t, filepath.Join(dir, "myapp/src/storage/widget_repository.gb"))
+	if !strings.HasPrefix(repository, "module myapp.storage.widget_repository;\nimport myapp.domain.widget as model;\n") {
+		t.Errorf("repository is not namespaced by concern:\n%s", repository)
+	}
 	if !strings.Contains(repository, "extends gebweb.SqlRepository<model.Widget>") || strings.Contains(repository, "CREATE TABLE") {
 		t.Errorf("repository should use typed SQL storage without owning schema creation:\n%s", repository)
 	}
@@ -128,7 +137,7 @@ func TestRunNewDatabaseURLs(t *testing.T) {
 			if got := readFile(t, "svc/.env.test"); got != "DATABASE_URL="+want[1]+"\n" {
 				t.Errorf(".env.test: %q", got)
 			}
-			if got := readFile(t, "svc/.env.example"); !strings.HasSuffix(got, "GEBWEB_PORT=8080\nDATABASE_URL="+want[0]+"\n") || strings.Contains(got, "CSRF_SECRET") {
+			if got := readFile(t, "svc/.env.example"); !strings.Contains(got, "GEBWEB_PORT=8080\nDATABASE_URL="+want[0]+"\n") || strings.Contains(got, "CSRF_SECRET") {
 				t.Errorf(".env.example: %q", got)
 			}
 		})
@@ -144,7 +153,7 @@ func TestRunNewApiPostgresDocker(t *testing.T) {
 		t.Fatalf("runNew exit code: %d", code)
 	}
 	// API: a JSON controller, no templates/assets.
-	if _, err := os.Stat(filepath.Join(dir, "svc/src/widget_controller.gb")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "svc/src/web/widget_controller.gb")); err != nil {
 		t.Errorf("api controller missing: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "svc/templates")); err == nil {
@@ -320,7 +329,7 @@ func TestRunWorkerRejectsUnknownFlag(t *testing.T) {
 func TestCLIManualShowsCurrentScaffold(t *testing.T) {
 	_, framework := scaffoldToolchain(t)
 	manual := readFile(t, filepath.Join(framework, "docs", "15-cli.md"))
-	opts := newOptions{name: "myapp", typ: "app", db: "sqlite", port: 8080}
+	opts := newOptions{name: "myapp", namespace: "myapp", typ: "app", db: "sqlite", port: 8080, security: securityProfile("standard", "app")}
 	for _, block := range []string{
 		"```gb\n" + mainContent(opts) + "```",
 		"```gb\n" + appContent(opts) + "```",
@@ -330,14 +339,19 @@ func TestCLIManualShowsCurrentScaffold(t *testing.T) {
 			t.Errorf("15-cli.md does not show the current scaffold output:\n%s", block)
 		}
 	}
-	start := strings.Index(manual, "```gb\nfunc setUp(): void {\n")
-	if start < 0 {
-		t.Fatal("15-cli.md does not show the generated setUp")
+	shownBlock := func(opening string) string {
+		start := strings.Index(manual, "```gb\n"+opening)
+		if start < 0 {
+			t.Fatalf("15-cli.md does not show %q", opening)
+		}
+		shown := manual[start+len("```gb\n"):]
+		return shown[:strings.Index(shown, "```")]
 	}
-	shown := manual[start+len("```gb\n"):]
-	shown = shown[:strings.Index(shown, "```")]
+	if build := shownBlock("export func build(): gebweb.GebwebApp {\n"); !strings.Contains(testAppSource(opts), build) {
+		t.Errorf("15-cli.md test_app.build differs from the generated helper:\n%s", build)
+	}
 	indented := ""
-	for _, line := range strings.SplitAfter(shown, "\n") {
+	for _, line := range strings.SplitAfter(shownBlock("func setUp(): void {\n"), "\n") {
 		if strings.TrimSpace(line) != "" {
 			line = "    " + line
 		}
@@ -345,5 +359,85 @@ func TestCLIManualShowsCurrentScaffold(t *testing.T) {
 	}
 	if !strings.Contains(testContent(opts), indented) {
 		t.Errorf("15-cli.md setUp/tearDown differ from the generated test:\n%s", indented)
+	}
+}
+
+func TestRunNewSecurityProfiles(t *testing.T) {
+	cases := []struct {
+		args        []string
+		services    []string
+		noServices  []string
+		app         []string
+		noApp       []string
+		corsExample bool
+	}{
+		{[]string{"--type", "app"}, []string{"abuseGuard: {}\n", "waf:\n  mode: log", "rateLimit:\n  perSecond: 20\n  burst: 40\n"}, []string{"blocklist", "cors:"},
+			[]string{"return gebweb.app([], opts);", "import proj.web.audit_middleware;"}, []string{"rateLimit", "cors"}, false},
+		{[]string{"--type", "api"}, []string{"cors:\n  origin: \"%env(CORS_ORIGIN:-*)%\"\n", "abuseGuard: {}\n", "waf:\n  mode: log", "rateLimit:\n  perSecond: 20\n  burst: 40\n"}, nil,
+			[]string{"return gebweb.app([], opts);"}, []string{"rateLimit", "cors", "import sys;"}, true},
+		{[]string{"--type", "api", "--security", "strict"},
+			[]string{"cors:\n", "abuseGuard:\n  threshold: 2\n  blocklist: true\n", "rateLimit:\n  perSecond: 10\n  burst: 20\n", "waf:\n  mode: block\n  ban:\n    threshold: 5\n    windowSeconds: 600\n    banSeconds: 900\n  blocklist: true\n"}, nil,
+			[]string{"return gebweb.app([], opts);"}, []string{"rateLimit"}, true},
+		{[]string{"--type", "api", "--security", "minimal"}, []string{"security: {}\n"}, []string{"abuseGuard", "waf:", "rateLimit", "cors:"},
+			[]string{"return gebweb.app([], opts);", "import proj.web.audit_middleware;"}, []string{"rateLimit", "cors", "import sys;"}, false},
+	}
+	for _, c := range cases {
+		dir := t.TempDir()
+		chdir(t, dir)
+
+		code := runNew(append([]string{"proj", "--yes"}, c.args...))
+
+		if code != 0 {
+			t.Fatalf("%v: exit %d", c.args, code)
+		}
+		services := readFile(t, "proj/config/services.yaml")
+		app := readFile(t, "proj/src/app.gb")
+		for _, want := range c.services {
+			if !strings.Contains(services, want) {
+				t.Errorf("%v: services.yaml lacks %q:\n%s", c.args, want, services)
+			}
+		}
+		for _, unwanted := range c.noServices {
+			if strings.Contains(services, unwanted) {
+				t.Errorf("%v: services.yaml has %q:\n%s", c.args, unwanted, services)
+			}
+		}
+		for _, want := range c.app {
+			if !strings.Contains(app, want) {
+				t.Errorf("%v: app.gb lacks %q:\n%s", c.args, want, app)
+			}
+		}
+		for _, unwanted := range c.noApp {
+			if strings.Contains(app, unwanted) {
+				t.Errorf("%v: app.gb has %q:\n%s", c.args, unwanted, app)
+			}
+		}
+		if got := strings.Contains(readFile(t, "proj/.env.example"), "CORS_ORIGIN"); got != c.corsExample {
+			t.Errorf("%v: .env.example CORS_ORIGIN present = %v", c.args, got)
+		}
+		if !strings.Contains(readFile(t, "proj/src/web/audit_middleware.gb"), `@Middleware({"name": "audit"})`) {
+			t.Errorf("%v: missing the example @Middleware class", c.args)
+		}
+	}
+	if code := runNew([]string{"bad", "--yes", "--security", "loose"}); code != 2 {
+		t.Errorf("unknown profile exit %d, want 2", code)
+	}
+}
+
+func TestPromptSecurityStartsFromTheProfileAndAsksEachItem(t *testing.T) {
+	cases := []struct {
+		typ, answers string
+		want         securityOptions
+	}{
+		{"app", "\n\n\n\n", securityOptions{profile: "standard", abuseGuard: true, waf: true, rateLimit: true}},
+		{"api", "strict\n\nn\n\n\n", securityOptions{profile: "strict", abuseGuard: true, rateLimit: true, cors: true}},
+		{"api", "minimal\n\ny\n\n\n", securityOptions{profile: "minimal", waf: true}},
+	}
+	for _, c := range cases {
+		got := promptSecurity(bufio.NewReader(strings.NewReader(c.answers)), c.typ, "standard")
+
+		if got != c.want {
+			t.Errorf("%s %q: got %+v, want %+v", c.typ, c.answers, got, c.want)
+		}
 	}
 }

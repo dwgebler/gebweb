@@ -1,0 +1,317 @@
+/**
+ * @title Ban registry
+ * @summary Bans and offence counts shared by the WAF and the abuse guard,
+ * with listing, manual bans, unbans and connection-blocklist upkeep.
+ */
+module gebweb.bans;
+
+import net;
+import store;
+import time;
+
+/** Holds bans and per-guard offence counts by key. Durations are milliseconds. */
+export interface BanStore {
+    /** Counts an offence by guard and returns the ban it starts once threshold offences fall within windowMs, else null. */
+    func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any>;
+    func ban(string key, dict<string, any> entry, int banMs): void;
+    /** The active ban for key, with `expiresIn` seconds, or null. */
+    func get(string key): ?dict<string, any>;
+    /** Lifts the ban and clears the key's offences; false when the key was not banned. */
+    func unban(string key): bool;
+    func list(): list<dict<string, any>>;
+    /** True when other processes share the store, so local blocklists need resyncing. */
+    func shared(): bool;
+}
+
+/** A per-process store. Times come from `clock` (monotonic milliseconds by default). */
+export class MemoryBanStore implements BanStore {
+    callable clock;
+    store.Store bans;
+    store.Store offences;
+    store.Store counter;
+
+    func MemoryBanStore(?callable clock = null) {
+        this.clock = clock ?? func(): int { return time.monotonic(); };
+        this.bans = store.Store();
+        this.offences = store.Store();
+        this.counter = store.Store();
+    }
+
+    func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any> {
+        int now = this.now();
+        if (this.counter.incr("n") % 1024 == 0) {
+            this.sweep(now);
+        }
+        let updated = this.offences.update(key, func(any old): any {
+            dict<string, any> byGuard = old == null ? {} : (old as dict<string, any>).copy();
+            int count = 0;
+            int start = now;
+            let cur = byGuard.get(guard);
+            if (cur != null && now - ((cur as dict<string, any>)["start"] as int) < windowMs) {
+                count = (cur as dict<string, any>)["count"] as int;
+                start = (cur as dict<string, any>)["start"] as int;
+            }
+            byGuard[guard] = {"count": count + 1, "start": start, "windowMs": windowMs};
+            return byGuard;
+        }) as dict<string, any>;
+        int count = (updated[guard] as dict<string, any>)["count"] as int;
+        if (count < threshold) {
+            return null;
+        }
+        this.offences.update(key, func(any old): any {
+            dict<string, any> byGuard = old == null ? {} : (old as dict<string, any>).copy();
+            byGuard.delete(guard);
+            return byGuard;
+        });
+        this.ban(key, {"guard": guard, "rule": rule, "reason": "", "hits": count}, banMs);
+        return this.get(key);
+    }
+
+    func ban(string key, dict<string, any> entry, int banMs): void {
+        dict<string, any> stored = entry.copy();
+        stored["until"] = this.now() + banMs;
+        this.bans.set(key, stored);
+    }
+
+    func get(string key): ?dict<string, any> {
+        let raw = this.bans.get(key);
+        if (raw == null) {
+            return null;
+        }
+        int left = ((raw as dict<string, any>)["until"] as int) - this.now();
+        if (left <= 0) {
+            return null;
+        }
+        return describe(key, raw as dict<string, any>, left);
+    }
+
+    func unban(string key): bool {
+        bool active = this.get(key) != null;
+        this.bans.delete(key);
+        this.offences.delete(key);
+        return active;
+    }
+
+    func list(): list<dict<string, any>> {
+        list<dict<string, any>> out = [];
+        for (k in this.bans.keys().sorted()) {
+            let entry = this.get(k as string);
+            if (entry != null) {
+                out.push(entry as dict<string, any>);
+            }
+        }
+        return out;
+    }
+
+    func shared(): bool {
+        return false;
+    }
+
+    func now(): int {
+        return (this.clock)() as int;
+    }
+
+    func sweep(int now): void {
+        for (k in this.bans.keys()) {
+            let raw = this.bans.get(k);
+            if (raw != null && ((raw as dict<string, any>)["until"] as int) <= now) {
+                this.bans.delete(k);
+            }
+        }
+        for (k in this.offences.keys()) {
+            let raw = this.offences.get(k);
+            if (raw == null) {
+                continue;
+            }
+            bool live = false;
+            for (g, o in raw as dict<string, any>) {
+                let offence = o as dict<string, any>;
+                if (now - (offence["start"] as int) < (offence["windowMs"] as int)) {
+                    live = true;
+                }
+            }
+            if (!live) {
+                this.offences.delete(k);
+            }
+        }
+    }
+}
+
+/** A ban entry as callers see it; `leftMs` rounds up to whole seconds. */
+export func describe(string key, dict<string, any> raw, int leftMs): dict<string, any> {
+    return {
+        "key": key,
+        "guard": raw["guard"] ?? "",
+        "rule": raw["rule"] ?? "",
+        "reason": raw["reason"] ?? "",
+        "hits": raw["hits"] ?? 0,
+        "expiresIn": (leftMs + 999) // 1000,
+    };
+}
+
+/** The default limiter and ban key: the client IP, or its /64 network for IPv6, since one host usually controls a whole /64. */
+export func networkKey(string ip): string {
+    if (ip.isEmpty()) {
+        return "anon";
+    }
+    /* A link-local zone (fe80::1%eth0) names the interface, not the client, and parseCidr rejects it. */
+    string addr = ip;
+    int zone = addr.indexOf("%");
+    if (zone > 0) {
+        addr = addr.substring(0, zone);
+    }
+    if (net.isIpv6(addr)) {
+        return (net.parseCidr(addr + "/64")["network"] as string) + "/64";
+    }
+    return ip;
+}
+
+/** Bans, offences and the connection blocklists they feed, for one app or one guard. */
+export class BanRegistry {
+    BanStore banStore;
+    int syncMs;
+    ?callable publisher;
+    list<net.IpSet> blocklists;
+    store.Store added;
+    store.Store syncState;
+
+    func BanRegistry(BanStore banStore, int syncSeconds = 30, ?callable publisher = null) {
+        this.banStore = banStore;
+        this.syncMs = syncSeconds * 1000;
+        this.publisher = publisher;
+        this.blocklists = [];
+        this.added = store.Store();
+        this.syncState = store.Store();
+    }
+
+    /** Feeds this registry's bans to a connection-level blocklist. */
+    func attach(?net.IpSet blocklist): void {
+        if (blocklist != null) {
+            this.blocklists.push(blocklist as net.IpSet);
+        }
+    }
+
+    /** Whether the key, as a guard computes it, is banned. */
+    func isBanned(string key): bool {
+        this.maybeSync();
+        return this.banStore.get(key) != null;
+    }
+
+    /** Counts an offence for a guard; returns the ban entry when this offence starts one. */
+    func offend(string key, string guard, string rule, int threshold, int windowSeconds, int banSeconds): ?dict<string, any> {
+        let entry = this.banStore.offend(key, guard, rule, threshold, windowSeconds * 1000, banSeconds * 1000);
+        if (entry != null) {
+            this.applied(key, entry as dict<string, any>, banSeconds);
+        }
+        return entry;
+    }
+
+    /** Bans key for seconds; an IPv6 address bans its /64 as the guards do. */
+    func ban(string key, int seconds, string reason = ""): dict<string, any> {
+        if (key.isEmpty()) {
+            throw ValueError("bans: key must not be empty");
+        }
+        if (seconds <= 0) {
+            throw ValueError("bans: seconds must be positive");
+        }
+        string k = normalizeKey(key);
+        this.banStore.ban(k, {"guard": "manual", "rule": "", "reason": reason, "hits": 0}, seconds * 1000);
+        dict<string, any> entry = this.banStore.get(k) ?? describe(k, {"guard": "manual", "reason": reason}, seconds * 1000);
+        this.applied(k, entry, seconds);
+        return entry;
+    }
+
+    func get(string key): ?dict<string, any> {
+        return this.banStore.get(normalizeKey(key));
+    }
+
+    func list(): list<dict<string, any>> {
+        return this.banStore.list();
+    }
+
+    /** Lifts a ban, clears its offence counts and removes it from the attached blocklists. */
+    func unban(string key): bool {
+        string k = normalizeKey(key);
+        let entry = this.banStore.get(k);
+        bool lifted = this.banStore.unban(k);
+        this.unblock(k);
+        if (lifted) {
+            dict<string, any> e = entry == null ? {} : entry as dict<string, any>;
+            this.publish("gebweb.unban", {"key": k, "guard": e["guard"] ?? "", "rule": e["rule"] ?? "", "reason": e["reason"] ?? ""});
+        }
+        return lifted;
+    }
+
+    /** Brings the attached blocklists in line with a shared store's bans. */
+    func sync(): void {
+        if (this.blocklists.isEmpty()) {
+            return;
+        }
+        list<string> live = [];
+        for (entry in this.banStore.list()) {
+            string k = entry["key"] as string;
+            live.push(k);
+            this.block(k, entry["expiresIn"] as int);
+        }
+        for (k in this.added.keys()) {
+            if (!live.contains(k as string)) {
+                this.unblock(k as string);
+            }
+        }
+    }
+
+    func maybeSync(): void {
+        if (this.blocklists.isEmpty() || !this.banStore.shared()) {
+            return;
+        }
+        int now = time.monotonic();
+        let last = this.syncState.get("at");
+        if (last != null && now - (last as int) < this.syncMs) {
+            return;
+        }
+        this.syncState.set("at", now);
+        this.sync();
+    }
+
+    func applied(string key, dict<string, any> entry, int seconds): void {
+        this.block(key, seconds);
+        this.publish("gebweb.ban", {
+            "key": key,
+            "guard": entry["guard"],
+            "rule": entry["rule"],
+            "reason": entry["reason"],
+            "until": time.now() // 1000 + seconds,
+        });
+    }
+
+    /* Keys that are not addresses (custom keyFn) cannot enter a blocklist. */
+    func block(string key, int seconds): void {
+        for (bl in this.blocklists) {
+            try {
+                bl.add(key, seconds);
+                if (this.banStore.shared()) {
+                    this.added.set(key, true);
+                }
+            } catch (ValueError e) {}
+        }
+    }
+
+    func unblock(string key): void {
+        for (bl in this.blocklists) {
+            try {
+                bl.remove(key);
+            } catch (ValueError e) {}
+        }
+        this.added.delete(key);
+    }
+
+    func publish(string name, dict<string, any> payload): void {
+        if (this.publisher != null) {
+            (this.publisher as callable)(name, payload);
+        }
+    }
+}
+
+func normalizeKey(string key): string {
+    return net.isIpv6(key) ? networkKey(key) : key;
+}

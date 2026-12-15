@@ -1,5 +1,7 @@
 # The `gebweb` CLI
 
+<!-- doctest:package myapp -->
+
 <!-- doctest:strict -->
 
 The `gebweb` binary is the developer interface to the framework. It
@@ -110,60 +112,103 @@ HTTP flags and graceful shutdown; see [Deployment](37-deployment.md).
 
 ## Install
 
-Gebweb 1.15.1 requires Geblang 1.51.1 or later. Install the Geblang toolchain
+Gebweb 1.16.0 requires Geblang 1.53.0 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.15.1
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.16.0
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.15.1`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.16.0`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
 ## `gebweb new [<name>]`
 
 Interactive project wizard. Run with no flags, it prompts for the project
-name, type, database, Docker, and port; pass any of them as flags to skip
-the matching prompt, or `--yes` (or pipe stdin) to take defaults
+name, type, database, Docker, port and security profile, asks about each
+item of the profile, then about trusted proxies, a CI workflow and
+[more services](#more-services); pass any of them as flags to skip the
+matching prompt, or `--yes` (or pipe stdin) to take defaults
 non-interactively.
 
     gebweb new                                   # fully interactive
     gebweb new blog --type app --db sqlite --yes
-    gebweb new api  --type api --db postgres --docker --port 9000 --yes
+    gebweb new api  --type api --db postgres --docker --port 9000 --security strict --yes
+    gebweb new shop --type api --with redis,jobs,broker=kafka,mailer=smtp --docker --yes
 
 | Option | Default | Effect |
 |--------|---------|--------|
+| `--namespace NS` | From the name: `my-app` becomes `my_app` | Package name and module namespace; a name geblang already provides, such as `log`, is refused. |
 | `--type app` or `--type api` | `app` | Server-rendered app with templates/assets, or JSON API. |
 | `--db DRIVER` | `sqlite` | `sqlite`, `postgres`, `pgvector` or `mysql`. |
 | `--docker` / `--no-docker` | No Docker files | Generate or explicitly decline Docker files. |
 | `--port PORT` | `8080` | Port written to `src/main.gb`, `.env` and Docker configuration. |
+| `--security PROFILE` | `standard` | `minimal`, `standard` or `strict`; see the table below. |
+| `--trusted-proxies SPEC` | `none`; `private` with `--docker` | `none`, `private`, or a comma list of IPs and CIDRs, written to `server.trustedProxies`. |
+| `--ci` / `--no-ci` | CI workflow | Generate or decline `.github/workflows/ci.yml`. |
+| `--with LIST` | No more services | Comma-separated services, each `name` or `name=variant`; repeatable; `all` picks every service with its default variant. See [More services](#more-services). |
 | `--yes`, `-y` | Interactive on a terminal | Accept unspecified defaults without prompts; a project name is still required. |
 
+The security profile chooses the request guards:
+
+| Profile | Generates |
+|---------|-----------|
+| `minimal` | Security headers only. |
+| `standard` | Security headers, the [abuse guard](27a-waf.md#the-abuse-guard) with its defaults, the [WAF](27a-waf.md) in `log` mode, a rate limit of 20 requests a second (burst 40) per client and, for an `api` project, CORS. |
+| `strict` | As `standard`, but the WAF blocks and bans a client after 5 matches in 10 minutes for 15 minutes, the abuse guard bans after 2 probes, both ban into the [connection blocklist](09-middleware.md#connection-blocklist), and the rate limit is 10 a second (burst 20). |
+
+The profile writes the `cors`, `abuseGuard`, `rateLimit` and `waf` sections of
+`config/services.yaml`; CORS takes its origin from `CORS_ORIGIN` and allows any
+origin when it is unset. Start a new
+WAF in `log` mode and switch it to `block` once the logs show no false
+matches; see [Actions](27a-waf.md#actions-block-log-and-count).
+
+Behind a reverse proxy or load balancer, the app sees the proxy's address
+unless it trusts the proxy's `X-Forwarded-*` headers. The answer becomes the
+[`server` section](37-deployment.md)'s `trustedProxies`; `private` trusts the
+private ranges, which covers a Docker Compose network. `GEBWEB_TRUSTED_PROXIES`
+replaces the list for one deployment.
+
+The CI workflow runs on every push and pull request: it downloads the Geblang
+release the framework needs, runs `geblang install` and
+`geblang check --strict` on `src/` and `tests/`, and runs `tests/` on the VM
+and on the evaluator.
+
 The generated project takes its setup from configuration, so the code holds
-only the application:
+only the application. Its modules live under the `myapp` namespace, the
+package name in `geblang.yaml`, and are grouped by concern; see
+[Project layout](01a-project-layout.md) for the other layouts and when to use
+them:
 
 ```text
 myapp/
-  geblang.yaml            package manifest; depends on the framework package
+  geblang.yaml            package manifest (name: myapp); depends on the framework package
   config/services.yaml    the framework features the app uses
   .env                    GEBWEB_PORT, DATABASE_URL and (app) CSRF_SECRET; not committed
   .env.example            the same names with placeholder values; committed
   .env.test               test-only values, read when GEBWEB_ENV=test
   .gitignore              build/, *.db, .env, .env.local, .env.*.local and key files
+  .github/workflows/ci.yml  check and test on every push (unless --no-ci)
   migrations/001_create_widgets.sql
+  migrations/002_create_sessions.sql  app only: the session section's table
   src/
-    main.gb               entry point
-    app.gb                build(): the app
-    main_test.gb          TestClient suite
-    widget.gb, widget_repository.gb, and a controller
+    main.gb               module main; the entry point
+    app.gb                module myapp.app; build(): the app
+    domain/widget.gb      module myapp.domain.widget; the entity and its input type
+    storage/widget_repository.gb
+    web/home_controller.gb  (widget_controller.gb for api)
+    web/audit_middleware.gb  an example @Middleware class
+  tests/
+    app_test.gb           TestClient suite
+    support/test_app.gb   module myapp.tests.support.test_app; the shared test setup
   templates/, assets/     app only: a page and a CSS/TS asset
 ```
 
@@ -176,7 +221,7 @@ the configured database at startup and closes it on Ctrl+C or SIGTERM; see
 <!-- doctest:skip generated by gebweb new; the CLI tests check it matches -->
 ```gb
 module main;
-import app as application;
+import myapp.app as application;
 import gebweb;
 import gebweb.cli as cli;
 
@@ -188,9 +233,10 @@ export func main(list<string> args): int {
 }
 ```
 
-`src/app.gb` builds the app and imports the controllers so discovery finds
-them. It takes no connection: the repository's constructor asks for the
-database and the container supplies the default connection.
+`src/app.gb` builds the app and imports the controllers and the example
+middleware so discovery finds them. It takes no connection: the repository's
+constructor asks for the database and the container supplies the default
+connection:
 
 <!-- doctest:skip generated by gebweb new; the CLI tests check it matches -->
 ```gb
@@ -198,9 +244,10 @@ database and the container supplies the default connection.
  * Builds the app; configuration comes from config/services.yaml and the environment.
  * @allowUnusedImports
  */
-module app;
+module myapp.app;
+import myapp.web.audit_middleware;
+import myapp.web.home_controller;
 import gebweb;
-import home_controller;
 
 export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
     return gebweb.app([], opts);
@@ -211,9 +258,9 @@ Every project's `config/services.yaml` turns on the database, request ids,
 security headers and the `/healthz` and `/readyz` endpoints. An `app` project
 adds database-backed sessions, CSRF protection, views from `templates/` and
 the compiled assets; an `api` project carries a commented `securitySchemes`
-example instead, because that section needs an authenticator. Both end with
-commented `jobs`, `mailer`, `redis` and `cache` sections to uncomment. The
-`app` file:
+example instead, because that section needs an authenticator. The profile's
+guard sections follow, and both end with commented `jobs`, `mailer`, `redis`
+and `cache` sections to uncomment. The `standard` `app` file:
 
 ```yaml
 ## Each section turns a framework feature on; see Configuration in the
@@ -230,6 +277,14 @@ views:
   dir: templates
 staticAssets:
   dir: build/assets
+
+## Request guards (standard profile); see the WAF chapter of the manual.
+abuseGuard: {}
+rateLimit:
+  perSecond: 20
+  burst: 40
+waf:
+  mode: log                          # block once the logs show no false matches
 
 ## More features: uncomment a section to turn it on.
 # jobs:
@@ -264,18 +319,36 @@ the environment and the files apply.
 
 The test suite builds the same app on an in-memory SQLite database through the
 `connections` option, whatever the project's database, so it never touches the
-development database and needs no database server. It lowers the framework
-logger to warnings, so startup and shutdown lines stay out of the test output:
+development database and needs no database server. `tests/support/test_app.gb`
+(module `myapp.tests.support.test_app`) holds that setup once for every test
+file: it sets `GEBWEB_ENV=test` before it builds the app, lowers the framework
+logger to warnings so startup and shutdown lines stay out of the test output,
+and creates the tables the migrations would:
+
+<!-- doctest:skip generated by gebweb new; the CLI tests run it -->
+```gb
+export func build(): gebweb.GebwebApp {
+    sys.setenv("GEBWEB_ENV", "test");
+    dict<string, string> connections = {"default": "sqlite::memory:"};
+    let app = application.build({"connections": connections});
+    gebweb.useLogger(app, log.stdout({"level": "warn"}));
+    let conn = gebweb.connection(app);
+    conn.exec(
+        "CREATE TABLE widgets (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL)"
+    );
+    conn.exec(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at INTEGER NOT NULL)"
+    );
+    return app;
+}
+```
+
+Each test builds a fresh app from it and shuts it down afterwards:
 
 <!-- doctest:skip generated by gebweb new; the CLI tests run it -->
 ```gb
 func setUp(): void {
-    sys.setenv("GEBWEB_ENV", "test");
-    this.app = application.build({"connections": {"default": "sqlite::memory:"}});
-    gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
-    gebweb.connection(this.app).exec(
-        "CREATE TABLE widgets (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL)"
-    );
+    this.app = test_app.build();
     this.client = gebweb.TestClient(this.app);
 }
 
@@ -284,13 +357,73 @@ func tearDown(): void {
 }
 ```
 
+The same module defines `Visitor`, a client for writes. In an `app` project it
+keeps a cookie jar and sends the CSRF cookie back in `X-CSRF-Token`, so posts
+pass the `csrf` check; in an `api` project it posts as it is.
+
+`src/web/audit_middleware.gb` is the class `gebweb generate middleware Audit`
+writes: a `@Middleware` class implementing both phases, which passes every
+request and response through unchanged. Put cross-cutting request handling
+there, or delete it and its import; see
+[Middleware classes](09-middleware.md#middleware-classes).
+
 Repositories return typed entities; create input has validation and no
 writable ID. The reversible initial migration lives in
-`migrations/001_create_widgets.sql`; run `gebweb migrate up` before starting
-the app. Schema changes belong in migrations, not constructors. With
+`migrations/001_create_widgets.sql`, and an `app` project's
+`migrations/002_create_sessions.sql` creates the table its database sessions
+use; run `gebweb migrate up` before starting the app. Schema changes belong in migrations, not constructors. With
 `--docker` the project also gets a `Dockerfile` and `compose.yaml`; see
 [`gebweb docker`](#gebweb-docker). Run `geblang install` inside the new
 project before running `gebweb dev` or `gebweb build`.
+
+### More services
+
+`--with`, or the interactive "Configure more services?" question, adds
+services beyond the database. Each one writes its `config/services.yaml`
+section, its variables in `.env`, `.env.example` and `.env.test`, a small
+working sample module placed by the layout, and a test of that sample. The
+first variant is the default:
+
+| Service | Variants | Generates |
+|---------|----------|-----------|
+| `connections` | Names joined by `+`, default `reporting` | Named connections on the project's driver, each from `DATABASE_<NAME>_URL`, and GET `/status/connections`. |
+| `redis` | | A `redis` section; the cache, sessions, rate limits, bans, idempotency keys and locks move onto it; a cached GET `/token`. |
+| `jobs` | | A `jobs` section, a `@Job` handler, POST `/welcome` and `src/worker.gb`. |
+| `scheduler` | | A `scheduler` section and a `@Scheduled` task; selects `jobs`, whose worker ticks it. |
+| `broker` | `rabbitmq`, `kafka`, `sqs`, `stomp` | An `events` handle, an `@OnMessage` handler and POST `/events`, which calls `gebweb.publishMessage`. |
+| `logging` | `FORMAT:SINK`, default `text:stdout` | A `logger` section; formats `text`, `json`; sinks `stdout`, `file`, `syslog`, `cloudwatch`, `s3`, `database`. |
+| `mailer` | `log`, `smtp`, `ses` | A `mailer` section, a mail template and POST `/contact`. |
+| `storage` | `file`, `s3` | A `storage` section and POST `/uploads`. |
+| `llm` | `anthropic`, `openai`, `bedrock` | An `llm` section, a client module and POST `/summary`. |
+| `secrets` | | `config/services_prod.yaml`, which reads production values with `%secret()%`. |
+| `metrics` | | Prometheus text at GET `/metrics`. |
+| `i18n` | | `messages/en.yaml` and `messages/fr.yaml`, and GET `/greeting`. |
+| `auth` | | `app`: sign-up, sign-in and an account page that sends signed-out browsers to the sign-in page (`loginPath`), and selects `mailer`. `api`: POST `/auth/register`, POST `/auth/token` (a JWT signed with `JWT_SECRET`) and GET `/me`. Both add a `users` migration. |
+
+Credentials are `%env()%` markers. The tests need no running services:
+`config/services_test.yaml` applies when `GEBWEB_ENV=test` and moves Redis
+features to memory, switches the broker and the logger section off, and
+`.env.test` points mail and storage at `memory:` (the environment wins over a
+section's `url`). Named connections and the job queue use in-memory SQLite,
+the LLM test injects a stub client, and the broker test registers a recording
+queue in code.
+
+With `jobs` or a `broker`, `src/worker.gb` (module `myapp.worker`) builds the
+app and returns `gebweb.workerCli(app, args)`. Run the job worker, which also
+ticks scheduled tasks, and the message consumers as separate processes:
+
+```sh
+gebweb worker --entry myapp.worker
+gebweb worker --entry myapp.worker --messaging-only
+```
+
+`gebweb build --entry src/worker.gb --out build/worker` builds it as a second
+binary. With `--docker`, the Dockerfile copies it beside the app, and
+`compose.yaml` runs a `worker` and a `messaging-worker` service and the
+backing services for development: Redis, Mailpit for SMTP, MinIO with its
+bucket for S3, and RabbitMQ, Kafka, LocalStack SQS or ActiveMQ for the broker.
+Extra databases on PostgreSQL or MySQL are created by
+`docker/initdb/01-databases.sql` on the database's first start.
 
 ## `gebweb doctor`
 
@@ -468,17 +601,34 @@ legacy `config/secrets.enc` vault is not embedded, so mount it or move its
 values to the per-environment store described under `gebweb secrets` below.
 
 The compose file runs the app service with the port and `.env` wired in, plus
-an optional database service. Its `env_file` is for local runs; a comment in
+an optional database service. The container always listens on the generated
+port; `GEBWEB_PORT` in the shell or `.env` only chooses the published host
+port, as in `GEBWEB_PORT=9090 docker compose up`. Its `env_file` is for local runs; a comment in
 the file says so. In production pass the variables through the orchestrator or
 `docker run --env-file`; see [Deployment](37-deployment.md#configuration-and-secrets-in-production).
 When the project has `config/services.yaml`, the app service sets
 `DATABASE_URL` to the database service (for `sqlite`, a file in the `/data`
 volume), which wins over the value in `.env`:
 
-- `sqlite` (default): no DB service; a named volume persists the database file.
+- `sqlite` (default): no DB service; `./var/data` on the host is mounted at
+  `/data` and holds the database file.
 - `postgres`: `postgres:16` with a healthcheck and named volume.
 - `pgvector`: `pgvector/pgvector:pg16` (postgres with the vector extension).
 - `mysql`: `mysql:8` with a healthcheck and named volume.
+
+The database services publish their port (5432 or 3306), so `gebweb migrate`
+and `gebweb dev` on the host reach them with the `.env` URL. The binary does
+not run migrations; apply them from the host before starting the app:
+
+```sh
+gebweb build --docker
+docker compose up -d db
+gebweb migrate up
+docker compose up --build
+```
+
+With `sqlite`, migrate the mounted file instead:
+`DATABASE_URL=sqlite:./var/data/app.db gebweb migrate up`.
 
 | Option | Default | Effect |
 |--------|---------|--------|
@@ -492,7 +642,7 @@ files and does not cross-compile the executable.
 
 `.dockerignore` keeps local secrets and data out of the build context:
 `.git`, `.env` and `.env.*` (except `.env.example`), `*.key`, `*.pem`,
-`config/secrets.key`, `config/secrets/*.key` and SQLite database files.
+`config/secrets.key`, `config/secrets/*.key`, SQLite database files and `var/`.
 
 Existing `Dockerfile`, `compose.yaml` and `.dockerignore` are left untouched
 unless `--force` is given, so your edits are safe. The same flags work on `gebweb build --docker`,
@@ -515,6 +665,43 @@ require secrets; give CI the configuration its startup needs.
     GET     /                             PagesController.index
     GET     /hello/{who}                  PagesController.hello
 
+## `gebweb config`
+
+Prints the configuration the app loads: `config/services.yaml`, its imports and
+the overlay for the environment, with markers resolved. A value that came from
+a marker carries it as a comment, and each section names the file it came from.
+
+    $ gebweb config --env prod
+    # from config/services.yaml
+    database:
+      url: postgres://app:xxxxx@db.internal/app # %env(DATABASE_URL)%
+    # from config/services_prod.yaml
+    cors:
+      origin: https://example.com
+
+Passwords in URLs, every value under a key whose name looks like a credential
+(`password`, `secret`, `token`, `apiKey` and the like), and every
+`%secret(...)%` value print as `xxxxx`. A marker that does not resolve prints
+as `null`, with the reason in its comment. `--env NAME` loads as
+`GEBWEB_ENV=NAME` (default: `GEBWEB_ENV`, else `prod`), `--section NAME` prints
+one top-level section and `--json` prints the values as JSON, without comments.
+It runs the entry with `GEBWEB_CONFIG_DUMP` set; the app does not start.
+
+## `gebweb openapi`
+
+Writes the app's OpenAPI document, the one `/openapi.json` serves, also when
+the docs routes are turned off:
+
+    gebweb openapi                        # JSON on stdout
+    gebweb openapi --out openapi.yaml     # YAML, from the suffix
+    gebweb openapi --format yaml          # YAML on stdout
+
+It runs the entry with `GEBWEB_OPENAPI` set. The app does not start: only the
+`auth` and `securitySchemes` sections are applied, as the server applies them,
+so no connection opens unless an auth hook class takes one. To export where the
+real database is out of reach, point `DATABASE_URL` at a SQLite file. See
+[OpenAPI](13-openapi.md#spec-access-from-code).
+
 ## `gebweb generate <kind> <Name>`
 
 Emits starting-point files for one class or file. `Name` must be PascalCase
@@ -522,30 +709,38 @@ Emits starting-point files for one class or file. `Name` must be PascalCase
 snake_case form, so `OrderLine` becomes `order_line`. The command checks every
 target first and writes nothing when any of them already exists.
 
-    gebweb generate controller Invoice    # src/invoice_controller.gb
-    gebweb generate test Invoice          # src/invoice_controller_test.gb
-    gebweb generate job SendInvoice       # src/send_invoice_job.gb
-    gebweb generate mail Welcome          # src/welcome_mail.gb + templates/emails/welcome.html
+Generated modules follow the project's layout. When the `name` in
+`geblang.yaml` is a valid module namespace, as in a project from `gebweb new`,
+each file goes to the directory for its concern and its module is named
+`<namespace>.<directory>.<file>`: `myapp.web.invoice_controller`. Tests go to
+`tests/`. When the name is not a namespace, such as `my-app`, files go
+straight into `src/` with short module names and tests sit beside them. See
+[Project layout](01a-project-layout.md). The table shows the layered paths:
+
+    gebweb generate controller Invoice    # src/web/invoice_controller.gb
+    gebweb generate test Invoice          # tests/invoice_controller_test.gb
+    gebweb generate job SendInvoice       # src/background/send_invoice_job.gb
+    gebweb generate mail Welcome          # src/background/welcome_mail.gb + templates/emails/welcome.html
     gebweb generate migration AddEmails   # migrations/<timestamp>_add_emails.sql
 
 | Kind | Writes | Contents |
 |------|--------|----------|
-| `controller` | `src/<name>_controller.gb` | Exported `<Name>Controller` with `GET /<names>` and `GET /<names>/{id}` stubs. |
-| `test` | `src/<name>_controller_test.gb` | `TestClient` test for the controller that `generate controller <Name>` writes. |
-| `dto` | `src/<name>_dto.gb` | Class with example fields to replace. |
-| `entity` | `src/<name>.gb` | `@Entity("<name>s")` class with an `@Id` and a `name` field, and its `CREATE TABLE` in a comment. |
-| `repository` | `src/<name>_repository.gb` | An entity plus `<Name>Repository` extending `gebweb.SqlRepository`. |
-| `factory` | `src/<name>_factory.gb` | `<Name>Factory` extending `gebweb.Factory` for the `generate entity <Name>` class. |
-| `seeder` | `src/<name>_seeder.gb` | `<Name>Seeder` extending `gebweb.Seeder`. |
+| `controller` | `src/web/<name>_controller.gb` | Exported `<Name>Controller` with `GET /<names>` and `GET /<names>/{id}` stubs. |
+| `test` | `tests/<name>_controller_test.gb` | `TestClient` test for the controller that `generate controller <Name>` writes. |
+| `dto` | `src/domain/<name>_dto.gb` | Class with example fields to replace. |
+| `entity` | `src/domain/<name>.gb` | `@Entity("<name>s")` class with an `@Id` and a `name` field, and its `CREATE TABLE` in a comment. |
+| `repository` | `src/storage/<name>_repository.gb` | An entity plus `<Name>Repository` extending `gebweb.SqlRepository`. |
+| `factory` | `src/storage/<name>_factory.gb` | `<Name>Factory` extending `gebweb.Factory` for the `generate entity <Name>` class. |
+| `seeder` | `src/storage/<name>_seeder.gb` | `<Name>Seeder` extending `gebweb.Seeder`. |
 | `migration` | `migrations/<timestamp>_<name>.sql` | The same up/down file as `gebweb migrate create <name>`. |
-| `resource` | `src/<name>.gb`, `src/<name>_test.gb` | `@ApiResource` class with an in-memory repository and a `TestClient` test. |
-| `job` | `src/<name>_job.gb` | `@Tag("job.handler")` `<Name>Job` with a `@Job("<name>")` handler. |
-| `listener` | `src/<name>_listener.gb` | `@Tag("event.subscriber")` `<Name>Listener`; `InvoicePaid` listens for `invoice.paid`. |
-| `scheduled` | `src/<name>_task.gb` | `@Tag("scheduled")` `<Name>Task` with an hourly `@Scheduled` method, id `"<name>"`. |
-| `message` | `src/<name>_message_handler.gb` | `@Tag("message.handler")` `<Name>MessageHandler` for handle `"<name>"`. |
-| `middleware` | `src/<name>_middleware.gb` | Request and response middleware functions and `install(app)`. |
-| `plugin` | `src/<name>_plugin.gb` | `<Name>Plugin` extending `gebweb.Plugin`. |
-| `mail` | `src/<name>_mail.gb`, `templates/emails/<name>.html` | `<Name>Mail` extending `gebweb.Mailable` and its template. |
+| `resource` | `src/web/<name>.gb`, `tests/<name>_test.gb` | `@ApiResource` class with an in-memory repository and a `TestClient` test. |
+| `job` | `src/background/<name>_job.gb` | `@Tag("job.handler")` `<Name>Job` with a `@Job("<name>")` handler. |
+| `listener` | `src/background/<name>_listener.gb` | `@Tag("event.subscriber")` `<Name>Listener`; `InvoicePaid` listens for `invoice.paid`. |
+| `scheduled` | `src/background/<name>_task.gb` | `@Tag("scheduled")` `<Name>Task` with an hourly `@Scheduled` method, id `"<name>"`. |
+| `message` | `src/background/<name>_message_handler.gb` | `@Tag("message.handler")` `<Name>MessageHandler` for handle `"<name>"`. |
+| `middleware` | `src/web/<name>_middleware.gb` | `@Middleware` class `<Name>Middleware` implementing `gebweb.RequestMiddleware` and `gebweb.ResponseMiddleware`, named `"<name>"` in lower camel case. |
+| `plugin` | `src/web/<name>_plugin.gb` | `<Name>Plugin` extending `gebweb.Plugin`. |
+| `mail` | `src/background/<name>_mail.gb`, `templates/emails/<name>.html` | `<Name>Mail` extending `gebweb.Mailable` and its template. |
 
 Generated classes are exported, pass `geblang check --strict` and run on both
 runtimes. Tagged handlers are picked up by `gebweb.discover(app)` once their
@@ -559,8 +754,8 @@ loses its data on restart; use `generate repository` and a database for durable
 application data. The generated resource tests include deletion followed by
 creation to protect existing records.
 
-For a generated controller, resource or handler, add the import printed by the
-generator to `src/app.gb`; discovery mounts imported `@Controller` and
+For a generated controller, resource, handler or middleware, add the import
+printed by the generator to `src/app.gb`; discovery mounts imported `@Controller` and
 `@ApiResource` classes. Discovery sees imported modules, not every source file. Use
 `gebweb routes` to verify controller registration before sending requests.
 
@@ -568,9 +763,9 @@ generator to `src/app.gb`; discovery mounts imported `@Controller` and
 
 `gebweb generate controller Invoice` writes:
 
-<!-- doctest:file invoice_controller.gb -->
+<!-- doctest:file web/invoice_controller.gb -->
 ```gb
-module invoice_controller;
+module myapp.web.invoice_controller;
 
 @Controller("")
 export class InvoiceController {
@@ -586,38 +781,35 @@ export class InvoiceController {
 }
 ```
 
-and `gebweb generate test Invoice` writes a test that `geblang test src/` runs.
-Like the project's own test, it builds the app from `src/app.gb` with its real
-configuration on an in-memory SQLite database, so it never opens the
-development database, and adds the controller with `gebweb.addControllers`
-so it runs before you import the module in `src/app.gb`. It lowers the
-framework logger to warnings so startup and shutdown lines stay out of the
-test output, and sets `GEBWEB_ENV=test` so the app reads `.env.test`. The `resource` test is built the same way; it keeps a cookie jar
-and sends the CSRF cookie back in `X-CSRF-Token`, so its writes pass when the
-project enables `csrf`.
+and `gebweb generate test Invoice` writes a test that `geblang test tests/` runs.
+In a project with `tests/support/test_app.gb`, as `gebweb new` creates, it
+builds the app through `test_app.build()`, the same setup as the project's own
+tests: the real configuration on an in-memory SQLite database with the
+migrated tables, `GEBWEB_ENV=test` and the framework logger lowered to
+warnings. It adds the controller with `gebweb.addControllers`, so it runs
+before you import the module in `src/app.gb`. The `resource` test is built the
+same way and sends its writes through `test_app.Visitor`, which carries the
+CSRF token when the project enables `csrf`. Without the helper, both tests
+build the app themselves with the same settings.
 
-<!-- doctest:skip imports the scaffold's src/app.gb; the CLI tests run it -->
+<!-- doctest:skip imports the scaffold's tests/support/test_app.gb; the CLI tests run it -->
 ```gb
-import app as application;
+import myapp.tests.support.test_app as test_app;
+import myapp.web.invoice_controller as controller;
 import gebweb;
-import log;
-import sys;
 import test;
-import invoice_controller as controller;
 
 class InvoiceControllerTest extends test.Test {
     gebweb.GebwebApp app;
     gebweb.TestClient client;
 
-    func setup(): void {
-        sys.setenv("GEBWEB_ENV", "test");
-        this.app = application.build({"connections": {"default": "sqlite::memory:"}});
-        gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
+    func setUp(): void {
+        this.app = test_app.build();
         gebweb.addControllers(this.app, [controller.InvoiceController]);
         this.client = gebweb.TestClient(this.app);
     }
 
-    func teardown(): void {
+    func tearDown(): void {
         gebweb.shutdown(this.app);
     }
 
@@ -645,9 +837,9 @@ class InvoiceControllerTest extends test.Test {
 `gebweb generate job SendInvoice` writes a handler that rejects a payload
 without an id, so a bad enqueue fails in the worker rather than silently:
 
-<!-- doctest:file send_invoice_job.gb -->
+<!-- doctest:file background/send_invoice_job.gb -->
 ```gb
-module send_invoice_job;
+module myapp.background.send_invoice_job;
 import gebweb;
 
 @Tag("job.handler")
@@ -669,9 +861,9 @@ export class SendInvoiceJob {
 <p>Hello {{ name }}</p>
 ```
 
-<!-- doctest:file welcome_mail.gb -->
+<!-- doctest:file background/welcome_mail.gb -->
 ```gb
-module welcome_mail;
+module myapp.background.welcome_mail;
 import gebweb;
 
 export class WelcomeMail extends gebweb.Mailable {
@@ -722,9 +914,9 @@ program enqueues one invoice job, queues one message and drains both:
 import gebweb;
 import gebweb.jobs as jobsmod;
 import io;
-import invoice_controller;
-import send_invoice_job;
-import welcome_mail;
+import myapp.background.send_invoice_job;
+import myapp.background.welcome_mail as welcome_mail;
+import myapp.web.invoice_controller as invoice_controller;
 
 let app = gebweb.app([invoice_controller.InvoiceController()], {"docs": false});
 let client = gebweb.TestClient(app);
@@ -756,7 +948,10 @@ field. See [Entities and repositories](06d-entities.md) and
 
 Generates a typed HTTP-client class from an OpenAPI 3.x spec. Accepts
 YAML or JSON (JSON is parsed as the YAML subset it is). The output is
-a single self-contained `src/<name>_client.gb` file with:
+a single self-contained module, `src/clients/<name>_client.gb` with
+`module <namespace>.clients.<name>_client;` when the manifest name is a
+namespace and `src/<name>_client.gb` with `module <name>_client;` otherwise.
+`<name>` is the snake_case form of `Name`. The module holds:
 
 - One exported data class per `components/schemas/*` object (`Pet`,
   `NewPet`, ...). Schema fields become typed Geblang fields; the
@@ -787,7 +982,9 @@ The spec must be a local file; the generator does not fetch URLs:
 gebweb generate client spec.yaml Petstore
 ```
 
-For `Petstore`, the output is `src/petstore_client.gb` and the class is
+In a project named `myapp`, `Petstore` writes
+`src/clients/petstore_client.gb`, imported as
+`import myapp.clients.petstore_client as petstore;`, and the class is
 `PetstoreClient`. The constructor is `PetstoreClient(string baseUrl,
 dict<string, any> auth = {})`; supply the base URL explicitly. Generated methods
 and DTO fields depend on the spec, so inspect that output before writing calls.
@@ -851,6 +1048,21 @@ It runs the entry with `GEBWEB_SEARCH_REINDEX` set, and `gebweb.cli` or
 `gebweb.serve` reindexes instead of serving. It prints one line per entity and
 fails for a name that is not a searchable entity, or on MySQL. See
 [Full-text search](06f-full-text-search.md#rebuilding-an-index).
+
+## `gebweb bans <list|ban|unban>`
+
+Lists, adds and lifts the bans the [WAF and abuse guard](27a-waf.md#manage-bans)
+share, in the store of the `bans` section:
+
+    gebweb bans list [--json]
+    gebweb bans ban 203.0.113.9 --seconds 3600 [--reason TEXT]
+    gebweb bans unban 203.0.113.9
+
+The store must be shared (`driver: redis`): a memory store lives inside the
+server process, and the command fails on one. As in the guards, an IPv6 address
+bans and unbans its /64. `unban` fails for a key that is not banned. It runs the
+entry with `GEBWEB_BANS` set, and `gebweb.cli` or `gebweb.serve` runs the action
+instead of serving.
 
 ## `gebweb secrets <init|set|get|list|rm|edit>`
 
@@ -987,6 +1199,9 @@ when the app configures its own job engine.
 | `gebweb migrate` | Schema versioning; apply / roll back SQL, generate it from entities. |
 | `gebweb db seed` | Development and demos; fill the database from seeders. |
 | `gebweb search reindex` | Maintenance; rebuild full-text indexes. |
+| `gebweb config` | Debugging; the loaded configuration per environment, secrets masked. |
+| `gebweb openapi` | CI; export the OpenAPI document for client generation or contract checks. |
+| `gebweb bans` | Operations; list, add and lift WAF and abuse-guard bans. |
 | `gebweb worker` | Long-running; drain the background-job queue. |
 | `gebweb secrets` | One-off; manage encrypted secrets (see [Configuration](29-services-yaml.md#secrets)). |
 
@@ -1018,7 +1233,7 @@ cp -r .claude/skills/gebweb ~/.claude/skills/gebweb
 | `gebweb help [COMMAND]` | Help for all commands or one command. |
 | `gebweb version` | Installed CLI version. |
 | `gebweb licenses` | Third-party attribution notices. |
-| `gebweb dev`, `gebweb routes`, `gebweb migrate diff`, `gebweb db seed`, `gebweb search reindex` | Run `src/main.gb`; override with `--entry PATH`. |
+| `gebweb dev`, `gebweb routes`, `gebweb migrate diff`, `gebweb db seed`, `gebweb search reindex`, `gebweb config`, `gebweb openapi`, `gebweb bans` | Run `src/main.gb`; override with `--entry PATH`. |
 | `gebweb build` | Build `src/main.gb` to `build/app`. |
 | `gebweb worker --entry MODULE` | Pass worker operations to the module entry point. |
 

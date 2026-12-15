@@ -1,0 +1,271 @@
+/**
+ * @title The @Waf route decorator
+ * @summary @Waf narrows the WAF for the route the router would serve;
+ * controller and handler options combine; the section and useWaf read it,
+ * the factory opts in with routes: app; bad options name the route.
+ */
+import test;
+import io;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.repository as repository;
+import waf_route_donor as donor;
+
+@Controller("/docs")
+@Waf({"actions": {"sqli": "log"}})
+class Docs {
+    @Get("/{slug}")
+    @Waf({"skip": ["xss"]})
+    func show(string slug): string {
+        return slug;
+    }
+
+    @Get("/new")
+    func fresh(): string {
+        return "new";
+    }
+
+    @Post("/{slug}")
+    func update(string slug): string {
+        return slug;
+    }
+}
+
+class Forms {
+    @Get("/preview")
+    @Waf({"exclusions": [{"fields": ["html"], "rules": ["xss"]}]})
+    func preview(): string {
+        return "preview";
+    }
+
+    @Get("/plain")
+    func plain(): string {
+        return "plain";
+    }
+}
+
+@Controller("/guides")
+class Guides {
+    @Get("/{slug}")
+    @Waf({"skip": ["xss"]})
+    func show(string slug): string {
+        return slug;
+    }
+}
+
+@Controller("/guides")
+class GuideExtras {
+    @Get("/new")
+    func fresh(): string {
+        return "new";
+    }
+}
+
+class Pages {
+    @Get("/{page}")
+    @Waf({"skip": ["xss"]})
+    func page(string page): string {
+        return page;
+    }
+
+    @Get("/{section}/{id}")
+    @Waf({"skip": ["xss"]})
+    func item(string section, string id): string {
+        return section + "/" + id;
+    }
+}
+
+@ApiResource("/notes", {"operations": ["GET_ONE"]})
+class Note {
+    string id;
+
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+class NoteRepo implements repository.Repository<Note> {
+    func find(string id): ?Note {
+        let note = Note();
+        note.id = id;
+        return note;
+    }
+
+    func list(repository.Page page): list<Note> {
+        return [];
+    }
+
+    func save(Note note): Note {
+        return note;
+    }
+
+    func delete(string id): void {}
+}
+
+class BadRule {
+    @Get("/bad")
+    @Waf({"skip": ["nosuchrule"]})
+    func bad(): string {
+        return "bad";
+    }
+}
+
+class BadExclusion {
+    @Get("/bad")
+    @Waf({"exclusions": [{"paths": ["/bad"], "fields": ["q"]}]})
+    func bad(): string {
+        return "bad";
+    }
+}
+
+let XSS = "q=%3Cscript%3Ealert(1)%3C%2Fscript%3E";
+let SQLI = "q=1%27+UNION+SELECT+password+FROM+users--";
+
+class WafRouteDecoratorTest extends test.Test {
+    func sectionApp(list<any> controllers): gebweb.GebwebApp {
+        string dir = io.tempDir("gebweb-waf-route-");
+        io.writeText(dir + "/services.yaml", "waf: {}\n");
+        let app = gebweb.app(controllers, {"docs": false});
+        gebweb.loadConfig(app, dir + "/services.yaml");
+        io.remove(dir);
+        return app;
+    }
+
+    func quiet(gebweb.GebwebApp app): gebweb.GebwebApp {
+        gebweb.useWaf(app, {"logger": func(string line): void {}});
+        return app;
+    }
+
+    func buildError(callable build): string {
+        try {
+            build();
+        } catch (ValueError error) {
+            return error.message;
+        }
+        return "built";
+    }
+
+    @test
+    func controllerAndHandlerOptionsCombine(): void {
+        let client = gebweb.TestClient(this.quiet(gebweb.app([Docs], {"docs": false})));
+
+        let skipped = client.get("/docs/intro?" + XSS).status;
+        let logged = client.get("/docs/intro?" + SQLI).status;
+
+        this.assertEquals(200, skipped);
+        this.assertEquals(200, logged);
+    }
+
+    @test
+    func theStaticRouteWinsOverTheParameter(): void {
+        let client = gebweb.TestClient(this.quiet(gebweb.app([Docs], {"docs": false})));
+
+        let staticXss = client.get("/docs/new?" + XSS).status;
+        let staticSqli = client.get("/docs/new?" + SQLI).status;
+
+        this.assertEquals(403, staticXss);
+        this.assertEquals(200, staticSqli);
+    }
+
+    @test
+    func anUndecoratedStaticRouteInAnotherControllerKeepsTheFullWaf(): void {
+        let client = gebweb.TestClient(
+            this.quiet(gebweb.app([Guides, GuideExtras], {"docs": false}))
+        );
+
+        let staticXss = client.get("/guides/new?" + XSS).status;
+        let paramXss = client.get("/guides/intro?" + XSS).status;
+
+        this.assertEquals(403, staticXss);
+        this.assertEquals(200, paramXss);
+    }
+
+    @test
+    func frameworkRoutesKeepTheFullWaf(): void {
+        let app = this.quiet(gebweb.app([Pages, Note], {"docs": false}));
+        gebweb.register(app, NoteRepo, func(): NoteRepo { return NoteRepo(); });
+        gebweb.useHealth(app, []);
+        let client = gebweb.TestClient(app);
+
+        let resource = client.get("/notes/7?" + XSS).status;
+        let health = client.get("/healthz?" + XSS).status;
+        let page = client.get("/about?" + XSS).status;
+        let item = client.get("/blog/7?" + XSS).status;
+
+        this.assertEquals([403, 403, 200, 200], [resource, health, page, item]);
+    }
+
+    @test
+    func getCoversHeadButNotOtherMethods(): void {
+        let client = gebweb.TestClient(this.quiet(gebweb.app([Docs], {"docs": false})));
+
+        let head = client.request("HEAD", "/docs/intro?" + XSS, null, {}).status;
+        let post = client.request("POST", "/docs/intro?" + XSS, null, {}).status;
+
+        this.assertEquals(200, head);
+        this.assertEquals(403, post);
+    }
+
+    @test
+    func exclusionsExemptOnlyTheNamedField(): void {
+        let client = gebweb.TestClient(this.sectionApp([Forms]));
+
+        let field = client.get("/preview?html=%3Cscript%3Ex%3C%2Fscript%3E").status;
+        let other = client.get("/preview?" + XSS).status;
+        let plain = client.get("/plain?html=%3Cscript%3Ex%3C%2Fscript%3E").status;
+
+        this.assertEquals(200, field);
+        this.assertEquals(403, other);
+        this.assertEquals(403, plain);
+    }
+
+    @test
+    func factoryReadsRoutesOnlyWhenGivenTheApp(): void {
+        let withRoutes = gebweb.app([Docs], {"docs": false});
+        gebweb.before(
+            withRoutes,
+            gebweb.waf({"routes": withRoutes, "logger": func(string line): void {}})
+        );
+        let without = gebweb.app([Docs], {"docs": false});
+        gebweb.before(without, gebweb.waf({"logger": func(string line): void {}}));
+
+        let read = gebweb.TestClient(withRoutes).get("/docs/intro?" + XSS).status;
+        let ignored = gebweb.TestClient(without).get("/docs/intro?" + XSS).status;
+
+        this.assertEquals(200, read);
+        this.assertEquals(403, ignored);
+        this.assertTrue(
+            appmod.configurationNotes(without).any(
+                func(string n): bool { return n.startsWith("@Waf: 3 route(s)"); }
+            )
+        );
+        this.assertTrue(appmod.configurationNotes(withRoutes).isEmpty());
+    }
+
+    @test
+    func importedControllersCarryTheirPolicy(): void {
+        let client = gebweb.TestClient(this.sectionApp([donor.SharedDocs]));
+
+        let skipped = client.get("/shared/intro?" + XSS).status;
+        let blocked = client.get("/shared/intro?" + SQLI).status;
+
+        this.assertEquals(200, skipped);
+        this.assertEquals(403, blocked);
+    }
+
+    @test
+    func badOptionsNameTheRoute(): void {
+        let rule = this.buildError(func(): any {
+            let app = gebweb.app([BadRule], {"docs": false});
+            return gebweb.waf({"routes": app});
+        });
+        let exclusion = this.buildError(func(): any {
+            let app = gebweb.app([BadExclusion], {"docs": false});
+            return gebweb.waf({"routes": app});
+        });
+
+        this.assertTrue(rule.startsWith("@Waf on BadRule.bad: "));
+        this.assertTrue(rule.contains("nosuchrule"));
+        this.assertTrue(exclusion.contains("@Waf on BadExclusion.bad: exclusions take no paths"));
+    }
+}

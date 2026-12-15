@@ -1,0 +1,98 @@
+/**
+ * @title Configuration section: messaging switched off
+ * @summary A messaging section with `enabled: false` opens no handles, and
+ * discovery leaves `@OnMessage` handlers unregistered so the app still
+ * starts; publishing or running the message worker then fails naming the
+ * switch, while a handle registered in code still works.
+ */
+import fixtures.log_capture as logcap;
+import gebweb;
+import io;
+import test;
+
+@Tag("message.handler")
+class AuditHandler {
+    @OnMessage("audit")
+    func handle(dict<string, any> message): void {}
+}
+
+class RecordingQueue {
+    list<string> sent = [];
+
+    func publish(any payload): void {
+        this.sent.push(payload as string);
+    }
+
+    func consume(callable handler): void {}
+
+    func close(): void {}
+}
+
+class MessagingDisabledTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-messaging-disabled-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, yaml);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func disabledApp(): gebweb.GebwebApp {
+        return this.configured("messaging:\n  enabled: false\n  audit:\n    url: \"amqp://127.0.0.1:1/\"\n    queue: audit\n");
+    }
+
+    @test
+    func discoveredHandlersAreSkippedAndTheAppStarts(): void {
+        let app = this.disabledApp();
+        let capture = logcap.Capture();
+        gebweb.useLogger(app, capture.handle);
+
+        gebweb.TestClient(app).get("/missing").assertStatus(404);
+
+        string message = "messaging is disabled; message handlers not registered";
+        this.assertEquals("info", capture.levelOf(message));
+        for (entry in capture.entries()) {
+            if (entry["message"] == message) {
+                this.assertContains(entry["fields"]["handlers"] as string, "AuditHandler");
+            }
+        }
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func publishingAndTheWorkerNameTheSwitch(): void {
+        let app = this.disabledApp();
+        gebweb.TestClient(app);
+
+        this.assertThrows(func(): void {
+            gebweb.publishMessage(app, "audit", "x");
+        }, "gebweb: messaging is disabled (the messaging section sets enabled: false); cannot publish to 'audit'");
+        this.assertThrows(func(): void {
+            gebweb.runMessageWorker(app);
+        }, "cannot run the message worker");
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aHandleRegisteredInCodeStillWorks(): void {
+        let app = this.disabledApp();
+        let queue = RecordingQueue();
+        gebweb.useMessageQueue(app, "audit", queue);
+
+        gebweb.TestClient(app);
+        gebweb.publishMessage(app, "audit", "logged");
+
+        this.assertEquals(["logged"], queue.sent);
+        gebweb.shutdown(app);
+    }
+}

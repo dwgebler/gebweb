@@ -27,12 +27,14 @@ export class DiscoveryReport {
     list<string> controllers;
     list<string> services;
     list<string> policies;
+    list<string> middleware;
     dict<string, list<string>> taggedByTag;
 
     func DiscoveryReport() {
         this.controllers = [];
         this.services = [];
         this.policies = [];
+        this.middleware = [];
         this.taggedByTag = {};
     }
 }
@@ -48,6 +50,7 @@ class DiscoveryPlan {
     list<any> job;
     list<any> message;
     list<any> scheduled;
+    list<any> middleware;
     dict<string, list<string>> taggedByTag;
 
     func DiscoveryPlan() {
@@ -58,6 +61,7 @@ class DiscoveryPlan {
         this.job = [];
         this.message = [];
         this.scheduled = [];
+        this.middleware = [];
         this.taggedByTag = {};
     }
 }
@@ -122,10 +126,14 @@ func buildPlan(bool mountControllers): DiscoveryPlan {
         bool isController = mountControllers && (reflect.hasDecorator(cls, "Controller") || reflect.hasDecorator(cls, "ApiResource"));
         bool isService = reflect.hasDecorator(cls, "Service");
         bool isPolicy = hasPolicyMethod(cls);
+        bool isMiddleware = reflect.hasDecorator(cls, "Middleware") && !appmod.isRouteMiddlewareDecorator(cls);
         list<string> tags = tagsOf(cls);
 
-        if (!isController && !isService && !isPolicy && tags.length() == 0) {
+        if (!isController && !isService && !isPolicy && !isMiddleware && tags.length() == 0) {
             continue;
+        }
+        if (isMiddleware) {
+            plan.middleware.push(cls);
         }
         string nameStr = classNameOf(cls);
 
@@ -187,6 +195,12 @@ func executePlan(appmod.GebwebApp app, DiscoveryPlan plan, callable eventReg, ca
         report.controllers = report.controllers.push(classNameOf(cls));
     }
 
+    if (plan.middleware.length() > 0) {
+        appmod.addMiddlewareClasses(app, plan.middleware);
+    }
+    for (cls in plan.middleware) {
+        report.middleware.push(classNameOf(cls));
+    }
     if (plan.controllers.length() > 0) {
         appmod.addControllers(app, plan.controllers);
     }
@@ -196,7 +210,13 @@ func executePlan(appmod.GebwebApp app, DiscoveryPlan plan, callable eventReg, ca
     if (plan.job.length() > 0) {
         jobReg(app, resolveAll(app, plan.job));
     }
-    if (plan.message.length() > 0) {
+    if (plan.message.length() > 0 && appmod.messagingDisabled(app)) {
+        list<string> skipped = [];
+        for (cls in plan.message) {
+            skipped.push(classNameOf(cls));
+        }
+        appmod.logAt(app, "info", "messaging is disabled; message handlers not registered", {"handlers": skipped.join(", ")});
+    } else if (plan.message.length() > 0) {
         msgReg(app, resolveAll(app, plan.message));
     }
     if (plan.scheduled.length() > 0) {
@@ -224,7 +244,7 @@ func computeFingerprint(): string {
 }
 
 /* Bumped when the plan's meaning changes, so an older cache is rescanned. */
-const manifestFormat = 2;
+const manifestFormat = 3;
 
 func planToManifest(DiscoveryPlan plan, bool mountControllers, string fingerprint): dict<string, any> {
     list<dict<string, any>> services = [];
@@ -247,6 +267,7 @@ func planToManifest(DiscoveryPlan plan, bool mountControllers, string fingerprin
         "job": classNames(plan.job),
         "message": classNames(plan.message),
         "scheduled": classNames(plan.scheduled),
+        "middleware": classNames(plan.middleware),
         "taggedByTag": plan.taggedByTag,
     };
 }
@@ -266,6 +287,7 @@ func planFromManifest(dict<string, any> manifest): DiscoveryPlan {
     plan.job = resolveClasses(manifest["job"] as list<any>);
     plan.message = resolveClasses(manifest["message"] as list<any>);
     plan.scheduled = resolveClasses(manifest["scheduled"] as list<any>);
+    plan.middleware = resolveClasses(manifest["middleware"] as list<any>);
     plan.taggedByTag = manifest["taggedByTag"] as dict<string, list<string>>;
     return plan;
 }

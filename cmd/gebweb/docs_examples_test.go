@@ -16,6 +16,7 @@ import (
 var (
 	doctestMarker = regexp.MustCompile(`^<!--\s*doctest:([a-z-]+)\s*(.*?)\s*-->$`)
 	strictMarker  = "<!-- doctest:strict -->"
+	packageMarker = regexp.MustCompile(`(?m)^<!--\s*doctest:package\s+([a-z_][a-z0-9_.]*)\s*-->$`)
 )
 
 type docExample struct {
@@ -27,6 +28,7 @@ type docExample struct {
 	hasOutput  bool
 	outputLine int
 	files      map[string]string
+	pkg        string
 	malformed  bool
 	geblang    bool
 	codeConfig *string
@@ -41,6 +43,10 @@ type docProblem struct {
 func parseDocExamples(src string) ([]docExample, []docProblem) {
 	lines := strings.Split(src, "\n")
 	strict := strings.Contains(src, strictMarker)
+	pkg := "doctest"
+	if m := packageMarker.FindStringSubmatch(src); m != nil {
+		pkg = m[1]
+	}
 	var examples []docExample
 	var problems []docProblem
 	files := map[string]string{}
@@ -50,7 +56,7 @@ func parseDocExamples(src string) ([]docExample, []docProblem) {
 			continue
 		}
 		indent := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))]
-		ex := docExample{line: i + 1, geblang: fence == "```gb" || fence == "```geblang"}
+		ex := docExample{line: i + 1, pkg: pkg, geblang: fence == "```gb" || fence == "```geblang"}
 		ex.kind, ex.arg, ex.codeConfig = markerAbove(lines, i)
 		body, end := fencedBody(lines, i+1, indent)
 		ex.code = body
@@ -158,8 +164,8 @@ func markerProblem(ex docExample, strict bool) string {
 			return "doctest:run block is not followed by a ```text output block"
 		}
 	case "file":
-		if ex.geblang && (!strings.HasSuffix(ex.arg, ".gb") || strings.ContainsAny(ex.arg, "/ \t")) {
-			return "doctest:file needs a module file name such as notes.gb"
+		if ex.geblang && (!strings.HasSuffix(ex.arg, ".gb") || strings.HasPrefix(ex.arg, "/") || strings.Contains(ex.arg, "..") || strings.ContainsAny(ex.arg, " \t")) {
+			return "doctest:file needs a module path under src/ such as notes.gb or web/notes.gb"
 		}
 		if !ex.geblang && (ex.arg == "" || strings.HasPrefix(ex.arg, "/") || strings.Contains(ex.arg, "..") || strings.ContainsAny(ex.arg, " \t")) {
 			return "doctest:file needs a project-relative path such as templates/home.html"
@@ -199,11 +205,19 @@ type docToolchain struct {
 	excerpts  string
 }
 
+// projectPath places a module under src/ unless it names the project's tests/ directory.
+func projectPath(name string) string {
+	if strings.HasPrefix(name, "tests/") {
+		return name
+	}
+	return "src/" + name
+}
+
 // project writes the chapter's earlier doctest:file modules beside the entry file.
-func (tc docToolchain) project(t *testing.T, entry, code string, files map[string]string) string {
+func (tc docToolchain) project(t *testing.T, pkg, entry, code string, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
-	manifest := "name: doctest\nversion: 0.1.0\nsource: src\ndependencies:\n  gebweb:\n    path: " + tc.framework + "\n"
+	manifest := "name: " + pkg + "\nversion: 0.1.0\nsource: src\ndependencies:\n  gebweb:\n    path: " + tc.framework + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "geblang.yaml"), []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -212,8 +226,8 @@ func (tc docToolchain) project(t *testing.T, entry, code string, files map[strin
 	}
 	for name, body := range files {
 		target := filepath.Join(dir, filepath.FromSlash(name))
-		if strings.HasSuffix(name, ".gb") && !strings.Contains(name, "/") {
-			target = filepath.Join(dir, "src", name)
+		if strings.HasSuffix(name, ".gb") {
+			target = filepath.Join(dir, filepath.FromSlash(projectPath(name)))
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			t.Fatal(err)
@@ -222,7 +236,11 @@ func (tc docToolchain) project(t *testing.T, entry, code string, files map[strin
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "src", entry), []byte(code+"\n"), 0o644); err != nil {
+	entryPath := filepath.Join(dir, filepath.FromSlash(projectPath(entry)))
+	if err := os.MkdirAll(filepath.Dir(entryPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entryPath, []byte(code+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -251,9 +269,9 @@ func (tc docToolchain) exec(dir string, args ...string) (string, string, error) 
 	return stdout.String(), stderr.String(), err
 }
 
-func (tc docToolchain) check(t *testing.T, entry, code string, files map[string]string) error {
-	dir := tc.project(t, entry, code, files)
-	out, errOut, err := tc.exec(dir, "check", "--strict", "src/"+entry)
+func (tc docToolchain) check(t *testing.T, pkg, entry, code string, files map[string]string) error {
+	dir := tc.project(t, pkg, entry, code, files)
+	out, errOut, err := tc.exec(dir, "check", "--strict", projectPath(entry))
 	if err != nil {
 		return fmt.Errorf("geblang check --strict failed:\n%s%s", out, errOut)
 	}
@@ -265,13 +283,13 @@ func (tc docToolchain) verifyRun(t *testing.T, ex docExample) error {
 	if !ok {
 		entry = "example.gb"
 	}
-	if err := tc.check(t, entry, ex.code, ex.files); err != nil {
+	if err := tc.check(t, ex.pkg, entry, ex.code, ex.files); err != nil {
 		return err
 	}
 	want := strings.TrimRight(ex.output, "\n")
 	for _, runtime := range [][]string{{"run"}, {"run", "--disable-vm"}} {
-		dir := tc.project(t, entry, ex.code, ex.files)
-		out, errOut, err := tc.exec(dir, append(runtime, "src/"+entry)...)
+		dir := tc.project(t, ex.pkg, entry, ex.code, ex.files)
+		out, errOut, err := tc.exec(dir, append(runtime, projectPath(entry))...)
 		name := "VM"
 		if len(runtime) > 1 {
 			name = "evaluator"
@@ -296,7 +314,7 @@ func (tc docToolchain) verifyFragment(t *testing.T, ex docExample) error {
 	if !ok {
 		return fmt.Errorf("fragment context %q has no /* doctest:fragment */ line", name)
 	}
-	return tc.check(t, "example.gb", program, ex.files)
+	return tc.check(t, ex.pkg, "example.gb", program, ex.files)
 }
 
 func insertFragment(context, fragment string) (string, bool) {
@@ -388,7 +406,7 @@ func (tc docToolchain) verify(t *testing.T, ex docExample) error {
 		if !ex.geblang {
 			return nil
 		}
-		return tc.check(t, ex.arg, ex.code, ex.files)
+		return tc.check(t, ex.pkg, ex.arg, ex.code, ex.files)
 	case "fragment":
 		return tc.verifyFragment(t, ex)
 	case "excerpt":

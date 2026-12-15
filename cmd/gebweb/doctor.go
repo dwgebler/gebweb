@@ -131,6 +131,10 @@ func doctorTo(output io.Writer, args []string) int {
 	for _, warning := range warnings {
 		fmt.Fprintf(output, "warning: %s\n", warning)
 	}
+	result, notes := splitPrefixedLines(result, doctorNotePrefix)
+	for _, note := range notes {
+		fmt.Fprintf(output, "note: %s\n", note)
+	}
 	fmt.Fprint(output, result)
 	routes := 0
 	for _, line := range strings.Split(result, "\n") {
@@ -156,17 +160,24 @@ func doctorTo(output io.Writer, args []string) int {
 	return 0
 }
 
-const doctorWarningPrefix = "gebweb-doctor-warning: "
+const (
+	doctorWarningPrefix = "gebweb-doctor-warning: "
+	doctorNotePrefix    = "gebweb-doctor-note: "
+)
 
 func splitDoctorWarnings(output string) (string, []string) {
+	return splitPrefixedLines(output, doctorWarningPrefix)
+}
+
+func splitPrefixedLines(output, prefix string) (string, []string) {
 	var kept []string
-	var warnings []string
+	var found []string
 	for _, line := range strings.SplitAfter(output, "\n") {
-		if strings.HasPrefix(line, doctorWarningPrefix) {
-			warnings = append(warnings, strings.TrimSpace(strings.TrimPrefix(line, doctorWarningPrefix)))
+		if strings.HasPrefix(line, prefix) {
+			found = append(found, strings.TrimSpace(strings.TrimPrefix(line, prefix)))
 			continue
 		}
 		kept = append(kept, line)
 	}
-	return strings.Join(kept, ""), warnings
+	return strings.Join(kept, ""), found
 }

@@ -434,12 +434,31 @@ gebweb.cli(app, {
 });
 ```
 
+The `server` section of `config/services.yaml` holds the same listener
+options that YAML can express: `trustedProxies` (addresses, CIDRs or
+`private`), `maxConcurrent`, `queueSize`, `onOverload` (`reject`, `wait` or
+`drop`), the four read and write timeouts and the three WebSocket timeouts.
+It also holds `autoOptions`, which answers `OPTIONS` on routed paths (see
+[Routing](02-routing.md#options)).
+`gebweb.cli`, `gebweb.serve` and `gebweb.listen` apply it to every listener.
+A key given in code overrides the same key of the section, and
+`--trusted-proxies` or `GEBWEB_TRUSTED_PROXIES` replaces `trustedProxies`.
+Values are checked when the file loads:
+
+```yaml
+server:
+  trustedProxies: ["10.0.0.0/8"]
+  maxConcurrent: 512
+  queueSize: 1024
+  idleTimeoutMs: 60000
+```
+
 How to size `maxConcurrent` and `queueSize` against the database pool, and
 what `onOverload` does when both are full, is covered in
 [Database connections and concurrency](06b-database-connections.md#requests-connections-and-queues).
 
-Behind a reverse proxy or load balancer, set the trusted proxies (here,
-with the flag or `GEBWEB_TRUSTED_PROXIES`, which replace
+Behind a reverse proxy or load balancer, set the trusted proxies (in the
+`server` section, or with the flag or `GEBWEB_TRUSTED_PROXIES`, which replace
 `server.trustedProxies`). Only then does `request.clientIp()` - and so the
 rate limiter, audit logs and anything keyed on the client - see the
 real client address instead of the proxy's.

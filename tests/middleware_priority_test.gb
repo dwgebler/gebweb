@@ -1,0 +1,215 @@
+/**
+ * @title Middleware priority, skipping and @Middleware
+ * @summary Higher priority runs earlier before the handler and later after it,
+ * ties keep registration order, framework features sit at fixed priorities a
+ * YAML section can override, earlier middleware can skip named later
+ * middleware, and @Middleware registers classes app-wide or per route.
+ */
+import test;
+import io;
+import path;
+import store;
+import gebweb;
+
+store.Store journal = store.Store();
+
+func record(string step): void {
+    list<string> steps = (journal.get("steps") ?? []) as list<string>;
+    steps.push(step);
+    journal.set("steps", steps);
+}
+
+func steps(): list<string> {
+    return (journal.get("steps") ?? []) as list<string>;
+}
+
+class AuditMiddleware implements gebweb.RequestMiddleware, gebweb.ResponseMiddleware {
+    func handle(gebweb.Request request): ?gebweb.Response {
+        record("audit-before");
+        return null;
+    }
+
+    func handle(gebweb.Request request, gebweb.Response response): gebweb.Response {
+        record("audit-after");
+        return response.withHeader("X-Audit", "1");
+    }
+}
+
+class DenyMiddleware implements gebweb.RequestMiddleware {
+    func handle(gebweb.Request request): ?gebweb.Response {
+        record("deny");
+        return request.header("X-Deny") == null ? null : gebweb.Response("denied", 403);
+    }
+}
+
+@Middleware({"priority": 50, "name": "stamp"})
+class StampMiddleware implements gebweb.ResponseMiddleware {
+    func handle(gebweb.Request request, gebweb.Response response): gebweb.Response {
+        return response.withHeader("X-Stamp", "on");
+    }
+}
+
+@Controller("/m")
+@Middleware(AuditMiddleware)
+class GuardedController {
+    @Get("/open")
+    func open(): dict<string, any> {
+        record("handler");
+        return {"ok": true};
+    }
+
+    @Get("/locked")
+    @Middleware(DenyMiddleware)
+    func locked(): dict<string, any> {
+        record("handler");
+        return {"ok": true};
+    }
+}
+
+class PlainController {
+    @Get("/plain")
+    func plain(gebweb.Request request): dict<string, any> {
+        record("handler");
+        return {"nonce": request.cspNonce() != null};
+    }
+}
+
+func tracer(string label): callable {
+    return func(gebweb.Request request): any {
+        record(label);
+        return null;
+    };
+}
+
+func afterTracer(string label): callable {
+    return func(gebweb.Request request, gebweb.Response response): any {
+        record(label);
+        return response;
+    };
+}
+
+func rejection(callable build): string {
+    try {
+        build();
+    } catch (ValueError e) {
+        return e.message;
+    }
+    return "accepted";
+}
+
+class MiddlewarePriorityTest extends test.Test {
+    func setUp(): void {
+        journal.set("steps", []);
+    }
+
+    @test
+    func higherPriorityRunsOutermostAndTiesKeepOrder(): void {
+        let app = gebweb.app([PlainController()]);
+        gebweb.before(app, tracer("b0-first"));
+        gebweb.before(app, tracer("b10"), {"priority": 10});
+        gebweb.before(app, tracer("b0-second"));
+        gebweb.before(app, tracer("b50"), {"priority": 50});
+        gebweb.after(app, afterTracer("a10"), {"priority": 10});
+        gebweb.after(app, afterTracer("a0"));
+
+        gebweb.TestClient(app).get("/plain");
+
+        this.assertEquals(["b50", "b10", "b0-first", "b0-second", "handler", "a0", "a10"], steps());
+    }
+
+    @test
+    func codeInstalledFeaturesKeepTheirFrameworkPriority(): void {
+        let app = gebweb.app([PlainController()]);
+        gebweb.before(app, func(gebweb.Request request): any {
+            record("app-sees-nonce:${request.cspNonce() != null}");
+            return null;
+        });
+        gebweb.before(app, func(gebweb.Request request): any {
+            record("outer-sees-nonce:${request.cspNonce() != null}");
+            return null;
+        }, {"priority": 950});
+        gebweb.useSecurity(app, {"csp": {"script-src": ["'self'", "'nonce'"]}});
+
+        gebweb.TestClient(app).get("/plain");
+
+        this.assertEquals(["outer-sees-nonce:false", "app-sees-nonce:true", "handler"], steps());
+    }
+
+    @test
+    func sectionPriorityMovesFrameworkMiddleware(): void {
+        let dir = io.tempDir("gebweb-mwprio-");
+        defer io.remove(dir);
+        let p = path.join(dir, "gebweb.yaml");
+        io.writeText(p, "security:\n  priority: 2000\n  csp:\n    script-src: [\"'self'\", \"'nonce'\"]\n");
+        let app = gebweb.app([PlainController()]);
+        gebweb.loadConfig(app, p);
+        gebweb.before(app, func(gebweb.Request request): any {
+            record("sees-nonce:${request.cspNonce() != null}");
+            return null;
+        }, {"priority": 1500});
+
+        let r = gebweb.TestClient(app).get("/plain");
+
+        this.assertEquals(["sees-nonce:true", "handler"], steps());
+        this.assertTrue(r.headers.contains("Content-Security-Policy"));
+    }
+
+    @test
+    func earlierMiddlewareSkipsNamedLaterMiddleware(): void {
+        let app = gebweb.app([PlainController()]);
+        gebweb.useSecurity(app);
+        gebweb.before(app, func(gebweb.Request request): any {
+            if (request.header("X-Skip") != null) {
+                request.skipMiddleware("audit", "security");
+            }
+            return null;
+        }, {"priority": 2000});
+        gebweb.before(app, tracer("audit-before"), {"name": "audit"});
+        gebweb.after(app, afterTracer("audit-after"), {"name": "audit"});
+        gebweb.before(app, tracer("unnamed"));
+        let c = gebweb.TestClient(app);
+
+        let skipped = c.request("GET", "/plain", null, {"X-Skip": "1"});
+        let skippedSteps = steps();
+        journal.set("steps", []);
+        let normal = c.get("/plain");
+
+        this.assertEquals(["unnamed", "handler"], skippedSteps);
+        this.assertFalse(skipped.headers.contains("X-Frame-Options"));
+        this.assertEquals(["audit-before", "unnamed", "handler", "audit-after"], steps());
+        this.assertEquals("DENY", normal.headers["X-Frame-Options"]);
+    }
+
+    @test
+    func registrationOptionsAreValidated(): void {
+        let app = gebweb.app([]);
+
+        let typo = rejection(func(): void { gebweb.before(app, tracer("x"), {"priorty": 1}); });
+        let text = rejection(func(): void { gebweb.use(app, afterTracer("x"), {"priority": "high"}); });
+        let badName = rejection(func(): void { gebweb.after(app, afterTracer("x"), {"name": 3}); });
+
+        this.assertEquals("gebweb.before: unknown option \"priorty\" (known: name, priority)", typo);
+        this.assertEquals("gebweb.use: priority must be an int", text);
+        this.assertEquals("gebweb.use: name must be a string", badName);
+    }
+
+    @test
+    func classFormIsDiscoveredAndRouteFormWrapsRoutes(): void {
+        let app = gebweb.app([GuardedController()]);
+        let report = gebweb.discover(app);
+        let c = gebweb.TestClient(app);
+
+        let open = c.get("/m/open");
+        let openSteps = steps();
+        journal.set("steps", []);
+        let locked = c.request("GET", "/m/locked", null, {"X-Deny": "1"});
+
+        this.assertEquals(["StampMiddleware"], report.middleware);
+        this.assertEquals("on", open.headers["X-Stamp"]);
+        this.assertEquals("1", open.headers["X-Audit"]);
+        this.assertEquals(["audit-before", "handler", "audit-after"], openSteps);
+        this.assertEquals(403, locked.status);
+        this.assertEquals("1", locked.headers["X-Audit"]);
+        this.assertEquals(["audit-before", "deny", "audit-after"], steps());
+    }
+}

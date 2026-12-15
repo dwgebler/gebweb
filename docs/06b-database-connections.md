@@ -247,8 +247,17 @@ database pool    maxOpenConns                              (database section)
 The server's `maxConcurrent` caps the handlers running at once. `queueSize`
 holds further requests until a slot opens. `onOverload` says what happens when
 the queue is full too: `"reject"` (a 503), `"wait"` (queue without limit) or
-`"drop"` (close the connection). Set them in the `server` options of
-`gebweb.cli`:
+`"drop"` (close the connection). Set them in the `server` section:
+
+```yaml
+server:
+  maxConcurrent: 128
+  queueSize: 256
+  onOverload: reject
+```
+
+or in the `server` options of `gebweb.cli`, which override the section key by
+key:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -348,6 +357,99 @@ total connections = (app instances x app maxOpenConns)
 A worker usually runs far fewer queries at once than a web process, so give it
 a smaller pool sized from its job concurrency. See
 [Background jobs](18-background-jobs.md).
+
+## Multiple databases
+
+An app can hold several pools: the default connection and any number of named
+ones under `connections`, for a reporting replica, an analytics store or a
+legacy database. Each named connection is a separate pool with its own
+settings. It does not inherit the default connection's pool keys, so give each
+one its own `maxOpenConns`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite:shop.db"
+  maxOpenConns: 8
+  connections:
+    analytics:
+      url: "sqlite:analytics.db"
+      maxOpenConns: 2
+```
+
+<!-- doctest:run -->
+```gb
+import db;
+import gebweb;
+import io;
+
+class Dashboard {
+    db.Connection orders;
+    db.Connection analytics;
+
+    func Dashboard(db.Connection orders, @Connection("analytics") db.Connection analytics) {
+        this.orders = orders;
+        this.analytics = analytics;
+    }
+}
+
+@Controller("/dashboard")
+class DashboardController {
+    Dashboard dashboard;
+
+    func DashboardController(Dashboard dashboard) {
+        this.dashboard = dashboard;
+    }
+
+    @Get("")
+    func show(): dict<string, any> {
+        let row = this.dashboard.analytics.queryOne("SELECT count(*) AS n FROM visits");
+        return {"visits": (row as dict<string, any>)["n"]};
+    }
+}
+
+let app = gebweb.app([DashboardController], {"docs": false});
+let client = gebweb.TestClient(app);
+let analytics = gebweb.connection(app, "analytics");
+analytics.exec("DROP TABLE IF EXISTS visits");
+analytics.exec("CREATE TABLE visits (id INTEGER PRIMARY KEY)");
+analytics.exec("INSERT INTO visits (id) VALUES (1), (2), (3)");
+io.println(client.get("/dashboard").text());
+io.println("default pool ${gebweb.connection(app).stats()["maxOpenConnections"]}");
+io.println("analytics pool ${analytics.stats()["maxOpenConnections"]}");
+```
+
+Output:
+
+```text
+{"visits":3}
+default pool 8
+analytics pool 2
+```
+
+- **Injection.** `db.Connection` is the default; a constructor parameter
+  marked `@Connection("analytics")` receives the named pool, and
+  `gebweb.connection(app, "analytics")` returns it. Repositories, transactions
+  and `gebweb.Database` use the default unless built with another connection.
+- **Features.** The job queue, the scheduler, account flows, transactions and
+  the `database` drivers of the session, feature-flag and lock stores take a
+  `connection` key naming the pool they use, so the job table can live apart
+  from the application data; see [Configuration](29-services-yaml.md#databases).
+- **Budget.** Every pool counts against its database's connection limit in
+  every process, as in [the budget above](#workers-and-the-connection-budget).
+  Size each pool from the queries that use it: a reporting pool serving a few
+  slow queries needs fewer connections than the default.
+- **Environment.** `DATABASE_ANALYTICS_URL` supplies or replaces the named
+  URL, so `analytics: {}` is enough when the environment holds it.
+- **Migrations.** `gebweb migrate up --connection analytics` applies the
+  project's `migrations/` directory to that connection. There is one
+  migrations directory, so every migration runs against each database you
+  migrate; keep a database whose schema differs in its own project, or manage
+  its schema outside `gebweb migrate`. See [Migrations](17-migrations.md).
+- **Tests.** The `connections` option of `gebweb.app` replaces any URL, so a
+  test can point every pool at `sqlite::memory:` (an in-memory database
+  always has a one-connection pool):
+  `gebweb.app([], {"connections": {"default": "sqlite::memory:", "analytics": "sqlite::memory:"}})`.
 
 ## Watching the pool
 

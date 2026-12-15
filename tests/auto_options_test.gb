@@ -1,0 +1,253 @@
+/**
+ * @title Automatic OPTIONS
+ * @summary A routed path answers OPTIONS with 204 and Allow unless it has an
+ * OPTIONS route; 405 responses list OPTIONS; before hooks still run; the
+ * server section's autoOptions and gebweb.useAutoOptions switch it off.
+ */
+import test;
+import http;
+import io;
+import gebweb;
+import gebweb.testclient as testclient;
+
+@Controller("/orders")
+class Orders {
+    @Get("/")
+    func list(): list<any> {
+        return [];
+    }
+
+    @Post("/")
+    func create(): dict<string, any> {
+        return {"created": true};
+    }
+
+    @Get("/{id}")
+    func show(int id): dict<string, any> {
+        return {"id": id};
+    }
+
+    @Put("/custom")
+    func custom(): dict<string, any> {
+        return {"put": true};
+    }
+
+    @Options("/custom")
+    func customOptions(): dict<string, any> {
+        return {"handled": "by route"};
+    }
+
+    @Options("/closed")
+    func closedOptions(): http.Response {
+        return http.response({
+            "status": 405,
+            "headers": {"Allow": "GET"},
+            "body": "closed",
+        });
+    }
+
+    @Get("/legacy")
+    func legacy(): http.Response {
+        return http.response({"status": 405, "headers": {"Allow": "POST"}, "body": "moved"});
+    }
+}
+
+class Late {
+    @Get("/late")
+    func late(): string {
+        return "late";
+    }
+}
+
+class LateOptions {
+    @Options("/orders")
+    func orders(): dict<string, any> {
+        return {"handled": "late route"};
+    }
+}
+
+class RouterBody {
+    @Get("/rb")
+    func get(): string {
+        return "rb";
+    }
+
+    @Options("/rb")
+    func options(): http.Response {
+        return http.response({
+            "status": 405,
+            "headers": {"Allow": "GET"},
+            "body": "method not allowed",
+        });
+    }
+}
+
+class AutoOptionsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-auto-options-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string server): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "server:\n" + server);
+        let app = gebweb.app([Orders], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func options(gebweb.GebwebApp app, string path): testclient.TestResponse {
+        return gebweb.TestClient(app).request("OPTIONS", path, null, {});
+    }
+
+    @test
+    func aRoutedPathAnswersOptionsWithItsMethods(): void {
+        let app = gebweb.app([Orders], {"docs": false});
+
+        let collection = this.options(app, "/orders");
+        let member = this.options(app, "/orders/7");
+
+        this.assertEquals(204, collection.status);
+        this.assertEquals("GET, HEAD, OPTIONS, POST", collection.headers["Allow"]);
+        this.assertEquals("", collection.text());
+        this.assertEquals(204, member.status);
+        this.assertEquals("GET, HEAD, OPTIONS", member.headers["Allow"]);
+    }
+
+    @test
+    func anUnknownPathIsStillNotFound(): void {
+        let response = this.options(gebweb.app([Orders], {"docs": false}), "/missing");
+
+        this.assertEquals(404, response.status);
+    }
+
+    @test
+    func anOptionsRouteWins(): void {
+        let response = this.options(gebweb.app([Orders], {"docs": false}), "/orders/custom");
+
+        this.assertEquals(200, response.status);
+        this.assertEquals("by route", response.json()["handled"]);
+    }
+
+    @test
+    func aHandlersOwn405IsKept(): void {
+        let client = gebweb.TestClient(gebweb.app([Orders], {"docs": false}));
+
+        let closed = client.request("OPTIONS", "/orders/closed", null, {});
+        let legacy = client.get("/orders/legacy");
+
+        this.assertEquals(405, closed.status);
+        this.assertEquals("GET", closed.headers["Allow"]);
+        this.assertEquals(405, legacy.status);
+        this.assertEquals("POST", legacy.headers["Allow"]);
+    }
+
+    @test
+    func afterMiddlewareSeesAndDecoratesTheAnswer(): void {
+        let app = gebweb.app([Orders], {"docs": false});
+        list<int> seen = [];
+        gebweb.after(app, func(gebweb.Request request, http.Response response): http.Response {
+            seen.push(response.status());
+            return response.withHeader("X-Frame-Options", "DENY");
+        });
+
+        let response = this.options(app, "/orders");
+
+        this.assertEquals(204, response.status);
+        this.assertEquals("DENY", response.headers["X-Frame-Options"]);
+        this.assertEquals("GET, HEAD, OPTIONS, POST", response.headers["Allow"]);
+        this.assertEquals([204], seen);
+    }
+
+    @test
+    func routesAddedAfterStartupAnswerOptions(): void {
+        let app = gebweb.app([Orders], {"docs": false});
+        let client = gebweb.TestClient(app);
+        gebweb.addControllers(app, [Late(), LateOptions()]);
+
+        let late = client.request("OPTIONS", "/late", null, {});
+        let orders = client.request("OPTIONS", "/orders", null, {});
+
+        this.assertEquals(204, late.status);
+        this.assertEquals("GET, HEAD, OPTIONS", late.headers["Allow"]);
+        this.assertEquals("late route", orders.json()["handled"]);
+    }
+
+    @test
+    func anOptionsRouteMayAnswerWithTheRoutersOwn405(): void {
+        let response = this.options(gebweb.app([RouterBody], {"docs": false}), "/rb");
+
+        this.assertEquals(405, response.status);
+        this.assertEquals("GET", response.headers["Allow"]);
+    }
+
+    @test
+    func methodNotAllowedListsOptions(): void {
+        let client = gebweb.TestClient(gebweb.app([Orders], {"docs": false}));
+
+        let response = client.request("DELETE", "/orders", null, {});
+
+        this.assertEquals(405, response.status);
+        this.assertEquals("GET, HEAD, OPTIONS, POST", response.headers["Allow"]);
+    }
+
+    @test
+    func beforeHooksStillRunForOptions(): void {
+        let app = gebweb.app([Orders], {"docs": false});
+        gebweb.before(app, func(gebweb.Request request): any {
+            return http.response({"status": 403, "headers": {}, "body": "blocked"});
+        });
+
+        let response = this.options(app, "/orders");
+
+        this.assertEquals(403, response.status);
+    }
+
+    @test
+    func theServerSectionCanSwitchItOff(): void {
+        let response = this.options(this.configured("  autoOptions: false\n"), "/orders");
+
+        this.assertEquals(405, response.status);
+        this.assertEquals("GET, HEAD, POST", response.headers["Allow"]);
+    }
+
+    @test
+    func useAutoOptionsWinsOverTheSection(): void {
+        let off = gebweb.useAutoOptions(this.configured("  autoOptions: true\n"), false);
+        let on = gebweb.useAutoOptions(this.configured("  autoOptions: false\n"), true);
+
+        this.assertEquals(405, this.options(off, "/orders").status);
+        this.assertEquals(204, this.options(on, "/orders").status);
+    }
+
+    @test
+    func aNonBooleanSettingFailsAtLoad(): void {
+        string message = "";
+        try {
+            this.configured("  autoOptions: \"yes\"\n");
+        } catch (Error error) {
+            message = error.message;
+        }
+
+        this.assertContains(message, "key 'autoOptions' in section server");
+        this.assertContains(message, "must be bool");
+    }
+
+    @test
+    func aServedAppAnswersOptions(): void {
+        let server = gebweb.listen(gebweb.app([Orders], {"docs": false}), "127.0.0.1:0");
+        try {
+            let response = http.request("http://" + http.serverAddr(server) + "/orders").withMethod("OPTIONS").send();
+
+            this.assertEquals(204, response.status());
+            this.assertEquals("GET, HEAD, OPTIONS, POST", response.header("Allow"));
+        } finally {
+            http.close(server);
+        }
+    }
+}

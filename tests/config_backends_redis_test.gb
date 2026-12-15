@@ -26,7 +26,7 @@ import web.session as sessmod;
 import redis;
 import fixtures.log_capture as logcap;
 
-let ENV_NAMES = ["REDIS_URL", "REDIS_CACHE_URL", "REDIS_TEST_CA", "GEBWEB_SECRETS_KEY", "GEBWEB_LOG_FORMAT"];
+let ENV_NAMES = ["REDIS_ON", "REDIS_URL", "REDIS_CACHE_URL", "REDIS_TEST_CA", "GEBWEB_SECRETS_KEY", "GEBWEB_LOG_FORMAT"];
 
 class Pages {
     @Get("/ping")
@@ -170,6 +170,19 @@ class BackendSectionsTest extends test.Test {
         this.assertThrows(func(): void {
             gebweb.redisClient(app, "queue");
         }, "unknown redis client 'queue' (declared: default, cache)");
+    }
+
+    @test
+    func redisEnabledFalseLeavesTheSectionOff(): void {
+        sys.setenv("REDIS_ON", "false");
+        let off = this.configured("redis:\n  enabled: \"%env(bool:REDIS_ON)%\"\n  url: \"redis://127.0.0.1:1\"\n");
+        let on = this.configured("redis:\n  enabled: true\n  url: \"redis://127.0.0.1:1\"\n");
+
+        this.assertThrows(func(): void {
+            gebweb.redisClient(off);
+        }, "redis client 'default'");
+        this.assertEquals("127.0.0.1:1", gebweb.redisClient(on).address);
+        this.assertContains(this.loadError("redis:\n  enabled: yes-please\n"), "redis.enabled in " + this.file() + " must be a bool");
     }
 
     @test

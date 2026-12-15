@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 type generatedFile struct {
@@ -36,7 +39,8 @@ func runGenerate(args []string) int {
 		return 2
 	}
 	kind, name := args[0], args[1]
-	files, ok := generatedFiles(kind, name, time.Now())
+	layout := currentLayout()
+	files, ok := generatedFiles(kind, name, time.Now(), layout)
 	if !ok {
 		fmt.Fprintf(os.Stderr, "gebweb generate: unknown kind %q (%s)\n", kind, strings.Join(generateKinds, ", "))
 		return 2
@@ -62,70 +66,166 @@ func runGenerate(args []string) int {
 		}
 		fmt.Printf("wrote %s\n", f.path)
 	}
-	if kind == "controller" || kind == "resource" || kind == "job" || kind == "listener" || kind == "scheduled" || kind == "message" {
-		module := snakeCase(name)
-		switch kind {
-		case "controller":
-			module += "_controller"
-		case "job":
-			module += "_job"
-		case "listener":
-			module += "_listener"
-		case "scheduled":
-			module += "_task"
-		case "message":
-			module += "_message_handler"
-		}
-		fmt.Printf("Next: add `import %s;` to src/app.gb so discovery can load it.\n", module)
+	if discovered[kind] {
+		spec := generatorSpecs[kind]
+		fmt.Printf("Next: add `import %s;` to %s so discovery can load it.\n", layout.module(spec[0], snakeCase(name)+spec[1]), filepath.Join(layout.source, "app.gb"))
 		fmt.Println("Then run `gebweb routes` to check the registered routes.")
 	}
 	return 0
 }
 
-func generatedFiles(kind, name string, now time.Time) ([]generatedFile, bool) {
+var discovered = map[string]bool{"controller": true, "resource": true, "job": true, "listener": true, "scheduled": true, "message": true, "middleware": true}
+
+// projectLayout places generated modules: by concern under the package namespace, or flat in source when ns is empty.
+type projectLayout struct {
+	ns      string
+	source  string
+	testApp bool
+}
+
+func (l projectLayout) module(dir, file string) string {
+	if l.ns == "" {
+		return file
+	}
+	return l.ns + "." + dir + "." + file
+}
+
+func (l projectLayout) path(dir, file string) string {
+	if l.ns == "" {
+		return filepath.Join(l.source, file+".gb")
+	}
+	return filepath.Join(l.source, dir, file+".gb")
+}
+
+func (l projectLayout) testPath(file string) string {
+	if l.ns == "" {
+		return filepath.Join(l.source, file+"_test.gb")
+	}
+	return filepath.Join("tests", file+"_test.gb")
+}
+
+func (l projectLayout) appModule() string {
+	if l.ns == "" {
+		return "app"
+	}
+	return l.ns + ".app"
+}
+
+// currentLayout reads the namespace from geblang.yaml; a missing manifest or a name that is not a module path keeps the flat layout.
+func currentLayout() projectLayout {
+	l := projectLayout{source: "src"}
+	raw, err := os.ReadFile("geblang.yaml")
+	if err != nil {
+		return l
+	}
+	var manifest struct {
+		Name   string `yaml:"name"`
+		Source string `yaml:"source"`
+	}
+	if yaml.Unmarshal(raw, &manifest) != nil {
+		return l
+	}
+	if manifest.Source != "" {
+		l.source = manifest.Source
+	}
+	if namespacePattern.MatchString(manifest.Name) {
+		l.ns = manifest.Name
+		l.testApp = fileExists(filepath.Join("tests", "support", "test_app.gb"))
+	}
+	return l
+}
+
+var namespacePattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$`)
+
+// generatorSpecs is where a kind's main module goes: its concern directory and file-name suffix.
+var generatorSpecs = map[string][2]string{
+	"controller": {"web", "_controller"},
+	"middleware": {"web", "_middleware"},
+	"plugin":     {"web", "_plugin"},
+	"resource":   {"web", ""},
+	"entity":     {"domain", ""},
+	"dto":        {"domain", "_dto"},
+	"repository": {"storage", "_repository"},
+	"seeder":     {"storage", "_seeder"},
+	"factory":    {"storage", "_factory"},
+	"job":        {"background", "_job"},
+	"listener":   {"background", "_listener"},
+	"scheduled":  {"background", "_task"},
+	"message":    {"background", "_message_handler"},
+	"mail":       {"background", "_mail"},
+}
+
+func generatedFiles(kind, name string, now time.Time, l projectLayout) ([]generatedFile, bool) {
 	snake := snakeCase(name)
-	src := func(file, tmpl string) generatedFile {
-		return generatedFile{filepath.Join("src", file), fillTemplate(tmpl, name)}
+	fill := func(tmpl, module, target string) string {
+		return strings.NewReplacer("__MODULE__", module, "__TARGET__", target, "__APP__", l.appModule(), "__TESTAPP__", l.ns+".tests.support.test_app").Replace(fillTemplate(tmpl, name))
+	}
+	if kind == "migration" {
+		path, content := newMigrationFile(sanitiseMigrationName(snake), now)
+		return []generatedFile{{path, content}}, true
+	}
+	if kind == "test" {
+		target := l.module("web", snake+"_controller")
+		tmpl := controllerTestTemplate
+		if l.testApp {
+			tmpl = controllerSharedTestTemplate
+		}
+		return []generatedFile{{l.testPath(snake + "_controller"), fill(tmpl, "", target)}}, true
+	}
+	spec, ok := generatorSpecs[kind]
+	if !ok {
+		return nil, false
+	}
+	file := snake + spec[1]
+	module := l.module(spec[0], file)
+	main := func(tmpl, target string) generatedFile {
+		return generatedFile{l.path(spec[0], file), fill(tmpl, module, target)}
 	}
 	switch kind {
 	case "controller":
-		return []generatedFile{src(snake+"_controller.gb", controllerTemplate)}, true
+		return []generatedFile{main(controllerTemplate, "")}, true
 	case "dto":
-		return []generatedFile{{filepath.Join("src", snake+"_dto.gb"), scaffoldDTO(name)}}, true
+		return []generatedFile{main(dtoTemplate, "")}, true
 	case "repository":
-		return []generatedFile{src(snake+"_repository.gb", repositoryTemplate)}, true
+		return []generatedFile{main(repositoryTemplate, "")}, true
 	case "resource":
-		return []generatedFile{src(snake+".gb", resourceTemplate), src(snake+"_test.gb", resourceTestTemplate)}, true
+		tmpl := resourceTestTemplate
+		if l.testApp {
+			tmpl = resourceSharedTestTemplate
+		}
+		return []generatedFile{main(resourceTemplate, ""), {l.testPath(snake), fill(tmpl, module, "")}}, true
 	case "entity":
-		return []generatedFile{src(snake+".gb", entityTemplate)}, true
-	case "migration":
-		path, content := newMigrationFile(sanitiseMigrationName(snake), now)
-		return []generatedFile{{path, content}}, true
-	case "test":
-		return []generatedFile{src(snake+"_controller_test.gb", controllerTestTemplate)}, true
+		return []generatedFile{main(entityTemplate, "")}, true
+	case "factory":
+		return []generatedFile{main(factoryTemplate, l.module("domain", snake))}, true
 	case "job":
-		return []generatedFile{src(snake+"_job.gb", jobTemplate)}, true
+		return []generatedFile{main(jobTemplate, "")}, true
 	case "listener":
-		return []generatedFile{src(snake+"_listener.gb", listenerTemplate)}, true
+		return []generatedFile{main(listenerTemplate, "")}, true
 	case "scheduled":
-		return []generatedFile{src(snake+"_task.gb", scheduledTemplate)}, true
+		return []generatedFile{main(scheduledTemplate, "")}, true
 	case "message":
-		return []generatedFile{src(snake+"_message_handler.gb", messageTemplate)}, true
+		return []generatedFile{main(messageTemplate, "")}, true
 	case "middleware":
-		return []generatedFile{src(snake+"_middleware.gb", middlewareTemplate)}, true
+		return []generatedFile{main(middlewareTemplate, "")}, true
 	case "plugin":
-		return []generatedFile{src(snake+"_plugin.gb", pluginTemplate)}, true
+		return []generatedFile{main(pluginTemplate, "")}, true
 	case "mail":
 		return []generatedFile{
-			src(snake+"_mail.gb", mailTemplate),
-			{filepath.Join("templates", "emails", snake+".html"), fillTemplate(mailHTMLTemplate, name)},
+			main(mailTemplate, ""),
+			{filepath.Join("templates", "emails", snake+".html"), fill(mailHTMLTemplate, "", "")},
 		}, true
 	case "seeder":
-		return []generatedFile{src(snake+"_seeder.gb", seederTemplate)}, true
-	case "factory":
-		return []generatedFile{src(snake+"_factory.gb", factoryTemplate)}, true
+		return []generatedFile{main(seederTemplate, "")}, true
 	}
 	return nil, false
+}
+
+func lowerFirst(name string) string {
+	if name == "" {
+		return name
+	}
+	return strings.ToLower(name[:1]) + name[1:]
 }
 
 // fillTemplate substitutes the name-derived placeholders used by the templates below.
@@ -135,6 +235,7 @@ func fillTemplate(tmpl, name string) string {
 		"__NAME__", name,
 		"__SNAKE__", snake,
 		"__LOWER__", strings.ToLower(name),
+		"__CAMEL__", lowerFirst(name),
 		"__TABLE__", snake+"s",
 		"__ROUTE__", strings.ToLower(name)+"s",
 		"__EVENT__", strings.ReplaceAll(snake, "_", "."),
@@ -156,18 +257,16 @@ func snakeCase(name string) string {
 	return strings.ToLower(b.String())
 }
 
-func scaffoldDTO(name string) string {
-	return fmt.Sprintf(`module %s_dto;
+const dtoTemplate = `module __MODULE__;
 
-export class %sDTO {
+export class __NAME__DTO {
     @Assert.notBlank
     string name;
     ?string description;
 }
-`, snakeCase(name), name)
-}
+`
 
-const controllerTemplate = `module __SNAKE___controller;
+const controllerTemplate = `module __MODULE__;
 
 @Controller("")
 export class __NAME__Controller {
@@ -183,18 +282,18 @@ export class __NAME__Controller {
 }
 `
 
-const controllerTestTemplate = `import app as application;
+const controllerTestTemplate = `import __APP__ as application;
+import __TARGET__ as controller;
 import gebweb;
 import log;
 import sys;
 import test;
-import __SNAKE___controller as controller;
 
 class __NAME__ControllerTest extends test.Test {
     gebweb.GebwebApp app;
     gebweb.TestClient client;
 
-    func setup(): void {
+    func setUp(): void {
         sys.setenv("GEBWEB_ENV", "test");
         this.app = application.build({"connections": {"default": "sqlite::memory:"}});
         gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
@@ -202,7 +301,7 @@ class __NAME__ControllerTest extends test.Test {
         this.client = gebweb.TestClient(this.app);
     }
 
-    func teardown(): void {
+    func tearDown(): void {
         gebweb.shutdown(this.app);
     }
 
@@ -227,7 +326,47 @@ class __NAME__ControllerTest extends test.Test {
 }
 `
 
-const repositoryTemplate = `module __SNAKE___repository;
+const controllerSharedTestTemplate = `import __TESTAPP__ as test_app;
+import __TARGET__ as controller;
+import gebweb;
+import test;
+
+class __NAME__ControllerTest extends test.Test {
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.app = test_app.build();
+        gebweb.addControllers(this.app, [controller.__NAME__Controller]);
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.app);
+    }
+
+    @test
+    func listRespondsOk(): void {
+        let response = this.client.get("/__ROUTE__");
+        response.assertStatus(200);
+    }
+
+    @test
+    func getReturnsTheRequestedId(): void {
+        let response = this.client.get("/__ROUTE__/7");
+        response.assertStatus(200);
+        this.assertEquals(7, response.json()["id"]);
+    }
+
+    @test
+    func unknownRouteIsNotFound(): void {
+        let response = this.client.get("/__ROUTE__/7/missing");
+        response.assertStatus(404);
+    }
+}
+`
+
+const repositoryTemplate = `module __MODULE__;
 import gebweb;
 
 /* Table: CREATE TABLE __TABLE__ (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL) */
@@ -251,7 +390,7 @@ export class __NAME__Repository extends gebweb.SqlRepository<__NAME__> {
 `
 
 // resourceTemplate is the @ApiResource entity plus its Repository<T>.
-const resourceTemplate = `module __SNAKE__;
+const resourceTemplate = `module __MODULE__;
 import gebweb.repository as repository;
 import store;
 
@@ -308,8 +447,8 @@ export class __NAME__Repository implements repository.Repository<__NAME__> {
 }
 `
 
-const resourceTestTemplate = `module __SNAKE__;
-import app as application;
+const resourceTestTemplate = `module __MODULE__;
+import __APP__ as application;
 import gebweb;
 import log;
 import sys;
@@ -319,7 +458,7 @@ class __NAME__ResourceTest extends test.Test {
     gebweb.GebwebApp app;
     gebweb.TestClient client;
 
-    func setup(): void {
+    func setUp(): void {
         sys.setenv("GEBWEB_ENV", "test");
         this.app = application.build({"connections": {"default": "sqlite::memory:"}});
         gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
@@ -328,7 +467,7 @@ class __NAME__ResourceTest extends test.Test {
         this.client = gebweb.TestClient(this.app, {"cookieJar": true});
     }
 
-    func teardown(): void {
+    func tearDown(): void {
         gebweb.shutdown(this.app);
     }
 
@@ -368,7 +507,57 @@ class __NAME__ResourceTest extends test.Test {
 }
 `
 
-const entityTemplate = `module __SNAKE__;
+const resourceSharedTestTemplate = `module __MODULE__;
+import __TESTAPP__ as test_app;
+import gebweb;
+import test;
+
+class __NAME__ResourceTest extends test.Test {
+    gebweb.GebwebApp app;
+    test_app.Visitor visitor;
+
+    func setUp(): void {
+        this.app = test_app.build();
+        gebweb.addControllers(this.app, [__NAME__]);
+        gebweb.registerInstance(this.app, __NAME__Repository, __NAME__Repository());
+        this.visitor = test_app.Visitor(this.app);
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.app);
+    }
+
+    @test
+    func listReturnsEmptyInitially(): void {
+        let r = this.visitor.client.get("/__ROUTE__");
+        r.assertStatus(200);
+    }
+
+    @test
+    func deletingAnEarlierRecordDoesNotReuseAnExistingId(): void {
+        let first = this.visitor.post("/__ROUTE__", {"name": "first"}).json()["id"] as string;
+        let second = this.visitor.post("/__ROUTE__", {"name": "second"}).json()["id"] as string;
+        this.visitor.request("DELETE", "/__ROUTE__/" + first, null).assertStatus(204);
+
+        let third = this.visitor.post("/__ROUTE__", {"name": "third"}).json()["id"] as string;
+
+        this.assertTrue(second != third);
+        let kept = this.visitor.client.get("/__ROUTE__/" + second);
+        this.assertEquals("second", kept.json()["name"]);
+    }
+
+    @test
+    func createsAndReadsBack(): void {
+        let created = this.visitor.post("/__ROUTE__", {"name": "example"});
+        created.assertStatus(201);
+        let id = created.json()["id"];
+        let fetched = this.visitor.client.get("/__ROUTE__/${id}");
+        fetched.assertStatus(200);
+    }
+}
+`
+
+const entityTemplate = `module __MODULE__;
 
 /* Table: CREATE TABLE __TABLE__ (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL) */
 @Entity("__TABLE__")
@@ -380,7 +569,7 @@ export class __NAME__ {
 }
 `
 
-const jobTemplate = `module __SNAKE___job;
+const jobTemplate = `module __MODULE__;
 import gebweb;
 
 @Tag("job.handler")
@@ -395,7 +584,7 @@ export class __NAME__Job {
 }
 `
 
-const listenerTemplate = `module __SNAKE___listener;
+const listenerTemplate = `module __MODULE__;
 import gebweb;
 
 @Tag("event.subscriber")
@@ -410,7 +599,7 @@ export class __NAME__Listener {
 }
 `
 
-const scheduledTemplate = `module __SNAKE___task;
+const scheduledTemplate = `module __MODULE__;
 
 @Tag("scheduled")
 export class __NAME__Task {
@@ -419,7 +608,7 @@ export class __NAME__Task {
 }
 `
 
-const messageTemplate = `module __SNAKE___message_handler;
+const messageTemplate = `module __MODULE__;
 import bytes;
 import json;
 
@@ -437,25 +626,23 @@ export class __NAME__MessageHandler {
 }
 `
 
-const middlewareTemplate = `module __SNAKE___middleware;
+const middlewareTemplate = `module __MODULE__;
 import gebweb;
-import http;
 
-export func handleRequest(gebweb.Request request): ?http.Response {
-    return null;
-}
+/** Application middleware; discovery registers it once its module is imported. */
+@Middleware({"name": "__CAMEL__"})
+export class __NAME__Middleware implements gebweb.RequestMiddleware, gebweb.ResponseMiddleware {
+    func handle(gebweb.Request request): ?gebweb.Response {
+        return null;
+    }
 
-export func handleResponse(gebweb.Request request, http.Response response): http.Response {
-    return response;
-}
-
-export func install(gebweb.GebwebApp app): void {
-    gebweb.before(app, handleRequest);
-    gebweb.use(app, handleResponse);
+    func handle(gebweb.Request request, gebweb.Response response): gebweb.Response {
+        return response;
+    }
 }
 `
 
-const pluginTemplate = `module __SNAKE___plugin;
+const pluginTemplate = `module __MODULE__;
 import gebweb;
 
 export class __NAME__Plugin extends gebweb.Plugin {
@@ -470,7 +657,7 @@ export class __NAME__Plugin extends gebweb.Plugin {
 }
 `
 
-const mailTemplate = `module __SNAKE___mail;
+const mailTemplate = `module __MODULE__;
 import gebweb;
 
 export class __NAME__Mail extends gebweb.Mailable {
@@ -499,7 +686,7 @@ export class __NAME__Mail extends gebweb.Mailable {
 const mailHTMLTemplate = `<p>Hello {{ name }}</p>
 `
 
-const seederTemplate = `module __SNAKE___seeder;
+const seederTemplate = `module __MODULE__;
 import gebweb;
 
 export class __NAME__Seeder extends gebweb.Seeder {
@@ -511,13 +698,13 @@ export class __NAME__Seeder extends gebweb.Seeder {
 }
 `
 
-const factoryTemplate = `module __SNAKE___factory;
-import __SNAKE__;
+const factoryTemplate = `module __MODULE__;
+import __TARGET__ as entity;
 import gebweb;
 
-export class __NAME__Factory extends gebweb.Factory<__SNAKE__.__NAME__> {
+export class __NAME__Factory extends gebweb.Factory<entity.__NAME__> {
     func __NAME__Factory(any database) {
-        parent(database, __SNAKE__.__NAME__);
+        parent(database, entity.__NAME__);
     }
 
     func definition(gebweb.FactoryContext f): dict<string, any> {

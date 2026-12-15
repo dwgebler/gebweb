@@ -422,7 +422,7 @@ auth:
 | `apiKey` | `apiKeyAuthenticator(resolver, {header, bearer})` | `ApiKeyResolver`: `findByKey(string key): ?any` |
 | `jwt` | `jwtAuthenticator(key, resolver, opts)`; `alg` becomes `allowedAlgs: [alg]`, and `allowedAlgs`, `issuer`, `audience`, `requireExp`, `maxAgeSeconds`, `requiredClaims`, `leewaySeconds` pass through | `JwtUserResolver`: `fromClaims(dict<string, any> claims): ?any` |
 | `session` | `sessionAuthenticator(store, loader)` over the store of the `session` section or `useSession` | `SessionUserLoader`: `load(dict<string, any> session): ?any` |
-| `challenge`, `defaultScheme` | the `useAuth` options | - |
+| `challenge`, `defaultScheme`, `loginPath` | the `useAuth` options | - |
 
 The chain runs the listed `authenticators` first, then `apiKey`, `jwt` and
 `session`. `user` and at least one authenticator are required. Each class is

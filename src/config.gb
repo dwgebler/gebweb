@@ -492,12 +492,19 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
         "install": "bool",
         "prefix": "string",
     };
+    dict<string, string> bans = {
+        "driver": "string",
+        "syncSeconds": "int",
+        "prefix": "string",
+    };
     for (key, kind in storeClient) {
         features[key] = kind;
         locks[key] = kind;
+        bans[key] = kind;
     }
     return {
         "session": {
+            "priority": "int",
             "driver": "string",
             "ttl": "int",
             "cookieName": "string",
@@ -519,6 +526,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
         },
         "features": features,
         "locks": locks,
+        "bans": bans,
         "broadcast": {
             "backplane": "string",
             "topic": "string|dict",
@@ -557,6 +565,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "isolation": "string",
         },
         "security": {
+            "priority": "int",
             "csp": "dict",
             "cspReportOnly": "bool",
             "hsts": "dict",
@@ -564,12 +573,81 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "referrerPolicy": "string",
             "contentTypeOptions": "bool",
         },
-        "requestContext": {},
+        "requestContext": {"priority": "int"},
+        "waf": {
+            "priority": "int",
+            "actions": "dict",
+            "allowIps": "list",
+            "allowedMethods": "list",
+            "ban": "dict",
+            "blockUserAgents": "list",
+            "blockedHeaders": "list",
+            "blocklist": "bool",
+            "checks": "dict",
+            "denyIps": "list",
+            "exclusions": "list",
+            "hooks": "dict",
+            "maxBodyBytes": "int",
+            "maxScanBytes": "int",
+            "message": "string",
+            "mode": "string",
+            "protocol": "dict",
+            "ruleSets": "dict",
+            "rules": "list",
+            "scopes": "list",
+            "targets": "dict",
+        },
+        "server": {
+            "trustedProxies": "list",
+            "autoOptions": "bool",
+            "maxConcurrent": "int",
+            "queueSize": "int",
+            "onOverload": "string",
+            "readHeaderTimeoutMs": "int",
+            "readBodyTimeoutMs": "int",
+            "idleTimeoutMs": "int",
+            "writeTimeoutMs": "int",
+            "webSocketPingIntervalMs": "int",
+            "webSocketIdleTimeoutMs": "int",
+            "webSocketWriteTimeoutMs": "int",
+        },
+        "cors": {
+            "priority": "int",
+            "origin": "string|list",
+            "methods": "string|list",
+            "headers": "string|list",
+            "credentials": "bool",
+            "maxAge": "int",
+        },
+        "rateLimit": {
+            "priority": "int",
+            "perSecond": "int",
+            "burst": "int",
+            "message": "string",
+            "driver": "string",
+            "client": "string",
+            "prefix": "string",
+            "failOpen": "bool",
+            "hooks": "dict",
+        },
+        "abuseGuard": {
+            "priority": "int",
+            "allowIps": "list",
+            "badPaths": "list",
+            "banSeconds": "int",
+            "blocklist": "bool",
+            "hooks": "dict",
+            "match": "string",
+            "message": "string",
+            "threshold": "int",
+            "windowSeconds": "int",
+        },
         "admissionControl": {"maxConcurrent": "int"},
         "maxBodyBytes": {"maxBytes": "int"},
-        "etag": {"minBytes": "int", "maxBytes": "int", "weak": "bool"},
-        "serverTiming": {},
+        "etag": {"priority": "int", "minBytes": "int", "maxBytes": "int", "weak": "bool"},
+        "serverTiming": {"priority": "int"},
         "i18n": {
+            "priority": "int",
             "locales": "list",
             "default": "string",
             "sources": "list",
@@ -589,11 +667,12 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "jwt": "dict",
             "challenge": "string",
             "defaultScheme": "string",
+            "loginPath": "string",
         },
         "permissions": {"extractor": "string"},
         "roleExtractor": {"extractor": "string"},
         "userScope": {"extractor": "string"},
-        "tenant": {"resolver": "string", "required": "bool"},
+        "tenant": {"priority": "int", "resolver": "string", "required": "bool"},
         "docsAuth": {"guard": "string"},
         "oidc": {
             "stateSecret": "string",
@@ -649,7 +728,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "cookieOptions": "dict",
             "ttlSeconds": "int",
         },
-        "profilerBar": {},
+        "profilerBar": {"priority": "int"},
         "jwks": {"keys": "list|dict", "path": "string"},
         "signedUrls": {"keys": "string|list", "publicBaseUrl": "string"},
         "webhooks": {
@@ -978,6 +1057,10 @@ func validateRedisSection(any section, string filePath): void {
         throw ValueError("gebweb config: the redis section must be a mapping in " + filePath);
     }
     for (key, value in section as dict<string, any>) {
+        if (key == "enabled") {
+            checkEnabledFlag("redis", value, filePath);
+            continue;
+        }
         if (key != "clients") {
             validateRedisKey(key as string, value, "redis", filePath);
             continue;
@@ -1009,7 +1092,7 @@ func validateRedisSection(any section, string filePath): void {
 func validateRedisKey(string key, any value, string where, string filePath): void {
     dict<string, string> kinds = {"url": "string", "poolSize": "int", "tls": "bool|dict"};
     if (!kinds.contains(key)) {
-        throw ValueError("gebweb config: unknown key '" + key + "' in section " + where + " of " + filePath + " (known: url, poolSize, tls" + (where == "redis" ? ", clients" : "") + ")");
+        throw ValueError("gebweb config: unknown key '" + key + "' in section " + where + " of " + filePath + " (known: url, poolSize, tls" + (where == "redis" ? ", clients, enabled" : "") + ")");
     }
     string kind = kinds[key];
     if (!valueHasKind(value, kind)) {
@@ -1195,6 +1278,10 @@ func validateMessagingSection(any section, string filePath): void {
         throw ValueError("gebweb config: the messaging section must map handle names to options in " + filePath);
     }
     for (name, entry in section as dict<string, any>) {
+        if (name == "enabled") {
+            checkEnabledFlag("messaging", entry, filePath);
+            continue;
+        }
         string where = "section messaging." + (name as string) + " of " + filePath;
         if (!(entry instanceof dict)) {
             throw ValueError("gebweb config: " + where + " must be a mapping");
@@ -1205,6 +1292,12 @@ func validateMessagingSection(any section, string filePath): void {
         }
         let options = backendOptions("gebweb config: " + where, spec, "", "messaging", ["kind"]);
         messagingKind("gebweb config: " + where, options);
+    }
+}
+
+func checkEnabledFlag(string section, any value, string filePath): void {
+    if (!valueHasKind(value, "bool")) {
+        throw ValueError("gebweb config: " + section + ".enabled in " + filePath + " must be a bool" + (section == "messaging" ? "; enabled is reserved and cannot name a handle" : ""));
     }
 }
 

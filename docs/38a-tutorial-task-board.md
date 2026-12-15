@@ -1,6 +1,7 @@
 # Tutorial: a team task board
 
 <!-- doctest:strict -->
+<!-- doctest:package board -->
 
 This tutorial builds a JSON API for a team task board and a small TypeScript
 page that uses it. People create accounts, sign in for an access token,
@@ -32,9 +33,12 @@ cd board
 ```
 
 The template gives a JSON API with a database, request ids, security headers,
-health endpoints and a test suite. Delete its example `widget` code
-(`src/widget.gb`, `src/widget_repository.gb`, `src/widget_controller.gb` and
-`migrations/001_create_widgets.sql`); this tutorial writes its own.
+health endpoints and a test suite. Its modules sit under the `board`
+namespace, grouped by concern in `src/domain/`, `src/storage/` and
+`src/web/`, with tests in `tests/`; see [Project layout](01a-project-layout.md).
+Delete its example code (`src/domain/widget.gb`,
+`src/storage/widget_repository.gb`, `src/web/widget_controller.gb`,
+`src/web/audit_middleware.gb` and `migrations/001_create_widgets.sql`); this tutorial writes its own.
 
 The page at the end is TypeScript, so add an `assets` block to `geblang.yaml`.
 `gebweb build` and `gebweb dev` compile `assets/app.ts` into
@@ -161,9 +165,9 @@ the app starts.
 
 ## Members and tokens
 
-<!-- doctest:file members.gb -->
+<!-- doctest:file domain/members.gb -->
 ```gb
-module members;
+module board.domain.members;
 import crypt;
 import gebweb;
 
@@ -245,14 +249,14 @@ so the password hash never leaves the server. `MemberClaims` implements
 expiry and issuer, then calls `fromClaims` to load the member named by `sub`.
 A deleted member's token stops working at once.
 
-<!-- doctest:file auth_controller.gb -->
+<!-- doctest:file web/auth_controller.gb -->
 ```gb
-module auth_controller;
+module board.web.auth_controller;
+import board.domain.members as members;
 import crypt;
 import gebweb;
 import gebweb.errors as errors;
 import http;
-import members;
 
 @Controller("")
 export class AuthController extends gebweb.Controller {
@@ -313,11 +317,11 @@ export class AuthController extends gebweb.Controller {
 
 ## Teams and the membership policy
 
-<!-- doctest:file teams.gb -->
+<!-- doctest:file domain/teams.gb -->
 ```gb
-module teams;
+module board.domain.teams;
+import board.domain.members as members;
 import gebweb;
-import members;
 
 @Entity("teams")
 export class Team {
@@ -402,13 +406,13 @@ class when its module is loaded; see
 [Authorization policies](08-auth.md#authorization-policies). Every member of
 a team may `view` it; only its owner may `manage` it.
 
-<!-- doctest:file team_controller.gb -->
+<!-- doctest:file web/team_controller.gb -->
 ```gb
-module team_controller;
+module board.web.team_controller;
+import board.domain.members as members;
+import board.domain.teams as teams;
 import gebweb;
 import gebweb.errors as errors;
-import members;
-import teams;
 
 @Controller("/teams")
 @Auth
@@ -469,9 +473,9 @@ together or not at all. `invite` loads the team first, so an unknown id is a
 
 ## Tasks
 
-<!-- doctest:file tasks.gb -->
+<!-- doctest:file domain/tasks.gb -->
 ```gb
-module tasks;
+module board.domain.tasks;
 import gebweb;
 import gebweb.errors as errors;
 import gebweb.repository as repository;
@@ -573,13 +577,13 @@ export class TaskRepository extends gebweb.SqlRepository<Task> {
 
 ## Due-date reminders
 
-<!-- doctest:file reminders.gb -->
+<!-- doctest:file background/reminders.gb -->
 ```gb
-module reminders;
+module board.background.reminders;
+import board.domain.members as members;
+import board.domain.tasks as tasks;
 import datetime;
 import gebweb;
-import members;
-import tasks;
 
 export class TaskDue extends gebweb.Mailable {
     tasks.Task task;
@@ -649,16 +653,16 @@ one that was deleted or finished in the meantime, and mails the creator.
 
 ## Task routes
 
-<!-- doctest:file task_controller.gb -->
+<!-- doctest:file web/task_controller.gb -->
 ```gb
-module task_controller;
+module board.web.task_controller;
+import board.background.reminders as reminders;
+import board.domain.members as members;
+import board.domain.tasks as tasks;
+import board.domain.teams as teams;
 import gebweb;
 import gebweb.errors as errors;
 import gebweb.repository as repository;
-import members;
-import reminders;
-import tasks;
-import teams;
 
 @Controller("")
 @Auth
@@ -756,9 +760,9 @@ transaction as the task: if the insert fails, no reminder is left behind.
 The page is one template and one script. The controller only renders the
 template:
 
-<!-- doctest:file page_controller.gb -->
+<!-- doctest:file web/page_controller.gb -->
 ```gb
-module page_controller;
+module board.web.page_controller;
 import gebweb;
 
 @Controller("")
@@ -939,14 +943,14 @@ element<HTMLFormElement>("#new-task").addEventListener("submit", (event) => {
  * Builds the app; configuration comes from config/services.yaml and the environment.
  * @allowUnusedImports
  */
-module app;
-import auth_controller;
+module board.app;
+import board.background.reminders;
+import board.domain.teams;
+import board.web.auth_controller;
+import board.web.page_controller;
+import board.web.task_controller;
+import board.web.team_controller;
 import gebweb;
-import page_controller;
-import reminders;
-import task_controller;
-import team_controller;
-import teams;
 
 export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
     let application = gebweb.app([], {"openapi": true, ...opts});
@@ -964,12 +968,14 @@ describes.
 ## Try it
 
 The checks below drive the API through `gebweb.TestClient` on a fresh
-in-memory database. `test_schema.apply` runs the migrations' `up` blocks, the
+in-memory database, with two helpers in `tests/`. They are test code, so they
+are named under `board.tests` and only code under `tests/` can import them; see
+[Project layout](01a-project-layout.md#tests). `test_schema.apply` runs the migrations' `up` blocks, the
 SQL `gebweb migrate up` applies:
 
-<!-- doctest:file test_schema.gb -->
+<!-- doctest:file tests/test_schema.gb -->
 ```gb
-module test_schema;
+module board.tests.test_schema;
 import db;
 import io;
 import path;
@@ -990,14 +996,14 @@ keeps messages in memory, and quiets the log. An `ApiUser` creates an
 account, signs in, and sends its token with every request:
 
 <!-- doctest:code-config tests keep mail in memory and quiet the log -->
-<!-- doctest:file client.gb -->
+<!-- doctest:file tests/client.gb -->
 ```gb
-module client;
-import app as application;
-import gebweb;
+module board.tests.client;
+import board.app as application;
+import board.tests.test_schema as test_schema;
 import gebweb.testclient as testclient;
+import gebweb;
 import log;
-import test_schema;
 
 /** The app on a fresh in-memory database, with mail kept in memory. */
 export func board(): gebweb.GebwebApp {
@@ -1033,11 +1039,13 @@ export class ApiUser {
 }
 ```
 
-Create a team and a task, see the validation errors, and move the task:
+Save each program below as `tests/try.gb` and run it from the project
+directory with `geblang run tests/try.gb`. Create a team and a task, see the
+validation errors, and move the task:
 
-<!-- doctest:run -->
+<!-- doctest:run file=tests/try.gb -->
 ```gb
-import client;
+import board.tests.client as client;
 import io;
 
 let app = client.board();
@@ -1076,9 +1084,9 @@ Page through a team's tasks, and see the membership rules: Bea cannot see the
 team, cannot add herself, and once Ada adds her she can read and delete its
 tasks:
 
-<!-- doctest:run -->
+<!-- doctest:run file=tests/try.gb -->
 ```gb
-import client;
+import board.tests.client as client;
 import io;
 
 let app = client.board();
@@ -1122,9 +1130,9 @@ Book the venue
 Run the queued reminders once and look at the published API description. The
 finished task gets no reminder, and the one due in 2099 is not due yet:
 
-<!-- doctest:run -->
+<!-- doctest:run file=tests/try.gb -->
 ```gb
-import client;
+import board.tests.client as client;
 import datetime;
 import gebweb;
 import io;
@@ -1166,11 +1174,11 @@ for each type argument, with the item type filled in.
 
 ## Test it
 
-The template's `src/main_test.gb` becomes:
+The template's `tests/app_test.gb` becomes:
 
-<!-- doctest:file main_test.gb -->
+<!-- doctest:file tests/app_test.gb -->
 ```gb
-import client;
+import board.tests.client as client;
 import datetime;
 import gebweb;
 import test;
@@ -1270,7 +1278,8 @@ Run it from the project directory, since the schema helper reads
 `migrations/`:
 
 ```sh
-geblang test src/
+geblang test tests/
+geblang test --runtime=evaluator tests/
 ```
 
 ## Run it
@@ -1280,7 +1289,7 @@ The entry point is the template's own:
 <!-- doctest:file main.gb -->
 ```gb
 module main;
-import app as application;
+import board.app as application;
 import gebweb;
 import gebweb.cli as cli;
 

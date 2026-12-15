@@ -23,7 +23,7 @@ feature: the option tables live there.
 | CSRF | `csrf:` (`secret`) | a hidden `_csrf` input with `{{ csrf }}` in forms; `@CsrfExempt` on a handler or controller | [csrf](https://geblang.com/gebweb/docs/csrf.html) |
 | Flash messages | needs a session | `this.flash(req, response, category, msg)`, `this.redirectWithFlash(req, loc, category, msg)`; templates read `flashes.<category>` | [flash](https://geblang.com/gebweb/docs/flash.html) |
 | Security headers, body limit | `security:`, `maxBodyBytes:` | `gebweb.useSecurity(app)`, `gebweb.securityHeaders(opts)`, `@MaxBody(bytes)` | [security](https://geblang.com/gebweb/docs/security.html) |
-| Web application firewall | in code | `gebweb.before(app, gebweb.waf(opts))`; `ruleSets`, `customChecks`, `rules` | [waf](https://geblang.com/gebweb/docs/waf.html) |
+| Web application firewall | `waf` / `abuseGuard` sections or code | sections or `gebweb.useWaf(app, opts)` / `useAbuseGuard`; hook classes `WafCheck`, `WafMatchHook`, `ClientKey`, `BanHook`; `wafRuleSet` / `wafCheck`; `blocklist: true` feeds `gebweb.blocklist(app)`; factory `gebweb.before(app, gebweb.waf(opts))`; `ruleSets`, `customChecks`, `rules`, `targets`, `actions`, `scopes`; `@Waf({...})` per route (skip/rules/targets/actions/exclusions); `gebweb.bans(app)` to list and lift bans | [waf](https://geblang.com/gebweb/docs/waf.html) |
 | Signed URLs | `signedUrls:` | `gebweb.signedUrl(app, routeOrPath, params, ttl)`, `verifySignedUrl`, `requireValidSignature` | [signed-urls](https://geblang.com/gebweb/docs/signed-urls.html) |
 | Secrets | `secrets:` and `%secret(NAME)%` | `gebweb secrets` CLI, per-environment encrypted files | [services-yaml](https://geblang.com/gebweb/docs/services-yaml.html#secrets) |
 | Multi-tenancy | `tenant:` | `gebweb.useTenant(app, resolver)`, `gebweb.Tenant` parameter, `scopedQuery`, `tenantOwns`, `stampTenant` | [multi-tenancy](https://geblang.com/gebweb/docs/multi-tenancy.html) |
@@ -36,9 +36,10 @@ the tenant but does not authorize the caller for it or filter queries.
 
 | Feature | Turn on | Main API | Manual |
 |---|---|---|---|
-| Middleware | in code | `gebweb.before(app, fn)` (may return a response to stop), `gebweb.use(app, fn)` / `gebweb.after` (adjust the response), `gebweb.onRequestEnd(app, fn)` | [middleware](https://geblang.com/gebweb/docs/middleware.html) |
-| Built-in middleware | in code or sections | `cors`, `requestId`, `requestLog`, `compress`, `rateLimit`, `redisRateLimit`, `abuseGuard`; sections `requestContext`, `etag`, `serverTiming`, `admissionControl` | [middleware](https://geblang.com/gebweb/docs/middleware.html#built-in-middleware) |
-| Per-route policy | decorators | `@RateLimit(perSecond, burst)`, `@Cors(opts)`, `@MaxBody(bytes)` on a handler or controller | [middleware](https://geblang.com/gebweb/docs/middleware.html#per-route-overrides) |
+| Middleware | in code | `gebweb.before(app, fn, opts)` (may return a response to stop), `gebweb.use(app, fn, opts)` / `gebweb.after` (adjust the response), `opts` = `{"priority": n, "name": s}` (higher runs earlier before the handler, later after it; app default 0, framework 100-1100), `req.skipMiddleware(names...)`, `gebweb.onRequestEnd(app, fn)` | [middleware](https://geblang.com/gebweb/docs/middleware.html#order-and-priority) |
+| Middleware classes | decorator | `@Middleware({"priority": n, "name": s})` on a class implementing `gebweb.RequestMiddleware` (`handle(req): ?gebweb.Response`) and/or `gebweb.ResponseMiddleware` (`handle(req, res): gebweb.Response`); registered by `gebweb.discover`, DI-built | [middleware](https://geblang.com/gebweb/docs/middleware.html#middleware-classes) |
+| Built-in middleware | in code or sections | `cors`, `requestId`, `requestLog`, `compress`, `rateLimit`, `redisRateLimit`, `abuseGuard`; sections `cors` (origin list), `rateLimit` (memory or redis), `requestContext`, `etag`, `serverTiming`, `admissionControl` | [middleware](https://geblang.com/gebweb/docs/middleware.html#built-in-middleware) |
+| Per-route policy | decorators | `@RateLimit(perSecond, burst)`, `@Cors(opts)`, `@MaxBody(bytes)`, `@Middleware(SomeClass, ...)` on a handler or controller | [middleware](https://geblang.com/gebweb/docs/middleware.html#per-route-overrides) |
 | Response cache | `cache:` | `@Cache(ttl: 60, vary: [...], tags: [...])`, `gebweb.cacheInvalidate(app, tag)`, `useUserScope` for per-user entries | [caching](https://geblang.com/gebweb/docs/caching.html) |
 | Idempotency keys | `idempotency:` | `Idempotency-Key` replay for unsafe methods | [caching](https://geblang.com/gebweb/docs/caching.html) |
 | Serialization groups | decorators | `@Groups("read")`, `@WriteGroups`, `@SerializedName`, `@NamingStrategy("snake_case")`, `this.json(data, 200, ["admin"])` | [serialization-groups](https://geblang.com/gebweb/docs/serialization-groups.html) |
@@ -101,7 +102,7 @@ their methods. Their constructors are injected like controllers.
 | Scheduler | `scheduler:` | `@Scheduled("<5-field cron>")`, `gebweb.tickScheduler(app)`; leader election through the database | [background-jobs](https://geblang.com/gebweb/docs/background-jobs.html#scheduled-tasks) |
 | Distributed locks | `locks:` | `gebweb.locks(app)`; memory, database or Redis | [distributed-locks](https://geblang.com/gebweb/docs/distributed-locks.html) |
 | Events (in-process, synchronous) | `events:` | `@On("name")`, `gebweb.publish(app, name, payload)`, `gebweb.on(app, name, fn, priority)`, `gebweb.off` | [events](https://geblang.com/gebweb/docs/events.html) |
-| Message brokers | `messaging:` (named handles) | `@OnMessage("handle")`, `gebweb.runMessageWorker(app, opts)`; RabbitMQ, STOMP, Kafka, SQS, SNS | [messaging](https://geblang.com/gebweb/docs/messaging.html) |
+| Message brokers | `messaging:` (named handles) | `@OnMessage("handle")`, `gebweb.runMessageWorker(app, opts)`, `gebweb.publishMessage(app, name, payload)`; RabbitMQ, STOMP, Kafka, SQS, SNS | [messaging](https://geblang.com/gebweb/docs/messaging.html) |
 | Outbound webhooks | `webhooks:` | `gebweb.subscribeWebhook`, `dispatchWebhook`, `verifyWebhookSignature`; delivered by the job worker | [webhooks](https://geblang.com/gebweb/docs/webhooks.html) |
 
 - `gebweb.enqueue` inside a `@Transactional` request on the queue's

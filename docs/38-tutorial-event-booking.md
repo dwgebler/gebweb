@@ -1,6 +1,7 @@
 # Tutorial: an event-booking site
 
 <!-- doctest:strict -->
+<!-- doctest:package booking -->
 <!-- docsite:redirect-from 38-building-bookmarks.md -->
 
 This tutorial builds a small server-rendered site where people sign up, book
@@ -30,9 +31,14 @@ cd booking
 ```
 
 The template gives a working app with a database, sessions, CSRF protection,
-views and a test suite. This tutorial replaces its example `widget` code, so
-delete `src/widget.gb`, `src/widget_repository.gb`, `src/home_controller.gb`,
-`templates/page.html` and `migrations/001_create_widgets.sql`. It also leaves
+views and a test suite. Its modules sit under the `booking` namespace, grouped
+by concern: entities in `src/domain/`, repositories in `src/storage/`,
+controllers and middleware in `src/web/`, and tests in `tests/`; see
+[Project layout](01a-project-layout.md). This tutorial replaces its example
+`widget` code, so delete `src/domain/widget.gb`,
+`src/storage/widget_repository.gb`, `src/web/home_controller.gb`,
+`src/web/audit_middleware.gb`, `templates/page.html` and
+`migrations/001_create_widgets.sql`. It also leaves
 styling out: remove the `staticAssets` section from `config/services.yaml`,
 the `assets` block from `geblang.yaml` and the `assets/` directory, or keep
 them and link `app.css` from the layout later.
@@ -160,9 +166,9 @@ An entity class maps a table, and a repository built on
 is open. `Accounts` connects the account flows to the table, and
 `AccountRoles` gives `@RequiresRole` the account's role:
 
-<!-- doctest:file accounts.gb -->
+<!-- doctest:file domain/accounts.gb -->
 ```gb
-module accounts;
+module booking.domain.accounts;
 import crypt;
 import gebweb;
 
@@ -266,10 +272,10 @@ The account flows own sign-in, so the only account page the site writes is
 sign-up. An address that already has an account goes back to the form with an
 error on that field, the same way a failed `@Assert` rule does:
 
-<!-- doctest:file account_controller.gb -->
+<!-- doctest:file web/account_controller.gb -->
 ```gb
-module account_controller;
-import accounts;
+module booking.web.account_controller;
+import booking.domain.accounts as accounts;
 import gebweb;
 import gebweb.forms as forms;
 
@@ -316,9 +322,9 @@ page shows once.
 
 ## Events and bookings
 
-<!-- doctest:file events.gb -->
+<!-- doctest:file domain/events.gb -->
 ```gb
-module events;
+module booking.domain.events;
 import gebweb;
 
 @Entity("events")
@@ -430,10 +436,10 @@ single step, and the number of rows it changed says whether it worked.
 
 The booking email is a `Mailable` with a template:
 
-<!-- doctest:file booking_mail.gb -->
+<!-- doctest:file background/booking_mail.gb -->
 ```gb
-module booking_mail;
-import events;
+module booking.background.booking_mail;
+import booking.domain.events as events;
 import gebweb;
 
 export class BookingConfirmed extends gebweb.Mailable {
@@ -468,12 +474,12 @@ export class BookingConfirmed extends gebweb.Mailable {
 
 The event controller shows the list and the event page, and takes bookings:
 
-<!-- doctest:file event_controller.gb -->
+<!-- doctest:file web/event_controller.gb -->
 ```gb
-module event_controller;
-import accounts;
-import booking_mail;
-import events;
+module booking.web.event_controller;
+import booking.background.booking_mail as booking_mail;
+import booking.domain.accounts as accounts;
+import booking.domain.events as events;
 import gebweb;
 
 @Controller("")
@@ -564,10 +570,10 @@ export class EventController extends gebweb.Controller {
 
 ## The organiser page
 
-<!-- doctest:file organiser_controller.gb -->
+<!-- doctest:file web/organiser_controller.gb -->
 ```gb
-module organiser_controller;
-import events;
+module booking.web.organiser_controller;
+import booking.domain.events as events;
 import gebweb;
 
 @Controller("/organiser")
@@ -756,11 +762,11 @@ them:
  * Builds the app; configuration comes from config/services.yaml and the environment.
  * @allowUnusedImports
  */
-module app;
-import account_controller;
-import event_controller;
+module booking.app;
+import booking.web.account_controller;
+import booking.web.event_controller;
+import booking.web.organiser_controller;
 import gebweb;
-import organiser_controller;
 
 export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
     let application = gebweb.app([], opts);
@@ -776,13 +782,15 @@ export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
 ## Try it
 
 The checks below drive the site the way a browser does, through
-`gebweb.TestClient`, on a fresh in-memory database. Two small helpers do the
-setup. `test_schema.apply` runs the migrations' `up` blocks, the same SQL
+`gebweb.TestClient`, on a fresh in-memory database. Two small helpers in
+`tests/` do the setup. They are test code, so they are named under
+`booking.tests` and only code under `tests/` can import them; see
+[Project layout](01a-project-layout.md#tests). `test_schema.apply` runs the migrations' `up` blocks, the same SQL
 `gebweb migrate up` applies:
 
-<!-- doctest:file test_schema.gb -->
+<!-- doctest:file tests/test_schema.gb -->
 ```gb
-module test_schema;
+module booking.tests.test_schema;
 import db;
 import io;
 import path;
@@ -803,13 +811,13 @@ that keeps messages in memory, and quiets the log. A `Visitor` keeps cookies
 like a browser and sends the CSRF token with every form:
 
 <!-- doctest:code-config tests keep mail in memory and quiet the log -->
-<!-- doctest:file visitor.gb -->
+<!-- doctest:file tests/visitor.gb -->
 ```gb
-module visitor;
-import app as application;
+module booking.tests.visitor;
+import booking.app as application;
+import booking.tests.test_schema as test_schema;
 import gebweb;
 import log;
-import test_schema;
 
 /** The app on a fresh in-memory database, with mail kept in memory. */
 export func site(): gebweb.GebwebApp {
@@ -846,12 +854,14 @@ export class Visitor {
 }
 ```
 
-Sign up, sign in, and see the validation and the wrong-password response:
+Save each program below as `tests/try.gb` and run it from the project
+directory with `geblang run tests/try.gb`. Sign up, sign in, and see the
+validation and the wrong-password response:
 
-<!-- doctest:run -->
+<!-- doctest:run file=tests/try.gb -->
 ```gb
+import booking.tests.visitor as visitor;
 import io;
-import visitor;
 
 let ada = visitor.Visitor(visitor.site());
 io.println(ada.submit("/signup", {"email": "ada@example.test", "password": "short"}));
@@ -882,11 +892,11 @@ true
 Book seats. Ada books two of three, Bea cannot take two more but can take the
 last one, and nobody books twice. Each booking sent one email:
 
-<!-- doctest:run -->
+<!-- doctest:run file=tests/try.gb -->
 ```gb
+import booking.tests.visitor as visitor;
 import gebweb;
 import io;
-import visitor;
 
 let app = visitor.site();
 gebweb.connection(app).exec(
@@ -938,11 +948,11 @@ bea@example.test: Booked: Geblang meetup
 A member cannot open the organiser page; once promoted, the organiser adds an
 event, and a form with mistakes comes back with its errors and values:
 
-<!-- doctest:run -->
+<!-- doctest:run file=tests/try.gb -->
 ```gb
+import booking.tests.visitor as visitor;
 import gebweb;
 import io;
-import visitor;
 
 let app = visitor.site();
 let org = visitor.Visitor(app);
@@ -980,13 +990,13 @@ true
 
 ## Test it
 
-The template's `src/main_test.gb` becomes a suite built on the same helpers:
+The template's `tests/app_test.gb` becomes a suite built on the same helpers:
 
-<!-- doctest:file main_test.gb -->
+<!-- doctest:file tests/app_test.gb -->
 ```gb
+import booking.tests.visitor as visitor;
 import gebweb;
 import test;
-import visitor;
 
 class BookingTest extends test.Test {
     gebweb.GebwebApp app;
@@ -1055,7 +1065,8 @@ Run it from the project directory, since the schema helper reads
 `migrations/`:
 
 ```sh
-geblang test src/
+geblang test tests/
+geblang test --runtime=evaluator tests/
 ```
 
 ## Run it
@@ -1067,7 +1078,7 @@ and `doctor` commands:
 <!-- doctest:file main.gb -->
 ```gb
 module main;
-import app as application;
+import booking.app as application;
 import gebweb;
 import gebweb.cli as cli;
 

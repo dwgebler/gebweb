@@ -11,7 +11,7 @@ import (
 const generatedRepositoryProbe = `import db;
 import gebweb;
 import io;
-import order_line_repository as repo;
+import probe.storage.order_line_repository as repo;
 
 let conn = db.Connection("sqlite", ":memory:");
 conn.exec("CREATE TABLE order_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL)");
@@ -39,9 +39,9 @@ func TestRunGenerateRepositoryScaffoldsAWorkingEntityRepository(t *testing.T) {
 	if code := runGenerate([]string{"repository", "OrderLine"}); code != 0 {
 		t.Fatalf("runGenerate repository exit code: %d", code)
 	}
-	body := readFile(t, filepath.Join(dir, "src", "order_line_repository.gb"))
+	body := readFile(t, filepath.Join(dir, "src", "storage", "order_line_repository.gb"))
 	for _, want := range []string{
-		`module order_line_repository;`,
+		`module probe.storage.order_line_repository;`,
 		`@Entity("order_lines")`,
 		`export class OrderLineRepository extends gebweb.SqlRepository<OrderLine>`,
 	} {

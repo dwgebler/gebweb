@@ -81,9 +81,30 @@ export func renderPrometheus(MetricsConfig config): string {
     strbuilder.append(sb, "# TYPE gebweb_http_requests_in_flight gauge\n");
     strbuilder.append(sb, "gebweb_http_requests_in_flight " + ((counters.get("inflight") ?? 0) as string) + "\n");
     renderClientMetrics(sb, counters);
+    renderWafMetrics(sb, counters);
     string out = strbuilder.build(sb);
     strbuilder.dispose(sb);
     return out;
+}
+
+/* WAF matches by rule, target and action; omitted until the WAF records one. */
+func renderWafMetrics(any sb, store.Store counters): void {
+    list<string> keys = sortedKeys(counters).filter(func(any k): bool { return (k as string).startsWith("waf|"); });
+    if (keys.isEmpty()) {
+        return;
+    }
+    strbuilder.append(sb, "# TYPE gebweb_waf_matches_total counter\n");
+    for (k in keys) {
+        let parts = (k as string).split("|");
+        strbuilder.append(sb, "gebweb_waf_matches_total{rule=\"" + labelValue(parts[1] as string)
+            + "\",target=\"" + labelValue(parts[2] as string)
+            + "\",action=\"" + labelValue(parts[3] as string) + "\"} "
+            + (counters.get(k as string) as string) + "\n");
+    }
+}
+
+func labelValue(string v): string {
+    return v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
 }
 
 /* Outbound gebweb.httpclient counters; omitted until a client records one. */

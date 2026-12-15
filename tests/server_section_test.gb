@@ -1,0 +1,101 @@
+/**
+ * @title The server section
+ * @summary The server section supplies listener options to gebweb.listen and
+ * gebweb.serve; code options override it per key; values are checked at load.
+ */
+import test;
+import http;
+import io;
+import gebweb;
+
+class Who {
+    @Get("/who")
+    func who(gebweb.Request request): dict<string, any> {
+        return {"ip": request.clientIp()};
+    }
+}
+
+class ServerSectionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-server-section-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Who], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "loaded";
+    }
+
+    func forwardedIp(http.ServerHandle server): string {
+        let body = http.request("http://" + http.serverAddr(server) + "/who").withHeader("X-Forwarded-For", "203.0.113.7").send().json();
+        return (body as dict<string, any>)["ip"] as string;
+    }
+
+    @test
+    func sectionOptionsReachTheListener(): void {
+        let app = this.configured("server:\n  trustedProxies: [\"127.0.0.1\"]\n  maxConcurrent: 7\n  queueSize: 3\n");
+        let server = gebweb.listen(app, "127.0.0.1:0");
+
+        let client = this.forwardedIp(server);
+        let stats = http.serverStats(server);
+        gebweb.shutdown(app);
+
+        this.assertEquals("203.0.113.7", client);
+        this.assertEquals(7, stats["maxConcurrent"]);
+    }
+
+    @test
+    func codeOptionsOverrideTheSectionPerKey(): void {
+        let app = this.configured("server:\n  trustedProxies: [\"127.0.0.1\"]\n  maxConcurrent: 7\n");
+        let server = gebweb.listen(app, "127.0.0.1:0", {"maxConcurrent": 2});
+
+        let client = this.forwardedIp(server);
+        let stats = http.serverStats(server);
+        gebweb.shutdown(app);
+
+        this.assertEquals("203.0.113.7", client);
+        this.assertEquals(2, stats["maxConcurrent"]);
+    }
+
+    @test
+    func withoutTrustedProxiesTheForwardedHeaderIsIgnored(): void {
+        let app = this.configured("server:\n  enabled: false\n  trustedProxies: [\"127.0.0.1\"]\n");
+        let server = gebweb.listen(app, "127.0.0.1:0");
+
+        let client = this.forwardedIp(server);
+        gebweb.shutdown(app);
+
+        this.assertEquals("127.0.0.1", client);
+    }
+
+    @test
+    func invalidValuesFailAtLoad(): void {
+        let negative = this.loadError("server:\n  idleTimeoutMs: -1\n");
+        let overload = this.loadError("server:\n  onOverload: queue\n");
+        let proxy = this.loadError("server:\n  trustedProxies: [\"10.0.0.0/33\"]\n");
+        let unknown = this.loadError("server:\n  port: 8080\n");
+        let privateRange = this.loadError("server:\n  trustedProxies: [private, \"10.0.0.0/8\"]\n  onOverload: wait\n");
+
+        this.assertTrue(negative.contains("the server section: idleTimeoutMs must be a non-negative int"));
+        this.assertTrue(overload.contains("onOverload must be reject, wait or drop"));
+        this.assertTrue(proxy.contains("trustedProxies entry \"10.0.0.0/33\""));
+        this.assertTrue(unknown.contains("port"));
+        this.assertEquals("loaded", privateRange);
+    }
+}

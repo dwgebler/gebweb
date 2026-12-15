@@ -24,7 +24,7 @@ Every example in it runs as shown.
 ## Install Gebweb
 
 Install the [Geblang toolchain](https://github.com/dwgebler/geblang), version
-1.51.1 or later, first.
+1.53.0 or later, first.
 Gebweb has two parts: the framework package that your program imports and an
 optional CLI for creating, developing, and building projects.
 
@@ -34,7 +34,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.15.1
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.16.0
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -50,17 +50,22 @@ gebweb dev
 
 The wizard writes a runnable project and a `geblang.yaml` that declares the
 framework package at the CLI's version; `geblang install` fetches it so
-`import gebweb;` resolves. Run `geblang test src/` and `geblang test --runtime evaluator src/` for the
+`import gebweb;` resolves. Run `geblang test tests/` and `geblang test --runtime evaluator tests/` for the
 generated tests. Apply the generated migration before starting the app.
 
 The generated project is configuration-driven. `src/main.gb` checks the
 arguments, then passes the app that `src/app.gb` builds to `gebweb.cli`. `config/services.yaml` turns on
 the database, request ids, security headers and health endpoints, plus
-sessions, CSRF protection, views and assets in an `app` project. `.env` holds
+sessions, CSRF protection, views and assets in an `app` project, and the
+request guards of the security profile you chose (`--security`, default
+`standard`: the abuse guard, the WAF in `log` mode and a per-client rate
+limit). `.env` holds
 `DATABASE_URL` (such as `sqlite:./app.db`) and, for an `app`, a random
 `CSRF_SECRET`. Repositories receive the database connection by injection, and
 the tests build the same app on an in-memory SQLite database. The
-[CLI chapter](15-cli.md) shows every generated file, and
+[CLI chapter](15-cli.md) shows every generated file,
+[Project layout](01a-project-layout.md) explains how its modules are named and
+grouped, and
 [Configuration](29-services-yaml.md) covers each section. The rest of this
 chapter builds the same kind of app one part at a time.
 
@@ -75,7 +80,7 @@ In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.15.1
+geblang install github.com/dwgebler/gebweb@v1.16.0
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is
@@ -129,7 +134,9 @@ The scaffold's `src/app.gb` is the place to import generated controllers.
 
 
 The notes API stores notes in SQLite and serves three routes: list notes,
-fetch one, and create one. It is split into one module per part:
+fetch one, and create one. It is small, so it keeps one flat module per part
+in `src/`; [Project layout](01a-project-layout.md) shows the namespaced
+layout `gebweb new` uses as an app grows:
 
 ```text
 notes/

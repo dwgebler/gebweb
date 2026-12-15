@@ -80,6 +80,29 @@ export class JobConfig {
     }
 }
 
+/** Logs the queue events that need attention; successful work stays quiet. */
+func logJobEvent(JobConfig config, dict<string, any> event): void {
+    string kind = event["event"] as string;
+    string level = "";
+    if (["job.retry", "job.failed", "job.lost", "job.finish_failed", "worker.store_error", "claim.lost", "schedule.failed"].contains(kind)) {
+        level = "warn";
+    } else if (kind == "worker.stopped" && event["error"] != null) {
+        level = "warn";
+    } else if (kind == "claims.recovered") {
+        level = "info";
+    }
+    if (level.isEmpty()) {
+        return;
+    }
+    dict<string, any> fields = {};
+    for (key, value in event) {
+        if (value != null && key != "event" && key != "namespace" && key != "atMs") {
+            fields[key] = value;
+        }
+    }
+    (config.logSink)(level, kind, fields);
+}
+
 /** Resolves the queue's connection and creates its tables, once; enqueue, workers and startup call it. */
 export func open(JobConfig config): void {
     config.openLock.lock();
@@ -108,7 +131,11 @@ export func open(JobConfig config): void {
         }
     }
     if (config.engine == null) {
-        config.engine = core.Queue(conn, config.queueOptions);
+        let options = config.queueOptions.copy();
+        options["onEvent"] = func(dict<string, any> event): void {
+            logJobEvent(config, event);
+        };
+        config.engine = core.Queue(conn, options);
     }
     config.conn = conn;
     config.opened = true;

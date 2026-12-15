@@ -1,0 +1,284 @@
+/**
+ * @title WAF and abuse guard sections
+ * @summary The waf and abuseGuard sections install the guards at startup with
+ * the app's bans, metrics and logger; hook classes are built through DI;
+ * wafRuleSet and wafCheck add to the section from code; `blocklist: true`
+ * feeds the app blocklist; patterns are taken literally; errors name the
+ * section and the file.
+ */
+import test;
+import io;
+import log;
+import gebweb;
+import gebweb.app as appmod;
+
+class Recorder {
+    list<string> lines = [];
+}
+
+class AuditHits implements gebweb.WafMatchHook {
+    Recorder rec;
+
+    func AuditHits(Recorder rec) {
+        this.rec = rec;
+    }
+
+    func onMatch(gebweb.Request request, dict<string, any> hit): void {
+        this.rec.lines.push("match:" + (hit["rule"] as string) + ":" + (hit["action"] as string));
+    }
+}
+
+class SuspendedTenant implements gebweb.WafCheck {
+    func check(gebweb.Request request): any {
+        return request.header("X-Tenant") == "suspended" ? "suspended" : null;
+    }
+}
+
+class TenantKey implements gebweb.ClientKey {
+    func key(gebweb.Request request): string {
+        return request.header("X-Tenant") ?? "";
+    }
+}
+
+class BanAudit implements gebweb.BanHook {
+    Recorder rec;
+
+    func BanAudit(Recorder rec) {
+        this.rec = rec;
+    }
+
+    func onBan(string key): void {
+        this.rec.lines.push("ban:" + key);
+    }
+}
+
+class NotAHook {
+}
+
+class RecordingSink implements log.LogInterface {
+    Recorder rec;
+
+    func RecordingSink(Recorder rec) {
+        this.rec = rec;
+    }
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        this.rec.lines.push(level + " " + message);
+    }
+}
+
+class Pages {
+    @Get("/page")
+    func page(): string {
+        return "ok";
+    }
+}
+
+class GuardSectionsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-guard-sections-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, yaml);
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "loaded";
+    }
+
+    func startError(gebweb.GebwebApp app): string {
+        try {
+            gebweb.TestClient(app).get("/page");
+        } catch (Error error) {
+            return error.message;
+        }
+        return "started";
+    }
+
+    @test
+    func wafSectionInstallsTheWaf(): void {
+        let app = this.configured("waf:\n  mode: block\n");
+
+        let status = gebweb.TestClient(app).get("/page?q=%3Cscript%3E").status;
+        let clean = gebweb.TestClient(app).get("/page?q=hello").status;
+
+        this.assertEquals(403, status);
+        this.assertEquals(200, clean);
+    }
+
+    @test
+    func disabledSectionInstallsNothing(): void {
+        let app = this.configured("waf:\n  enabled: false\n");
+
+        let status = gebweb.TestClient(app).get("/page?q=%3Cscript%3E").status;
+
+        this.assertEquals(200, status);
+    }
+
+    @test
+    func wafLogsThroughTheAppLogger(): void {
+        let app = this.configured("waf:\n  mode: log\n");
+        let rec = Recorder();
+        gebweb.useLogger(app, log.custom(RecordingSink(rec)));
+
+        let status = gebweb.TestClient(app).get("/page?q=%3Cscript%3E").status;
+
+        this.assertEquals(200, status);
+        this.assertTrue(rec.lines.any(func(string l): bool { return l.startsWith("warn [waf] rule=xss"); }));
+    }
+
+    @test
+    func hookClassesAreBuiltThroughDi(): void {
+        let app = this.configured("waf:\n  checks:\n    suspended: SuspendedTenant\n  hooks:\n    onBlock: AuditHits\n    keyFn: TenantKey\n  ban:\n    threshold: 1\n    banSeconds: 60\n");
+        let rec = Recorder();
+        gebweb.registerInstance(app, Recorder, rec);
+        let client = gebweb.TestClient(app);
+
+        let blocked = client.request("GET", "/page", null, {"X-Tenant": "suspended"}).status;
+        let banned = gebweb.bans(app).get("suspended");
+
+        this.assertEquals(403, blocked);
+        this.assertEquals(["match:suspended:block"], rec.lines);
+        this.assertEquals("waf", (banned as dict<string, any>)["guard"]);
+    }
+
+    @test
+    func abuseGuardSectionSharesTheAppBans(): void {
+        let app = this.configured("abuseGuard:\n  threshold: 1\n  hooks:\n    onBan: BanAudit\nwaf:\n  mode: log\n");
+        let rec = Recorder();
+        gebweb.registerInstance(app, Recorder, rec);
+        let client = gebweb.TestClient(app, {"clientIp": "198.51.100.4"});
+
+        let probe = client.get("/.env").status;
+        let after = client.get("/page").status;
+
+        this.assertEquals(403, probe);
+        this.assertEquals(403, after);
+        this.assertEquals(["ban:198.51.100.4"], rec.lines);
+        this.assertEquals("abuseGuard", (gebweb.bans(app).get("198.51.100.4") as dict<string, any>)["guard"]);
+    }
+
+    @test
+    func blocklistTrueFeedsTheAppBlocklist(): void {
+        let app = this.configured("abuseGuard:\n  threshold: 1\n  blocklist: true\n");
+        let client = gebweb.TestClient(app, {"clientIp": "198.51.100.5"});
+
+        client.get("/wp-login.php");
+
+        this.assertTrue(gebweb.blocklist(app).contains("198.51.100.5"));
+        this.assertEquals(1, appmod.configurationNotes(app).length());
+        this.assertTrue(appmod.configurationNotes(app)[0].contains("abuseGuard"));
+    }
+
+    @test
+    func codeAddsRuleSetsAndChecksTheSectionNames(): void {
+        let app = this.configured("waf:\n  rules: [coupons, quota]\n  actions:\n    coupons: block\n");
+        gebweb.wafRuleSet(app, "coupons", ["(?i)free-money"]);
+        gebweb.wafCheck(app, "quota", func(any request): any { return request.header("X-Quota") == "over" ? "over" : null; });
+        let client = gebweb.TestClient(app);
+
+        let pattern = client.get("/page?c=FREE-MONEY").status;
+        let check = client.request("GET", "/page", null, {"X-Quota": "over"}).status;
+        let builtInOff = client.get("/page?q=%3Cscript%3E").status;
+
+        this.assertEquals(403, pattern);
+        this.assertEquals(403, check);
+        this.assertEquals(200, builtInOff);
+    }
+
+    @test
+    func namesCodeNeverAddsFailAtStartup(): void {
+        let app = this.configured("waf:\n  actions:\n    coupons: log\n");
+
+        let message = this.startError(app);
+
+        this.assertTrue(message.contains("unknown rule \"coupons\""));
+    }
+
+    @test
+    func additionsAfterInstallAreRejected(): void {
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.wafRuleSet(app, "coupons", ["x"]);
+
+        this.assertThrows(func(): void { gebweb.wafCheck(app, "coupons", func(any r): any { return null; }); });
+        gebweb.useWaf(app);
+        this.assertThrows(func(): void { gebweb.wafRuleSet(app, "later", ["y"]); });
+        this.assertThrows(func(): void { gebweb.useWaf(app); });
+    }
+
+    @test
+    func patternsAreLiteralUnlessEntirelyAMarker(): void {
+        let app = this.configured("parameters:\n  waf.pattern: \"(?i)evil\"\nwaf:\n  rules: [percent, param]\n  ruleSets:\n    percent: [\"100%off\"]\n    param: [\"%waf.pattern%\"]\nabuseGuard:\n  threshold: 1\n  badPaths: [\"/old%admin\"]\n");
+        let client = gebweb.TestClient(app, {"clientIp": "198.51.100.6"});
+
+        let percent = client.get("/page?c=100%25off").status;
+        let param = client.get("/page?c=EVIL").status;
+        let probe = gebweb.TestClient(app, {"clientIp": "198.51.100.7"}).get("/old%25admin").status;
+
+        this.assertEquals(403, percent);
+        this.assertEquals(403, param);
+        this.assertEquals(403, probe);
+    }
+
+    @test
+    func codeOptionsWinOverTheSection(): void {
+        let app = this.configured("waf:\n  mode: block\n");
+        gebweb.useWaf(app, {"mode": "count"});
+
+        let status = gebweb.TestClient(app).get("/page?q=%3Cscript%3E").status;
+
+        this.assertEquals(200, status);
+        this.assertTrue(appmod.configurationWarnings(app).any(func(string w): bool { return w.startsWith("waf section"); }));
+    }
+
+    @test
+    func useWafTakesHookInstancesAndCountsMetrics(): void {
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.useMetrics(app);
+        let rec = Recorder();
+        gebweb.useWaf(app, {"mode": "count", "hooks": {"onBlock": AuditHits(rec)}});
+        let client = gebweb.TestClient(app);
+
+        let status = client.get("/page?q=%3Cscript%3E").status;
+        let exposition = client.get("/metrics").text();
+
+        this.assertEquals(200, status);
+        this.assertEquals(["match:xss:count"], rec.lines);
+        this.assertTrue(exposition.contains("gebweb_waf_matches_total{rule=\"xss\",target=\"query\",action=\"count\"} 1"));
+        this.assertThrows(func(): void { gebweb.useAbuseGuard(gebweb.app([], {"docs": false}), {"hooks": {"onBan": NotAHook()}}); });
+    }
+
+    @test
+    func loadErrorsNameTheSectionAndFile(): void {
+        let badMode = this.loadError("waf:\n  mode: deny\n");
+        let unknownKey = this.loadError("waf:\n  logger: x\n");
+        let unknownClass = this.loadError("waf:\n  checks:\n    x: Missing\n");
+        let wrongClass = this.loadError("abuseGuard:\n  hooks:\n    onBan: NotAHook\n");
+        let unknownHook = this.loadError("abuseGuard:\n  hooks:\n    onBlock: AuditHits\n");
+        let badThreshold = this.loadError("abuseGuard:\n  threshold: 0\n");
+
+        this.assertTrue(badMode.contains("the waf section: waf: mode must be"));
+        this.assertTrue(badMode.contains("services.yaml"));
+        this.assertTrue(unknownKey.contains("unknown key 'logger' in section waf"));
+        this.assertTrue(unknownClass.contains("waf.checks.x names unknown class 'Missing'"));
+        this.assertTrue(wrongClass.contains("does not implement BanHook"));
+        this.assertTrue(unknownHook.contains("unknown key 'onBlock' in abuseGuard.hooks"));
+        this.assertTrue(badThreshold.contains("the abuseGuard section: abuseGuard: threshold"));
+    }
+}

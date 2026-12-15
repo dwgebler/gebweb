@@ -1,0 +1,118 @@
+/**
+ * @title Data behind gebweb config and gebweb bans
+ * @summary configDump resolves markers, masks URL passwords and secret
+ * markers, and keeps each marker by path; banCommand refuses a memory store
+ * and lists, bans and lifts bans in a shared one.
+ */
+import test;
+import io;
+import secrets;
+import sys;
+import gebweb;
+import gebweb.app as appmod;
+
+class Api {
+    @Get("/items")
+    func items(): string {
+        return "items";
+    }
+}
+
+func redisAddr(): string {
+    return sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
+}
+
+class CliCommandsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-cli-commands-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Api], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    @test
+    func configDumpResolvesMarkersAndMasksPasswords(): void {
+        let app = this.configured(
+            "parameters:\n  region: eu\n  label: \"%region%-west\"\n  share: \"100%%\"\n  workers: 4\n"
+            + "database:\n  url: \"%env(GBTEST_CLI_UNSET_URL:-postgres://app:pw@db/app)%\"\n"
+            + "mailer:\n  from: \"noreply@example.com\"\n  url: \"smtp://m:hunter2@smtp.example:587\"\n"
+        );
+
+        let dump = appmod.configDump(app);
+
+        let sections = dump["sections"] as dict<string, any>;
+        let markers = dump["markers"] as dict<string, any>;
+        let params = sections["parameters"] as dict<string, any>;
+        this.assertEquals("eu-west", params["label"]);
+        this.assertEquals("100%", params["share"]);
+        this.assertEquals(4, params["workers"]);
+        this.assertEquals("%region%-west", markers["parameters.label"]);
+        this.assertFalse(markers.contains("parameters.share"));
+        this.assertEquals("postgres://app:xxxxx@db/app", (sections["database"] as dict<string, any>)["url"]);
+        this.assertEquals("%env(GBTEST_CLI_UNSET_URL:-postgres://app:xxxxx@db/app)%", markers["database.url"]);
+        this.assertEquals("noreply@example.com", (sections["mailer"] as dict<string, any>)["from"]);
+        this.assertEquals("smtp://m:xxxxx@smtp.example:587", (sections["mailer"] as dict<string, any>)["url"]);
+        this.assertEquals(this.dir + "/services.yaml", (dump["sources"] as dict<string, any>)["mailer"]);
+    }
+
+    @test
+    func configDumpReportsUnresolvedMarkersAndHidesSecrets(): void {
+        let app = this.configured(
+            "parameters:\n  missing: \"%env(GBTEST_CLI_SURELY_UNSET)%\"\n  token: \"%secret(gbtest_cli_api_token)%\"\n  list:\n    - \"%env(GBTEST_CLI_UNSET_ITEM:-one)%\"\n"
+        );
+
+        let dump = appmod.configDump(app);
+
+        let params = (dump["sections"] as dict<string, any>)["parameters"] as dict<string, any>;
+        let markers = dump["markers"] as dict<string, any>;
+        this.assertNull(params["missing"]);
+        this.assertTrue((markers["parameters.missing"] as string).startsWith("%env(GBTEST_CLI_SURELY_UNSET)% (unresolved: "));
+        this.assertNull(params["token"]);
+        this.assertTrue((markers["parameters.token"] as string).startsWith("%secret(gbtest_cli_api_token)% (unresolved: "));
+        this.assertEquals(["one"], params["list"]);
+        this.assertEquals("%env(GBTEST_CLI_UNSET_ITEM:-one)%", markers["parameters.list[0]"]);
+    }
+
+    @test
+    func banCommandRefusesAMemoryStore(): void {
+        let app = this.configured("bans:\n  driver: memory\n");
+
+        let result = appmod.banCommand(app, "list", "", 0, "");
+
+        this.assertTrue((result["error"] as string).startsWith("the ban store is in memory"));
+    }
+
+    @test
+    func banCommandManagesASharedStore(): void {
+        if (redisAddr().isEmpty()) {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
+        let app = this.configured(
+            "bans:\n  driver: redis\n  address: \"" + redisAddr() + "\"\n  prefix: \"gbtest:clibans:" + secrets.randomHex(4) + ":\"\n"
+        );
+
+        let banned = appmod.banCommand(app, "ban", "203.0.113.5", 90, "report");
+        let listed = appmod.banCommand(app, "list", "", 0, "")["bans"] as list<any>;
+        let lifted = appmod.banCommand(app, "unban", "203.0.113.5", 0, "");
+        let again = appmod.banCommand(app, "unban", "203.0.113.5", 0, "");
+        let invalid = appmod.banCommand(app, "ban", "203.0.113.5", 0, "");
+
+        this.assertEquals("203.0.113.5", (banned["ban"] as dict<string, any>)["key"]);
+        this.assertEquals(1, listed.length());
+        this.assertEquals("report", (listed[0] as dict<string, any>)["reason"]);
+        this.assertEquals(true, lifted["unbanned"]);
+        this.assertEquals(false, again["unbanned"]);
+        this.assertEquals("bans: seconds must be positive", invalid["error"]);
+    }
+}

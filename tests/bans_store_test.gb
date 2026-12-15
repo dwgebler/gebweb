@@ -1,0 +1,149 @@
+/**
+ * @title Ban stores and the bans section
+ * @summary Memory and Redis ban stores keep the same contract; the `bans`
+ * section picks the store, and Redis-backed registries share bans between
+ * processes.
+ */
+import test;
+import io;
+import net;
+import secrets;
+import sys;
+import gebweb;
+
+class BanStoreContract {
+    test.Test t;
+    gebweb.BanStore store;
+
+    func BanStoreContract(test.Test t, gebweb.BanStore store) {
+        this.t = t;
+        this.store = store;
+    }
+
+    func run(): void {
+        let first = this.store.offend("192.0.2.1", "waf", "sqli", 2, 60000, 30000);
+        let second = this.store.offend("192.0.2.1", "waf", "xss", 2, 60000, 30000);
+        this.t.assertNull(first);
+        let banned = second as dict<string, any>;
+        this.t.assertEquals("192.0.2.1", banned["key"]);
+        this.t.assertEquals("waf", banned["guard"]);
+        this.t.assertEquals("xss", banned["rule"]);
+        this.t.assertEquals(2, banned["hits"]);
+        this.t.assertEquals(30, banned["expiresIn"]);
+
+        this.t.assertNull(this.store.offend("192.0.2.2", "waf", "sqli", 2, 60000, 30000));
+        this.t.assertNull(this.store.offend("192.0.2.2", "abuseGuard", "probe", 2, 60000, 30000));
+        this.t.assertNull(this.store.get("192.0.2.2"));
+
+        this.store.ban("192.0.2.3", {"guard": "manual", "rule": "", "reason": "ticket", "hits": 0}, 5000);
+        this.t.assertEquals("ticket", (this.store.get("192.0.2.3") as dict<string, any>)["reason"]);
+        this.t.assertEquals(["192.0.2.1", "192.0.2.3"], this.store.list().map(func(dict<string, any> e): string { return e["key"] as string; }));
+
+        this.t.assertTrue(this.store.unban("192.0.2.1"));
+        this.t.assertFalse(this.store.unban("192.0.2.1"));
+        this.t.assertNull(this.store.get("192.0.2.1"));
+        this.t.assertTrue(this.store.unban("192.0.2.3"));
+        this.t.assertFalse(this.store.unban("192.0.2.2"));
+        this.t.assertNull(this.store.offend("192.0.2.2", "waf", "sqli", 2, 60000, 30000));
+    }
+}
+
+func loadYamlConfig(gebweb.GebwebApp app, string yaml): void {
+    let dir = io.tempDir("gebweb-bans-");
+    defer io.remove(dir);
+    string path = dir + "/services.yaml";
+    io.writeText(path, yaml);
+    gebweb.loadConfig(app, path);
+}
+
+func redisAddr(): string {
+    return sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
+}
+
+class BanStoreTest extends test.Test {
+    @test
+    func memoryStoreKeepsTheContract(): void {
+        BanStoreContract(this, gebweb.MemoryBanStore()).run();
+    }
+
+    @test
+    func redisStoreKeepsTheContract(): void {
+        if (redisAddr() == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
+        string prefix = "gbtest:bans:" + secrets.randomHex(4) + ":";
+
+        BanStoreContract(this, gebweb.RedisBanStore({"address": redisAddr(), "prefix": prefix})).run();
+    }
+
+    @test
+    func redisRegistriesShareBansAcrossProcesses(): void {
+        if (redisAddr() == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
+        string prefix = "gbtest:bans:" + secrets.randomHex(4) + ":";
+        let first = gebweb.BanRegistry(gebweb.RedisBanStore({"address": redisAddr(), "prefix": prefix}), 0);
+        let second = gebweb.BanRegistry(gebweb.RedisBanStore({"address": redisAddr(), "prefix": prefix}), 0);
+        let secondList = net.ipSet();
+        second.attach(secondList);
+
+        first.offend("203.0.113.9", "abuseGuard", "probe", 1, 60, 60);
+        let seen = second.isBanned("203.0.113.9");
+        let synced = secondList.contains("203.0.113.9");
+        first.unban("203.0.113.9");
+        let lifted = second.isBanned("203.0.113.9");
+        let cleared = secondList.contains("203.0.113.9");
+
+        this.assertTrue(seen);
+        this.assertTrue(synced);
+        this.assertFalse(lifted);
+        this.assertFalse(cleared);
+    }
+}
+
+class BansConfigTest extends test.Test {
+    @test
+    func memoryIsTheDefaultStore(): void {
+        let app = gebweb.app([], {"docs": false});
+
+        let registry = gebweb.bans(app);
+
+        this.assertTrue(registry.banStore instanceof gebweb.MemoryBanStore);
+        this.assertEquals(30000, registry.syncMs);
+    }
+
+    @test
+    func bansSectionChoosesTheStore(): void {
+        let app = gebweb.app([], {"docs": false});
+        loadYamlConfig(app, "bans:\n  driver: redis\n  address: 127.0.0.1:1\n  prefix: \"app:bans:\"\n  syncSeconds: 5\n");
+
+        let registry = gebweb.bans(app);
+
+        this.assertTrue(registry.banStore instanceof gebweb.RedisBanStore);
+        this.assertEquals("app:bans:", (registry.banStore as gebweb.RedisBanStore).prefix);
+        this.assertEquals(5000, registry.syncMs);
+    }
+
+    @test
+    func explicitStoreWins(): void {
+        let app = gebweb.app([], {"docs": false});
+        let store = gebweb.MemoryBanStore();
+
+        gebweb.useBans(app, store, {"syncSeconds": 10});
+
+        this.assertTrue(gebweb.bans(app).banStore == store);
+        this.assertEquals(10000, gebweb.bans(app).syncMs);
+    }
+
+    @test
+    func configErrorsNameTheProblem(): void {
+        let app = gebweb.app([], {"docs": false});
+
+        this.assertThrows(func(): void { gebweb.banStoreFromConfig(app, {"driver": "file"}); });
+        this.assertThrows(func(): void { gebweb.banStoreFromConfig(app, {"driver": "memory", "prefix": "x"}); });
+        this.assertThrows(func(): void { gebweb.banStoreFromConfig(app, {"driver": "redis", "client": "@nope"}); });
+        this.assertThrows(func(): void { gebweb.useBans(app, null, {"syncSeconds": 0}); });
+    }
+}

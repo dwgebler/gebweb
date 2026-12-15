@@ -64,6 +64,12 @@ export class Request {
         return (this.data["path"] ?? "") as string;
     }
 
+    /** The path as the client sent it, still percent-encoded and not cleaned; for inspection and logging, never routing. */
+    func rawPath(): string {
+        let raw = this.data["rawPath"];
+        return raw instanceof string && !(raw as string).isEmpty() ? raw as string : this.path();
+    }
+
     func isMethod(string name): bool {
         return this.method().upper() == name.upper();
     }
@@ -309,6 +315,17 @@ export class Request {
         return this.data.contains("_cspNonce") ? this.data["_cspNonce"] as string : null;
     }
 
+    /** Skips the named middleware for the rest of this request; unnamed middleware always runs. */
+    func skipMiddleware(string ... names): void {
+        list<string> skipped = this.data.contains("_skipMiddleware") ? (this.data["_skipMiddleware"] as list<string>) : [];
+        for (name in names) {
+            if (!skipped.contains(name)) {
+                skipped.push(name);
+            }
+        }
+        this.data["_skipMiddleware"] = skipped;
+    }
+
     func rawQuery(): string {
         let q = (this.data["query"] ?? "") as string;
         if (!q.isEmpty()) {
@@ -445,4 +462,34 @@ func normalizeAuthority(string authority, string scheme): string {
         a = a.substring(0, a.length() - defaultPort.length());
     }
     return a;
+}
+
+export func prefersHtml(dict<string, any> request): bool {
+    if (!request.contains("headers")) {
+        return false;
+    }
+    let headers = request["headers"];
+    if (!(headers instanceof dict)) {
+        return false;
+    }
+    let h = headers as dict<string, any>;
+    string accept = "";
+    if (h.contains("Accept")) {
+        accept = h["Accept"] as string;
+    } else if (h.contains("accept")) {
+        accept = h["accept"] as string;
+    }
+    if (accept.isEmpty()) {
+        return false;
+    }
+    /* HTML wins when text/html appears before application/json, or json is absent. */
+    int htmlIdx = accept.indexOf("text/html");
+    int jsonIdx = accept.indexOf("application/json");
+    if (htmlIdx < 0) {
+        return false;
+    }
+    if (jsonIdx < 0) {
+        return true;
+    }
+    return htmlIdx < jsonIdx;
 }

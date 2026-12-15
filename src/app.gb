@@ -21,9 +21,11 @@ import async.sync as syncmod;
 import time;
 import db;
 import errors;
+import freeze;
 import http;
 import io;
 import json;
+import net;
 import sys;
 import crypt;
 import secrets as secretstd;
@@ -45,6 +47,7 @@ import gebweb.csrf as csrfmod;
 import gebweb.features as featuresmod;
 import gebweb.flash as flashmod;
 import gebweb.metrics as metricsmod;
+import gebweb.waf as wafmod;
 import gebweb.typedconfig as typedconfigmod;
 import store as storemod;
 import gebweb.i18n as i18nmod;
@@ -66,6 +69,7 @@ import gebweb.plugin as pluginmod;
 import gebweb.resource as resource;
 import gebweb.authz as authzmod;
 import gebweb.events as eventsmod;
+import gebweb.bans as bansmod;
 import gebweb.logging as loggingmod;
 import gebweb.logsinks as logsinksmod;
 import log;
@@ -92,17 +96,21 @@ import gebweb.profilerbar as profilerbarmod;
 import gebweb.redisbackend as redisbk;
 
 const DEFAULT_SESSION_IDENTITY_KEYS = ["user", "id", "userId", "user_id", "sub"];
-/* Before-middleware runs in this order and after-middleware in reverse, so request context wraps everything. */
-const FRAMEWORK_MIDDLEWARE = [
-    "requestContext",
-    "serverTiming",
-    "security",
-    "etag",
-    "session",
-    "i18n",
-    "tenant",
-    "profilerBar",
-];
+/* Default priorities of framework middleware: higher wraps further out, so request context wraps everything. */
+const FRAMEWORK_PRIORITIES = {
+    "requestContext": 1100,
+    "serverTiming": 1000,
+    "security": 900,
+    "cors": 850,
+    "abuseGuard": 800,
+    "rateLimit": 700,
+    "waf": 600,
+    "etag": 500,
+    "session": 400,
+    "i18n": 300,
+    "tenant": 200,
+    "profilerBar": 100,
+};
 const ENDPOINT_SECTIONS = ["health", "ops", "metrics", "jwks"];
 
 class GebwebApp {
@@ -114,8 +122,11 @@ class GebwebApp {
     list<callable> requestFinalizers;
     list<dict<string, any>> shutdownHooks;
     /* The wrapped before/after middleware, kept so asset delivery outside the router runs the same chain. */
-    list<callable> beforeChain;
-    list<callable> afterChain;
+    /* Registered middleware as {fn, priority, name, seq}, outermost first; replaced whole on each registration. */
+    list<dict<string, any>> beforeEntries;
+    list<dict<string, any>> afterEntries;
+    int middlewareSeq;
+    bool middlewareDispatch;
     dict<string, any> info;
     di.Container container;
     validation.AssertionRegistry assertions;
@@ -123,6 +134,9 @@ class GebwebApp {
     ?cachemod.CacheConfig cache;
     ?any idempotencyStore;
     int maxBodyBytes;
+    ?bool autoOptions;
+    bool autoOptionsLive;
+    dict<string, any> routePaths;
     ?metricsmod.MetricsConfig metricsConfig;
     /* Cross-isolation operational state (drain flag, server handle):
      * a store handle is shared with per-request and signal-handler
@@ -157,17 +171,11 @@ class GebwebApp {
     dict<string, string> featureCalls;
     /* The configuration file each top-level section came from. */
     dict<string, string> sectionSources;
+    dict<string, any> configDocument;
     /* Framework endpoints by "METHOD path"; a path a remount dropped answers 404. */
     dict<string, callable> endpointHandlers;
     dict<string, string> endpointFeatures;
     set<string> endpointRoutes;
-    /* Middleware installed by sections, run ahead of app middleware in FRAMEWORK_MIDDLEWARE order. */
-    dict<string, list<callable>> sectionBefore;
-    dict<string, list<callable>> sectionAfter;
-    list<callable> frameworkBefore;
-    list<callable> frameworkAfter;
-    bool frameworkSlots;
-    string installingSection;
     ?txmod.TransactionConfig transactionConfig;
     /* A useTransactions call whose connection resolves at startup or first use. */
     ?dict<string, any> transactionRequest;
@@ -193,6 +201,15 @@ class GebwebApp {
     syncmod.Mutex schedulerLock;
     /* Event-bus config registered via gebweb.useEvents(app). */
     ?eventsmod.EventConfig eventConfig;
+    ?bansmod.BanRegistry banRegistry;
+    syncmod.Mutex banLock;
+    ?net.IpSet ipBlocklist;
+    dict<string, list<string>> wafRuleSets;
+    dict<string, callable> wafChecks;
+    set<string> guardsInstalled;
+    list<string> blocklistFeeds;
+    list<dict<string, any>> wafRoutes;
+    list<callable> wafRouteSinks;
     /* Mailer transport registered via gebweb.useMailer(app, t). */
     ?mailingmod.MailerContract mailerTransport;
     /* LLM client registered via gebweb.useLlm(app, client). */
@@ -230,6 +247,7 @@ class GebwebApp {
     dict<string, any> redisClients;
     /* The `messaging:` section's handles by name, raw. */
     dict<string, any> messagingSpecs;
+    bool messagingOff;
     /* Resources built from configuration, closed after the shutdown hooks in reverse order. */
     list<dict<string, any>> ownedResources;
     syncmod.Mutex resourceLock;
@@ -244,8 +262,10 @@ class GebwebApp {
         this.routeMetadata = [];
         this.requestFinalizers = [];
         this.shutdownHooks = [];
-        this.beforeChain = [];
-        this.afterChain = [];
+        this.beforeEntries = [];
+        this.afterEntries = [];
+        this.middlewareSeq = 0;
+        this.middlewareDispatch = false;
         this.info = {"title": "Gebweb API", "version": "0.1.0"};
         this.container = di.newContainer();
         /* Without this, a GebwebApp constructor parameter autowires a new, empty app. */
@@ -256,6 +276,9 @@ class GebwebApp {
         this.cache = null;
         this.idempotencyStore = null;
         this.maxBodyBytes = 10 * 1024 * 1024;
+        this.autoOptions = null;
+        this.autoOptionsLive = false;
+        this.routePaths = {};
         this.metricsConfig = null;
         this.opsStore = storemod.Store();
         this.csrfConfig = null;
@@ -274,15 +297,10 @@ class GebwebApp {
         this.featureOwners = {};
         this.featureCalls = {};
         this.sectionSources = {};
+        this.configDocument = {};
         this.endpointHandlers = {};
         this.endpointFeatures = {};
         this.endpointRoutes = [] as set<string>;
-        this.sectionBefore = {};
-        this.sectionAfter = {};
-        this.frameworkBefore = [];
-        this.frameworkAfter = [];
-        this.frameworkSlots = false;
-        this.installingSection = "";
         this.transactionConfig = null;
         this.transactionRequest = null;
         this.transactionLock = syncmod.Mutex();
@@ -299,6 +317,15 @@ class GebwebApp {
         this.schedulerRequest = null;
         this.schedulerLock = syncmod.Mutex();
         this.eventConfig = null;
+        this.banRegistry = null;
+        this.banLock = syncmod.Mutex();
+        this.ipBlocklist = null;
+        this.wafRuleSets = {};
+        this.wafChecks = {};
+        this.guardsInstalled = [] as set<string>;
+        this.blocklistFeeds = [];
+        this.wafRoutes = [];
+        this.wafRouteSinks = [];
         this.mailerTransport = null;
         this.llmClient = null;
         this.storage = null;
@@ -315,6 +342,7 @@ class GebwebApp {
         this.redisSpecs = {};
         this.redisClients = {};
         this.messagingSpecs = {};
+        this.messagingOff = false;
         this.ownedResources = [];
         this.resourceLock = syncmod.Mutex();
         this.logSinks = null;
@@ -652,7 +680,7 @@ export func useI18n(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
     dict<string, any> settings = claimFeature(app, "i18n", opts, !opts.isEmpty(), "useI18n");
     let cfg = i18nmod.I18nConfig(settings);
     app.i18nConfig = cfg;
-    before(app, i18nmod.i18nBefore(cfg));
+    before(app, i18nmod.i18nBefore(cfg), featureSlot(app, "i18n"));
     if (cfg.translator != null) {
         let tr = cfg.translator as i18nmod.Translator;
         registerViewContext(app, "t", func(reqmod.Request request): callable {
@@ -689,7 +717,7 @@ export func useTenant(GebwebApp app, callable resolver, dict<string, any> opts =
     bool required = opts.contains("required") ? opts["required"] as bool : true;
     let cfg = tenancymod.TenantConfig(resolver, required);
     app.tenantConfig = cfg;
-    before(app, tenancymod.tenantBefore(cfg));
+    before(app, tenancymod.tenantBefore(cfg), featureSlot(app, "tenant"));
     return app;
 }
 
@@ -1023,16 +1051,16 @@ export func useProfilerBar(GebwebApp app, dict<string, any> opts = {}): GebwebAp
     }
     bool enabled = settings.contains("enabled") ? settings["enabled"] as bool : configmod.isDevEnv();
     if (enabled) {
-        before(app, profilerbarmod.beforeMiddleware());
-        use(app, profilerbarmod.afterMiddleware());
+        before(app, profilerbarmod.beforeMiddleware(), featureSlot(app, "profilerBar"));
+        use(app, profilerbarmod.afterMiddleware(), featureSlot(app, "profilerBar"));
     }
     return app;
 }
 
 export func useServerTiming(GebwebApp app): GebwebApp {
     claimFeature(app, "serverTiming", {}, true, "useServerTiming");
-    before(app, servertimingmod.beforeMiddleware());
-    use(app, servertimingmod.afterMiddleware());
+    before(app, servertimingmod.beforeMiddleware(), featureSlot(app, "serverTiming"));
+    use(app, servertimingmod.afterMiddleware(), featureSlot(app, "serverTiming"));
     return app;
 }
 
@@ -1052,7 +1080,7 @@ export func measureTiming(any request, string label, callable fn): any {
 export func useEtag(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
     dict<string, any> settings = claimFeature(app, "etag", opts, !opts.isEmpty(), "useEtag");
     let cfg = etagmod.newConfig(settings);
-    use(app, etagmod.etagMiddleware(cfg));
+    use(app, etagmod.etagMiddleware(cfg), featureSlot(app, "etag"));
     return app;
 }
 
@@ -1148,8 +1176,8 @@ export func useCsrf(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
 export func useSecurity(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
     dict<string, any> settings = claimFeature(app, "security", opts, !opts.isEmpty(), "useSecurity");
     let cfg = securitymod.newConfig(settings);
-    before(app, securitymod.nonceBefore(cfg));
-    use(app, securitymod.headersAfter(cfg));
+    before(app, securitymod.nonceBefore(cfg), featureSlot(app, "security"));
+    use(app, securitymod.headersAfter(cfg), featureSlot(app, "security"));
     registerViewContext(app, "cspNonce", func(reqmod.Request request): any {
         if (request.contains("_cspNonce")) {
             return request["_cspNonce"];
@@ -1237,6 +1265,11 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending, 
                         className + "." + (name as string)
                     );
                 }
+                list<any> routeMiddleware = routeMiddlewareClasses(cls, className);
+                for (extra in routeMiddlewareClasses(handler, className + "." + (name as string))) {
+                    routeMiddleware.push(extra);
+                }
+                adapter = wrapRouteMiddleware(app, adapter, routeMiddleware);
                 let corsOpts = deco.corsOptionsFor(cls, handler);
                 if (corsOpts != null) {
                     adapter = mwmod.wrapRouteCors(adapter, corsOpts as dict<string, any>);
@@ -1252,12 +1285,18 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending, 
                 /* Outermost of all: metrics observe the final status of
                  * every wrap (rate-limit 429s, CSRF 403s, ...). */
                 adapter = metricsmod.wrapRouteMetrics(adapter, makeMetricsLookup(app), method, path);
+                list<any> wafSpecs = wafRouteSpecs(cls, handler, className + "." + (name as string));
+                string wafKey = wafSpecs.isEmpty() ? "" : method + " " + className + "." + (name as string) + " " + path;
                 pending.push({
                     "method": method,
                     "nativePath": nativePath,
                     "adapter": adapter,
                     "cors": corsOpts,
+                    "waf": wafKey,
                 });
+                if (record && !wafSpecs.isEmpty()) {
+                    addWafRoute(app, {"where": className + "." + (name as string), "method": method, "path": path, "specs": wafSpecs, "key": wafKey});
+                }
 
                 dict<string, any> entry = {
                     "method": method,
@@ -1292,7 +1331,7 @@ func mountSpecRoute(GebwebApp app): void {
             "body": json.stringify(openapi.build(app.info, app.routeMetadata, app.auth)),
         };
     };
-    webrouter.route(app.router, "GET", "/openapi.json", maybeProtect(app, specCallable));
+    mountRoute(app, "GET", "/openapi.json", maybeProtect(app, specCallable));
 }
 
 func mountSwaggerUiRoutes(GebwebApp app): void {
@@ -1312,7 +1351,7 @@ func mountSwaggerUiRoutes(GebwebApp app): void {
         };
     };
     let withCsrf = csrfmod.wrapRouteCsrf(docsCallable, makeCsrfLookup(app));
-    webrouter.route(app.router, "GET", "/docs", maybeProtect(app, withCsrf));
+    mountRoute(app, "GET", "/docs", maybeProtect(app, withCsrf));
 
     /* Built binaries embed the SwaggerUI assets; serve them locally for offline docs. */
     if (embedded) {
@@ -1321,7 +1360,7 @@ func mountSwaggerUiRoutes(GebwebApp app): void {
             let assetCallable = func(dict<string, any> request): dict<string, any> {
                 return swaggerui.serveAsset(bundleDir, name);
             };
-            webrouter.route(app.router, "GET", "/docs/" + name, maybeProtect(app, assetCallable));
+            mountRoute(app, "GET", "/docs/" + name, maybeProtect(app, assetCallable));
         }
     }
 }
@@ -1435,6 +1474,9 @@ export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"
     for (name, file in sources) {
         app.sectionSources[name as string] = file as string;
     }
+    for (name, value in cfg) {
+        app.configDocument[name as string] = value;
+    }
     if (cfg.contains("parameters")) {
         let params = cfg["parameters"] as dict<string, any>;
         for (key in params.keys()) {
@@ -1469,6 +1511,7 @@ export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"
     if (cfg.contains("securitySchemes")) {
         app.featureSections["securitySchemes"] = cfg["securitySchemes"] ?? {};
     }
+    protectGuardPatterns(app);
     validateHookSections(app, configmod.configLabel(configPath));
     if (cfg.contains("database")) {
         if (app.opsStore.get("connectionByServices") == true) {
@@ -1477,21 +1520,23 @@ export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"
         app.databaseConfig = (cfg["database"] ?? {}) as dict<string, any>;
         registerConnections(app);
     }
-    if (cfg.contains("redis")) {
+    if (cfg.contains("redis") && backendEnabled(app, "redis", cfg["redis"])) {
         registerRedisClients(app, (cfg["redis"] ?? {}) as dict<string, any>);
     }
-    if (cfg.contains("messaging")) {
-        app.messagingSpecs = (cfg["messaging"] ?? {}) as dict<string, any>;
+    app.messagingOff = cfg.contains("messaging") && !backendEnabled(app, "messaging", cfg["messaging"]);
+    if (cfg.contains("messaging") && !app.messagingOff) {
+        dict<string, any> handles = {};
+        for (name, entry in (cfg["messaging"] ?? {}) as dict<string, any>) {
+            if (name != "enabled") {
+                handles[name as string] = entry;
+            }
+        }
+        app.messagingSpecs = handles;
     }
     /* Detection runs in discover() too; calling here covers apps
      * that wire only via YAML and never call discover. The check
      * is idempotent and only throws on multi-impl conflicts. */
     di.detectInterfaceConflicts(app.container);
-    for (section in FRAMEWORK_MIDDLEWARE) {
-        if (app.featureSections.contains(section)) {
-            installFrameworkSlots(app);
-        }
-    }
     for (section in ENDPOINT_SECTIONS) {
         applySection(app, section);
     }
@@ -1673,10 +1718,36 @@ func routeKey(string nativePath): string {
     return key;
 }
 
+/* Every route gebweb mounts goes through here, so the WAF sees routes in the router's order. HEAD mirrors GET; the HTTP layer drops the body. */
+func mountRoute(GebwebApp app, string method, string path, any handler, string wafKey = ""): void {
+    let entry = routePathEntry(app, path);
+    if (method == "OPTIONS" && entry["auto"] == true) {
+        entry["explicit"] = handler;
+    } else {
+        webrouter.route(app.router, method, path, handler);
+    }
+    if (method == "GET") {
+        webrouter.route(app.router, "HEAD", path, handler);
+    }
+    addWafRoute(app, {"mounted": true, "method": method, "path": path, "key": wafKey});
+    if (method == "OPTIONS") {
+        entry["options"] = true;
+        return;
+    }
+    let methods = entry["methods"] as list<string>;
+    for (m in method == "GET" ? ["GET", "HEAD"] : [method]) {
+        if (!methods.contains(m)) {
+            methods.push(m);
+        }
+    }
+    if (app.autoOptionsLive && entry["options"] != true && entry["auto"] != true) {
+        mountAutoOptionsRoute(app, entry);
+    }
+}
+
 /* Mounts the controllers' routes, the most specific first, since the
  * router takes the first route that matches; routes with the same key keep
- * their order (the sort is stable). HEAD mirrors GET (same handler); the
- * HTTP layer drops the body. */
+ * their order (the sort is stable). */
 func mountRoutes(GebwebApp app, list<any> pending): void {
     pending.sort(func(any a, any b): bool {
         return routeKey((a as dict<string, any>)["nativePath"] as string) < routeKey((b as dict<string, any>)["nativePath"] as string);
@@ -1691,16 +1762,13 @@ func mountRoutes(GebwebApp app, list<any> pending): void {
     for (raw in pending) {
         let r = raw as dict<string, any>;
         string path = r["nativePath"] as string;
-        webrouter.route(app.router, r["method"] as string, path, r["adapter"]);
-        if (r["method"] == "GET") {
-            webrouter.route(app.router, "HEAD", path, r["adapter"]);
-        }
+        mountRoute(app, r["method"] as string, path, r["adapter"], (r["waf"] ?? "") as string);
         /* Browsers preflight a @Cors route with OPTIONS, which would otherwise match no route. */
         if (r["cors"] != null && !optionsPaths.contains(path)) {
             optionsPaths.add(path);
-            let opts = r["cors"] as dict<string, any>;
-            webrouter.route(app.router, "OPTIONS", path, func(dict<string, any> request): dict<string, any> {
-                return mwmod.corsPreflightResponse(opts);
+            let policy = mwmod.corsPolicy(r["cors"] as dict<string, any>, "@Cors");
+            mountRoute(app, "OPTIONS", path, func(dict<string, any> request): dict<string, any> {
+                return mwmod.corsPreflightResponse(policy, request);
             });
         }
     }
@@ -1819,12 +1887,7 @@ func registerResourceRoutes(GebwebApp app, any resourceClass): void {
             );
         }
         adapter = wrapRouteFeatures(app, adapter, featuresmod.featureNames(null, resourceClass));
-        webrouter.route(
-            app.router,
-            route["method"] as string,
-            route["nativePath"] as string,
-            adapter
-        );
+        mountRoute(app, route["method"] as string, route["nativePath"] as string, adapter);
         app.routeMetadata = app.routeMetadata.push(route["metadata"] as dict<string, any>);
     }
 }
@@ -2075,7 +2138,60 @@ export func useMaxBodyBytes(GebwebApp app, int maxBytes): GebwebApp {
     return app;
 }
 
-func makeMetricsLookup(GebwebApp app): callable {
+/** Answer OPTIONS on routed paths with 204 and Allow (on by default); wins over the server section's autoOptions. Read at startup. */
+export func useAutoOptions(GebwebApp app, bool enabled): GebwebApp {
+    app.autoOptions = enabled;
+    return app;
+}
+
+func autoOptionsOn(GebwebApp app): bool {
+    return app.autoOptions ?? ((serverSection(app).get("autoOptions") ?? true) as bool);
+}
+
+/* One entry per path the router treats as the same: parameter names and a trailing slash do not count. */
+func routePathEntry(GebwebApp app, string path): dict<string, any> {
+    string key = path.split("/").filter(func(string seg): bool { return !seg.isEmpty(); }).map(func(string seg): string {
+        return seg.startsWith(":") || (seg.startsWith("{") && seg.endsWith("}")) ? ":" : seg;
+    }).join("/");
+    let existing = app.routePaths.get(key);
+    if (existing != null) {
+        return existing as dict<string, any>;
+    }
+    dict<string, any> entry = {"path": path, "methods": [] as list<string>, "options": false, "auto": false, "explicit": null};
+    app.routePaths[key] = entry;
+    return entry;
+}
+
+func mountAutoOptionsRoute(GebwebApp app, dict<string, any> entry): void {
+    entry["auto"] = true;
+    let handler = func(dict<string, any> request): dict<string, any> {
+        if (entry["explicit"] != null) {
+            return (entry["explicit"] as callable)(request) as dict<string, any>;
+        }
+        list<string> allow = (entry["methods"] as list<string>).copy();
+        allow.push("OPTIONS");
+        allow.sort();
+        return {"status": 204, "headers": {"Allow": allow.join(", ")}, "body": ""};
+    };
+    webrouter.route(app.router, "OPTIONS", entry["path"] as string, handler);
+    addWafRoute(app, {"mounted": true, "method": "OPTIONS", "path": entry["path"], "key": ""});
+}
+
+/* Registered after the routes mounted so far, so an @Options or @Cors preflight route on the same path wins. */
+func mountAutoOptions(GebwebApp app): void {
+    app.autoOptionsLive = autoOptionsOn(app);
+    if (!app.autoOptionsLive) {
+        return;
+    }
+    for (entry in app.routePaths.values()) {
+        let e = entry as dict<string, any>;
+        if (e["options"] != true && e["auto"] != true) {
+            mountAutoOptionsRoute(app, e);
+        }
+    }
+}
+
+export func makeMetricsLookup(GebwebApp app): callable {
     return func(): ?metricsmod.MetricsConfig { return app.metricsConfig; };
 }
 
@@ -2194,8 +2310,8 @@ func mountJwks(GebwebApp app, any keys, dict<string, any> opts): GebwebApp {
 
 export func useRequestContext(GebwebApp app): GebwebApp {
     claimFeature(app, "requestContext", {}, true, "useRequestContext");
-    before(app, mwmod.requestContext());
-    use(app, mwmod.requestContextHeader());
+    before(app, mwmod.requestContext(), featureSlot(app, "requestContext"));
+    use(app, mwmod.requestContextHeader(), featureSlot(app, "requestContext"));
     return app;
 }
 
@@ -2502,6 +2618,441 @@ export func useEvents(GebwebApp app): GebwebApp {
     return app;
 }
 
+/** The app's ban registry, shared by every guard given `bans: app`: the `bans` section's store, else in memory. */
+export func bans(GebwebApp app): bansmod.BanRegistry {
+    applySection(app, "bans");
+    app.banLock.lock();
+    if (app.banRegistry == null) {
+        app.banRegistry = banRegistry(app, bansmod.MemoryBanStore(), 30);
+    }
+    let registry = app.banRegistry as bansmod.BanRegistry;
+    app.banLock.unlock();
+    return registry;
+}
+
+/** Keep the app's bans in `store`, else the store the `opts` or `bans:` section describe (`driver` memory or redis). */
+export func useBans(GebwebApp app, ?bansmod.BanStore store = null, dict<string, any> opts = {}): GebwebApp {
+    dict<string, any> settings = claimFeature(app, "bans", opts, store != null || !opts.isEmpty(), "useBans");
+    let syncSeconds = settings["syncSeconds"] ?? 30;
+    if (!(syncSeconds instanceof int) || (syncSeconds as int) < 1) {
+        throw ValueError("gebweb bans config: syncSeconds must be a positive int");
+    }
+    bansmod.BanStore chosen = store ?? banStoreFromConfig(app, settings);
+    app.banLock.lock();
+    app.banRegistry = banRegistry(app, chosen, syncSeconds as int);
+    app.banLock.unlock();
+    return app;
+}
+
+/** Builds a BanStore from a `{driver, ...}` dictionary; `client` may name a redis client as `@id`. */
+export func banStoreFromConfig(GebwebApp app, dict<string, any> config): bansmod.BanStore {
+    string driver = (config["driver"] ?? "memory") as string;
+    dict<string, list<string>> accepted = {
+        "memory": [],
+        "redis": ["client", "pool", "address", "password", "db", "poolSize", "tls", "prefix"],
+    };
+    if (!accepted.contains(driver)) {
+        throw ValueError("gebweb bans config: unknown driver '" + driver + "'; use memory or redis");
+    }
+    dict<string, any> options = {};
+    for (key, value in config) {
+        if (key != "driver" && key != "syncSeconds" && !accepted[driver].contains(key as string)) {
+            throw ValueError("gebweb bans config: the " + driver + " driver does not accept '" + key + "'");
+        }
+        options[key as string] = value;
+    }
+    if (driver == "memory") {
+        return bansmod.MemoryBanStore();
+    }
+    redisClientKey(app, options, "gebweb bans config", true);
+    return redisbk.RedisBanStore(options);
+}
+
+/** The app's connection blocklist: guards given `blocklist: true` ban into it, and `serve`, `listen` and `cli` pass it as `ipBlocklist`. */
+export func blocklist(GebwebApp app): net.IpSet {
+    app.banLock.lock();
+    if (app.ipBlocklist == null) {
+        app.ipBlocklist = net.ipSet();
+    }
+    let set = app.ipBlocklist as net.IpSet;
+    app.banLock.unlock();
+    return set;
+}
+
+/** Adds a signature set to the WAF that `useWaf` or the `waf` section installs. */
+export func wafRuleSet(GebwebApp app, string name, list<string> patterns): GebwebApp {
+    wafAddition(app, name, "wafRuleSet");
+    app.wafRuleSets[name] = patterns.copy();
+    return app;
+}
+
+/** Adds a named check, as `customChecks` does, to the WAF that `useWaf` or the `waf` section installs. */
+export func wafCheck(GebwebApp app, string name, callable check): GebwebApp {
+    wafAddition(app, name, "wafCheck");
+    app.wafChecks[name] = check;
+    return app;
+}
+
+func wafAddition(GebwebApp app, string name, string call): void {
+    if (app.guardsInstalled.contains("waf")) {
+        throw RuntimeError(call + ": the WAF is already installed; add rule sets and checks before useWaf");
+    }
+    if (app.wafRuleSets.contains(name) || app.wafChecks.contains(name)) {
+        throw ValueError(call + ": \"" + name + "\" is already added");
+    }
+}
+
+/** Installs the WAF from `opts`, else the `waf:` section, sharing the app's bans, metrics and logger. */
+export func useWaf(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    installGuard(app, "waf", claimFeature(app, "waf", opts, !opts.isEmpty(), "useWaf"));
+    return app;
+}
+
+/** Installs the abuse guard from `opts`, else the `abuseGuard:` section, sharing the app's bans. */
+export func useAbuseGuard(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    installGuard(app, "abuseGuard", claimFeature(app, "abuseGuard", opts, !opts.isEmpty(), "useAbuseGuard"));
+    return app;
+}
+
+export func useRateLimit(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    let settings = claimFeature(app, "rateLimit", opts, !opts.isEmpty(), "useRateLimit");
+    claimInstall(app, "rateLimit");
+    before(app, rateLimitMiddleware(app, settings), featureSlot(app, "rateLimit"));
+    return app;
+}
+
+export func useCors(GebwebApp app, dict<string, any> opts = {}): GebwebApp {
+    let policy = mwmod.corsPolicy(claimFeature(app, "cors", opts, !opts.isEmpty(), "useCors"));
+    claimInstall(app, "cors");
+    let slot = featureSlot(app, "cors");
+    before(app, mwmod.corsPreflight(policy), slot);
+    use(app, func(any request, any response): any { return policy.apply(request, response, false); }, slot);
+    return app;
+}
+
+func claimInstall(GebwebApp app, string feature): void {
+    if (app.guardsInstalled.contains(feature)) {
+        throw RuntimeError("gebweb: the " + feature + " middleware is already installed");
+    }
+    app.guardsInstalled.add(feature);
+}
+
+/* Load-time check of the rateLimit section; hook classes and the redis client resolve at startup. */
+func validateRateLimitSection(GebwebApp app, dict<string, any> settings): void {
+    dict<string, any> opts = {};
+    for (key, value in settings) {
+        if (!RATE_LIMIT_BACKEND_KEYS.contains(key as string)) {
+            opts[key as string] = value;
+        }
+    }
+    for (name, value in rateLimitHooks(settings)) {
+        hookClass("rateLimit.hooks." + (name as string), value, "ClientKey");
+    }
+    string driver = rateLimitDriver(settings);
+    if (driver == "memory") {
+        for (key in ["client", "prefix", "failOpen"]) {
+            if (settings.contains(key)) {
+                throw ValueError("rateLimit: " + key + " applies to the redis driver only");
+            }
+        }
+        mwmod.rateLimit(opts);
+    } else if (opts.contains("perSecond") && opts["perSecond"] == 0) {
+        throw ValueError("rateLimit: perSecond must be at least 1 with the redis driver");
+    }
+}
+
+const RATE_LIMIT_BACKEND_KEYS = ["client", "driver", "failOpen", "hooks", "prefix"];
+
+/* The memory or redis limiter for the rateLimit settings; a keyFn hook class becomes the key callable. */
+func rateLimitMiddleware(GebwebApp app, dict<string, any> settings): callable {
+    dict<string, any> opts = {};
+    for (key, value in settings) {
+        if (!RATE_LIMIT_BACKEND_KEYS.contains(key as string)) {
+            opts[key as string] = value;
+        }
+    }
+    for (name, value in rateLimitHooks(settings)) {
+        let h = guardHook(app, "rateLimit.hooks." + (name as string), value, "ClientKey") as hooks.ClientKey;
+        opts["keyFn"] = func(any request): string { return h.key(request as reqmod.Request); };
+    }
+    string driver = rateLimitDriver(settings);
+    if (driver == "memory") {
+        for (key in ["client", "prefix", "failOpen"]) {
+            if (settings.contains(key)) {
+                throw ValueError("rateLimit: " + key + " applies to the redis driver only");
+            }
+        }
+        return mwmod.rateLimit(opts);
+    }
+    for (key in ["prefix", "failOpen"]) {
+        if (settings.contains(key)) {
+            opts[key] = settings[key];
+        }
+    }
+    let client = settings.get("client") ?? "default";
+    if (!(client instanceof string)) {
+        throw ValueError("rateLimit: client must be the name of a redis client");
+    }
+    opts["pool"] = redisClient(app, client as string);
+    if (!opts.contains("logger")) {
+        opts["logger"] = func(string line): void { logAt(app, "warn", line); };
+    }
+    return redisbk.redisRateLimit(opts);
+}
+
+func rateLimitDriver(dict<string, any> settings): string {
+    let driver = settings.get("driver") ?? "memory";
+    if (driver != "memory" && driver != "redis") {
+        throw ValueError("rateLimit: driver must be memory or redis");
+    }
+    return driver as string;
+}
+
+func rateLimitHooks(dict<string, any> settings): dict<string, any> {
+    let spec = settings.get("hooks") ?? {};
+    if (!(spec instanceof dict)) {
+        throw ValueError("rateLimit: hooks must be a dict of hook name to class");
+    }
+    for (name in (spec as dict<string, any>).keys()) {
+        if (name != "keyFn") {
+            throw ValueError("rateLimit: unknown hook \"" + (name as string) + "\" (known: keyFn)");
+        }
+    }
+    return spec as dict<string, any>;
+}
+
+func installGuard(GebwebApp app, string guard, dict<string, any> settings): void {
+    if (app.guardsInstalled.contains(guard)) {
+        throw RuntimeError("gebweb: the " + guard + " middleware is already installed");
+    }
+    let opts = guardOptions(app, guard, settings);
+    callable middleware = guard == "waf" ? wafmod.waf(opts) : mwmod.abuseGuard(opts);
+    app.guardsInstalled.add(guard);
+    before(app, middleware, featureSlot(app, guard));
+}
+
+const GUARD_HOOKS = {
+    "waf": {"onBlock": "WafMatchHook", "keyFn": "ClientKey"},
+    "abuseGuard": {"onBan": "BanHook", "keyFn": "ClientKey"},
+};
+
+/* Hook classes become the factory callables; the app supplies what YAML cannot name. */
+func guardOptions(GebwebApp app, string guard, dict<string, any> settings): dict<string, any> {
+    dict<string, any> opts = {};
+    for (key, value in settings) {
+        if (key != "hooks" && key != "blocklist" && !(guard == "waf" && key == "checks")) {
+            opts[key as string] = value;
+        }
+    }
+    let listSetting = settings.get("blocklist");
+    if (listSetting == true) {
+        opts["blocklist"] = blocklist(app);
+        app.blocklistFeeds.push(guard);
+    } else if (listSetting != null && listSetting != false) {
+        opts["blocklist"] = listSetting;
+    }
+    let hookSpec = settings.get("hooks") ?? {};
+    if (!(hookSpec instanceof dict)) {
+        throw ValueError(guard + ": hooks must be a dict of hook name to class");
+    }
+    let ifaces = GUARD_HOOKS[guard] as dict<string, string>;
+    for (name, value in hookSpec as dict<string, any>) {
+        string hook = name as string;
+        if (!ifaces.contains(hook)) {
+            throw ValueError(guard + ": unknown hook \"" + hook + "\" (known: " + ifaces.keys().sorted().join(", ") + ")");
+        }
+        let instance = guardHook(app, guard + ".hooks." + hook, value, ifaces[hook]);
+        if (hook == "onBlock") {
+            let h = instance as hooks.WafMatchHook;
+            opts["onBlock"] = func(any request, dict<string, any> hit): void { h.onMatch(request as reqmod.Request, hit); };
+        } else if (hook == "onBan") {
+            let h = instance as hooks.BanHook;
+            opts["onBan"] = func(string key): void { h.onBan(key); };
+        } else {
+            let h = instance as hooks.ClientKey;
+            opts["keyFn"] = func(any request): string { return h.key(request as reqmod.Request); };
+        }
+    }
+    if (opts.get("bans") == null || opts.get("bans") instanceof GebwebApp) {
+        opts["bans"] = bans(app);
+    }
+    if (!opts.contains("logger")) {
+        opts["logger"] = func(string line): void { logAt(app, "warn", line); };
+    }
+    if (guard == "waf") {
+        if (opts.get("metrics") == null || opts.get("metrics") instanceof GebwebApp) {
+            opts["metrics"] = makeMetricsLookup(app);
+        }
+        if (opts.get("routes") == null || opts.get("routes") instanceof GebwebApp) {
+            opts["routes"] = wafRouteFeed(app);
+        }
+        mergeWafAdditions(app, settings, opts);
+    }
+    return opts;
+}
+
+func mergeWafAdditions(GebwebApp app, dict<string, any> settings, dict<string, any> opts): void {
+    if (!app.wafRuleSets.isEmpty()) {
+        if (opts.contains("ruleSets") && !(opts["ruleSets"] instanceof dict)) {
+            return;
+        }
+        dict<string, any> sets = ((opts.get("ruleSets") ?? {}) as dict<string, any>).copy();
+        for (name, patterns in app.wafRuleSets) {
+            if (sets.contains(name as string)) {
+                throw ValueError("waf: rule set \"" + (name as string) + "\" is in ruleSets and added by wafRuleSet");
+            }
+            sets[name as string] = patterns;
+        }
+        opts["ruleSets"] = sets;
+    }
+    let classChecks = settings.get("checks") ?? {};
+    if (!(classChecks instanceof dict)) {
+        throw ValueError("waf: checks must be a dict of check name to class");
+    }
+    if ((classChecks as dict<string, any>).isEmpty() && app.wafChecks.isEmpty()) {
+        return;
+    }
+    if (opts.contains("customChecks") && !(opts["customChecks"] instanceof dict)) {
+        return;
+    }
+    dict<string, any> checks = ((opts.get("customChecks") ?? {}) as dict<string, any>).copy();
+    let addCheck = func(string name, callable fn, string source): void {
+        if (checks.contains(name)) {
+            throw ValueError("waf: check \"" + name + "\" is defined twice (" + source + ")");
+        }
+        checks[name] = fn;
+    };
+    for (name, value in classChecks as dict<string, any>) {
+        let check = guardHook(app, "waf.checks." + (name as string), value, "WafCheck") as hooks.WafCheck;
+        addCheck(name as string, func(any request): any { return check.check(request as reqmod.Request); }, "checks");
+    }
+    for (name, fn in app.wafChecks) {
+        addCheck(name as string, fn, "wafCheck");
+    }
+    opts["customChecks"] = checks;
+}
+
+/* A class name is built by DI; code may pass an instance. */
+func guardHook(GebwebApp app, string where, any value, string iface): any {
+    if (value instanceof string) {
+        return buildHookClass(app, where, value, iface);
+    }
+    bool ok = false;
+    if (iface == "WafCheck") {
+        ok = value instanceof hooks.WafCheck;
+    } else if (iface == "WafMatchHook") {
+        ok = value instanceof hooks.WafMatchHook;
+    } else if (iface == "ClientKey") {
+        ok = value instanceof hooks.ClientKey;
+    } else {
+        ok = value instanceof hooks.BanHook;
+    }
+    if (!ok) {
+        throw ValueError(where + " must be a class name or an instance implementing " + iface);
+    }
+    return value;
+}
+
+/* Rule names that code may still add are checked when the WAF is installed. */
+func validateGuardSections(GebwebApp app): void {
+    validateServerSection(app);
+    if (app.featureSections.contains("cors")) {
+        try {
+            mwmod.corsPolicy(sectionOptions(app, "cors"));
+        } catch (ValueError error) {
+            throw ValueError("gebweb config: the cors section: " + error.message);
+        }
+    }
+    if (app.featureSections.contains("rateLimit")) {
+        try {
+            validateRateLimitSection(app, sectionOptions(app, "rateLimit"));
+        } catch (ValueError error) {
+            throw ValueError("gebweb config: the rateLimit section: " + error.message);
+        }
+    }
+    for (guard in ["waf", "abuseGuard"]) {
+        string name = guard as string;
+        if (!app.featureSections.contains(name)) {
+            continue;
+        }
+        let spec = sectionOptions(app, name);
+        dict<string, any> opts = {};
+        for (key, value in spec) {
+            if (key != "hooks" && key != "blocklist" && key != "checks") {
+                opts[key as string] = value;
+            }
+        }
+        let ifaces = GUARD_HOOKS[name] as dict<string, string>;
+        for (hook, cls in (spec.get("hooks") ?? {}) as dict<string, any>) {
+            if (!ifaces.contains(hook as string)) {
+                throw ValueError("gebweb config: unknown key '" + (hook as string) + "' in " + name + ".hooks (known: " + ifaces.keys().sorted().join(", ") + ")");
+            }
+            hookClass(name + ".hooks." + (hook as string), cls, ifaces[hook as string]);
+            opts[hook as string] = func(any a = null, any b = null): any { return null; };
+        }
+        try {
+            if (name == "waf") {
+                dict<string, any> checks = {};
+                for (check, cls in (spec.get("checks") ?? {}) as dict<string, any>) {
+                    hookClass("waf.checks." + (check as string), cls, "WafCheck");
+                    checks[check as string] = func(any request): any { return null; };
+                }
+                if (!checks.isEmpty()) {
+                    opts["customChecks"] = checks;
+                }
+                wafmod.validateWafOptions(opts, true);
+            } else {
+                mwmod.validateAbuseGuardOptions(opts);
+            }
+        } catch (ValueError error) {
+            throw ValueError("gebweb config: the " + name + " section: " + error.message);
+        }
+    }
+}
+
+/* Patterns are regexes and paths where `%` is common, so only a value that is entirely one marker is resolved. */
+func literalPatterns(any value): any {
+    if (value instanceof string) {
+        string text = value as string;
+        bool wholeMarker = text.length() >= 3 && text.startsWith("%") && text.endsWith("%") && text.substring(1, text.length() - 1).indexOf("%") < 0;
+        return wholeMarker ? text : text.replace("%", "%%");
+    }
+    if (value instanceof list) {
+        return (value as list<any>).map(func(any item): any { return literalPatterns(item); });
+    }
+    return value;
+}
+
+func protectGuardPatterns(GebwebApp app): void {
+    if (app.featureSections.get("waf") instanceof dict) {
+        dict<string, any> waf = (app.featureSections["waf"] as dict<string, any>).copy();
+        if (waf.get("ruleSets") instanceof dict) {
+            dict<string, any> sets = {};
+            for (name, patterns in waf["ruleSets"] as dict<string, any>) {
+                sets[name as string] = patterns instanceof list ? literalPatterns(patterns) : patterns;
+            }
+            waf["ruleSets"] = sets;
+        }
+        app.featureSections["waf"] = waf;
+    }
+    if (app.featureSections.get("abuseGuard") instanceof dict) {
+        dict<string, any> guard = (app.featureSections["abuseGuard"] as dict<string, any>).copy();
+        if (guard.get("badPaths") instanceof list) {
+            guard["badPaths"] = literalPatterns(guard["badPaths"]);
+        }
+        app.featureSections["abuseGuard"] = guard;
+    }
+}
+
+func banRegistry(GebwebApp app, bansmod.BanStore store, int syncSeconds): bansmod.BanRegistry {
+    return bansmod.BanRegistry(store, syncSeconds, func(string name, dict<string, any> payload): void {
+        let cfg = events(app);
+        if (cfg != null) {
+            eventsmod.publish(cfg as eventsmod.EventConfig, app, name, payload);
+        }
+    });
+}
+
 /** Returns the registered event bus or null. */
 export func events(GebwebApp app): ?eventsmod.EventConfig {
     applySection(app, "events");
@@ -2703,6 +3254,19 @@ export func messaging(GebwebApp app): ?messagingmod.MessagingConfig {
         useMessaging(app);
     }
     return app.messagingConfig;
+}
+
+/** True when the messaging section sets `enabled: false` and no handle was registered in code. */
+export func messagingDisabled(GebwebApp app): bool {
+    return app.messagingOff && app.messagingConfig == null;
+}
+
+/** The error for an operation that needs messaging when none is configured. */
+export func messagingMissing(GebwebApp app, string action): Error {
+    if (messagingDisabled(app)) {
+        return RuntimeError("gebweb: messaging is disabled (the messaging section sets enabled: false); cannot " + action);
+    }
+    return weberrors.InternalServerError("no messaging config registered; add a messaging section to config/services.yaml or call gebweb.useMessageQueue or gebweb.useMessageTopic");
 }
 
 /** Registers a broker handle from code; the `messaging:` section is then ignored, unless startup already opened it. */
@@ -3272,7 +3836,7 @@ export func useSession(GebwebApp app, ?any store = null, dict<string, any> opts 
             working = formsmod.consume(s, working, reqDict, app.sessionCookieOptions);
         }
         return working;
-    });
+    }, featureSlot(app, "session"));
     return app;
 }
 
@@ -3801,10 +4365,21 @@ func declaredNames(dict<string, dict<string, any>> specs): string {
     return names.isEmpty() ? "none" : names.join(", ");
 }
 
+func backendEnabled(GebwebApp app, string section, any spec): bool {
+    if (!(spec instanceof dict) || !(spec as dict<string, any>).contains("enabled")) {
+        return true;
+    }
+    let flag = resolveParamValue(app, (spec as dict<string, any>)["enabled"], [] as set<string>);
+    if (!(flag instanceof bool)) {
+        throw ValueError("gebweb config: " + section + ".enabled must be a bool");
+    }
+    return flag as bool;
+}
+
 func registerRedisClients(GebwebApp app, dict<string, any> section): void {
     dict<string, any> defaults = {};
     for (key, value in section) {
-        if (key != "clients") {
+        if (key != "clients" && key != "enabled") {
             defaults[key as string] = value;
         }
     }
@@ -3995,6 +4570,12 @@ func startupSteps(): list<dict<string, any>> {
             },
         },
         {
+            "section": "bans",
+            "apply": func(GebwebApp app): void {
+                useBans(app);
+            },
+        },
+        {
             "section": "jobs",
             "apply": func(GebwebApp app): void {
                 useJobs(app);
@@ -4026,6 +4607,30 @@ func startupSteps(): list<dict<string, any>> {
             "section": "security",
             "apply": func(GebwebApp app): void {
                 useSecurity(app);
+            },
+        },
+        {
+            "section": "cors",
+            "apply": func(GebwebApp app): void {
+                useCors(app);
+            },
+        },
+        {
+            "section": "abuseGuard",
+            "apply": func(GebwebApp app): void {
+                useAbuseGuard(app);
+            },
+        },
+        {
+            "section": "rateLimit",
+            "apply": func(GebwebApp app): void {
+                useRateLimit(app);
+            },
+        },
+        {
+            "section": "waf",
+            "apply": func(GebwebApp app): void {
+                useWaf(app);
             },
         },
         {"section": "requestContext", "apply": useRequestContext},
@@ -4171,72 +4776,230 @@ func applySectionLocked(GebwebApp app, string section): void {
     for (step in startupSteps()) {
         if (step["section"] == section && step.contains("apply")) {
             callable apply = step["apply"] as callable;
-            string outer = app.installingSection;
-            app.installingSection = FRAMEWORK_MIDDLEWARE.contains(section) ? section : "";
-            try {
-                apply(app);
-            } finally {
-                app.installingSection = outer;
-            }
+            apply(app);
             app.featureOwners[section] = "section";
         }
     }
 }
 
-/* Registers the two framework middleware slots; app middleware registered later runs inside them. */
-func installFrameworkSlots(GebwebApp app): void {
-    if (app.frameworkSlots) {
+/* One dispatcher per phase walks the priority-ordered entries, so registration order never fixes position. */
+func ensureMiddlewareDispatch(GebwebApp app): void {
+    if (app.middlewareDispatch) {
         return;
     }
-    app.frameworkSlots = true;
-    callable first = func(dict<string, any> request): any {
-        for (mw in app.frameworkBefore) {
-            let result = (mw as callable)(request);
-            if (result != null) {
-                return result;
+    app.middlewareDispatch = true;
+    webrouter.before(app.router, func(dict<string, any> request): any {
+        return runBeforeMiddleware(app, request);
+    });
+    webrouter.use(app.router, func(dict<string, any> request, dict<string, any> response): dict<string, any> {
+        return runAfterMiddleware(app, request, response);
+    });
+}
+
+func runBeforeMiddleware(GebwebApp app, dict<string, any> request): any {
+    for (e in app.beforeEntries) {
+        let entry = e as dict<string, any>;
+        if (middlewareSkipped(app, request, entry["name"] as string)) {
+            continue;
+        }
+        let result = (entry["fn"] as callable)(request);
+        if (result != null) {
+            return result;
+        }
+    }
+    return null;
+}
+
+func runAfterMiddleware(GebwebApp app, dict<string, any> request, dict<string, any> response): dict<string, any> {
+    dict<string, any> current = response;
+    list<dict<string, any>> entries = app.afterEntries;
+    for (let int i = entries.length() - 1; i >= 0; i = i - 1) {
+        let entry = entries[i];
+        if (middlewareSkipped(app, request, entry["name"] as string)) {
+            continue;
+        }
+        current = normalizeDispatchResponse((entry["fn"] as callable)(request, current));
+    }
+    return current;
+}
+
+func middlewareSkipped(GebwebApp app, dict<string, any> request, string name): bool {
+    if (name.isEmpty() || !request.contains("_skipMiddleware")) {
+        return false;
+    }
+    if (!(request["_skipMiddleware"] as list<string>).contains(name)) {
+        return false;
+    }
+    log.debug(logger(app), "middleware skipped: ${name}", {"name": name, "path": request["path"] ?? ""});
+    return true;
+}
+
+func addMiddleware(GebwebApp app, string phase, callable wrapped, dict<string, any> opts, string label): void {
+    for (k in opts.keys()) {
+        if (k != "priority" && k != "name") {
+            throw ValueError("gebweb.${label}: unknown option \"${k}\" (known: name, priority)");
+        }
+    }
+    if (opts.contains("priority") && !(opts["priority"] instanceof int)) {
+        throw ValueError("gebweb.${label}: priority must be an int");
+    }
+    if (opts.contains("name") && !(opts["name"] instanceof string)) {
+        throw ValueError("gebweb.${label}: name must be a string");
+    }
+    ensureMiddlewareDispatch(app);
+    app.middlewareSeq = app.middlewareSeq + 1;
+    dict<string, any> entry = {
+        "fn": wrapped,
+        "priority": (opts["priority"] ?? 0) as int,
+        "name": (opts["name"] ?? "") as string,
+        "seq": app.middlewareSeq,
+    };
+    list<dict<string, any>> current = phase == "before" ? app.beforeEntries : app.afterEntries;
+    list<dict<string, any>> next = current.copy();
+    next.push(entry);
+    next.sort(func(dict<string, any> a, dict<string, any> b): bool {
+        int pa = a["priority"] as int;
+        int pb = b["priority"] as int;
+        return pa != pb ? pa > pb : (a["seq"] as int) < (b["seq"] as int);
+    });
+    if (phase == "before") {
+        app.beforeEntries = next;
+    } else {
+        app.afterEntries = next;
+    }
+}
+
+/** Registers discovered `@Middleware` classes at their decorator's priority and name. */
+export func addMiddlewareClasses(GebwebApp app, list<any> classes): void {
+    for (cls in classes) {
+        string className = reflect.className(cls) as string;
+        dict<string, any> opts = middlewareClassOptions(cls, className);
+        let instance = resolve(app, cls);
+        bool registered = false;
+        if (instance instanceof mwmod.RequestMiddleware) {
+            let mw = instance as mwmod.RequestMiddleware;
+            addMiddleware(app, "before", wrapBeforeMiddleware(func(reqmod.Request request): any {
+                return mw.handle(request);
+            }), opts, "Middleware on " + className);
+            registered = true;
+        }
+        if (instance instanceof mwmod.ResponseMiddleware) {
+            let mw = instance as mwmod.ResponseMiddleware;
+            addMiddleware(app, "after", wrapAfterMiddleware(func(reqmod.Request request, http.Response response): any {
+                return mw.handle(request, response);
+            }), opts, "Middleware on " + className);
+            registered = true;
+        }
+        if (!registered) {
+            throw ValueError("gebweb: @Middleware class ${className} implements neither gebweb.RequestMiddleware nor gebweb.ResponseMiddleware");
+        }
+    }
+}
+
+func middlewareClassOptions(any cls, string className): dict<string, any> {
+    dict<string, any> opts = {};
+    for (d in deco.decoratorsOf(cls)) {
+        if (d["name"] != "Middleware") {
+            continue;
+        }
+        for (arg in d["args"] as list<any>) {
+            if (!(arg instanceof dict)) {
+                throw ValueError("gebweb: @Middleware on ${className} takes an options dict, or middleware classes on a controller");
+            }
+            opts = arg as dict<string, any>;
+        }
+    }
+    return opts;
+}
+
+/** True when `@Middleware` on a class names middleware classes for its routes rather than registering the class. */
+export func isRouteMiddlewareDecorator(any cls): bool {
+    for (d in deco.decoratorsOf(cls)) {
+        if (d["name"] == "Middleware") {
+            let args = d["args"] as list<any>;
+            return args.length() > 0 && isControllerClass(args[0]);
+        }
+    }
+    return false;
+}
+
+func routeMiddlewareClasses(any target, string where): list<any> {
+    list<any> out = [];
+    for (d in deco.decoratorsOf(target)) {
+        if (d["name"] != "Middleware") {
+            continue;
+        }
+        let args = d["args"] as list<any>;
+        if (args.length() == 0) {
+            throw ValueError("gebweb: @Middleware on ${where} needs the middleware classes to run");
+        }
+        for (arg in args) {
+            if (!isControllerClass(arg)) {
+                throw ValueError("gebweb: @Middleware on ${where} takes middleware classes");
+            }
+            out.push(arg);
+        }
+    }
+    return out;
+}
+
+/* Route middleware wraps the adapter: request phases in order, then every response phase in reverse. */
+func wrapRouteMiddleware(GebwebApp app, callable adapter, list<any> classes): callable {
+    if (classes.length() == 0) {
+        return adapter;
+    }
+    let built = storemod.Store();
+    let lock = syncmod.Mutex();
+    return func(dict<string, any> request): dict<string, any> {
+        if (built.get("chain") == null) {
+            lock.lock();
+            try {
+                if (built.get("chain") == null) {
+                    list<any> chain = [];
+                    for (cls in classes) {
+                        let instance = resolve(app, cls);
+                        if (!(instance instanceof mwmod.RequestMiddleware) && !(instance instanceof mwmod.ResponseMiddleware)) {
+                            throw ValueError("gebweb: @Middleware class ${reflect.className(cls)} implements neither gebweb.RequestMiddleware nor gebweb.ResponseMiddleware");
+                        }
+                        chain.push(instance);
+                    }
+                    built.set("chain", freeze.deep(chain));
+                }
+            } finally {
+                lock.unlock();
             }
         }
-        return null;
-    };
-    callable last = func(dict<string, any> request, dict<string, any> response): dict<string, any> {
-        dict<string, any> current = response;
-        for (let int i = app.frameworkAfter.length() - 1; i >= 0; i = i - 1) {
-            current = normalizeDispatchResponse(
-                (app.frameworkAfter[i] as callable)(request, current)
-            );
+        list<any> chain = built.get("chain") as list<any>;
+        any early = null;
+        for (instance in chain) {
+            if (instance instanceof mwmod.RequestMiddleware) {
+                early = (instance as mwmod.RequestMiddleware).handle(reqmod.Request(request));
+                if (early != null) {
+                    break;
+                }
+            }
         }
-        return current;
+        dict<string, any> response = normalizeDispatchResponse(early ?? adapter(request));
+        for (let int i = chain.length() - 1; i >= 0; i = i - 1) {
+            if (chain[i] instanceof mwmod.ResponseMiddleware) {
+                let mw = chain[i] as mwmod.ResponseMiddleware;
+                response = wrapAfterMiddleware(func(reqmod.Request r, http.Response res): any {
+                    return mw.handle(r, res);
+                })(request, response) as dict<string, any>;
+            }
+        }
+        return response;
     };
-    webrouter.before(app.router, first);
-    app.beforeChain.push(first);
-    webrouter.use(app.router, last);
-    app.afterChain.push(last);
 }
 
-func addSectionMiddleware(GebwebApp app, string phase, callable wrapped): void {
-    installFrameworkSlots(app);
-    string section = app.installingSection;
-    if (phase == "before") {
-        app.sectionBefore[section] = ((app.sectionBefore.get(section) ?? []) as list<callable>).push(
-            wrapped
-        );
-        app.frameworkBefore = inFrameworkOrder(app.sectionBefore);
-    } else {
-        app.sectionAfter[section] = ((app.sectionAfter.get(section) ?? []) as list<callable>).push(
-            wrapped
-        );
-        app.frameworkAfter = inFrameworkOrder(app.sectionAfter);
+/* A framework feature's registration options: its default priority unless its section sets `priority`. */
+func featureSlot(GebwebApp app, string feature): dict<string, any> {
+    any priority = FRAMEWORK_PRIORITIES[feature];
+    if (app.featureSections.contains(feature)) {
+        let resolved = resolveParamValue(app, app.featureSections[feature], [] as set<string>) as dict<string, any>;
+        priority = resolved.get("priority") ?? priority;
     }
-}
-
-func inFrameworkOrder(dict<string, list<callable>> bySection): list<callable> {
-    list<callable> ordered = [];
-    for (name in FRAMEWORK_MIDDLEWARE) {
-        for (mw in bySection.get(name) ?? []) {
-            ordered.push(mw as callable);
-        }
-    }
-    return ordered;
+    return {"priority": priority, "name": feature};
 }
 
 /* Mounts GET `path` for a framework feature; a remount of the feature first drops its earlier paths. */
@@ -4246,7 +5009,7 @@ func mountEndpoint(GebwebApp app, string feature, string path, string summary, l
     app.endpointFeatures[key] = feature;
     if (!app.endpointRoutes.contains(key)) {
         app.endpointRoutes.add(key);
-        webrouter.route(app.router, "GET", path, func(dict<string, any> request): dict<string, any> {
+        mountRoute(app, "GET", path, func(dict<string, any> request): dict<string, any> {
             let current = app.endpointHandlers.get(key);
             if (current == null) {
                 return {
@@ -4309,6 +5072,19 @@ export func markCodeOwned(GebwebApp app, string section, string call): void {
     }
 }
 
+/** Facts about the configuration that are not problems; `gebweb doctor` prints them as notes. */
+export func configurationNotes(GebwebApp app): list<string> {
+    list<string> out = [];
+    int decorated = app.wafRoutes.filter(func(dict<string, any> e): bool { return e["mounted"] != true; }).length();
+    if (decorated > 0 && app.wafRouteSinks.isEmpty()) {
+        out.push("@Waf: " + (decorated as string) + " route(s) carry @Waf but no WAF reads them; use the waf section, gebweb.useWaf, or pass routes: app to gebweb.waf");
+    }
+    if (!app.blocklistFeeds.isEmpty()) {
+        out.push("connection blocklist: " + app.blocklistFeeds.join(" and ") + " ban into the app blocklist, which serve, listen and cli pass as ipBlocklist unless given one");
+    }
+    return out;
+}
+
 /** Warnings for configuration sections that code overrides, sorted by section; `gebweb doctor` prints them. */
 export func configurationWarnings(GebwebApp app): list<string> {
     list<string> out = [];
@@ -4359,7 +5135,7 @@ export func sectionOptions(GebwebApp app, string section): dict<string, any> {
     }
     let resolved = resolveParamValue(app, app.featureSections[section], [] as set<string>) as dict<string, any>;
     for (key, value in resolved) {
-        if (key != "enabled") {
+        if (key != "enabled" && key != "priority") {
             out[key as string] = value;
         }
     }
@@ -4474,6 +5250,7 @@ func validateHookSections(GebwebApp app, string configPath): void {
         }
         validateAuthSection(app);
         validateOidcSection(app);
+        validateGuardSections(app);
         if (app.featureSections.contains("health")) {
             let checks = (sectionOptions(app, "health").get("checks") ?? []) as list<any>;
             for (int i = 0; i < checks.length(); i += 1) {
@@ -4613,7 +5390,7 @@ func applyAuthSection(GebwebApp app): void {
         throw RuntimeError("gebweb config: the auth section needs at least one of authenticators, apiKey, session or jwt, or the account flows of an auth_flows section or gebweb.authFlows call");
     }
     dict<string, any> opts = {};
-    for (name in ["challenge", "defaultScheme"]) {
+    for (name in ["challenge", "defaultScheme", "loginPath"]) {
         if (spec.contains(name)) {
             opts[name] = spec[name];
         }
@@ -4795,6 +5572,7 @@ export func startup(GebwebApp app): void {
                 run(app);
             }
         }
+        mountAutoOptions(app);
         warnPermissiveResources(app);
     } catch (Error error) {
         app.opsStore.set("startup", "failed");
@@ -5356,17 +6134,11 @@ export func useSecurityScheme(GebwebApp app, string name, dict<string, any> defi
  * response. Use this for CORS headers, security headers, request
  * logging, response compression, etc.
  */
-export func use(GebwebApp app, callable mw): GebwebApp {
+export func use(GebwebApp app, callable mw, dict<string, any> opts = {}): GebwebApp {
     if (mw instanceof mwmod.RequestLogMiddleware) {
         app.opsStore.set("requestLogInstalled", true);
     }
-    callable wrapped = wrapAfterMiddleware(mw);
-    if (!app.installingSection.isEmpty()) {
-        addSectionMiddleware(app, "after", wrapped);
-        return app;
-    }
-    webrouter.use(app.router, wrapped);
-    app.afterChain.push(wrapped);
+    addMiddleware(app, "after", wrapAfterMiddleware(mw), opts, "use");
     return app;
 }
 
@@ -5377,21 +6149,15 @@ export func use(GebwebApp app, callable mw): GebwebApp {
  * checks, anything that needs to reject a request before it reaches
  * the typed handler.
  */
-export func before(GebwebApp app, callable mw): GebwebApp {
-    callable wrapped = wrapBeforeMiddleware(mw);
-    if (!app.installingSection.isEmpty()) {
-        addSectionMiddleware(app, "before", wrapped);
-        return app;
-    }
-    webrouter.before(app.router, wrapped);
-    app.beforeChain.push(wrapped);
+export func before(GebwebApp app, callable mw, dict<string, any> opts = {}): GebwebApp {
+    addMiddleware(app, "before", wrapBeforeMiddleware(mw), opts, "before");
     return app;
 }
 
 /** Alias of `use` for readability when registering response-phase
  *  middleware near other after-handler code. */
-export func after(GebwebApp app, callable mw): GebwebApp {
-    return use(app, mw);
+export func after(GebwebApp app, callable mw, dict<string, any> opts = {}): GebwebApp {
+    return use(app, mw, opts);
 }
 
 /** Request cleanup runs in reverse registration order, even after errors. */
@@ -5889,22 +6655,11 @@ func inRequestScope(GebwebApp app, callable run): dict<string, any> {
 func dispatchAssetThroughMiddleware(GebwebApp app, assetsmod.AssetConfig cfg, dict<string, any> request): dict<string, any> {
     dict<string, any> routed = request.copy();
     routed["params"] = {};
-    any response = null;
-    for (mw in app.beforeChain) {
-        let result = (mw as callable)(routed);
-        if (result != null) {
-            response = result;
-            break;
-        }
-    }
+    any response = runBeforeMiddleware(app, routed);
     if (response == null) {
         response = assetsmod.serveAsset(cfg, routed);
     }
-    dict<string, any> current = normalizeDispatchResponse(response);
-    for (let int i = app.afterChain.length() - 1; i >= 0; i = i - 1) {
-        current = (app.afterChain[i] as callable)(routed, current) as dict<string, any>;
-    }
-    return current;
+    return runAfterMiddleware(app, routed, normalizeDispatchResponse(response));
 }
 
 /* The overload response is a Response builder or a plain dict; the dispatcher returns a dict. */
@@ -5943,7 +6698,7 @@ export func awaitShutdown(GebwebApp app): void {
 /* Forward the app body cap to the HTTP server unless the caller set
  * their own maxBodyBytes. */
 func serverOpts(GebwebApp app, ?dict<string, any> opts): dict<string, any> {
-    dict<string, any> merged = {};
+    dict<string, any> merged = serverSection(app);
     if (opts != null) {
         for (k in (opts as dict<string, any>).keys()) {
             merged[k as string] = (opts as dict<string, any>)[k as string];
@@ -5952,11 +6707,172 @@ func serverOpts(GebwebApp app, ?dict<string, any> opts): dict<string, any> {
     if (!merged.contains("maxBodyBytes") && app.maxBodyBytes > 0) {
         merged["maxBodyBytes"] = app.maxBodyBytes;
     }
+    if (!merged.contains("ipBlocklist") && app.ipBlocklist != null) {
+        merged["ipBlocklist"] = app.ipBlocklist;
+    }
     /* Share the dispatcher (and its application graph) across requests rather than deep-cloning it per request; the framework isolates per-request state via per-request DI. */
     if (!merged.contains("shareHandler")) {
         merged["shareHandler"] = true;
     }
     return merged;
+}
+
+/* Controller @Waf first, then the handler's, so both apply like two matching scopes. */
+func wafRouteSpecs(any cls, any handler, string where): list<any> {
+    list<any> specs = [];
+    for (target in [cls, handler]) {
+        if (!deco.hasDecorator(target, "Waf")) {
+            continue;
+        }
+        let opts = deco.decoratorDict(target, "Waf");
+        if (opts == null) {
+            throw ValueError("@Waf on " + where + " needs an options dict");
+        }
+        specs.push(opts);
+    }
+    return specs;
+}
+
+/* @Waf routes register during setup and mounted routes as the router takes them; a WAF installed at any point replays both in order. */
+func addWafRoute(GebwebApp app, dict<string, any> entry): void {
+    app.wafRoutes.push(entry);
+    for (sink in app.wafRouteSinks) {
+        sink(entry);
+    }
+}
+
+/** Feeds the app's @Waf routes to a WAF: the routes so far, then each one registered later. */
+export func wafRouteFeed(GebwebApp app): callable {
+    return func(callable sink): void {
+        app.wafRouteSinks.push(sink);
+        for (entry in app.wafRoutes) {
+            sink(entry);
+        }
+    };
+}
+
+/** Runs one `gebweb bans` action on the bans section's store; a memory store lives in the server process. */
+export func banCommand(GebwebApp app, string action, string key, int seconds, string reason): dict<string, any> {
+    let registry = bans(app);
+    if (!registry.banStore.shared()) {
+        return {"error": "the ban store is in memory, inside the server process; set the bans section's driver to redis to manage bans from the CLI"};
+    }
+    try {
+        if (action == "list") {
+            return {"bans": registry.list()};
+        }
+        if (action == "ban") {
+            return {"ban": registry.ban(key, seconds, reason)};
+        }
+        if (action == "unban") {
+            return {"unbanned": registry.unban(key)};
+        }
+    } catch (ValueError error) {
+        return {"error": error.message};
+    }
+    return {"error": "unknown action " + action};
+}
+
+/** The loaded configuration for `gebweb config`: values resolved, URL passwords and secrets masked, markers kept by path. */
+export func configDump(GebwebApp app): dict<string, any> {
+    dict<string, any> sections = {};
+    dict<string, any> markers = {};
+    for (name, raw in app.configDocument) {
+        if (name == "imports") {
+            continue;
+        }
+        let source = app.featureSections.contains(name as string) ? app.featureSections[name as string] : raw;
+        sections[name as string] = dumpConfigValue(app, source, name as string, markers);
+    }
+    return {"sections": sections, "markers": markers, "sources": app.sectionSources};
+}
+
+func dumpConfigValue(GebwebApp app, any value, string path, dict<string, any> markers): any {
+    if (value instanceof dict) {
+        dict<string, any> out = {};
+        for (k, v in value as dict<string, any>) {
+            out[k as string] = dumpConfigValue(app, v, path + "." + (k as string), markers);
+        }
+        return out;
+    }
+    if (value instanceof list) {
+        list<any> out = [];
+        let items = value as list<any>;
+        for (let int i = 0; i < items.length(); i++) {
+            out.push(dumpConfigValue(app, items[i], path + "[" + (i as string) + "]", markers));
+        }
+        return out;
+    }
+    if (!(value instanceof string)) {
+        return value;
+    }
+    string raw = value as string;
+    if (!raw.replace("%%", "").contains("%")) {
+        return maskedConfigText(raw.replace("%%", "%"));
+    }
+    any resolved = null;
+    try {
+        resolved = resolveParamValue(app, raw, [] as set<string>);
+    } catch (Error error) {
+        markers[path] = maskedConfigText(raw) + " (unresolved: " + error.message + ")";
+        return null;
+    }
+    markers[path] = maskedConfigText(raw);
+    if (raw.contains("%secret(")) {
+        return "xxxxx";
+    }
+    return resolved instanceof string ? maskedConfigText(resolved as string) : resolved;
+}
+
+func maskedConfigText(string text): string {
+    return text.contains("://") ? configmod.maskDatabaseUrl(text) : text;
+}
+
+/** The `server` section's listener options; code options given per key override them. */
+export func serverSection(GebwebApp app): dict<string, any> {
+    return sectionEnabled(app, "server") ? sectionOptions(app, "server") : {};
+}
+
+const SERVER_INT_KEYS = [
+    "maxConcurrent",
+    "queueSize",
+    "readHeaderTimeoutMs",
+    "readBodyTimeoutMs",
+    "idleTimeoutMs",
+    "writeTimeoutMs",
+    "webSocketPingIntervalMs",
+    "webSocketIdleTimeoutMs",
+    "webSocketWriteTimeoutMs",
+];
+
+func validateServerSection(GebwebApp app): void {
+    if (!app.featureSections.contains("server")) {
+        return;
+    }
+    let spec = serverSection(app);
+    for (key in SERVER_INT_KEYS) {
+        let v = spec.get(key);
+        if (v != null && (!(v instanceof int) || (v as int) < 0)) {
+            throw ValueError("gebweb config: the server section: " + key + " must be a non-negative int");
+        }
+    }
+    let overload = spec.get("onOverload");
+    if (overload != null && !["reject", "wait", "drop"].contains(overload)) {
+        throw ValueError("gebweb config: the server section: onOverload must be reject, wait or drop");
+    }
+    for (entry in (spec.get("trustedProxies") ?? []) as list<any>) {
+        if (!(entry instanceof string)) {
+            throw ValueError("gebweb config: the server section: trustedProxies entries must be strings");
+        }
+        if ((entry as string).trim().lower() == "private") {
+            continue;
+        }
+        try {
+            net.ipSet([(entry as string).trim()]);
+        } catch (ValueError e) {
+            throw ValueError("gebweb config: the server section: trustedProxies entry \"" + (entry as string) + "\" is not an IP address, CIDR or private");
+        }
+    }
 }
 
 /** Start the app on `address` in the background; returns an `http.shutdown` / `http.close` handle. `opts` matches `serve`. */
@@ -6355,6 +7271,19 @@ export func useAuth(GebwebApp app, any userClass, list<authentication.Authentica
     return installAuthChain(app, userClass, authenticators, opts);
 }
 
+/* Browsers read a backslash as a slash, so "/\\host" is as external as "//host". */
+func isLocalPath(string path): bool {
+    if (!path.startsWith("/") || path.startsWith("//") || path.contains("\\")) {
+        return false;
+    }
+    for (code in path.codePoints()) {
+        if (code < 32 || code == 127) {
+            return false;
+        }
+    }
+    return true;
+}
+
 func installAuthChain(GebwebApp app, any userClass, list<authentication.Authenticator> authenticators, dict<string, any> opts): GebwebApp {
     list<authentication.Authenticator> chain = authenticators.copy();
     list<string> names = [];
@@ -6392,6 +7321,10 @@ func installAuthChain(GebwebApp app, any userClass, list<authentication.Authenti
     }
     config.challenge = (opts["challenge"] ?? (names.contains("jwt") ? "Bearer" : "")) as string;
     config.failureHandler = opts.contains("onFailure") ? opts["onFailure"] as callable : null;
+    config.loginPath = (opts["loginPath"] ?? "") as string;
+    if (!config.loginPath.isEmpty() && !isLocalPath(config.loginPath)) {
+        throw ValueError("loginPath must be a local path starting with a single /");
+    }
     observeAuthentication(app, config);
     if (opts.contains("securitySchemes")) {
         config.securitySchemes = opts["securitySchemes"] as dict<string, any>;

@@ -1,0 +1,142 @@
+/**
+ * @title The rateLimit section
+ * @summary The rateLimit section installs the memory or Redis limiter with a
+ * ClientKey hook class; the factories validate their options.
+ */
+import test;
+import io;
+import secrets;
+import sys;
+import gebweb;
+
+class Api {
+    @Get("/items")
+    func items(): string {
+        return "items";
+    }
+}
+
+class TenantKey implements gebweb.ClientKey {
+    func key(gebweb.Request request): string {
+        return request.header("X-Tenant") ?? "";
+    }
+}
+
+func redisAddr(): string {
+    return sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
+}
+
+class RateLimitSectionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-rate-limit-section-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Api], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "loaded";
+    }
+
+    func factoryError(callable build): string {
+        try {
+            build();
+        } catch (ValueError error) {
+            return error.message;
+        }
+        return "accepted";
+    }
+
+    @test
+    func sectionLimitsEachClient(): void {
+        let client = gebweb.TestClient(this.configured("rateLimit:\n  perSecond: 1\n  burst: 1\n  message: slow down\n"));
+
+        let first = client.get("/items");
+        let second = client.get("/items");
+
+        this.assertEquals(200, first.status);
+        this.assertEquals(429, second.status);
+        this.assertTrue(second.text().contains("slow down"));
+    }
+
+    @test
+    func keyHookClassSeparatesBuckets(): void {
+        let client = gebweb.TestClient(this.configured("rateLimit:\n  perSecond: 1\n  burst: 1\n  hooks:\n    keyFn: TenantKey\n"));
+
+        let first = client.request("GET", "/items", null, {"X-Tenant": "a"}).status;
+        let other = client.request("GET", "/items", null, {"X-Tenant": "b"}).status;
+        let again = client.request("GET", "/items", null, {"X-Tenant": "a"}).status;
+
+        this.assertEquals(200, first);
+        this.assertEquals(200, other);
+        this.assertEquals(429, again);
+    }
+
+    @test
+    func disabledSectionInstallsNothing(): void {
+        let client = gebweb.TestClient(this.configured("rateLimit:\n  enabled: false\n  perSecond: 1\n  burst: 1\n"));
+
+        client.get("/items");
+        let second = client.get("/items").status;
+
+        this.assertEquals(200, second);
+    }
+
+    @test
+    func sectionErrorsAreRaisedAtLoad(): void {
+        let redisOnly = this.loadError("rateLimit:\n  prefix: \"rl:\"\n");
+        let badDriver = this.loadError("rateLimit:\n  driver: memcached\n");
+        let badBurst = this.loadError("rateLimit:\n  burst: 0\n");
+        let badHook = this.loadError("rateLimit:\n  hooks:\n    onBan: TenantKey\n");
+
+        this.assertTrue(redisOnly.contains("the rateLimit section: rateLimit: prefix applies to the redis driver only"));
+        this.assertTrue(badDriver.contains("driver must be memory or redis"));
+        this.assertTrue(badBurst.contains("burst"));
+        this.assertTrue(badHook.contains("unknown hook \"onBan\""));
+    }
+
+    @test
+    func factoriesValidateTheirOptions(): void {
+        let unknown = this.factoryError(func(): any { return gebweb.rateLimit({"rate": 5}); });
+        let negative = this.factoryError(func(): any { return gebweb.rateLimit({"perSecond": -1}); });
+        let keyFn = this.factoryError(func(): any { return gebweb.rateLimit({"keyFn": "ip"}); });
+        let noAddress = this.factoryError(func(): any { return gebweb.redisRateLimit({"perSecond": 5}); });
+
+        this.assertTrue(unknown.contains("unknown option \"rate\""));
+        this.assertTrue(negative.contains("perSecond"));
+        this.assertTrue(keyFn.contains("keyFn"));
+        this.assertTrue(noAddress.contains("address (host:port) or pool is required"));
+    }
+
+    @test
+    func redisDriverSharesBucketsBetweenApps(): void {
+        if (redisAddr() == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
+        string yaml = "redis:\n  url: \"redis://" + redisAddr() + "/0\"\nrateLimit:\n  driver: redis\n  prefix: \"gbtest:rl:" + secrets.randomHex(4) + ":\"\n  perSecond: 1\n  burst: 1\n";
+        let first = gebweb.TestClient(this.configured(yaml));
+        let second = gebweb.TestClient(this.configured(yaml));
+
+        let allowed = first.get("/items").status;
+        let limited = second.get("/items").status;
+
+        this.assertEquals(200, allowed);
+        this.assertEquals(429, limited);
+    }
+}

@@ -197,6 +197,16 @@ belongs in code: `build` then takes it as a parameter and registers it with
 that holds controllers or handlers from `app.gb`, because discovery only sees
 loaded classes.
 
+## Name modules under the package namespace
+
+Short module names suit a small app, but names such as `module jobs;` collide
+with built-in modules as an app grows. Declare modules under the namespace in `geblang.yaml`, as
+`gebweb new` does (`module shop.background.invoice_job;`), group them into
+directories by concern or by business area, and keep `src/main.gb` as
+`module main;`. Import every module that holds a controller or handler from
+`src/app.gb`, because discovery follows the import graph. See
+[Project layout](01a-project-layout.md).
+
 ## Choose a lifetime before choosing a binding
 
 Controllers and ordinary services are created once and shared by every
@@ -814,8 +824,9 @@ both runtimes and strict checking before a release:
 
 ```sh
 geblang check --strict src/
-geblang test src/
-geblang test --runtime=evaluator src/
+geblang check --strict tests/
+geblang test tests/
+geblang test --runtime=evaluator tests/
 ```
 
 Add real HTTP checks for what an in-process client cannot see: wire headers,

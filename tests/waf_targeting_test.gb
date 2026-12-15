@@ -1,0 +1,272 @@
+/**
+ * @title WAF targets, actions and scopes
+ * @summary Rule sets scan their default or configured targets, cookies are
+ * parsed, per-rule actions log or count without blocking while scanning
+ * continues, scopes refine rules by path, method and client, and the raw-path
+ * protocol checks see what path cleaning resolved away.
+ */
+import test;
+import store;
+import gebweb;
+
+class TargetEchoController {
+    @Get("/ok")
+    func ok(gebweb.Request request): dict<string, any> {
+        return {"raw": request.rawPath()};
+    }
+
+    @Post("/ok")
+    func okPost(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/admin/ok")
+    func admin(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func clientIdKey(any req): string {
+    return (req.header("X-Client-Id") ?? "") as string;
+}
+
+func rejection(callable build): string {
+    try {
+        build();
+    } catch (ValueError e) {
+        return e.message;
+    }
+    return "accepted";
+}
+
+func plainRequest(string path, string rawPath): gebweb.Request {
+    return gebweb.Request({
+        "method": "GET",
+        "path": path,
+        "rawPath": rawPath,
+        "query": "",
+        "headers": {},
+        "body": "",
+        "clientIp": "192.0.2.10",
+    });
+}
+
+class WafTargetingTest extends test.Test {
+    store.Store lines;
+    store.Store hits;
+
+    func setUp(): void {
+        this.lines = store.Store();
+        this.hits = store.Store();
+    }
+
+    func app(dict<string, any> opts): gebweb.GebwebApp {
+        let lines = this.lines;
+        let hits = this.hits;
+        opts["logger"] = func(string line): void {
+            lines.set("all", ((lines.get("all") ?? "") as string) + line + "\n");
+        };
+        opts["onBlock"] = func(any request, dict<string, any> hit): void {
+            hits.set("seen", ((hits.get("seen") ?? "") as string) + "${hit["rule"]}/${hit["target"]}/${hit["action"]} ");
+        };
+        let app = gebweb.app([TargetEchoController()]);
+        gebweb.before(app, gebweb.waf(opts));
+        return app;
+    }
+
+    func client(dict<string, any> opts): any {
+        return gebweb.TestClient(this.app(opts));
+    }
+
+    func seen(): string {
+        return ((this.hits.get("seen") ?? "") as string).trim();
+    }
+
+    @test
+    func defaultTargetsScanPathForSqliAndXssOnly(): void {
+        let c = this.client({});
+
+        let xssPath = c.get("/ok/%3Cscript%3E");
+        let xssSeen = this.seen();
+        let rcePath = c.get("/ok/;cat");
+
+        this.assertEquals(403, xssPath.status);
+        this.assertEquals("xss/path/block", xssSeen);
+        this.assertEquals(404, rcePath.status);
+    }
+
+    @test
+    func cookiesAreParsedAndHeadersAreNotScannedByDefault(): void {
+        let c = this.client({});
+
+        let session = c.request("GET", "/ok", null, {"Cookie": "sid=abc; cat=3"});
+        let encoded = c.request("GET", "/ok", null, {"Cookie": "sid=abc; note=%3Cscript%3E"});
+        let encodedSeen = this.seen();
+        let header = c.request("GET", "/ok", null, {"X-Note": "<script>alert(1)</script>"});
+
+        this.assertEquals(200, session.status);
+        this.assertEquals(403, encoded.status);
+        this.assertEquals("xss/cookie/block", encodedSeen);
+        this.assertEquals(200, header.status);
+    }
+
+    @test
+    func namedTargetsLimitASetToOneField(): void {
+        let c = this.client({"targets": {"sqli": ["query:id", "header:X-Filter", "cookie:pref"]}});
+
+        let id = c.get("/ok?id=1+OR+1%3D1").status;
+        let other = c.get("/ok?other=1+OR+1%3D1").status;
+        let header = c.request("GET", "/ok", null, {"X-Filter": "1 or 1=1"}).status;
+        let cookie = c.request("GET", "/ok", null, {"Cookie": "pref=1 or 1=1"}).status;
+        let otherCookie = c.request("GET", "/ok", null, {"Cookie": "theme=1 or 1=1"}).status;
+
+        this.assertEquals(403, id);
+        this.assertEquals(200, other);
+        this.assertEquals(403, header);
+        this.assertEquals(403, cookie);
+        this.assertEquals(200, otherCookie);
+    }
+
+    @test
+    func bodyTargetsMatchAKeyAtAnyDepthOrADottedPath(): void {
+        let c = this.client({"targets": {"sqli": ["body:where"], "rce": ["body:filter.cmd"]}});
+
+        let deep = c.request("POST", "/ok", {"filter": {"where": "1 or 1=1"}}, {}).status;
+        let elsewhere = c.request("POST", "/ok", {"note": "1 or 1=1"}, {}).status;
+        let dotted = c.request("POST", "/ok", {"filter": {"cmd": "; cat x"}}, {}).status;
+        let otherPath = c.request("POST", "/ok", {"other": {"cmd": "; cat x"}}, {}).status;
+
+        this.assertEquals(403, deep);
+        this.assertEquals(200, elsewhere);
+        this.assertEquals(403, dotted);
+        this.assertEquals(200, otherPath);
+    }
+
+    @test
+    func nonBlockingActionsReportAndScanningContinues(): void {
+        let c = this.client({"actions": {"xss": "log", "traversal": "count"}});
+
+        let logged = c.get("/ok?q=%3Cscript%3E&f=..%2F..%2Fetc%2Fpasswd");
+        let loggedSeen = this.seen();
+        string loggedLines = (this.lines.get("all") ?? "") as string;
+        this.hits.set("seen", "");
+        let blocked = c.get("/ok?q=%3Cscript%3E&id=1+OR+1%3D1");
+
+        this.assertEquals(200, logged.status);
+        this.assertEquals("xss/query/log traversal/query/count", loggedSeen);
+        this.assertTrue(loggedLines.contains("rule=xss target=query action=log"));
+        this.assertFalse(loggedLines.contains("rule=traversal"));
+        this.assertEquals(403, blocked.status);
+        this.assertEquals("xss/query/log sqli/query/block", this.seen());
+    }
+
+    @test
+    func countModeRecordsMetricsWithoutLoggingOrBlocking(): void {
+        let app = gebweb.app([TargetEchoController()]);
+        gebweb.useMetrics(app);
+        let lines = this.lines;
+        gebweb.before(app, gebweb.waf({
+            "mode": "count",
+            "metrics": app,
+            "logger": func(string line): void { lines.set("all", line); },
+        }));
+        let c = gebweb.TestClient(app);
+
+        let counted = c.get("/ok?q=%3Cscript%3E");
+        c.get("/ok?q=%3Cscript%3E");
+        let exposition = c.get("/metrics").text();
+
+        this.assertEquals(200, counted.status);
+        this.assertEquals(null, this.lines.get("all"));
+        this.assertTrue(exposition.contains("gebweb_waf_matches_total{rule=\"xss\",target=\"query\",action=\"count\"} 2"));
+    }
+
+    @test
+    func scopesSkipRestrictAndRetuneRules(): void {
+        let c = this.client({
+            "keyFn": clientIdKey,
+            "scopes": [
+                {"paths": ["/admin"], "skip": ["xss"]},
+                {"methods": ["post"], "rules": ["sqli"]},
+                {"ips": ["10.0.0.0/8"], "actions": {"sqli": "log"}},
+            ],
+        });
+
+        let adminXss = c.get("/admin/ok?q=%3Cscript%3E").status;
+        let adminSqli = c.get("/admin/ok?q=1+OR+1%3D1").status;
+        let postXss = c.request("POST", "/ok", "q=%3Cscript%3E", {"Content-Type": "application/x-www-form-urlencoded"}).status;
+        let postSqli = c.request("POST", "/ok", "q=1+OR+1%3D1", {"Content-Type": "application/x-www-form-urlencoded"}).status;
+        let internal = c.request("GET", "/ok?q=1+OR+1%3D1", null, {"X-Client-Id": "10.2.3.4"}).status;
+        let external = c.request("GET", "/ok?q=1+OR+1%3D1", null, {"X-Client-Id": "192.0.2.4"}).status;
+
+        this.assertEquals(200, adminXss);
+        this.assertEquals(403, adminSqli);
+        this.assertEquals(200, postXss);
+        this.assertEquals(403, postSqli);
+        this.assertEquals(200, internal);
+        this.assertEquals(403, external);
+    }
+
+    @test
+    func scopeTargetsOverrideTheGlobalTargets(): void {
+        let c = this.client({"scopes": [{"paths": ["/admin"], "targets": {"xss": ["query:html"]}}]});
+
+        let otherField = c.get("/admin/ok?q=%3Cscript%3E").status;
+        let html = c.get("/admin/ok?html=%3Cscript%3E").status;
+        let outside = c.get("/ok?q=%3Cscript%3E").status;
+
+        this.assertEquals(200, otherField);
+        this.assertEquals(403, html);
+        this.assertEquals(403, outside);
+    }
+
+    @test
+    func targetingOptionsAreValidated(): void {
+        let unknownTarget = rejection(func(): void { gebweb.waf({"targets": {"xss": ["paths"]}}); });
+        let rawPathTarget = rejection(func(): void { gebweb.waf({"targets": {"xss": ["rawPath"]}}); });
+        let unknownSet = rejection(func(): void { gebweb.waf({"targets": {"nosuch": ["path"]}}); });
+        let badAction = rejection(func(): void { gebweb.waf({"actions": {"xss": "warn"}}); });
+        let unknownRule = rejection(func(): void { gebweb.waf({"actions": {"nosuch": "log"}}); });
+        let noSelector = rejection(func(): void { gebweb.waf({"scopes": [{"skip": ["xss"]}]}); });
+        let badScopeKey = rejection(func(): void { gebweb.waf({"scopes": [{"paths": ["/a"], "except": ["xss"]}]}); });
+        let badIp = rejection(func(): void { gebweb.waf({"scopes": [{"ips": ["nope"]}]}); });
+
+        this.assertEquals("waf: targets \"xss\": unknown target \"paths\"", unknownTarget);
+        this.assertEquals("waf: targets \"xss\": rawPath is for protocol checks; scan \"path\" instead", rawPathTarget);
+        this.assertEquals("waf: targets: unknown rule set \"nosuch\"", unknownSet);
+        this.assertEquals("waf: actions \"xss\" must be \"block\", \"log\" or \"count\"", badAction);
+        this.assertEquals("waf: actions: unknown rule \"nosuch\"", unknownRule);
+        this.assertEquals("waf: a scopes entry needs paths, methods or ips", noSelector);
+        this.assertTrue(badScopeKey.contains("unknown option \"except\""));
+        this.assertEquals("waf: scopes: ips entry \"nope\" is not an IP address or CIDR", badIp);
+    }
+
+    @test
+    func rawPathChecksSeeWhatCleaningResolved(): void {
+        let strict = gebweb.waf({"protocol": {"pathNormalized": true}, "logger": func(string line): void {}});
+        let defaults = gebweb.waf({"logger": func(string line): void {}});
+
+        let traversal = defaults(plainRequest("/b", "/a/%2e%2e/b"));
+        let slash = defaults(plainRequest("/a/b", "/a%2fb"));
+        let doubled = defaults(plainRequest("/a/b", "/a//b"));
+        let normalized = strict(plainRequest("/a/b", "/a//b"));
+        let clean = strict(plainRequest("/a/b", "/a/b"));
+
+        this.assertEquals(403, (traversal as gebweb.Response).status());
+        this.assertEquals(403, (slash as gebweb.Response).status());
+        this.assertEquals(null, doubled);
+        this.assertEquals(403, (normalized as gebweb.Response).status());
+        this.assertEquals(null, clean);
+    }
+
+    @test
+    func requestsCarryTheRawPath(): void {
+        let c = this.client({"protocol": {"encodedSlash": false}});
+
+        let echoed = c.get("/ok").json() as dict<string, any>;
+        let fallback = gebweb.Request({"path": "/x"}).rawPath();
+
+        this.assertEquals("/ok", echoed["raw"]);
+        this.assertEquals("/x", fallback);
+    }
+}

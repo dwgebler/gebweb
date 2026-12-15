@@ -113,7 +113,7 @@ func TestScaffoldedProjectsPassTheirOwnTests(t *testing.T) {
 				}
 				total := map[string]string{"app": "tests: total=8 failed=0", "api": "tests: total=10 failed=0"}[typ]
 				for _, runtime := range []string{"vm", "evaluator"} {
-					out, err := run(nil, "test", "--runtime="+runtime, "src/")
+					out, err := run(nil, "test", "--runtime="+runtime, "tests/")
 					if err != nil || !strings.Contains(out, total) {
 						t.Fatalf("%s tests failed: %v\n%s", runtime, err, out)
 					}
@@ -126,7 +126,7 @@ func TestScaffoldedProjectsPassTheirOwnTests(t *testing.T) {
 				}
 				freshClone(t, project, func() {
 					for _, runtime := range []string{"vm", "evaluator"} {
-						out, err := run(nil, "test", "--runtime="+runtime, "src/")
+						out, err := run(nil, "test", "--runtime="+runtime, "tests/")
 						if err != nil || !strings.Contains(out, total) {
 							t.Fatalf("%s tests without the gitignored .env failed: %v\n%s", runtime, err, out)
 						}
@@ -178,17 +178,17 @@ func generateIntoScaffold(t *testing.T, project string) {
 		}
 	}
 	app := readFile(t, "src/app.gb")
-	app = strings.Replace(app, "import gebweb;\n", "import gebweb;\nimport invoice_controller;\nimport product_line;\n", 1)
+	app = strings.Replace(app, "import gebweb;\n", "import gebweb;\nimport proj.web.invoice_controller;\nimport proj.web.product_line;\n", 1)
 	if err := os.WriteFile("src/app.gb", []byte(app), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func scaffoldLocalProject(t *testing.T, framework, typ, database string) string {
+func scaffoldLocalProject(t *testing.T, framework, typ, database string, extra ...string) string {
 	t.Helper()
 	dir := t.TempDir()
 	chdir(t, dir)
-	if code := runNew([]string{"proj", "--type", typ, "--db", database, "--yes"}); code != 0 {
+	if code := runNew(append([]string{"proj", "--type", typ, "--db", database, "--yes"}, extra...)); code != 0 {
 		t.Fatalf("runNew exit code: %d", code)
 	}
 	project := filepath.Join(dir, "proj")
@@ -207,9 +207,20 @@ func scaffoldLocalProject(t *testing.T, framework, typ, database string) string 
 
 func checkScaffoldSources(t *testing.T, bin, project string) {
 	t.Helper()
-	sources, err := filepath.Glob(filepath.Join(project, "src", "*.gb"))
-	if err != nil || len(sources) == 0 {
-		t.Fatalf("no generated sources: %v", err)
+	var sources []string
+	for _, root := range []string{"src", "tests"} {
+		err := filepath.WalkDir(filepath.Join(project, root), func(path string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.HasSuffix(path, ".gb") {
+				sources = append(sources, path)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sources) == 0 {
+		t.Fatal("no generated sources")
 	}
 	for _, src := range sources {
 		body := readFile(t, src)
@@ -320,5 +331,26 @@ func serveScaffold(t *testing.T, bin, project, typ string) {
 		if !strings.Contains(all, want) {
 			t.Fatalf("missing %q in:\n%s", want, all)
 		}
+	}
+}
+
+func TestScaffoldedSecurityProfilesPassTheirOwnTests(t *testing.T) {
+	bin, framework := scaffoldToolchain(t)
+	clearScaffoldEnv(t)
+	for _, c := range [][2]string{{"app", "strict"}, {"api", "strict"}, {"api", "minimal"}} {
+		t.Run(c[0]+"-"+c[1], func(t *testing.T) {
+			project := scaffoldLocalProject(t, framework, c[0], "sqlite", "--security", c[1])
+			checkScaffoldSources(t, bin, project)
+			total := map[string]string{"app": "tests: total=2 failed=0", "api": "tests: total=4 failed=0"}[c[0]]
+			for _, runtime := range []string{"vm", "evaluator"} {
+				cmd := exec.Command(bin, "test", "--runtime="+runtime, "tests/")
+				cmd.Dir = project
+				out, err := cmd.CombinedOutput()
+				if err != nil || !strings.Contains(string(out), total) {
+					t.Fatalf("%s tests failed: %v\n%s", runtime, err, out)
+				}
+			}
+			serveScaffold(t, bin, project, c[0])
+		})
 	}
 }

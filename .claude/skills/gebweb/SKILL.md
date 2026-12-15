@@ -217,8 +217,8 @@ served by `src/main.gb`; see the project layout in
    `gebweb migrate create <name>` (or `gebweb migrate diff` from entities)
    and apply with `gebweb migrate up`.
 4. `gebweb routes` to confirm routing; `gebweb doctor` if startup fails.
-5. Test with `TestClient`: `geblang test src/`, then
-   `geblang test --runtime evaluator src/` for parity.
+5. Test with `TestClient`: `geblang test tests/`, then
+   `geblang test --runtime evaluator tests/` for parity.
 6. `gebweb dev` to run with hot reload; `gebweb build` for a release binary.
 
 ## Reference files

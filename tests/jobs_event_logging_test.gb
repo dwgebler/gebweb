@@ -1,0 +1,91 @@
+/**
+ * @title Job queue events in the app log
+ * @summary The worker logs a retried or failed job at warn with its id,
+ * name, attempt and error, so a failing job is visible without reading the
+ * attempts table; successful work logs nothing.
+ */
+import fixtures.log_capture as logcap;
+import gebweb;
+import io;
+import test;
+
+class ReportJobs {
+    @Job("report")
+    func handle(gebweb.Job job): void {
+        if (job.payload["fail"] == true) {
+            throw RuntimeError("report source unavailable");
+        }
+    }
+}
+
+class JobEventLoggingTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-job-events-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func worker(logcap.Capture capture): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        string database = "database:\n  url: \"sqlite:" + this.dir + "/app.db\"\n";
+        string jobs = "jobs:\n  pollIntervalMs: 1\n  maxAttempts: 2\n  backoffMs: [0]\n";
+        io.writeText(file, database + jobs);
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, file);
+        capture.handle.setLevel("debug");
+        gebweb.useLogger(app, capture.handle);
+        gebweb.registerJobHandlers(app, [ReportJobs()]);
+        return app;
+    }
+
+    func entry(logcap.Capture capture, string message): dict<string, any> {
+        for (entry in capture.entries()) {
+            if (entry["message"] == message) {
+                return entry;
+            }
+        }
+        return {};
+    }
+
+    @test
+    func aFailingJobLogsItsRetryAndFailureAtWarn(): void {
+        let capture = logcap.Capture();
+        let app = this.worker(capture);
+        string id = gebweb.enqueue(app, "report", {"fail": true});
+
+        gebweb.runWorker(app, {"drainOnce": true});
+
+        let retry = this.entry(capture, "job.retry");
+        this.assertEquals("warn", retry["level"]);
+        this.assertEquals(id, retry["fields"]["jobId"]);
+        this.assertEquals("report", retry["fields"]["name"]);
+        this.assertEquals(1, retry["fields"]["sequence"]);
+        this.assertEquals("report source unavailable", retry["fields"]["error"]);
+        let failed = this.entry(capture, "job.failed");
+        this.assertEquals("warn", failed["level"]);
+        this.assertEquals(2, failed["fields"]["sequence"]);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aCompletedJobLogsNothing(): void {
+        let capture = logcap.Capture();
+        let app = this.worker(capture);
+        gebweb.enqueue(app, "report", {"fail": false});
+
+        gebweb.runWorker(app, {"drainOnce": true});
+
+        list<string> jobLines = [];
+        for (message in capture.messages()) {
+            if (message.startsWith("job.") || message.startsWith("worker.")) {
+                jobLines.push(message);
+            }
+        }
+        this.assertEquals([], jobLines);
+        gebweb.shutdown(app);
+    }
+}

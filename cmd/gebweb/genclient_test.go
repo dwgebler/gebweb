@@ -26,7 +26,7 @@ func generateFromFixture(t *testing.T, name string) string {
 	if err != nil {
 		t.Fatalf("loadSpec: %v", err)
 	}
-	out, err := emitClient(spec, name)
+	out, err := emitClient(spec, name, "petstore_client")
 	if err != nil {
 		t.Fatalf("emitClient: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestGenerateClientAcceptsJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadSpec(json): %v", err)
 	}
-	out, err := emitClient(spec, "Tiny")
+	out, err := emitClient(spec, "Tiny", "tiny_client")
 	if err != nil {
 		t.Fatalf("emitClient: %v", err)
 	}
@@ -146,8 +146,28 @@ func TestRunGenerateClientWritesFile(t *testing.T) {
 	if code := runGenerateClient([]string{spec, "Petstore"}); code != 0 {
 		t.Fatalf("runGenerateClient exit code: %d", code)
 	}
-	if _, err := os.Stat(filepath.Join("src", "petstore_client.gb")); err != nil {
-		t.Errorf("expected src/petstore_client.gb to be written: %v", err)
+	if body := readFile(t, filepath.Join("src", "petstore_client.gb")); !strings.Contains(body, "module petstore_client;") {
+		t.Errorf("flat client does not declare its module:\n%s", body)
+	}
+}
+
+func TestRunGenerateClient_NamespacedProjectWritesAClientsModule(t *testing.T) {
+	spec := petstoreFixturePath(t)
+	bin, framework := scaffoldToolchain(t)
+	chdir(t, t.TempDir())
+	writeGeneratorManifest(t, "shop", framework)
+
+	code := runGenerateClient([]string{spec, "PetStore"})
+
+	if code != 0 {
+		t.Fatalf("runGenerateClient exit code: %d", code)
+	}
+	path := filepath.Join("src", "clients", "pet_store_client.gb")
+	if body := readFile(t, path); !strings.Contains(body, "*/\nmodule shop.clients.pet_store_client;\nimport http;\n") {
+		t.Errorf("client does not declare its namespaced module:\n%s", body)
+	}
+	if out, err := exec.Command(bin, "check", "--strict", path).CombinedOutput(); err != nil {
+		t.Errorf("check --strict %s: %v\n%s", path, err, out)
 	}
 }
 

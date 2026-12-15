@@ -188,6 +188,11 @@ outright, and can bind a public name that differs from the parameter's:
 | `@Header("Name")` | the `Name` request header |
 | `@Body` | the request body, even when the type would not be chosen as one |
 
+`@Body` on a `dict<string, any>` or `dict` parameter binds the parsed JSON
+object, and on `any` any JSON value; a form submission binds its fields. Such
+a body is not validated, so check its keys before use. Without `@Body`, those
+types receive the raw request dictionary.
+
 The argument defaults to the parameter's own name:
 
 <!-- doctest:fragment context=controller -->

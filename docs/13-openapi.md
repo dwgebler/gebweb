@@ -495,6 +495,8 @@ io.writeText("openapi.json", json.stringify(spec));
 
 Keep this generated file out of hand-edited source. Rebuild it from the same
 configured app you deploy, so auth schemes and discovered controllers agree.
+[`gebweb openapi`](15-cli.md#gebweb-openapi) writes the same document from the
+command line, as JSON or YAML.
 
 ## Reference
 

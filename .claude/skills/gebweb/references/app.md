@@ -1,6 +1,7 @@
 # Gebweb application reference
 
 <!-- doctest:strict -->
+<!-- doctest:package myapp -->
 
 The programming model of a Gebweb 1.15.1 application. Every example runs on
 both Geblang backends. Each section links its manual chapter, which has the
@@ -8,20 +9,30 @@ full option tables.
 
 ## Project layout and entry point
 
-`gebweb new` generates this shape; keep it in hand-written projects too:
+`gebweb new` generates this shape; keep it in hand-written projects too. Every
+module except `main` is named under the package namespace (the manifest
+`name`), as `<namespace>.<directory>.<file>`, which keeps clear of built-in
+module names such as `config`, `jobs` or `log`. A small app may keep flat
+modules in `src/` instead; `gebweb generate` follows whichever the manifest
+name implies (see the manual's Project layout chapter):
 
 ```text
 myapp/
-  geblang.yaml            package manifest, depends on gebweb
+  geblang.yaml            package manifest (name: myapp), depends on gebweb
   config/services.yaml    infrastructure: database, sessions, mail, ...
   .env                    local values (not committed); .env.example is
   .env.test               test values, read when GEBWEB_ENV=test
   migrations/             versioned SQL
   templates/              views (server-rendered apps)
   src/
-    app.gb                build(opts): the app; imports every controller module
-    main.gb               entry point: checks arguments, then gebweb.cli
-    *_controller.gb, ...  the application
+    main.gb               module main; checks arguments, then gebweb.cli
+    app.gb                module myapp.app; build(opts), imports every controller module
+    domain/               entities, data classes, domain services
+    storage/              repositories, seeders, factories
+    web/                  controllers, middleware, plugins, resources
+    background/           jobs, listeners, scheduled tasks, message handlers, mail
+    clients/              OpenAPI clients from gebweb generate client
+  tests/                  *_test.gb; geblang test tests/
 ```
 
 `build` is shared by the entry point and the tests, so a test gets the same
@@ -33,9 +44,9 @@ database:
   url: "sqlite::memory:"
 ```
 
-<!-- doctest:file status_controller.gb -->
+<!-- doctest:file web/status_controller.gb -->
 ```gb
-module status_controller;
+module myapp.web.status_controller;
 import db;
 import gebweb;
 
@@ -61,9 +72,9 @@ export class StatusController extends gebweb.Controller {
  * Builds the application.
  * @allowUnusedImports
  */
-module app;
+module myapp.app;
+import myapp.web.status_controller;
 import gebweb;
-import status_controller;
 
 export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
     return gebweb.setInfo(gebweb.app([], opts), {"title": "Status", "version": "1.0.0"});
@@ -73,13 +84,13 @@ export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
 <!-- doctest:run file=main.gb -->
 ```gb
 module main;
-import app;
+import myapp.app as application;
 import gebweb;
 import gebweb.cli as cli;
 
 export func main(list<string> args): int {
     cli.checkArgs(args, {"name": "status"});
-    gebweb.cli(app.build(), {"name": "status", "port": 8080});
+    gebweb.cli(application.build(), {"name": "status", "port": 8080});
     return 0;
 }
 ```
@@ -220,6 +231,9 @@ Manual: [dependency-injection](https://geblang.com/gebweb/docs/dependency-inject
 - `@Controller("/prefix")` on the class; `@Get`, `@Post`, `@Put`, `@Patch`,
   `@Delete`, `@Options(path)`, `@Route(method, path)` or
   `@Route(["GET", "POST"], path)` on methods. `@Get` also answers HEAD.
+- A routed path answers OPTIONS with 204 and `Allow` unless an `@Options`
+  route or CORS preflight answers it; `server.autoOptions: false` or
+  `gebweb.useAutoOptions(app, false)` restores 405.
 - Paths join as written: `@Post("")` is the prefix itself, `@Post("/")` adds
   a trailing slash. Path parameters are `{name}`.
 - A controller need not extend `gebweb.Controller`, but the response and
@@ -243,7 +257,7 @@ Each handler parameter is filled by the first rule that matches:
 4. `dict<string, gebweb.UploadedFile>`: the uploaded files.
 5. One of your classes, or a `list` of one: the body (JSON or form-encoded).
    At most one per handler.
-6. `gebweb.Request`, or `dict<string, any>` / `any` for the raw request dict.
+6. `gebweb.Request`, or `dict<string, any>` / `any` for the raw request dict; `@Body dict<string, any>` (or `@Body any`) is the parsed JSON body instead.
 7. Anything else: the query parameter of the same name; `list<T>` collects
    repeated keys; a default value makes it optional.
 

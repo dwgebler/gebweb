@@ -41,6 +41,21 @@ class FakeQueue {
     func close(): void {}
 }
 
+@Controller("/events")
+class EventsController {
+    gebweb.GebwebApp app;
+
+    func EventsController(gebweb.GebwebApp app) {
+        this.app = app;
+    }
+
+    @Post("")
+    func create(@Body dict<string, any> body): dict<string, any> {
+        gebweb.publishMessage(this.app, "events", body["text"]);
+        return {"queued": true};
+    }
+}
+
 class MessagingSectionTest extends test.Test {
     string dir = "";
 
@@ -194,6 +209,39 @@ class MessagingSectionTest extends test.Test {
     }
 
     @test
+    func publishMessageSendsToQueueAndTopicHandles(): void {
+        let app = gebweb.app([EventsController], {"docs": false, "config": false});
+        let queue = FakeQueue();
+        let topic = FakeQueue();
+        gebweb.useMessageQueue(app, "events", queue);
+        gebweb.useMessageTopic(app, "audit", topic);
+
+        let response = gebweb.TestClient(app).post("/events", {"text": "signed-up"});
+        gebweb.publishMessage(app, "audit", "logged");
+
+        response.assertStatus(200);
+        this.assertEquals(["signed-up"], queue.published);
+        this.assertEquals(["logged"], topic.published);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func publishMessageToAnUnknownHandleNamesTheDeclaredOnes(): void {
+        let app = gebweb.app([], {"docs": false, "config": false});
+        gebweb.useMessageQueue(app, "orders", FakeQueue());
+        let bare = gebweb.app([], {"docs": false, "config": false});
+
+        this.assertThrows(func(): void {
+            gebweb.publishMessage(app, "events", "x");
+        }, "gebweb: unknown messaging handle 'events' (declared: orders)");
+        this.assertThrows(func(): void {
+            gebweb.publishMessage(bare, "events", "x");
+        }, "gebweb: unknown messaging handle 'events' (declared: none)");
+        gebweb.shutdown(app);
+        gebweb.shutdown(bare);
+    }
+
+    @test
     func codeRegisteredHandleReplacesTheSection(): void {
         let app = this.configured("messaging:\n  orders:\n    url: \"amqp://guest:hush@127.0.0.1:1/\"\n    queue: orders\n");
         let fake = FakeQueue();
@@ -213,6 +261,18 @@ class MessagingSectionTest extends test.Test {
         string message = this.startError(app);
         this.assertContains(message, "gebweb: messaging handle 'orders' (amqp://guest:xxxxx@127.0.0.1:1/) failed to open");
         this.assertFalse(message.contains("hush"));
+    }
+
+    @test
+    func messagingEnabledFalseOpensNoHandles(): void {
+        string section = "  orders:\n    url: \"amqp://guest:hush@127.0.0.1:1/\"\n    queue: orders\n";
+        let off = this.configured("messaging:\n  enabled: false\n" + section);
+        let on = this.configured("messaging:\n  enabled: true\n" + section);
+
+        this.assertEquals("", this.startError(off));
+        this.assertContains(this.startError(on), "messaging handle 'orders'");
+        this.assertContains(this.loadError("messaging:\n  enabled:\n    url: \"kafka://h\"\n"), "messaging.enabled in " + this.file() + " must be a bool; enabled is reserved and cannot name a handle");
+        gebweb.shutdown(off);
     }
 
     @test

@@ -10,6 +10,7 @@ import async.sync as sync;
 import http;
 import io;
 import json;
+import gebweb.bans as bansmod;
 import gebweb.waf as wafmod;
 import gebweb.config as configmod;
 
@@ -225,6 +226,85 @@ export func redisCacheStore(dict<string, any> opts): RedisCacheStore {
     return RedisCacheStore(opts);
 }
 
+/* Ban scripts time windows and expiry by the Redis server clock so instances agree. KEYS: offences hash, ban key, index. */
+let BAN_OFFEND = "if redis.replicate_commands then redis.replicate_commands() end\nlocal t=redis.call('TIME')\nlocal now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)\nlocal g=ARGV[1]\nlocal win=tonumber(ARGV[2])\nlocal count=tonumber(redis.call('HGET',KEYS[1],g..':count') or '0')\nlocal start=tonumber(redis.call('HGET',KEYS[1],g..':start') or '0')\nif count==0 or now-start>=win then count=0; start=now end\ncount=count+1\nif count<tonumber(ARGV[3]) then\nredis.call('HSET',KEYS[1],g..':count',count,g..':start',start)\nif redis.call('PTTL',KEYS[1])<win then redis.call('PEXPIRE',KEYS[1],win) end\nreturn 0\nend\nredis.call('HDEL',KEYS[1],g..':count',g..':start')\nredis.call('SET',KEYS[2],ARGV[4],'PX',ARGV[5])\nredis.call('ZADD',KEYS[3],now+tonumber(ARGV[5]),ARGV[6])\nreturn count";
+let BAN_SET = "if redis.replicate_commands then redis.replicate_commands() end\nlocal t=redis.call('TIME')\nlocal now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)\nredis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2])\nredis.call('ZADD',KEYS[2],now+tonumber(ARGV[2]),ARGV[3])\nreturn 1";
+let BAN_GET = "local v=redis.call('GET',KEYS[1])\nif not v then return nil end\nreturn {v, redis.call('PTTL',KEYS[1])}";
+let BAN_UNBAN = "local n=redis.call('DEL',KEYS[1])\nredis.call('DEL',KEYS[2])\nredis.call('ZREM',KEYS[3],ARGV[1])\nreturn n";
+let BAN_LIST = "if redis.replicate_commands then redis.replicate_commands() end\nlocal t=redis.call('TIME')\nlocal now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)\nredis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',now)\nlocal out={}\nfor _,m in ipairs(redis.call('ZRANGE',KEYS[1],0,-1)) do\nlocal v=redis.call('GET',ARGV[1]..m)\nif v then table.insert(out,m); table.insert(out,v); table.insert(out,redis.call('PTTL',ARGV[1]..m)) end\nend\nreturn out";
+
+/** Bans shared through Redis: `<prefix>ban:<key>` with a TTL, offence counts in `<prefix>offences:<key>`, and an index for listing. */
+export class RedisBanStore implements bansmod.BanStore {
+    any pool;
+    string prefix;
+    any logger;
+
+    func RedisBanStore(dict<string, any> opts) {
+        this.pool = clientPool(opts);
+        this.prefix = (opts["prefix"] ?? "gebweb:bans:") as string;
+        this.logger = opts.get("logger");
+    }
+
+    /* Guards call this per request, so a Redis outage lets requests through rather than failing them. */
+    func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any> {
+        string entry = json.stringify({"guard": guard, "rule": rule, "reason": "", "hits": threshold});
+        try {
+            let count = this.run(BAN_OFFEND, [this.prefix + "offences:" + key, this.prefix + "ban:" + key, this.prefix + "index"], [guard, windowMs as string, threshold as string, entry, banMs as string, key]);
+            if ((count as int) == 0) {
+                return null;
+            }
+        } catch (Error e) {
+            this.warn("offend", e);
+            return null;
+        }
+        return this.get(key);
+    }
+
+    func ban(string key, dict<string, any> entry, int banMs): void {
+        this.run(BAN_SET, [this.prefix + "ban:" + key, this.prefix + "index"], [json.stringify(entry), banMs as string, key]);
+    }
+
+    func get(string key): ?dict<string, any> {
+        try {
+            let reply = this.run(BAN_GET, [this.prefix + "ban:" + key], []);
+            if (reply == null) {
+                return null;
+            }
+            let parts = reply as list<any>;
+            return bansmod.describe(key, json.parse(parts[0] as string) as dict<string, any>, parts[1] as int);
+        } catch (Error e) {
+            this.warn("get", e);
+            return null;
+        }
+    }
+
+    func unban(string key): bool {
+        return (this.run(BAN_UNBAN, [this.prefix + "ban:" + key, this.prefix + "offences:" + key, this.prefix + "index"], [key]) as int) > 0;
+    }
+
+    func list(): list<dict<string, any>> {
+        let flat = this.run(BAN_LIST, [this.prefix + "index"], [this.prefix + "ban:"]) as list<any>;
+        list<dict<string, any>> out = [];
+        for (let int i = 0; i + 2 < flat.length(); i = i + 3) {
+            out.push(bansmod.describe(flat[i] as string, json.parse(flat[i + 1] as string) as dict<string, any>, flat[i + 2] as int));
+        }
+        return out.sortBy(func(dict<string, any> e): string { return e["key"] as string; });
+    }
+
+    func shared(): bool {
+        return true;
+    }
+
+    func run(string source, list<string> keys, list<string> args): any {
+        return this.pool.withClient(func(any c): any { return c.eval(source, keys, args); });
+    }
+
+    func warn(string op, any e): void {
+        string msg = "gebweb.RedisBanStore ${op}: redis error (failing open): ${e}";
+        if (this.logger != null) { (this.logger as callable)(msg); } else { io.println(msg); }
+    }
+}
+
 /* Atomic token-bucket timed by the Redis server clock so skewed instances agree; ARGV=rate,burst,req; 1=allow 0=deny. */
 let TOKEN_BUCKET = "if redis.replicate_commands then redis.replicate_commands() end\nlocal rate=tonumber(ARGV[1])\nlocal burst=tonumber(ARGV[2])\nlocal req=tonumber(ARGV[3])\nlocal t=redis.call('TIME')\nlocal now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)\nlocal d=redis.call('HMGET',KEYS[1],'tokens','ts')\nlocal tokens=tonumber(d[1])\nlocal ts=tonumber(d[2])\nif tokens==nil then tokens=burst; ts=now end\nlocal elapsed=now-ts\nif elapsed<0 then elapsed=0 end\ntokens=math.min(burst, tokens+(elapsed/1000.0)*rate)\nlocal allowed=0\nif tokens>=req then tokens=tokens-req; allowed=1 end\nredis.call('HMSET',KEYS[1],'tokens',tokens,'ts',now)\nredis.call('PEXPIRE',KEYS[1], math.ceil((burst/rate)*1000)+1000)\nreturn allowed";
 
@@ -232,18 +312,29 @@ let TOKEN_BUCKET = "if redis.replicate_commands then redis.replicate_commands() 
  * Opts: address, poolSize, password, db (or pool for a shared RedisPool), perSecond (10), burst (perSecond*2),
  * keyFn (default clientIp), message, failOpen (default true), prefix ("rl:"), logger. */
 export func redisRateLimit(dict<string, any> opts): callable {
-    /* Optional pool key: pass a pre-built RedisPool to share across backends. */
-    let pool = opts.contains("pool") ? (opts["pool"] as RedisPool) : RedisPool(opts);
-    int perSecond = opts.contains("perSecond") ? (opts["perSecond"] as int) : 10;
-    int burst = opts.contains("burst") ? (opts["burst"] as int) : perSecond * 2;
-    string prefix = opts.contains("prefix") ? (opts["prefix"] as string) : "rl:";
-    string message = opts.contains("message") ? (opts["message"] as string) : "rate limit exceeded";
-    bool failOpen = opts.contains("failOpen") ? (opts["failOpen"] as bool) : true;
-    any logger = opts.contains("logger") ? opts["logger"] : null;
+    string label = "redisRateLimit";
+    wafmod.rejectUnknownOptions(label, opts, ["address", "burst", "db", "failOpen", "keyFn", "logger", "message", "password", "perSecond", "pool", "poolSize", "prefix", "tls"]);
+    if (opts.contains("pool") && !(opts["pool"] instanceof RedisPool)) {
+        throw ValueError(label + ": pool must be a RedisPool");
+    }
+    if (!opts.contains("pool") && !(opts.get("address") instanceof string)) {
+        throw ValueError(label + ": address (host:port) or pool is required");
+    }
+    if (opts.contains("failOpen") && !(opts["failOpen"] instanceof bool)) {
+        throw ValueError(label + ": failOpen must be a bool");
+    }
+    int perSecond = wafmod.optionInt(label, opts, "perSecond", 10, 1, wafmod.MAX_COUNT);
+    int burst = wafmod.optionInt(label, opts, "burst", perSecond * 2, 1, wafmod.MAX_COUNT);
+    string prefix = wafmod.optionString(label, opts, "prefix", "rl:");
+    string message = wafmod.optionString(label, opts, "message", "rate limit exceeded");
+    bool failOpen = (opts.get("failOpen") ?? true) as bool;
+    any logger = wafmod.optionCallable(label, opts, "logger");
     callable keyFn = func(any request): string {
         return wafmod.networkKey(request.clientIp());
     };
-    if (opts.contains("keyFn")) { keyFn = opts["keyFn"] as callable; }
+    if (opts.contains("keyFn")) { keyFn = wafmod.optionCallable(label, opts, "keyFn") as callable; }
+    /* Optional pool key: pass a pre-built RedisPool to share across backends. */
+    let pool = opts.contains("pool") ? (opts["pool"] as RedisPool) : RedisPool(opts);
     /* Capture pool/perSecond/burst/prefix/message/failOpen/logger/keyFn for closure. */
     let _pool = pool;
     int _ps = perSecond;

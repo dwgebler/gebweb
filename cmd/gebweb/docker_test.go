@@ -24,11 +24,12 @@ func TestGenerateDockerPerDB(t *testing.T) {
 		wantImage  string // expected db image, "" for sqlite (no db service)
 		wantVolume string
 		wantHealth bool
+		wantPort   string
 	}{
-		{"sqlite", "", "appdata:", false},
-		{"postgres", "image: postgres:16", "dbdata:", true},
-		{"pgvector", "image: pgvector/pgvector:pg16", "dbdata:", true},
-		{"mysql", "image: mysql:8", "dbdata:", true},
+		{"sqlite", "", "      - ./var/data:/data\n", false, ""},
+		{"postgres", "image: postgres:16", "dbdata:", true, "\"5432:5432\""},
+		{"pgvector", "image: pgvector/pgvector:pg16", "dbdata:", true, "\"5432:5432\""},
+		{"mysql", "image: mysql:8", "dbdata:", true, "\"3306:3306\""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.db, func(t *testing.T) {
@@ -50,8 +51,11 @@ func TestGenerateDockerPerDB(t *testing.T) {
 			}
 
 			cm := readFile(t, filepath.Join(dir, "compose.yaml"))
-			if !strings.Contains(cm, "${GEBWEB_PORT:-9000}:${GEBWEB_PORT:-9000}") {
-				t.Errorf("compose missing port mapping:\n%s", cm)
+			if tc.db == "sqlite" && !fileExists(filepath.Join(dir, "var", "data")) {
+				t.Error("sqlite needs var/data created for the bind mount")
+			}
+			if !strings.Contains(cm, "      - \"${GEBWEB_PORT:-9000}:9000\"\n") || !strings.Contains(cm, "    environment:\n      GEBWEB_PORT: \"9000\"\n") {
+				t.Errorf("compose must publish ${GEBWEB_PORT} onto the fixed container port 9000:\n%s", cm)
 			}
 			if !strings.Contains(cm, "- .env") {
 				t.Errorf("compose missing env_file:\n%s", cm)
@@ -69,6 +73,9 @@ func TestGenerateDockerPerDB(t *testing.T) {
 				}
 				if !strings.Contains(cm, "condition: service_healthy") {
 					t.Errorf("compose missing depends_on healthcheck gate:\n%s", cm)
+				}
+				if !strings.Contains(cm, "    ports:\n      - "+tc.wantPort+"\n") {
+					t.Errorf("compose does not publish the db port %s for host migrations:\n%s", tc.wantPort, cm)
 				}
 			}
 			if tc.wantHealth && !strings.Contains(cm, "healthcheck:") {
@@ -150,7 +157,7 @@ func TestGenerateDockerIgnoresSecretsAndDatabases(t *testing.T) {
 		t.Fatal(err)
 	}
 	ignore := readFile(t, ".dockerignore")
-	for _, line := range []string{".env", ".env.*", "!.env.example", "config/secrets.key", "config/secrets/*.key", "*.key", "*.db"} {
+	for _, line := range []string{".env", ".env.*", "!.env.example", "config/secrets.key", "config/secrets/*.key", "*.key", "*.db", "var/"} {
 		if !strings.Contains("\n"+ignore, "\n"+line+"\n") {
 			t.Errorf(".dockerignore lacks %q:\n%s", line, ignore)
 		}

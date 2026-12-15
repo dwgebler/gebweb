@@ -541,6 +541,10 @@ Overlay dictionaries merge recursively. Other values, including lists, replace
 the base value. Loading occurs at setup; changing `GEBWEB_ENV` does not reload
 existing configuration or reconstruct services.
 
+[`gebweb config --env NAME`](15-cli.md#gebweb-config) prints the merged result
+for an environment, with each marker beside the value it resolved to and
+secrets masked.
+
 ## Imports
 
 Imports are processed in order, followed by the importing file's own values,
@@ -1004,6 +1008,7 @@ function's options:
 | `session` | `useSession(app)` | see [Session stores](24a-session-stores.md#choosing-the-store-in-configuration); the store injects as `web.session.SessionStore` |
 | `features` | `useFeatures(app)` | see [Feature flags](31a-feature-flags.md#stores-and-caching) |
 | `locks` | `useLocks(app)` | see [Distributed locks](18a-distributed-locks.md#configuration) |
+| `bans` | `useBans(app)` | `driver` (`memory` or `redis`), `syncSeconds`, and for redis `prefix` and the client keys; see [Manage bans](27a-waf.md#manage-bans) |
 | `broadcast` | `useBroadcast(app)` | see [WebSockets and SSE](11-websockets-and-sse.md#configuring-the-shared-hub) |
 | `jobs` | `useJobs(app)` | see [Background jobs](18-background-jobs.md#configuration) |
 | `scheduler` | `useScheduler(app)` | see [Background jobs](18-background-jobs.md#configuration) |
@@ -1011,6 +1016,11 @@ function's options:
 | `transactions` | `useTransactions(app)` | see [Transactions](06c-transactions.md#configuration) |
 | `security` | `useSecurity(app)` | see [Security](27-security.md#configuration) |
 | `requestContext` | `useRequestContext(app)` | none; see [Middleware](09-middleware.md#configuration) |
+| `server` | read by `gebweb.cli`, `serve` and `listen`; `autoOptions` by the dispatcher | `autoOptions` (see [Routing](02-routing.md#options)), `trustedProxies`, `maxConcurrent`, `queueSize`, `onOverload`, the read, write and WebSocket timeouts; code options override per key; see [Deployment](37-deployment.md#options-and-precedence) |
+| `cors` | `useCors(app)` | `origin` (string or list), `methods`, `headers`, `credentials`, `maxAge`; see [CORS](09-middleware.md#cors) |
+| `rateLimit` | `useRateLimit(app)` | `perSecond`, `burst`, `message`, `driver` (`memory` or `redis`), for redis `client`, `prefix`, `failOpen`, and `hooks`; see [Rate limiting](09-middleware.md#rate-limiting) |
+| `abuseGuard` | `useAbuseGuard(app)` | the `abuseGuard` options, `blocklist: true` and `hooks`; see [WAF](27a-waf.md#configuration) |
+| `waf` | `useWaf(app)` | the `waf` options, `blocklist: true`, `checks` and `hooks`; see [WAF](27a-waf.md#configuration) |
 | `admissionControl` | `useAdmissionControl(app, opts)` | `maxConcurrent` |
 | `maxBodyBytes` | `useMaxBodyBytes(app, maxBytes)` | `maxBytes` (required) |
 | `etag` | `useEtag(app)` | `minBytes`, `maxBytes`, `weak` |
@@ -1030,9 +1040,9 @@ function's options:
 The endpoint sections (`health`, `ops`, `metrics`, `jwks`) mount their routes
 when the file loads, so `gebweb routes`, the route table and the OpenAPI
 document list them without starting the app. The other sections start in
-dependency order: stores (`session`, `features`, `locks`), then
+dependency order: stores (`session`, `features`, `locks`, `bans`), then
 infrastructure (`jobs`, `scheduler`, `events`, `broadcast`, `transactions`),
-the request pipeline (`security`, `requestContext`, `admissionControl`,
+the request pipeline (`security`, `cors`, `abuseGuard`, `rateLimit`, `waf`, `requestContext`, `admissionControl`,
 `maxBodyBytes`, `etag`, `serverTiming`, `i18n`, `tenant`), views (`views`,
 `staticAssets`, `csrf`, `profilerBar`), auth (`auth_flows`, `auth`,
 `permissions`, `userScope`, `roleExtractor`, `securitySchemes`, `oidc`,
@@ -1109,7 +1119,7 @@ true
   probe instances) have no key; pass them in a `use*` call instead.
 - A feature used before startup applies its section on that first use, once,
   even from concurrent tasks: `registerJobHandlers` and `enqueue` (`jobs`),
-  `publish` (`events`), `flags` (`features`), `locks`, `gebweb.view` and a
+  `publish` (`events`), `flags` (`features`), `locks`, `bans`, `gebweb.view` and a
   template `Mailable` (`views`), `gebweb.t` (`i18n`), `subscribeWebhook` and
   `dispatchWebhook` (`webhooks`), `signedUrl` (`signedUrls`, else `csrf`),
   `broadcastHub` (`broadcast`), `database` (`transactions`), `authenticate`
@@ -1123,30 +1133,37 @@ true
 
 ### Middleware order
 
-Middleware a section installs runs ahead of every middleware the
-application registers with `gebweb.before`, `gebweb.use` or `gebweb.after`,
-wherever those calls are, in this fixed order:
+Framework middleware runs at a fixed priority, whether a section or a `use*`
+call in code installs it. Higher runs earlier in the request phase and later
+in the response phase. Application middleware registered without a priority
+is `0`, so it runs inside all of them:
 
-| Step | Request phase | Response phase |
-|------|---------------|----------------|
-| 1 | `admissionControl` sheds load | |
-| 2 | `maxBodyBytes` rejects large bodies; `staticAssets` serves files | |
-| 3 | `requestContext` assigns the request id | `requestContext` adds `X-Request-Id` (last) |
-| 4 | `serverTiming` starts timing | `serverTiming` adds `Server-Timing` |
-| 5 | `security` creates the CSP nonce | `security` adds the security headers |
-| 6 | | `etag` adds `ETag` or answers 304 |
-| 7 | | `session` clears flash and form state |
-| 8 | `i18n` picks the locale | |
-| 9 | `tenant` resolves the tenant | |
-| 10 | `profilerBar` starts its timer | `profilerBar` injects the bar (first) |
-| 11 | application middleware | application middleware |
+| Priority | Request phase | Response phase |
+|----------|---------------|----------------|
+| | `admissionControl` sheds load | |
+| | `maxBodyBytes` rejects large bodies; `staticAssets` serves files | |
+| 1100 | `requestContext` assigns the request id | `requestContext` adds `X-Request-Id` (last) |
+| 1000 | `serverTiming` starts timing | `serverTiming` adds `Server-Timing` |
+| 900 | `security` creates the CSP nonce | `security` adds the security headers |
+| 850 | `cors` answers preflights | `cors` adds the CORS headers |
+| 800 | `abuseGuard` refuses banned clients and probes | |
+| 700 | `rateLimit` answers 429 when the bucket is empty | |
+| 600 | `waf` inspects the request | |
+| 500 | | `etag` adds `ETag` or answers 304 |
+| 400 | | `session` clears flash and form state |
+| 300 | `i18n` picks the locale | |
+| 200 | `tenant` resolves the tenant | |
+| 100 | `profilerBar` starts its timer | `profilerBar` injects the bar (first) |
+| 0 | application middleware | application middleware |
 
-Steps 1 and 2 run in the dispatcher before any middleware. The response
-phase runs from step 11 back to step 3, so every section header lands on the
-final response and the ETag covers the body the application middleware
-produced. CSRF checks run at the route, after all middleware. A `use*` call
-in code installs its middleware where the call is, among the application
-middleware.
+The first two rows run in the dispatcher before any middleware. The response
+phase runs from priority 0 back up to 1100, so every section header lands on
+the final response and the ETag covers the body the application middleware
+produced. CSRF checks run at the route, after all middleware.
+
+A section's `priority` key moves its middleware, and application middleware
+can take any priority, including one between two framework entries; see
+[Order and priority](09-middleware.md#order-and-priority).
 
 `httpClients` and `database` are not feature sections: `httpClients`
 registers named clients when the file loads, and `database` is described
@@ -1182,6 +1199,10 @@ can. A constructor DI cannot satisfy fails startup, naming the key.
 | `oidc` | `userResolver` | `OidcUserResolver` | `resolve(dict<string, any> claims, OidcProvider provider): ?dict<string, any>` |
 | `auth_flows` | `provider` | `UserProvider` | see [Account flows](40a-account-flows.md#connect-your-user-store) |
 | `health` | `checks` | a list of classes with `@HealthCheck` methods | - |
+| `waf` | `checks` | a map of check name to `WafCheck` class | `check(Request request): any` (null passes) |
+| `waf` | `hooks.onBlock` | `WafMatchHook` | `onMatch(Request request, dict<string, any> hit): void` |
+| `waf`, `abuseGuard`, `rateLimit` | `hooks.keyFn` | `ClientKey` | `key(Request request): string` |
+| `abuseGuard` | `hooks.onBan` | `BanHook` | `onBan(string key): void` |
 
 The interfaces are on `gebweb` (`gebweb.ApiKeyResolver`, ...). Each mirrors
 the callable the matching `use*` call takes, and that call also accepts an
@@ -1190,7 +1211,7 @@ extractor function. The sections and their equivalent calls:
 
 | Section | Same as | Other keys |
 |---------|---------|------------|
-| `auth` | `useAuth(app, user, authenticators)` | `challenge`, `defaultScheme`; see [Authentication](40-authentication.md#configuration) |
+| `auth` | `useAuth(app, user, authenticators)` | `challenge`, `defaultScheme`, `loginPath`; see [Authentication](40-authentication.md#configuration) |
 | `permissions` | `usePermissions(app, extractor)` | |
 | `roleExtractor` | `useRoleExtractor(app, extractor)` | |
 | `userScope` | `useUserScope(app, extractor)` | |
@@ -1625,8 +1646,8 @@ section.
 
 The `redis` section builds one connection pool per client: the default from
 `url` and `poolSize`, and a named one for each entry of `clients`. Every
-Redis-backed store (sessions, feature flags, locks, the broadcast backplane,
-the cache and the idempotency store) uses the default client unless its
+Redis-backed store (sessions, feature flags, locks, bans, the broadcast
+backplane, the cache and the idempotency store) uses the default client unless its
 section names another with `client`; a store's own `address` or `pool` keys
 still take precedence. Clients connect when the app starts, so a wrong
 address fails before serving, and close at shutdown after the shutdown hooks,
@@ -1681,6 +1702,12 @@ options of `messaging.connect` or `messaging.topic`. `MESSAGING_<NAME>_URL`
 then replace all three; SNS also takes `endpoint`. `stomp+ssl://` connects to
 the broker over TLS (default port 61614); a STOMP handle's `tls` key takes the
 same mapping as a Redis client's, or `true` to use TLS with a `stomp://` URL.
+`enabled` is the section's switch, not a handle name: `enabled: false`
+opens no handles, which lets an environment overlay turn the broker off.
+Discovery then leaves `@OnMessage` handlers unregistered, logging their class
+names at info level, so the app still starts; `gebweb.publishMessage` and
+`gebweb.runMessageWorker` fail naming the switch. A handle registered in code
+still works.
 
 ```yaml
 messaging:

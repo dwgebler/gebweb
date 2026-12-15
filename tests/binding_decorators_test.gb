@@ -39,6 +39,33 @@ class DecoratedController {
     }
 }
 
+class UntypedBodyController {
+    @Post("/notes")
+    func note(@Body dict<string, any> body): dict<string, any> {
+        return {"keys": body.keys().sorted()};
+    }
+
+    @Post("/notes/with-request")
+    func withRequest(@Body dict<string, any> body, gebweb.Request request): dict<string, any> {
+        return {"keys": body.keys().sorted(), "path": request.path()};
+    }
+
+    @Post("/notes/named-request")
+    func namedRequest(@Body dict<string, any> request): dict<string, any> {
+        return {"keys": request.keys().sorted()};
+    }
+
+    @Post("/values")
+    func value(@Body any body): dict<string, any> {
+        return {"value": body};
+    }
+
+    @Post("/raw")
+    func raw(dict<string, any> req): dict<string, any> {
+        return {"raw": req.contains("headers")};
+    }
+}
+
 func buildApp(): any {
     return gebweb.app([DecoratedController]);
 }
@@ -84,6 +111,50 @@ class RoutingDecoratorsTest extends test.Test {
         r.assertStatus(200);
         this.assertEquals(7, r.json()["id"]);
         this.assertEquals("widget", r.json()["name"]);
+    }
+
+    @test
+    func bodyDecoratorOnADictBindsTheParsedJsonObject(): void {
+        let client = gebweb.TestClient(gebweb.app([UntypedBodyController]));
+
+        let sole = client.post("/notes", {"text": "hi", "tag": "a"});
+        let mixed = client.post("/notes/with-request", {"text": "hi"});
+        let named = client.post("/notes/named-request", {"text": "hi"});
+        let form = client.form("/notes", {"text": "hi"});
+
+        this.assertEquals(["tag", "text"], sole.json()["keys"]);
+        this.assertEquals({"keys": ["text"], "path": "/notes/with-request"}, mixed.json());
+        this.assertEquals(["text"], named.json()["keys"]);
+        this.assertEquals(["text"], form.json()["keys"]);
+    }
+
+    @test
+    func bodyDecoratorOnAnyBindsAnyJsonValue(): void {
+        let client = gebweb.TestClient(gebweb.app([UntypedBodyController]));
+
+        let response = client.post("/values", [1, 2]);
+
+        this.assertEquals([1, 2], response.json()["value"]);
+    }
+
+    @test
+    func bodyDecoratorOnADictRejectsANonObjectOrBadJson(): void {
+        let client = gebweb.TestClient(gebweb.app([UntypedBodyController]));
+
+        let array = client.post("/notes", [1]);
+        let broken = client.request("POST", "/notes", "{bad", {"Content-Type": "application/json"});
+
+        array.assertStatus(400);
+        this.assertEquals("request body must be a JSON object", array.json()["detail"]);
+        broken.assertStatus(400);
+        this.assertContains(broken.json()["detail"] as string, "invalid JSON body");
+    }
+
+    @test
+    func undecoratedDictStillReceivesTheRawRequest(): void {
+        let client = gebweb.TestClient(gebweb.app([UntypedBodyController]));
+
+        this.assertEquals(true, client.post("/raw", {"a": 1}).json()["raw"]);
     }
 
     @test

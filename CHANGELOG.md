@@ -1,5 +1,243 @@
 # Gebweb changelog
 
+## 1.16.0
+
+Requires Geblang 1.53.0 or later.
+
+### Added
+
+- `gebweb.publishMessage(app, name, payload)` publishes to a queue or topic
+  handle declared in the `messaging` section or registered in code.
+- `gebweb new` asks about trusted proxies (`--trusted-proxies none|private|LIST`,
+  written to `server.trustedProxies`) and generates a GitHub Actions workflow
+  that checks the project and runs its tests on both runtimes (`--no-ci` to
+  skip).
+- `gebweb generate test` and `generate resource` build the app through
+  `tests/support/test_app.gb` when the project has it, so generated tests get
+  the same tables and configuration as the project's own; the resource test
+  posts through `test_app.Visitor`. Projects without the helper keep the
+  inline setup.
+- The `auth` section (and `useAuth`) take `loginPath`: a failed
+  authentication on a request that prefers HTML redirects there with 303,
+  while API clients keep the 401. `onFailure` still wins when set; a path
+  that is not local fails at startup. Generated app projects with accounts
+  set it to `/auth/login`.
+- `gebweb new --with LIST` (or the interactive "Configure more services?"
+  question) adds services: named connections, Redis, jobs, a scheduler, a
+  RabbitMQ, Kafka, SQS or STOMP broker, logging sinks, a mailer, file or S3
+  storage, an LLM client, encrypted production secrets, metrics,
+  translations and user accounts. Each writes its configuration, a working
+  sample and a test that needs no running services; jobs and brokers add
+  `src/worker.gb`, and `--docker` adds the backing services to
+  `compose.yaml`.
+- `gebweb config [--env NAME] [--section NAME] [--json]` prints the loaded
+  configuration with each marker beside its value and secrets masked.
+- `gebweb openapi [--out FILE] [--format json|yaml]` exports the OpenAPI
+  document without starting the app.
+- `gebweb bans list|ban|unban` manages WAF and abuse-guard bans in a shared
+  (Redis) ban store.
+- `@Waf(opts)` on a handler or controller narrows the WAF for that route with
+  the scope keys (`skip`, `rules`, `targets`, `actions`) and field or header
+  exclusions. The `waf` section and `useWaf` read it; `gebweb.waf` takes
+  `"routes": app`. `gebweb doctor` notes `@Waf` routes no WAF reads.
+- A `server` section for the listener options: `trustedProxies`,
+  `maxConcurrent`, `queueSize`, `onOverload` and the read, write and WebSocket
+  timeouts. `gebweb.cli`, `serve` and `listen` apply it; options given in
+  code override it key by key, and `GEBWEB_TRUSTED_PROXIES` or
+  `--trusted-proxies` still replace `trustedProxies`.
+- `cors` and `rateLimit` sections, with `gebweb.useCors` and
+  `gebweb.useRateLimit`. CORS installed this way runs ahead of the request
+  guards, so preflights are answered first and refusals carry CORS headers.
+  The rate limit section uses the in-memory or the Redis limiter and takes a
+  `hooks.keyFn` class.
+- CORS `origin` accepts a list: a matching request origin is echoed with
+  `Vary: Origin`, and other origins get no CORS headers. Applies to
+  `gebweb.cors`, `@Cors` and the section.
+- Ban logging: the WAF and the abuse guard log one line when a ban starts
+  (`[waf] ban ...`, `[abuseGuard] ban ...`). `gebweb.abuseGuard` takes a
+  `logger` option; the `abuseGuard` section and `useAbuseGuard` default to the
+  app logger at `warn`, like the WAF.
+- Middleware priorities: `gebweb.before`, `use` and `after` take
+  `{"priority": n, "name": s}`. Higher runs earlier in the request phase and
+  later in the response phase; equal priorities keep registration order.
+- `req.skipMiddleware(names...)` skips named later middleware for the rest of
+  the request, framework or application.
+- `@Middleware({"priority": n, "name": s})` registers a class implementing the
+  new `gebweb.RequestMiddleware` or `gebweb.ResponseMiddleware` interfaces,
+  found by `gebweb.discover` and built through the container.
+- `@Middleware(SomeClass, ...)` on a controller or method runs middleware
+  classes for those routes only.
+- Framework middleware sections accept a `priority` key.
+- WAF `targets` chooses what each signature set scans: `path`, `query`,
+  `queryNames`, `body`, `headers`, `cookies`, or one `query:NAME`,
+  `body:NAME` (a JSON key, or a dotted path), `header:NAME` or `cookie:NAME`.
+- WAF `mode: "count"` and per-rule `actions` (`block`, `log`, `count`). A
+  `log` or `count` match no longer stops checking, so later rules can still
+  block; each rule is reported once per request. Hits and log lines carry the
+  action.
+- WAF `scopes` adjust rules, targets and actions for requests matching
+  `paths`, `methods` or `ips`, with `skip` and `rules` lists.
+- WAF `metrics: app` counts every match as
+  `gebweb_waf_matches_total{rule,target,action}` in the app's metrics output.
+- WAF protocol checks `encodedSlash` and `encodedTraversal` (on by default)
+  and `pathNormalized` (off by default) inspect the raw path as sent.
+- `gebweb.bans(app)`: a ban registry with `list`, `get`, `ban` and `unban`.
+  Guards given `"bans": app` keep their bans there and refuse keys banned by
+  either guard; each still counts offences against its own threshold. Bans
+  publish `gebweb.ban` and `gebweb.unban` on the event bus. `unban` also
+  clears offence counts and the connection blocklist entry.
+- `waf` and `abuseGuard` sections, with `gebweb.useWaf(app, opts)` and
+  `gebweb.useAbuseGuard(app, opts)`: the guards install at their framework
+  priority and share the app's bans; the WAF counts matches in the app's
+  metrics and logs through the app logger. `checks` and `hooks` name classes
+  implementing `WafCheck`, `WafMatchHook`, `ClientKey` and `BanHook`, built by
+  DI. `gebweb.wafRuleSet` and `gebweb.wafCheck` add to the section from code.
+  Patterns in `waf.ruleSets` and `abuseGuard.badPaths` are taken literally.
+- `gebweb new` asks for a security profile (`--security minimal | standard |
+  strict`, default `standard`) and then about each item: the abuse guard and
+  WAF sections, a per-client rate limit and, for an API, CORS. Every project
+  also gets an example `@Middleware` class, `src/audit_middleware.gb`.
+- `blocklist: true` bans into the app's connection blocklist,
+  `gebweb.blocklist(app)`, which `gebweb.cli`, `serve` and `listen` pass as
+  `ipBlocklist`; `gebweb doctor` prints it as a note.
+- `bans` section and `gebweb.useBans(app, store, opts)`: keep bans in memory
+  (default) or Redis (`driver: redis`), shared between instances, which
+  resync their connection blocklists every `syncSeconds` (default 30).
+- WAF `maxScanBytes` (default 1 MiB) bounds signature scanning: a larger body
+  is not scanned and reports a `scanLimit` match, which logs unless `actions`
+  sets `block` or `count`. Zero scans every body.
+- `Request.rawPath()` returns the path as the client sent it; the TestClient
+  passes the raw request path through.
+
+### Changed
+
+- `OPTIONS` to a routed path answers `204` with `Allow` instead of `405`,
+  through a route gebweb adds for each path, so middleware headers, logs and
+  metrics apply as for any response, and every `405` lists `OPTIONS`.
+  `@Options` routes and CORS preflights answer as before.
+  `server.autoOptions: false` or `gebweb.useAutoOptions(app, false)`, read at
+  startup, restores the old answer.
+- Breaking: `gebweb.cors`, `@Cors`, `gebweb.rateLimit` and
+  `gebweb.redisRateLimit` validate their options: an unknown option, a wrong
+  type, an out-of-range value, an origin with a path, or `credentials: true`
+  with origin `*` raises `ValueError` when the middleware is built.
+- A WAF `logger` that throws is ignored instead of failing the request.
+- The WAF chapter covers both request guards: client identity, a YAML quick
+  start, rolling out, tuning, bans, the abuse guard, limits and the built-in
+  lists. The middleware chapter keeps short summaries. The database
+  connections chapter gains a multiple-databases section.
+- Breaking: `gebweb new` names every module under the package namespace and
+  groups them by concern: `src/domain/`, `src/storage/`, `src/web/` and
+  `src/background/`, with `module <namespace>.<directory>.<file>;`, and moves
+  the tests to `tests/`. The namespace defaults to the project name (`my-app`
+  becomes `my_app`); `--namespace` sets it, and a name Geblang already
+  provides, such as `log`, is refused. `src/main.gb` stays `module main;`.
+- Breaking: `gebweb generate` follows the project layout. When the manifest
+  name is a namespace, each kind goes to its concern directory with a
+  namespaced module and tests go to `tests/`; otherwise files stay flat in
+  `src/`. Generated tests use `setUp` and `tearDown`.
+- Breaking: `gebweb generate client` writes `src/clients/<name>_client.gb`
+  with `module <namespace>.clients.<name>_client;` (flat
+  `src/<name>_client.gb` with `module <name>_client;` without a namespace).
+  The file name is snake_case: `OrderService` gives `order_service_client.gb`,
+  where it used to give `orderService_client.gb` and no module declaration.
+- New Project layout chapter: one file, flat modules, namespaced modules by
+  concern or by business area, discovery and tests. The tutorials and the
+  bookmarks example use the namespaced layout, with test helpers under
+  `<namespace>.tests`.
+- Breaking: `gebweb generate middleware <Name>` writes a `@Middleware` class
+  implementing both phases, found by discovery once imported, in place of the
+  request and response functions with an `install(app)` helper.
+- Breaking: framework middleware (`requestContext`, `serverTiming`,
+  `security`, `etag`, `session`, `i18n`, `tenant`, `profilerBar`) runs at its
+  framework priority whether a section or a `use*` call installs it. Before, a
+  `use*` call in code installed its middleware where the call was, so
+  application middleware registered earlier ran outside it.
+
+- Breaking: `gebweb.waf` and `gebweb.abuseGuard` validate their options when
+  called. An unknown option, a value of the wrong type or out of range, an
+  unknown `mode`, an incomplete `ban`, or a malformed
+  `allowIps`/`denyIps` entry raises `ValueError` at startup. Before, typos were
+  ignored, `mode: "monitor"` blocked, an incomplete `ban` failed on the first
+  matching request, and malformed IP entries were logged and dropped.
+- The abuse guard's `allowIps` accepts CIDR ranges. With a custom `keyFn`,
+  entries that are not addresses still match keys exactly.
+- `gebweb.waf.ipInCidr` and `ipMatchesAny` use `net.IpSet`, so an IPv4-mapped
+  IPv6 address matches its IPv4 range.
+- WAF scanners for exclusion combinations are built on first use. Many custom
+  rule sets with exclusions no longer take seconds to construct.
+- Breaking: WAF signatures no longer scan header values by default; add
+  `headers` or `header:NAME` to a set's `targets` to scan them. Cookies are now
+  parsed, each name and value scanned. `sqli` and `xss` also scan the decoded
+  path.
+- Breaking: custom `ruleSets` scan `query`, `body` and `cookies` by default,
+  not headers.
+- WAF `ban.windowSeconds` (default 600): offences older than the window stop
+  counting. Before, WAF offences never expired, so a client was banned once
+  it reached `threshold` blocked requests over any length of time.
+- WAF `mode` also accepts `count`; the `ValueError` for an unknown mode names
+  all three.
+- Breaking: abuse guard probe paths match on segment boundaries: a probe
+  starts at a segment and ends at `/`, `.` or the end of the path, so
+  `/.envelope` no longer counts while `/.env.local` still does. The guard also
+  checks the raw path decoded once. `match: "substring"` restores the old
+  matching.
+
+### Fixed
+
+- `@Waf` applies only to requests its own route serves. Before, a request to
+  an undecorated route that a `@Waf` parameter route also matched (such as
+  `/docs/new` beside `/docs/{slug}` in another controller, an API resource,
+  or a health endpoint) took that route's skips, actions and exclusions.
+- HEAD works wherever GET does. API resource list and read routes,
+  `/openapi.json`, `/docs` and the health and metrics endpoints answered HEAD
+  with 405; they now mirror GET as `@Get` routes always have.
+- `@Body` on a `dict<string, any>`, `dict` or `any` parameter binds the
+  parsed request body, as documented. Before, a sole such parameter received
+  the raw request dictionary, and one beside other parameters answered 400.
+  A dict parameter answers 400 when the body is not a JSON object, and
+  OpenAPI documents the body as an object.
+- The `redis` and `messaging` sections accept `enabled`, as the other backend
+  sections do: `enabled: false` (or a marker resolving to it) leaves Redis
+  clients unbuilt and broker handles unopened. Before, `redis` rejected the
+  key and `messaging` read it as a handle name. `enabled` can no longer name a
+  messaging handle. With messaging switched off, discovered `@OnMessage`
+  handlers are left unregistered (logged at info) instead of failing startup,
+  and publishing or the message worker fail naming the switch.
+- `gebweb.workerCli`, `runWorker`, `runMessageWorker` and `tickScheduler` run
+  discovery before they start, as serving does. Before, a worker entry point
+  that did not also serve or build a test client registered no
+  `@Tag("job.handler")`, `@Tag("message.handler")` or `@Tag("scheduled")`
+  classes, so its jobs failed with "no handler registered".
+- Job workers log queue events through the app logger: a retried, failed or
+  lost job, a store error and a failed schedule at warn with the job's id,
+  name, attempt and error; successful work logs nothing. Before, a failing
+  job was retried and dead-lettered without a log line.
+- `gebweb docker` (and `--docker`) compose files can be migrated: the
+  PostgreSQL and MySQL services publish their port, and SQLite keeps its file
+  in `./var/data`, mounted at `/data`, instead of a named volume. Before,
+  nothing could run `gebweb migrate up` against the database the container
+  used.
+- Generated `compose.yaml` publishes `${GEBWEB_PORT}` onto the container's
+  fixed port. Before, a `GEBWEB_PORT` set in the shell moved the published
+  port while the app kept listening on the `.env` value, so nothing answered.
+- `gebweb new --type app` writes `migrations/002_create_sessions.sql`: the
+  scaffold's `session` section uses the database driver, but no migration
+  created its table, so the first session write failed.
+- `gebweb worker --help` no longer says the runtime honours
+  `GEBWEB_WORKER_KIND`: a module entry receives the flags as arguments, and a
+  file entry must read the variable itself to choose a loop.
+
+### Security
+
+- WAF log lines quote and escape fields holding spaces, quotes, control or
+  non-ASCII characters, so a request path cannot forge a log line.
+- A JSON body whose text contains a string escape (`\u003c`, `\/`) also has
+  its parsed values scanned, so an escaped payload no longer passes the WAF and
+  reaches the handler decoded.
+- New `controlChars` protocol check, on by default: a path containing a control
+  character other than NUL, or DEL, is a match.
+
 ## 1.15.1
 
 Requires Geblang 1.51.1 or later.

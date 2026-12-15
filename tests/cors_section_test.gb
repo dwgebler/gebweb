@@ -1,0 +1,198 @@
+/**
+ * @title CORS origins and the cors section
+ * @summary An origin list echoes a matching Origin and varies on it; options
+ * are validated; the cors section answers preflights ahead of the guards and
+ * puts CORS headers on their refusals.
+ */
+import test;
+import io;
+import sys;
+import gebweb;
+
+class Api {
+    @Get("/items")
+    func items(): string {
+        return "items";
+    }
+}
+
+@Controller("/listed")
+@Cors({"origin": ["https://a.example", "https://b.example"]})
+class Listed {
+    @Get("")
+    func show(): string {
+        return "listed";
+    }
+}
+
+let SITE = "https://a.example";
+
+class CorsSectionTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-cors-section-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Api], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "loaded";
+    }
+
+    func factoryError(dict<string, any> opts): string {
+        try {
+            gebweb.cors(opts);
+        } catch (ValueError error) {
+            return error.message;
+        }
+        return "accepted";
+    }
+
+    func withFactory(dict<string, any> opts): gebweb.TestClient {
+        let app = gebweb.app([Api], {"docs": false});
+        gebweb.use(app, gebweb.cors(opts));
+        return gebweb.TestClient(app);
+    }
+
+    @test
+    func listedOriginIsEchoedWithVary(): void {
+        let client = this.withFactory({"origin": [SITE, "https://b.example"]});
+
+        let resp = client.request("GET", "/items", null, {"Origin": SITE});
+
+        this.assertEquals(SITE, resp.header("Access-Control-Allow-Origin"));
+        this.assertEquals("Origin", resp.header("Vary"));
+    }
+
+    @test
+    func unlistedOriginGetsNoCorsHeaders(): void {
+        let client = this.withFactory({"origin": [SITE]});
+
+        let resp = client.request("GET", "/items", null, {"Origin": "https://evil.example"});
+
+        this.assertEquals(200, resp.status);
+        this.assertNull(resp.header("Access-Control-Allow-Origin"));
+        this.assertEquals("Origin", resp.header("Vary"));
+    }
+
+    @test
+    func singleOriginIsSentAsGiven(): void {
+        let client = this.withFactory({"origin": SITE});
+
+        let resp = client.request("GET", "/items", null, {"Origin": "https://other.example"});
+
+        this.assertEquals(SITE, resp.header("Access-Control-Allow-Origin"));
+        this.assertNull(resp.header("Vary"));
+    }
+
+    @test
+    func preflightCarriesMaxAge(): void {
+        let client = this.withFactory({"origin": [SITE], "maxAge": 600});
+
+        let resp = client.request("OPTIONS", "/items", null, {"Origin": SITE, "Access-Control-Request-Method": "POST"});
+
+        this.assertEquals(204, resp.status);
+        this.assertEquals(SITE, resp.header("Access-Control-Allow-Origin"));
+        this.assertEquals("600", resp.header("Access-Control-Max-Age"));
+    }
+
+    @test
+    func invalidOptionsAreRejected(): void {
+        let credentials = this.factoryError({"credentials": true});
+        let withPath = this.factoryError({"origin": ["https://a.example/"]});
+        let unknown = this.factoryError({"origins": [SITE]});
+        let wrongType = this.factoryError({"origin": 5});
+        let mixed = this.factoryError({"origin": ["*"]});
+
+        this.assertTrue(credentials.contains("credentials need explicit origins"));
+        this.assertTrue(withPath.contains("no path"));
+        this.assertTrue(unknown.contains("unknown option \"origins\""));
+        this.assertTrue(wrongType.contains("origin must be a string or a list"));
+        this.assertTrue(mixed.contains("scheme://host"));
+    }
+
+    @test
+    func corsDecoratorEchoesListedOrigins(): void {
+        let client = gebweb.TestClient(gebweb.app([Listed], {"docs": false}));
+
+        let get = client.request("GET", "/listed", null, {"Origin": "https://b.example"});
+        let preflight = client.request("OPTIONS", "/listed", null, {"Origin": SITE, "Access-Control-Request-Method": "GET"});
+        let other = client.request("GET", "/listed", null, {"Origin": "https://c.example"});
+
+        this.assertEquals("https://b.example", get.header("Access-Control-Allow-Origin"));
+        this.assertEquals(204, preflight.status);
+        this.assertEquals(SITE, preflight.header("Access-Control-Allow-Origin"));
+        this.assertNull(other.header("Access-Control-Allow-Origin"));
+    }
+
+    @test
+    func sectionAnswersPreflightsAheadOfTheGuards(): void {
+        let app = this.configured("cors:\n  origin: [\"https://a.example\"]\nwaf:\n  allowedMethods: [GET]\n");
+        let client = gebweb.TestClient(app);
+
+        let preflight = client.request("OPTIONS", "/items", null, {"Origin": SITE, "Access-Control-Request-Method": "GET"});
+        let plainOptions = client.request("OPTIONS", "/items", null, {"Origin": SITE});
+
+        this.assertEquals(204, preflight.status);
+        this.assertEquals(SITE, preflight.header("Access-Control-Allow-Origin"));
+        this.assertEquals(403, plainOptions.status);
+    }
+
+    @test
+    func guardRefusalsCarryCorsHeaders(): void {
+        let app = this.configured("cors:\n  origin: [\"https://a.example\"]\nwaf: {}\n");
+
+        let resp = gebweb.TestClient(app).request("GET", "/items?q=%3Cscript%3E", null, {"Origin": SITE});
+
+        this.assertEquals(403, resp.status);
+        this.assertEquals(SITE, resp.header("Access-Control-Allow-Origin"));
+    }
+
+    @test
+    func sectionOriginComesFromTheEnvironment(): void {
+        sys.setenv("GEBWEB_TEST_CORS_ORIGIN", "https://env.example");
+        let app = this.configured("cors:\n  origin: \"%env(GEBWEB_TEST_CORS_ORIGIN:-*)%\"\n");
+
+        let resp = gebweb.TestClient(app).request("GET", "/items", null, {"Origin": "https://env.example"});
+        sys.unsetenv("GEBWEB_TEST_CORS_ORIGIN");
+
+        this.assertEquals("https://env.example", resp.header("Access-Control-Allow-Origin"));
+    }
+
+    @test
+    func sectionErrorsNameTheSection(): void {
+        let message = this.loadError("cors:\n  credentials: true\n");
+
+        this.assertTrue(message.contains("the cors section: cors: credentials need explicit origins"));
+    }
+
+    @test
+    func corsInstallsOnce(): void {
+        let app = this.configured("cors: {}\n");
+        gebweb.TestClient(app).get("/items");
+        let message = "";
+
+        try {
+            gebweb.useCors(app, {"origin": SITE});
+        } catch (Error error) {
+            message = error.message;
+        }
+
+        this.assertEquals("gebweb: the cors middleware is already installed", message);
+    }
+}

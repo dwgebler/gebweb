@@ -1,0 +1,115 @@
+/**
+ * @title Abuse guard probe matching
+ * @summary Probe paths match from a segment start to a slash, a dot or the end
+ * by default, against the path and the raw path decoded once; `match:
+ * "substring"` restores matching anywhere.
+ */
+import test;
+import gebweb;
+
+func banStatus(dict<string, any> opts, string path): int {
+    opts["threshold"] = 1;
+    let app = gebweb.app([]);
+    gebweb.before(app, gebweb.abuseGuard(opts));
+    return gebweb.TestClient(app).get(path).status;
+}
+
+func guardDirect(dict<string, any> opts, string path, string rawPath): bool {
+    opts["threshold"] = 1;
+    let guard = gebweb.abuseGuard(opts);
+    let request = gebweb.Request({
+        "method": "GET",
+        "path": path,
+        "rawPath": rawPath,
+        "query": "",
+        "headers": {},
+        "body": "",
+        "clientIp": "192.0.2.7",
+    });
+    return guard(request) != null;
+}
+
+func rejection(dict<string, any> opts): string {
+    try {
+        gebweb.abuseGuard(opts);
+    } catch (ValueError e) {
+        return e.message;
+    }
+    return "accepted";
+}
+
+class AbuseGuardMatchingTest extends test.Test {
+    @test
+    func segmentMatchesWholeSegmentsAndDottedVariants(): void {
+        let root = banStatus({}, "/.env");
+        let nested = banStatus({}, "/app/.env");
+        let local = banStatus({}, "/.env.local");
+        let backup = banStatus({}, "/wp-config.php.bak");
+        let publicKey = banStatus({}, "/home/me/.ssh/id_rsa.pub");
+        let directory = banStatus({}, "/.git/config");
+
+        this.assertEquals(403, root);
+        this.assertEquals(403, nested);
+        this.assertEquals(403, local);
+        this.assertEquals(403, backup);
+        this.assertEquals(403, publicKey);
+        this.assertEquals(403, directory);
+    }
+
+    @test
+    func segmentIgnoresNamesThatOnlyContainAProbe(): void {
+        let envelope = banStatus({}, "/.envelope");
+        let guide = banStatus({}, "/docs/.env-guide");
+        let notes = banStatus({}, "/blog/id_rsa_notes");
+        let prefixed = banStatus({}, "/blog/my-wp-config.php");
+
+        this.assertEquals(404, envelope);
+        this.assertEquals(404, guide);
+        this.assertEquals(404, notes);
+        this.assertEquals(404, prefixed);
+    }
+
+    @test
+    func substringRestoresMatchingAnywhere(): void {
+        let envelope = banStatus({"match": "substring"}, "/.envelope");
+        let notes = banStatus({"match": "substring"}, "/blog/id_rsa_notes");
+
+        this.assertEquals(403, envelope);
+        this.assertEquals(403, notes);
+    }
+
+    @test
+    func customPathsFollowTheSameRule(): void {
+        let exact = banStatus({"badPaths": ["/Backup.ZIP"]}, "/backup.zip");
+        let dotted = banStatus({"badPaths": ["/backup.zip"]}, "/backup.zip.1");
+        let longer = banStatus({"badPaths": ["/backup.zip"]}, "/backup.zipper");
+
+        this.assertEquals(403, exact);
+        this.assertEquals(403, dotted);
+        this.assertEquals(404, longer);
+    }
+
+    @test
+    func rawPathRevealsProbesTheCleanedPathHides(): void {
+        let traversal = guardDirect({}, "/b", "/a/../b");
+        let encoded = guardDirect({}, "/b", "/a/..%2fb");
+        let backslash = guardDirect({}, "/b", "/a/..%5cb");
+        let encodedName = guardDirect({}, "/x", "/static/%2eenv/../../x");
+        let clean = guardDirect({}, "/a/b", "/a/b");
+
+        this.assertTrue(traversal);
+        this.assertTrue(encoded);
+        this.assertTrue(backslash);
+        this.assertTrue(encodedName);
+        this.assertFalse(clean);
+    }
+
+    @test
+    func unknownMatchModeIsRejected(): void {
+        let wrong = rejection({"match": "prefix"});
+        let typed = rejection({"match": 1});
+
+        this.assertEquals("abuseGuard: match must be \"segment\" or \"substring\"", wrong);
+        this.assertEquals("abuseGuard: match must be a string", typed);
+    }
+}

@@ -1,0 +1,206 @@
+/**
+ * @title WAF and abuse guard hardening
+ * @summary Options are validated strictly at construction, IP lists go through
+ * net.IpSet, log fields cannot forge lines, control characters in the path and
+ * JSON string escapes are caught, and many rule sets with exclusions build lazily.
+ */
+import test;
+import store;
+import gebweb;
+import gebweb.waf as waf;
+
+class HardenEchoController {
+    @Get("/ok")
+    func ok(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Post("/ok")
+    func okPost(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/short")
+    func short(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func clientIdKey(any req): string {
+    return (req.header("X-Client-Id") ?? "") as string;
+}
+
+func rejection(callable build): string {
+    try {
+        build();
+    } catch (ValueError e) {
+        return e.message;
+    }
+    return "accepted";
+}
+
+class WafHardeningTest extends test.Test {
+    store.Store lines;
+    store.Store hits;
+
+    func setUp(): void {
+        this.lines = store.Store();
+        this.hits = store.Store();
+    }
+
+    func client(dict<string, any> opts): any {
+        let lines = this.lines;
+        let hits = this.hits;
+        opts["logger"] = func(string line): void { lines.set("last", line); };
+        opts["onBlock"] = func(any request, dict<string, any> hit): void { hits.set("rule", hit["rule"]); };
+        let app = gebweb.app([HardenEchoController()]);
+        gebweb.before(app, gebweb.waf(opts));
+        return gebweb.TestClient(app);
+    }
+
+    @test
+    func wafRejectsUnknownAndMistypedOptions(): void {
+        let unknown = rejection(func(): void { gebweb.waf({"mod": "log"}); });
+        let monitor = rejection(func(): void { gebweb.waf({"mode": "monitor"}); });
+        let textInt = rejection(func(): void { gebweb.waf({"maxBodyBytes": "10"}); });
+        let boolInt = rejection(func(): void { gebweb.waf({"maxBodyBytes": true}); });
+        let rulesText = rejection(func(): void { gebweb.waf({"rules": "sqli"}); });
+
+        this.assertTrue(unknown.contains("unknown option \"mod\""));
+        this.assertTrue(monitor.contains("mode must be \"block\", \"log\" or \"count\""));
+        this.assertEquals("waf: maxBodyBytes must be an int", textInt);
+        this.assertEquals("waf: maxBodyBytes must be an int", boolInt);
+        this.assertEquals("waf: rules must be a list of strings", rulesText);
+    }
+
+    @test
+    func wafRejectsIncompleteOrOutOfRangeBans(): void {
+        let missing = rejection(func(): void { gebweb.waf({"ban": {"threshold": 1}}); });
+        let zero = rejection(func(): void { gebweb.waf({"ban": {"threshold": 0, "banSeconds": 60}}); });
+        let huge = rejection(func(): void { gebweb.waf({"ban": {"threshold": 1, "banSeconds": 99999999999999999999}}); });
+        let extra = rejection(func(): void { gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60, "forever": true}}); });
+
+        this.assertEquals("waf: ban needs banSeconds", missing);
+        this.assertTrue(zero.startsWith("waf: ban: threshold must be between 1 and"));
+        this.assertTrue(huge.startsWith("waf: ban: banSeconds must be between 1 and"));
+        this.assertTrue(extra.contains("unknown option \"forever\""));
+    }
+
+    @test
+    func wafRejectsMalformedIpEntries(): void {
+        let badCidr = rejection(func(): void { gebweb.waf({"denyIps": ["10.0.0.0/33"]}); });
+        let badIp = rejection(func(): void { gebweb.waf({"allowIps": ["nonsense"]}); });
+
+        this.assertEquals("waf: denyIps entry \"10.0.0.0/33\" is not an IP address or CIDR", badCidr);
+        this.assertEquals("waf: allowIps entry \"nonsense\" is not an IP address or CIDR", badIp);
+    }
+
+    @test
+    func validatorsMatchTheFactories(): void {
+        let wafError = rejection(func(): void { waf.validateWafOptions({"mode": "monitor"}); });
+        let fine = rejection(func(): void { waf.validateWafOptions({"mode": "log", "rules": ["sqli"]}); });
+
+        this.assertTrue(wafError.contains("mode must be"));
+        this.assertEquals("accepted", fine);
+    }
+
+    @test
+    func abuseGuardRejectsUnknownAndMistypedOptions(): void {
+        let typo = rejection(func(): void { gebweb.abuseGuard({"treshold": 1}); });
+        let zeroBan = rejection(func(): void { gebweb.abuseGuard({"banSeconds": 0}); });
+        let badPaths = rejection(func(): void { gebweb.abuseGuard({"badPaths": "/x"}); });
+        let badAllow = rejection(func(): void { gebweb.abuseGuard({"allowIps": ["trusted"]}); });
+
+        this.assertTrue(typo.contains("unknown option \"treshold\""));
+        this.assertTrue(zeroBan.startsWith("abuseGuard: banSeconds must be between 1 and"));
+        this.assertEquals("abuseGuard: badPaths must be a list of strings", badPaths);
+        this.assertEquals("abuseGuard: allowIps entry \"trusted\" is not an IP address or CIDR", badAllow);
+    }
+
+    @test
+    func abuseGuardAllowIpsMatchesCidrRanges(): void {
+        let app = gebweb.app([HardenEchoController()]);
+        gebweb.before(app, gebweb.abuseGuard({"threshold": 1, "keyFn": clientIdKey, "allowIps": ["10.0.0.0/8"]}));
+        let c = gebweb.TestClient(app);
+
+        c.request("GET", "/wp-admin", null, {"X-Client-Id": "10.1.2.3"});
+        let inside = c.request("GET", "/short", null, {"X-Client-Id": "10.1.2.3"});
+        c.request("GET", "/wp-admin", null, {"X-Client-Id": "192.0.2.1"});
+        let outside = c.request("GET", "/short", null, {"X-Client-Id": "192.0.2.1"});
+
+        this.assertEquals(200, inside.status);
+        this.assertEquals(403, outside.status);
+    }
+
+    @test
+    func logFieldsCannotForgeLines(): void {
+        let c = this.client({"protocol": {"controlChars": false}});
+
+        c.request("GET", "/ok?q=1' OR 1=1 --", null, {"X-Pad": "x"});
+        let plain = this.lines.get("last") as string;
+        c.request("GET", "/a b\n[waf] rule=FAKE?q=<script>", null, {});
+        let forged = this.lines.get("last") as string;
+
+        this.assertTrue(plain.endsWith(" method=GET path=/ok"));
+        this.assertFalse(forged.contains("\n"));
+        this.assertTrue(forged.endsWith(" path=\"/a b\\x0a[waf] rule=FAKE\""));
+    }
+
+    @test
+    func controlCharactersInPathAreBlocked(): void {
+        let c = this.client({});
+        let off = this.client({"protocol": {"controlChars": false}});
+
+        let blocked = c.request("GET", "/ok\u{1b}[31m", null, {});
+        let rule = this.hits.get("rule");
+        let allowed = off.request("GET", "/ok\u{1b}[31m", null, {});
+
+        this.assertEquals(403, blocked.status);
+        this.assertEquals("controlChars", rule);
+        this.assertEquals(404, allowed.status);
+    }
+
+    @test
+    func jsonStringEscapesDoNotHidePayloads(): void {
+        let c = this.client({});
+
+        let escaped = c.request("POST", "/ok", "{\"a\": \"\\u003cscript>\"}", {"Content-Type": "application/json"});
+        let untyped = c.request("POST", "/ok", "{\"f\": \"\\/etc\\/passwd\"}", {});
+        let clean = c.request("POST", "/ok", "{\"note\": \"line\\nbreak\"}", {"Content-Type": "application/json"});
+
+        this.assertEquals(403, escaped.status);
+        this.assertEquals(403, untyped.status);
+        this.assertEquals(200, clean.status);
+    }
+
+    @test
+    func manyRuleSetsWithExclusionsBuildAndScan(): void {
+        dict<string, any> sets = {};
+        for (let int i = 0; i < 12; i++) {
+            sets["custom${i}"] = ["(?i)marker${i}\\b"];
+        }
+        let c = this.client({
+            "ruleSets": sets,
+            "exclusions": [{"paths": ["/short"]}, {"fields": ["note"], "rules": ["custom3"]}],
+        });
+
+        let hit = c.request("GET", "/ok?q=marker7", null, {});
+        let excludedField = c.request("GET", "/ok?note=marker3", null, {});
+        let otherField = c.request("GET", "/ok?other=marker3", null, {});
+        let excludedPath = c.request("GET", "/short?q=marker7", null, {});
+
+        this.assertEquals(403, hit.status);
+        this.assertEquals(200, excludedField.status);
+        this.assertEquals(403, otherField.status);
+        this.assertEquals(200, excludedPath.status);
+    }
+
+    @test
+    func ipHelpersUseNetIpSetRules(): void {
+        let mapped = waf.ipInCidr("::ffff:10.1.2.3", "10.0.0.0/8");
+        let malformed = waf.ipMatchesAny("10.0.0.1", ["garbage/99", "10.0.0.0/8"]);
+
+        this.assertTrue(mapped);
+        this.assertTrue(malformed);
+    }
+}

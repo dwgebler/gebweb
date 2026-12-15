@@ -11,7 +11,6 @@ import test;
 import http;
 import net;
 import gebweb;
-import gebweb.waf as wafmod;
 
 class BlocklistEchoController {
     @Get("/ok")
@@ -46,7 +45,7 @@ class WafBlocklistTest extends test.Test {
         let blocklist = net.ipSet();
         let server = this.serve(gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60}, "blocklist": blocklist, "logger": func(string line): void {}}), blocklist);
         let base = "http://${http.serverAddr(server)}";
-        let attack = this.status(base + "/ok", "198.51.100.20", {"X-Note": "<script>alert(1)</script>"});
+        let attack = this.status(base + "/ok?q=%3Cscript%3Ealert(1)%3C/script%3E", "198.51.100.20");
         let banned = this.status(base + "/ok", "198.51.100.20");
         let bystander = this.status(base + "/ok", "198.51.100.21");
         http.close(server);
@@ -72,10 +71,12 @@ class WafBlocklistTest extends test.Test {
     @test
     func nonIpKeysAreNotBlocked(): void {
         let blocklist = net.ipSet();
-        wafmod.blockClient(blocklist, "api-key-123", 60);
-        wafmod.blockClient(blocklist, "", 60);
-        wafmod.blockClient(null, "192.0.2.1", 60);
-        wafmod.blockClient(blocklist, "192.0.2.1", 60);
+        let registry = gebweb.BanRegistry(gebweb.MemoryBanStore());
+        registry.attach(null);
+        registry.attach(blocklist);
+        registry.ban("api-key-123", 60);
+        registry.ban("192.0.2.1", 60);
+        this.assertThrows(func(): void { registry.ban("", 60); });
         this.assertEquals(1, blocklist.size());
         this.assertTrue(blocklist.contains("192.0.2.1"));
     }

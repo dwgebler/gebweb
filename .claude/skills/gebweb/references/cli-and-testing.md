@@ -10,24 +10,27 @@ must be on `$PATH`; `gebweb help <command>` prints version-matched help.
 
 | Command | Use |
 |---|---|
-| `gebweb new [name] [--type app\|api] [--db sqlite\|postgres\|mysql\|pgvector] [--docker] [--port N] [--yes]` | Scaffold a project (interactive without flags). Run `geblang install` next. |
+| `gebweb new [name] [--namespace NS] [--type app\|api] [--db sqlite\|postgres\|mysql\|pgvector] [--docker] [--port N] [--security minimal\|standard\|strict] [--trusted-proxies none\|private\|LIST] [--ci\|--no-ci] [--with LIST] [--yes]` | Scaffold a project (interactive without flags); the security profile writes the `abuseGuard`, `rateLimit` and `waf` sections (and `cors` for api); proxies go to `server.trustedProxies`; CI is `.github/workflows/ci.yml`. Modules are namespaced (`--namespace`, default from the name) and grouped into `src/domain`, `storage`, `web`, `background`, `clients`; tests in `tests/`, shared setup in `tests/support/test_app.gb`. `--with` adds services (`connections=a+b`, `redis`, `jobs`, `scheduler`, `broker=rabbitmq\|kafka\|sqs\|stomp`, `logging=FORMAT:SINK`, `mailer=log\|smtp\|ses`, `storage=file\|s3`, `llm=anthropic\|openai\|bedrock`, `secrets`, `metrics`, `i18n`, `auth`, or `all`), each with config, a sample and a test; tests use `config/services_test.yaml` + `.env.test` stand-ins; jobs/broker add `src/worker.gb` (`gebweb worker --entry NS.worker [--messaging-only]`). Run `geblang install` next. |
 | `gebweb doctor [--entry PATH] [--static] [--strict]` | Check manifest, toolchain and sources, then start the app in route-printing mode (opens connections, builds controllers, runs discovery). First stop for a missing route or failed startup. |
 | `gebweb dev [--entry PATH]` | Run with hot reload; restarts on source, config, env, template and asset changes. Sets `GEBWEB_ENV=dev` unless set. |
 | `gebweb routes [--entry PATH]` | Print the route table without serving. |
 | `gebweb build [--entry PATH] [--out build/app] [--no-minify] [--no-sass] [--no-swagger] [--docker]` | Process assets and templates, then `geblang build` a single binary with them embedded (plus the per-environment secret files). |
 | `gebweb docker` | Write a Dockerfile, `compose.yaml` and `.dockerignore`. |
-| `gebweb generate <kind> <Name>` | Starter files; kinds: `controller`, `test`, `dto`, `entity`, `repository`, `factory`, `seeder`, `migration`, `resource`, `job`, `listener`, `scheduled`, `message`, `middleware`, `plugin`, `mail`. Writes nothing if a target exists. |
-| `gebweb generate client <spec> <Name>` | A typed client from an OpenAPI document. |
+| `gebweb generate <kind> <Name>` | Starter files; kinds: `controller`, `test`, `dto`, `entity`, `repository`, `factory`, `seeder`, `migration`, `resource`, `job`, `listener`, `scheduled`, `message`, `middleware`, `plugin`, `mail`. Writes into the concern directory with a `<namespace>.<dir>.<file>` module when the manifest name is a namespace, else flat into `src/`; tests go to `tests/`. Prints the import to add to `src/app.gb`. Writes nothing if a target exists. |
+| `gebweb generate client <spec> <Name>` | A typed client from an OpenAPI document, written to `src/clients/<name>_client.gb` (`<namespace>.clients.<name>_client`), or flat `src/<name>_client.gb` without a namespace. |
 | `gebweb migrate create\|up\|down\|status\|diff` | SQL migrations; see [data.md](data.md#migrations). |
 | `gebweb db seed [--class NAME]` | Run the app's seeders in one transaction. |
 | `gebweb search reindex [Entity]` | Rebuild full-text indexes. |
+| `gebweb config [--env NAME] [--section NAME] [--json]` | The loaded configuration, markers as comments, secrets masked. |
+| `gebweb openapi [--out FILE] [--format json\|yaml]` | Export the OpenAPI document; the app does not start. |
+| `gebweb bans list\|ban\|unban` | WAF and abuse-guard bans in a shared (redis) bans store. |
 | `gebweb secrets init\|set\|get\|list\|rm\|edit [--env ENV]` | The encrypted secrets that `%secret(NAME)%` reads. |
 | `gebweb worker --entry MODULE [--once] [--max-jobs N] [stats\|dlq list\|retry\|purge]` | Run the job and message worker through a module entry point. |
 | `gebweb version`, `gebweb licenses` | CLI version, third-party notices. |
 
-- `dev`, `routes`, `doctor`, `migrate diff`, `db seed` and `search reindex`
-  run `src/main.gb` (or `--entry`) up to `gebweb.cli` / `gebweb.serve`, which
-  then print, seed or reindex instead of serving.
+- `dev`, `routes`, `doctor`, `migrate diff`, `db seed`, `search reindex`,
+  `config`, `openapi` and `bans` run `src/main.gb` (or `--entry`) up to
+  `gebweb.cli` / `gebweb.serve`, which then do the command instead of serving.
 - `generate` prints the import to add to `src/app.gb`; discovery only sees
   imported modules. Generated `@ApiResource` starters keep data in a
   `store.Store` and lose it on restart.
@@ -129,8 +132,8 @@ export class NotesTest extends test.Test {
 }
 ```
 
-Run the tests with `geblang test src/` (VM) and
-`geblang test --runtime evaluator src/` (evaluator). This block runs the same
+Run the tests with `geblang test tests/` (VM) and
+`geblang test --runtime evaluator tests/` (evaluator). This block runs the same
 cases by hand:
 
 <!-- doctest:run -->
@@ -193,7 +196,9 @@ Manual: [testing](https://geblang.com/gebweb/docs/testing.html).
 | `--dev` | `GEBWEB_ENV=dev` | - | off |
 
 - Flags win over the environment, which wins over `opts`. `server` passes
-  `http.listen` options (`maxConcurrent`, `queueSize`, `onOverload`).
+  `http.listen` options (`maxConcurrent`, `queueSize`, `onOverload`). The
+  `server:` section of services.yaml sets the same listener options
+  (`trustedProxies`, timeouts); code options override it per key.
 - On SIGINT/SIGTERM it stops accepting, drains in-flight requests, then runs
   `gebweb.onShutdown` hooks and closes configured resources. Readiness
   reports draining (`gebweb.isDraining(app)`).

@@ -42,6 +42,7 @@ module gebweb;
 import db;
 import io;
 import json;
+import net;
 import gebweb.app as appmod;
 import gebweb.authz as authzmod;
 import gebweb.authentication as authentication;
@@ -65,6 +66,7 @@ import gebweb.hooks as hooksmod;
 import gebweb.htmx as htmxmod;
 import gebweb.httpclient as httpclientmod;
 import gebweb.oidc as oidcmod;
+import gebweb.openapi as openapimod;
 import gebweb.webhooks as webhooksmod;
 import gebweb.softdelete as softdeletemod;
 import errors;
@@ -80,6 +82,7 @@ import gebweb.jwt as jwtmod;
 import gebweb.middleware as mwmod;
 import gebweb.redisbackend as redisbk;
 import gebweb.waf as wafmod;
+import gebweb.bans as bansmod;
 import gebweb.plugin as pluginmod;
 import gebweb.query as querymod;
 import gebweb.repository as repomod;
@@ -109,6 +112,12 @@ export type Authenticator = authentication.Authenticator;
 export type CallbackAuthenticator = authentication.CallbackAuthenticator;
 export type Response = http.Response;
 export type GebwebApp = appmod.GebwebApp;
+export type RequestMiddleware = mwmod.RequestMiddleware;
+export type ResponseMiddleware = mwmod.ResponseMiddleware;
+export type BanRegistry = bansmod.BanRegistry;
+export type BanStore = bansmod.BanStore;
+export type MemoryBanStore = bansmod.MemoryBanStore;
+export type RedisBanStore = redisbk.RedisBanStore;
 export type UploadedFile = uploadsmod.UploadedFile;
 export type Page = repomod.Page;
 export type Cursor = repomod.Cursor;
@@ -126,6 +135,10 @@ export interface PluginContract extends pluginmod.PluginContract {}
 
 /* Hook interfaces: a configuration section names a class implementing one, and each matching use* call takes an instance. */
 export interface ApiKeyResolver extends hooksmod.ApiKeyResolver {}
+export interface WafCheck extends hooksmod.WafCheck {}
+export interface WafMatchHook extends hooksmod.WafMatchHook {}
+export interface ClientKey extends hooksmod.ClientKey {}
+export interface BanHook extends hooksmod.BanHook {}
 
 export interface SessionUserLoader extends hooksmod.SessionUserLoader {}
 
@@ -368,11 +381,12 @@ func logDiscoverySummary(appmod.GebwebApp app, discoverymod.DiscoveryReport repo
         "info",
         "discovery wired: controllers ${report.controllers.length()}, "
             + "services ${report.services.length()}, policies ${report.policies.length()}, "
-            + "tagged ${tagged}",
+            + "middleware ${report.middleware.length()}, tagged ${tagged}",
         {
             "controllers": report.controllers.length(),
             "services": report.services.length(),
             "policies": report.policies.length(),
+            "middleware": report.middleware.length(),
             "tagged": tagged,
         }
     );
@@ -477,6 +491,32 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
         io.writeText(reindexOut as string, json.stringify(done));
         return true;
     }
+    let bansOut = sys.getenv("GEBWEB_BANS");
+    if (bansOut != null && !(bansOut as string).isEmpty()) {
+        let result = appmod.banCommand(
+            app,
+            (sys.getenv("GEBWEB_BANS_ACTION") ?? "list") as string,
+            (sys.getenv("GEBWEB_BANS_KEY") ?? "") as string,
+            ((sys.getenv("GEBWEB_BANS_SECONDS") ?? "0") as string) as int,
+            (sys.getenv("GEBWEB_BANS_REASON") ?? "") as string
+        );
+        io.writeText(bansOut as string, json.stringify(result));
+        return true;
+    }
+    let configOut = sys.getenv("GEBWEB_CONFIG_DUMP");
+    if (configOut != null && !(configOut as string).isEmpty()) {
+        io.writeText(configOut as string, json.stringify(appmod.configDump(app)));
+        return true;
+    }
+    let openapiOut = sys.getenv("GEBWEB_OPENAPI");
+    if (openapiOut != null && !(openapiOut as string).isEmpty()) {
+        /* Only the sections the spec reads, so exporting needs no database or broker. */
+        appmod.applySection(app, "auth");
+        appmod.applySection(app, "securitySchemes");
+        let spec = openapimod.build(app.info, routes(app), app.auth);
+        io.writeText(openapiOut as string, json.stringify(spec));
+        return true;
+    }
     let printRoutes = sys.getenv("GEBWEB_PRINT_ROUTES");
     if (printRoutes == null || (printRoutes as string) != "1") {
         return false;
@@ -490,6 +530,9 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
     if (doctor) {
         for (warning in appmod.configurationWarnings(app)) {
             io.print("gebweb-doctor-warning: " + (warning as string) + "\n");
+        }
+        for (note in appmod.configurationNotes(app)) {
+            io.print("gebweb-doctor-note: " + (note as string) + "\n");
         }
     }
     io.print(formatRouteTable(routes(app)));
@@ -718,8 +761,8 @@ export func registerAssertion(appmod.GebwebApp app, string name, callable valida
  *   gebweb.use(app, mw.securityHeaders({}));
  *   gebweb.use(app, mw.cors({"origin": "https://example.com"}));
  */
-export func use(appmod.GebwebApp app, callable middleware): appmod.GebwebApp {
-    return appmod.use(app, middleware);
+export func use(appmod.GebwebApp app, callable middleware, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.use(app, middleware, opts);
 }
 
 /**
@@ -728,13 +771,13 @@ export func use(appmod.GebwebApp app, callable middleware): appmod.GebwebApp {
  * a Response (short-circuit). Use for auth
  * gates and other request-time rejection logic.
  */
-export func before(appmod.GebwebApp app, callable middleware): appmod.GebwebApp {
-    return appmod.before(app, middleware);
+export func before(appmod.GebwebApp app, callable middleware, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.before(app, middleware, opts);
 }
 
 /** Alias of `use` for readability. */
-export func after(appmod.GebwebApp app, callable middleware): appmod.GebwebApp {
-    return appmod.after(app, middleware);
+export func after(appmod.GebwebApp app, callable middleware, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.after(app, middleware, opts);
 }
 
 /** Register cleanup(rawRequest) for every dispatched request, including
@@ -1557,6 +1600,7 @@ export func migrateJobs(db.Connection conn, dict<string, any> opts = {}): any {
 
 export func workerCli(appmod.GebwebApp app, list<string> args): int {
     appmod.startup(app);
+    ensureDiscovered(app, "");
     if (args.contains("--messaging-only")) {
         if (args.contains("--jobs-only")) {
             io.stderrPrintln("gebweb: worker kinds conflict");
@@ -1665,6 +1709,7 @@ export func enqueueIn(appmod.GebwebApp app, db.Transaction tx, string name, dict
  */
 export func runWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     appmod.startup(app);
+    ensureDiscovered(app, "");
     let cfg = appmod.jobs(app);
     if (cfg == null) {
         throw errorsmod.InternalServerError("no job queue registered; add a jobs section to config/services.yaml or call gebweb.useJobs(app)");
@@ -1789,6 +1834,7 @@ export func registerScheduledTasks(appmod.GebwebApp app, list<any> instances): a
  *  worker loop calls this automatically. */
 export func tickScheduler(appmod.GebwebApp app): void {
     appmod.startup(app);
+    ensureDiscovered(app, "");
     let cfg = appmod.scheduler(app);
     if (cfg == null) {
         throw errorsmod.InternalServerError("no scheduler registered; add a scheduler section to config/services.yaml or call gebweb.useScheduler(app)");
@@ -1852,11 +1898,26 @@ export func useMessageTopic(appmod.GebwebApp app, string name, any handle): appm
     return appmod.useMessageHandle(app, name, handle, "topic");
 }
 
+/** Publish a payload to a named queue or topic handle, starting the app first so section handles are open. */
+export func publishMessage(appmod.GebwebApp app, string name, any payload): void {
+    appmod.startup(app);
+    let cfg = appmod.messaging(app);
+    if (cfg == null && appmod.messagingDisabled(app)) {
+        throw appmod.messagingMissing(app, "publish to '" + name + "'");
+    }
+    any handle = cfg == null ? null : messagingmod.handle(cfg as messagingmod.MessagingConfig, name);
+    if (handle == null) {
+        string declared = cfg == null ? "none" : (cfg as messagingmod.MessagingConfig).handles.keys().sorted().join(", ");
+        throw RuntimeError("gebweb: unknown messaging handle '" + name + "' (declared: " + (declared.isEmpty() ? "none" : declared) + ")");
+    }
+    handle.publish(payload);
+}
+
 /** Register a set of `@OnMessage` handler instances. */
 export func registerMessageHandlers(appmod.GebwebApp app, list<any> instances): appmod.GebwebApp {
     let cfg = appmod.messaging(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no messaging config registered; add a messaging section to config/services.yaml or call gebweb.useMessageQueue or gebweb.useMessageTopic");
+        throw appmod.messagingMissing(app, "register message handlers");
     }
     messagingmod.registerHandlers(cfg as messagingmod.MessagingConfig, instances);
     return app;
@@ -1872,9 +1933,10 @@ export func registerMessageHandlers(appmod.GebwebApp app, list<any> instances): 
  */
 export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     appmod.startup(app);
+    ensureDiscovered(app, "");
     let cfg = appmod.messaging(app);
     if (cfg == null) {
-        throw errorsmod.InternalServerError("no messaging config registered; add a messaging section to config/services.yaml or call gebweb.useMessageQueue or gebweb.useMessageTopic");
+        throw appmod.messagingMissing(app, "run the message worker");
     }
     let effective = opts.copy();
     /* Honour GEBWEB_WORKER_HANDLES (from `gebweb worker --handle
@@ -2219,12 +2281,80 @@ export func rateLimit(dict<string, any> opts): callable {
  * `gebweb.before`. See `gebweb.middleware.abuseGuard` for options.
  */
 export func abuseGuard(dict<string, any> opts): callable {
-    return mwmod.abuseGuard(opts);
+    return mwmod.abuseGuard(withBanRegistry(opts));
+}
+
+/** Installs the WAF from `opts`, else the `waf:` section, sharing the app's bans, metrics and logger. */
+export func useWaf(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useWaf(app, opts);
+}
+
+/** Installs the abuse guard from `opts`, else the `abuseGuard:` section, sharing the app's bans. */
+export func useAbuseGuard(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useAbuseGuard(app, opts);
+}
+
+/** Installs the per-client rate limit from `opts`, else the `rateLimit:` section. */
+export func useRateLimit(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useRateLimit(app, opts);
+}
+
+/** Installs CORS from `opts`, else the `cors:` section, ahead of the request guards. */
+export func useCors(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useCors(app, opts);
+}
+
+/** Adds a signature set to the WAF that `useWaf` or the `waf` section installs. */
+export func wafRuleSet(appmod.GebwebApp app, string name, list<string> patterns): appmod.GebwebApp {
+    return appmod.wafRuleSet(app, name, patterns);
+}
+
+/** Adds a named check to the WAF that `useWaf` or the `waf` section installs. */
+export func wafCheck(appmod.GebwebApp app, string name, callable check): appmod.GebwebApp {
+    return appmod.wafCheck(app, name, check);
+}
+
+/** The app's connection blocklist, which `serve`, `listen` and `cli` pass as `ipBlocklist`. */
+export func blocklist(appmod.GebwebApp app): net.IpSet {
+    return appmod.blocklist(app);
+}
+
+/** Keep the app's bans in `store`, else the store the `opts` or `bans:` section describe. */
+export func useBans(appmod.GebwebApp app, ?bansmod.BanStore store = null, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useBans(app, store, opts);
+}
+
+/** Builds a BanStore from a `{driver, ...}` dictionary, as the `bans:` section does. */
+export func banStoreFromConfig(appmod.GebwebApp app, dict<string, any> config): bansmod.BanStore {
+    return appmod.banStoreFromConfig(app, config);
+}
+
+/** The app's ban registry: list, inspect, add and lift bans made by guards given `bans: app`. */
+export func bans(appmod.GebwebApp app): bansmod.BanRegistry {
+    return appmod.bans(app);
+}
+
+func withBanRegistry(dict<string, any> opts): dict<string, any> {
+    if (!(opts.get("bans") instanceof appmod.GebwebApp)) {
+        return opts;
+    }
+    dict<string, any> resolved = opts.copy();
+    resolved["bans"] = appmod.bans(opts["bans"] as appmod.GebwebApp);
+    return resolved;
 }
 
 /** Web Application Firewall request-phase middleware. Register with `gebweb.before`. */
 export func waf(dict<string, any> opts): callable {
-    return wafmod.waf(opts);
+    dict<string, any> resolved = withBanRegistry(opts);
+    if (resolved.get("metrics") instanceof appmod.GebwebApp) {
+        resolved = resolved.copy();
+        resolved["metrics"] = appmod.makeMetricsLookup(resolved["metrics"] as appmod.GebwebApp);
+    }
+    if (resolved.get("routes") instanceof appmod.GebwebApp) {
+        resolved = resolved.copy();
+        resolved["routes"] = appmod.wafRouteFeed(resolved["routes"] as appmod.GebwebApp);
+    }
+    return wafmod.waf(resolved);
 }
 
 /**
@@ -2333,6 +2463,11 @@ export func useSessionAuth(appmod.GebwebApp app, any store, any userClass, hooks
  */
 export func useMaxBodyBytes(appmod.GebwebApp app, int maxBytes): appmod.GebwebApp {
     return appmod.useMaxBodyBytes(app, maxBytes);
+}
+
+/** Answer OPTIONS on routed paths with 204 and Allow (on by default); false restores 405. Read at startup. */
+export func useAutoOptions(appmod.GebwebApp app, bool enabled): appmod.GebwebApp {
+    return appmod.useAutoOptions(app, enabled);
 }
 
 /**

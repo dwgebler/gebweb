@@ -167,3 +167,45 @@ func TestSplitDoctorWarningsKeepsOtherOutput(t *testing.T) {
 		t.Fatalf("rest %q warnings %q", rest, warnings)
 	}
 }
+
+func TestDoctorNotesTheAppBlocklistWithoutFailingStrict(t *testing.T) {
+	bin, framework := scaffoldToolchain(t)
+	root := t.TempDir()
+	chdir(t, root)
+	t.Setenv("GEBLANG_BIN", bin)
+	files := map[string]string{
+		"geblang.yaml":         "name: note-probe\nversion: 1.0.0\nsource: src\ndependencies:\n  gebweb:\n    path: " + framework + "\n",
+		"config/services.yaml": "abuseGuard:\n  blocklist: true\n",
+		"src/main.gb": `module main;
+import gebweb;
+
+class Home {
+    @Get("/")
+    func index(): string {
+        return "ok";
+    }
+}
+
+export func main(list<string> args): int {
+    gebweb.cli(gebweb.app([Home()], {"docs": false}));
+    return 0;
+}
+`,
+	}
+	for name, body := range files {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := "note: connection blocklist: abuseGuard ban into the app blocklist, which serve, listen and cli pass as ipBlocklist unless given one\n"
+	var output bytes.Buffer
+
+	code := doctorTo(&output, []string{"--strict"})
+
+	if code != 0 || !strings.Contains(output.String(), want) || strings.Contains(output.String(), "gebweb-doctor-note") {
+		t.Fatalf("doctor --strict exit %d:\n%s", code, output.String())
+	}
+}

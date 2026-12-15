@@ -30,7 +30,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir "$project"
-cp -R "$example_dir/src" "$example_dir/templates" "$example_dir/config" "$project/"
+cp -R "$example_dir/src" "$example_dir/tests" "$example_dir/templates" "$example_dir/config" "$project/"
 ln -s "$example_dir/../.." "$scratch/framework"
 cat >"$project/geblang.yaml" <<'YAML'
 name: bookmarks
@@ -41,6 +41,7 @@ dependencies:
     path: ../framework
 YAML
 
+export XDG_CACHE_HOME="$scratch/cache"
 export DATABASE_URL="sqlite:$scratch/bookmarks.db"
 export SESSION_DIR="$scratch/sessions"
 export CSRF_SECRET=bookmarks-verification-only-secret
@@ -116,8 +117,9 @@ for runtime in vm evaluator; do
 done
 rm "$project/src/cli_exit_probe.gb"
 "$geblang_bin" check --strict src/
-"$geblang_bin" test src/
-"$geblang_bin" test --runtime=evaluator src/
+"$geblang_bin" check --strict tests/
+"$geblang_bin" test tests/
+"$geblang_bin" test --runtime=evaluator tests/
 
 start_server "$project" "$geblang_bin" -m main
 token=$(sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' "$scratch/page")
@@ -137,13 +139,13 @@ grep -q 'must be a valid http(s) URL' "$scratch/body"
 # This visitor's session holds no data, so the submitted input is not kept.
 if grep -q -e 'value="invalid"' -e 'Retained' "$scratch/body"; then exit 1; fi
 stop_server
-find "$project/.geblang-cache" -type f -name '*.gbc' -printf '%P %T@\n' | sort >"$scratch/cache-before"
+find "$XDG_CACHE_HOME/geblang/bytecode" -type f -name '*.gbc' -printf '%P %T@\n' | sort >"$scratch/cache-before"
 test -s "$scratch/cache-before"
 
 start_server "$project" "$geblang_bin" -m main
 grep -q '>Saved</a>' "$scratch/page"
 stop_server
-find "$project/.geblang-cache" -type f -name '*.gbc' -printf '%P %T@\n' | sort >"$scratch/cache-after"
+find "$XDG_CACHE_HOME/geblang/bytecode" -type f -name '*.gbc' -printf '%P %T@\n' | sort >"$scratch/cache-after"
 cmp "$scratch/cache-before" "$scratch/cache-after"
 
 start_server "$project" "$geblang_bin" --disable-vm -m main

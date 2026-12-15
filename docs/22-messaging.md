@@ -235,6 +235,78 @@ temporary credentials). A topic handle without a
 `queueUrl` can publish but cannot subscribe. Provision the SNS-to-SQS
 subscription separately; creating a handle does not create that subscription.
 
+## Publishing
+
+`gebweb.publishMessage(app, name, payload)` publishes a payload to the queue
+or topic registered under `name`. It starts the app first, so a section's
+handles are open, and a name with no handle throws, listing the declared ones.
+The payload goes to the handle's `publish` unchanged; brokers carry strings or
+bytes, so encode structured data yourself. This controller publishes a JSON
+event; a recording queue stands in for the broker:
+
+<!-- doctest:code-config a recording queue stands in for a broker and has no section form -->
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import json;
+
+class RecordingQueue {
+    list<string> sent = [];
+
+    func publish(any payload): void {
+        this.sent.push(payload as string);
+    }
+
+    func close(): void {}
+}
+
+class Signup {
+    @Assert.email
+    string email;
+}
+
+@Controller("/signups")
+class SignupController {
+    gebweb.GebwebApp app;
+
+    func SignupController(gebweb.GebwebApp app) {
+        this.app = app;
+    }
+
+    @Post("")
+    func create(Signup body): dict<string, any> {
+        gebweb.publishMessage(
+            this.app,
+            "events",
+            json.stringify({"type": "signup", "email": body.email})
+        );
+        return {"published": true};
+    }
+}
+
+let queue = RecordingQueue();
+let app = gebweb.app([SignupController], {"docs": false});
+gebweb.useMessageQueue(app, "events", queue);
+io.println(gebweb.TestClient(app).post("/signups", {"email": "ada@example.test"}).status);
+io.println(queue.sent[0]);
+try {
+    gebweb.publishMessage(app, "audit", "x");
+} catch (RuntimeError error) {
+    io.println(error.message);
+}
+```
+
+```text
+200
+{"type":"signup","email":"ada@example.test"}
+gebweb: unknown messaging handle 'audit' (declared: events)
+```
+
+A publish inside a request is not part of that request's database
+transaction; see [Inspection and choosing an
+abstraction](#inspection-and-choosing-an-abstraction).
+
 ## Handler dispatch and acknowledgement
 
 A handler receives the backend's message dictionary. Common fields are:
@@ -448,6 +520,7 @@ dead-letter settings remain operational responsibilities of the chosen backend.
 | `gebweb.useMessageQueue(app, name, handle)` | Register a named queue. |
 | `gebweb.useMessageTopic(app, name, handle)` | Register a named topic. |
 | `gebweb.registerMessageHandlers(app, instances)` | Register decorated methods on supplied instances. |
+| `gebweb.publishMessage(app, name, payload)` | Publish to a registered queue or topic. |
 | `gebweb.runMessageWorker(app, opts = {})` | Supervise selected consumers and join them on exit. |
 | `gebweb.workerCli(app, args)` | Module entry surface; pass `--messaging-only` for brokers. |
 | `@OnMessage("name")` | Bind a method to an exact application handle label. |

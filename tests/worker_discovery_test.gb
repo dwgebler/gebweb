@@ -1,0 +1,130 @@
+/**
+ * @title Worker entry points run discovery
+ * @summary `workerCli`, `runWorker`, `runMessageWorker` and `tickScheduler`
+ * register discovered job, message and scheduled handlers before they run,
+ * so a worker built without serving or a test client processes real work.
+ */
+import gebweb;
+import io;
+import test;
+
+list<string> received = [];
+
+@Tag("job.handler")
+class GreetingJob {
+    @Job("greet")
+    func handle(gebweb.Job job): void {
+        received.push("job:" + (job.payload["name"] as string));
+    }
+}
+
+@Tag("message.handler")
+class AuditHandler {
+    @OnMessage("audit")
+    func handle(dict<string, any> message): void {
+        received.push("message:" + (message["body"] as string));
+    }
+}
+
+@Tag("scheduled")
+class MinuteTask {
+    @Scheduled("* * * * *")
+    func tick(): void {
+        received.push("scheduled");
+    }
+}
+
+class OneMessageQueue {
+    list<dict<string, any>> pending = [{"body": "signup", "id": "1", "handle": "1"}];
+
+    func publish(any payload): void {}
+
+    func receive(int timeoutMs): ?dict<string, any> {
+        if (this.pending.isEmpty()) {
+            return null;
+        }
+        let head = this.pending[0];
+        this.pending = this.pending.slice(1, this.pending.length());
+        return head;
+    }
+
+    func ack(any messageId): void {}
+
+    func consume(callable handler): void {
+        while (true) {
+            let message = this.receive(0);
+            if (message == null) {
+                return;
+            }
+            handler(message);
+        }
+    }
+
+    func close(): void {}
+}
+
+class WorkerDiscoveryTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-worker-discovery-");
+        received.clear();
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func worker(): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        string database = "database:\n  url: \"sqlite:" + this.dir + "/app.db\"\n";
+        io.writeText(file, database + "jobs:\n  pollIntervalMs: 1\nscheduler: {}\n");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, file);
+        gebweb.useMessageQueue(app, "audit", OneMessageQueue());
+        return app;
+    }
+
+    @test
+    func workerCliRunsADiscoveredJob(): void {
+        let app = this.worker();
+        gebweb.enqueue(app, "greet", {"name": "ada"});
+
+        int code = gebweb.workerCli(app, ["--once"]);
+
+        this.assertEquals(0, code);
+        this.assertTrue(received.contains("job:ada"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func runWorkerRunsADiscoveredJob(): void {
+        let app = this.worker();
+        gebweb.enqueue(app, "greet", {"name": "grace"});
+
+        gebweb.runWorker(app, {"drainOnce": true});
+
+        this.assertTrue(received.contains("job:grace"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func runMessageWorkerDeliversToADiscoveredHandler(): void {
+        let app = this.worker();
+
+        gebweb.runMessageWorker(app);
+
+        this.assertEquals(["message:signup"], received);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func tickSchedulerRunsADiscoveredTask(): void {
+        let app = this.worker();
+
+        gebweb.tickScheduler(app);
+
+        this.assertEquals(["scheduled"], received);
+        gebweb.shutdown(app);
+    }
+}

@@ -316,9 +316,20 @@ outage can never be mistaken for "try the next authenticator".
 
 A protected route that fails authentication answers 401 Problem Details, with
 `WWW-Authenticate: Bearer` when a JWT authenticator is in the chain. The
-`auth` section's `challenge` key replaces that header. The `onFailure` option
-replaces the response, for example to send a browser to the login page; it is
-a callable, so it is the one case for building the chain in code:
+`auth` section's `challenge` key replaces that header. The `loginPath` key
+sends browsers to the sign-in page instead: a request that prefers HTML gets a
+303 redirect to that local path, and API clients keep the 401.
+
+```yaml
+auth:
+  user: Account
+  session:
+    loader: SessionAccounts
+  loginPath: /auth/login
+```
+
+The `onFailure` option replaces the response entirely; it is a callable, so it
+is the one case for building the chain in code:
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -335,9 +346,10 @@ func toLogin(gebweb.Request request, auth.AuthResult result): any {
 gebweb.useAuth(gebweb.app(), CurrentUser, [], {"onFailure": toLogin});
 ```
 
-`onFailure` handles failed authentication only. A signed-in user who lacks a
-role or fails a policy still gets 403, never a login redirect. Redirect only
-to fixed or validated local paths.
+`onFailure` and `loginPath` handle failed authentication only, and
+`onFailure` wins when both are set. A signed-in user who lacks a role or fails
+a policy still gets 403, never a login redirect. `loginPath` must start with a
+single `/`; redirect only to fixed or validated local paths.
 
 ### Older registration helpers
 

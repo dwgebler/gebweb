@@ -5,7 +5,11 @@ Geblang 1.49.0 or later and Gebweb 1.13.0 or later. The manifest resolves the
 framework from this checkout using `path: ../..`.
 
 `config/services.yaml` declares the database, views, file sessions and CSRF
-protection; the code holds only the application and its migration.
+protection; the code holds only the application and its migration. Modules
+live under the `bookmarks` namespace by concern: the entity in `src/domain/`,
+the repository and migration in `src/storage/`, the controllers in `src/web/`,
+and the tests in `tests/`. See the [Project layout](../../docs/01a-project-layout.md)
+chapter.
 
 Run the commands below from this directory, with `geblang` and `gebweb` on PATH.
 From the monorepo, `make build` builds `geblang` and `build/gebweb`.
@@ -55,8 +59,9 @@ arbitrary body. See the [forms chapter](../../docs/25-forms.md).
 
 ```sh
 geblang check --strict src/
-geblang test src/
-geblang test --runtime=evaluator src/
+geblang check --strict tests/
+geblang test tests/
+geblang test --runtime=evaluator tests/
 ```
 
 The tests build the app with `app.build({"connections": {"default":
@@ -92,13 +97,13 @@ sessions remain external to the binary.
 
 - `config/services.yaml`: the database, views, session and CSRF sections.
 - `src/app.gb`: `build(opts)`, the app factory; checks the CSRF secret and applies the migration.
-- `src/bookmark.gb`: output model and validated input type.
-- `src/bookmark_repository.gb`: parameterized SQL and row-to-model conversion.
-- `src/migrations.gb`: the initial schema migration.
-- `src/pages_controller.gb` and `templates/bookmarks.html`: HTML form flow.
-- `src/api_controller.gb`: JSON routes over the same repository.
+- `src/domain/bookmark.gb`: output model and validated input type.
+- `src/storage/bookmark_repository.gb`: parameterized SQL and row-to-model conversion.
+- `src/storage/migrations.gb`: the initial schema migration.
+- `src/web/pages_controller.gb` and `templates/bookmarks.html`: HTML form flow.
+- `src/web/api_controller.gb`: JSON routes over the same repository.
 - `src/main.gb`: checks the arguments, then serves `app.build()`.
-- `src/app_test.gb`: API and browser-flow tests.
+- `tests/app_test.gb`: API and browser-flow tests.
 
 See the [forms chapter](../../docs/25-forms.md) and
 [testing chapter](../../docs/14-testing.md) for the framework contracts.

@@ -151,17 +151,19 @@ func runGenerateClient(args []string) int {
 		fmt.Fprintf(os.Stderr, "gebweb generate client: %v\n", err)
 		return 1
 	}
-	out, err := emitClient(spec, name)
+	layout := currentLayout()
+	file := snakeCase(name) + "_client"
+	out, err := emitClient(spec, name, layout.module("clients", file))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb generate client: %v\n", err)
 		return 1
 	}
-	outPath := filepath.Join("src", lcfirst(name)+"_client.gb")
+	outPath := layout.path("clients", file)
 	if _, err := os.Stat(outPath); err == nil {
 		fmt.Fprintf(os.Stderr, "gebweb generate client: %s already exists\n", outPath)
 		return 1
 	}
-	if err := os.MkdirAll("src", 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb generate client: %v\n", err)
 		return 1
 	}
@@ -193,6 +195,7 @@ func validClientName(s string) bool {
 type emitter struct {
 	spec       *apiSpec
 	name       string
+	module     string
 	baseURL    string
 	authNeeds  map[string]bool // bearer / basic / apiKey-header / apiKey-query / apiKey-cookie
 	apiKeyName string          // first encountered apiKey header/query/cookie name
@@ -201,10 +204,11 @@ type emitter struct {
 	out        *strings.Builder
 }
 
-func emitClient(spec *apiSpec, name string) (string, error) {
+func emitClient(spec *apiSpec, name, module string) (string, error) {
 	e := &emitter{
 		spec:      spec,
 		name:      name,
+		module:    module,
 		authNeeds: map[string]bool{},
 		dtoNames:  map[string]bool{},
 		out:       &strings.Builder{},
@@ -234,7 +238,7 @@ func (e *emitter) writeHeader() {
 			fmt.Fprintf(e.out, " * Version: %s\n", e.spec.Info.Version)
 		}
 	}
-	fmt.Fprintf(e.out, " */\n\n")
+	fmt.Fprintf(e.out, " */\nmodule %s;\n", e.module)
 }
 
 func (e *emitter) writeImports() {
