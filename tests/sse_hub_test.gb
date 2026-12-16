@@ -1,0 +1,127 @@
+import gebweb;
+import http;
+import store;
+import sys;
+import test;
+import time;
+
+@Controller("/feed")
+class FeedController {
+    gebweb.Hub hub;
+
+    func FeedController(gebweb.Hub hub) {
+        this.hub = hub;
+    }
+
+    @Get("/events")
+    func events(): dict<string, any> {
+        return gebweb.sseHub(this.hub, {"event": "widget", "keepAliveMs": 50, "retryMs": 3000});
+    }
+}
+
+@Controller("/held")
+class HeldStreamController {
+    @Get("/open")
+    func open(): dict<string, any> {
+        return gebweb.stream(func(http.StreamHandle handle): void {
+            http.streamWrite(handle, "started\n");
+            http.streamFlush(handle);
+            sys.sleep(1500);
+        });
+    }
+}
+
+class SseHubTest extends test.Test {
+    func waitFor(gebweb.Hub hub, int size): bool {
+        for (int i = 0; i < 200; i += 1) {
+            if (hub.size() == size) {
+                return true;
+            }
+            sys.sleep(10);
+        }
+        return false;
+    }
+
+    @test
+    func broadcastsReachAConnectedClientUntilItLeaves(): void {
+        let app = gebweb.app([FeedController]);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        let hub = gebweb.resolve(app, gebweb.Hub) as gebweb.Hub;
+        try {
+            let stream = http.requestStream({
+                "url": "http://" + http.serverAddr(server) + "/feed/events",
+            });
+            let contentType = stream.headerValues("Content-Type");
+            let retry = stream.read();
+            this.assertTrue(this.waitFor(hub, 1));
+
+            hub.broadcast("first");
+            hub.broadcast("second");
+            let first = stream.nextEvent() as dict<string, any>;
+            let second = stream.nextEvent() as dict<string, any>;
+            stream.close();
+
+            this.assertEquals("retry: 3000", retry);
+            this.assertEquals(["text/event-stream; charset=utf-8"], contentType);
+            this.assertEquals(["widget", "first"], [first["event"], first["data"]]);
+            this.assertEquals(["widget", "second"], [second["event"], second["data"]]);
+            this.assertTrue(this.waitFor(hub, 0));
+        } finally {
+            http.close(server);
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func shutdownEndsAnOpenFeedAndStopsCleanly(): void {
+        let app = gebweb.app([FeedController]);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        let hub = gebweb.resolve(app, gebweb.Hub) as gebweb.Hub;
+        let stream = http.requestStream({
+            "url": "http://" + http.serverAddr(server) + "/feed/events",
+        });
+        stream.read();
+        this.assertTrue(this.waitFor(hub, 1));
+        int started = time.monotonic();
+
+        bool clean = gebweb.shutdown(app, {"timeoutMs": 3000});
+
+        stream.close();
+        this.assertTrue(clean);
+        this.assertTrue(time.monotonic() - started < 2000);
+        this.assertEquals(0, hub.size());
+    }
+
+    @test
+    func aRequestOutlivingTheDrainIsReportedAndTheHooksStillRun(): void {
+        let app = gebweb.app([HeldStreamController]);
+        let hooks = store.Store();
+        gebweb.onShutdown(app, "marker", func(): void {
+            hooks.set("ran", true);
+        });
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        let stream = http.requestStream({"url": "http://" + http.serverAddr(server) + "/held/open"});
+        stream.read();
+
+        bool clean = gebweb.shutdown(app, {"timeoutMs": 300});
+
+        stream.close();
+        this.assertFalse(clean);
+        this.assertEquals(true, hooks.get("ran"));
+    }
+
+    @test
+    func badOptionsAreRefused(): void {
+        let hub = gebweb.Hub();
+
+        this.assertThrows(func(): void {
+            gebweb.sseHub(hub, {"keepAlive": 10});
+        }, "gebweb.sseHub: unknown option keepAlive");
+        this.assertThrows(func(): void {
+            gebweb.sseHub(hub, {"keepAliveMs": 0});
+        }, "gebweb.sseHub: keepAliveMs must be a positive int");
+        this.assertThrows(func(): void {
+            gebweb.sseHub(hub, {"event": 1});
+        }, "gebweb.sseHub: event must be a string");
+    }
+}

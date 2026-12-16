@@ -74,12 +74,9 @@ func composeDependencies(opts dockerOptions, hasDB bool) []string {
 	return deps
 }
 
-func composeAppBody(b io.Writer, opts dockerOptions, hasDB bool, port string) {
-	env := composeEnvironment(opts)
-	if port != "" {
-		// Wins over env_file, so a host GEBWEB_PORT only picks the published port.
-		env = append(env, [2]string{"GEBWEB_PORT", port})
-	}
+// composeAppBody's extra variables win over env_file, so a host GEBWEB_PORT only picks the published port.
+func composeAppBody(b io.Writer, opts dockerOptions, hasDB bool, extra ...[2]string) {
+	env := append(composeEnvironment(opts), extra...)
 	if len(env) > 0 {
 		fmt.Fprintln(b, "    environment:")
 		for _, kv := range env {

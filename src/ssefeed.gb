@@ -1,0 +1,112 @@
+module gebweb.ssefeed;
+import async.atomic as atomic;
+import async.channel as ch;
+import async.sync as sync;
+import gebweb.broadcast as broadcastmod;
+import gebweb.response as responsemod;
+import http;
+import time.scheduler as sched;
+import web.sse as sse;
+
+class SseSubscriber {
+    http.StreamHandle handle;
+    string event;
+    sync.Mutex writing;
+    atomic.AtomicInt closed;
+    ch.Channel<bool> done;
+
+    func SseSubscriber(http.StreamHandle handle, string event) {
+        this.handle = handle;
+        this.event = event;
+        this.writing = sync.Mutex();
+        this.closed = atomic.AtomicInt();
+        this.done = ch.Channel<bool>(0);
+    }
+
+    func sendText(string message): void {
+        this.write(this.event.isEmpty() ? sse.data(message) : sse.named(this.event, message));
+    }
+
+    func ping(): void {
+        try {
+            this.write(sse.comment("keep-alive"));
+        } catch (Error e) {
+            /* The client went away; write() has already signalled it. */
+        }
+    }
+
+    /* Hub writes and keep-alives come from different tasks, so frames must not interleave. */
+    func write(string frame): void {
+        this.writing.lock();
+        try {
+            http.streamWrite(this.handle, frame);
+            http.streamFlush(this.handle);
+        } catch (Error e) {
+            this.close();
+            throw e;
+        } finally {
+            this.writing.unlock();
+        }
+    }
+
+    func close(): void {
+        if (this.closed.compareAndSwap(0, 1)) {
+            this.done.close();
+        }
+    }
+
+    func wait(): void {
+        this.done.recv();
+    }
+}
+
+func positiveInt(dict<string, any> opts, string key, int fallback): int {
+    any value = opts.get(key) ?? fallback;
+    if (!(value instanceof int) || (value as int) <= 0) {
+        throw ValueError("gebweb.sseHub: ${key} must be a positive int");
+    }
+    return value as int;
+}
+
+/** A text/event-stream response that sends each hub message as an SSE frame until the client goes away. */
+export func feed(broadcastmod.Hub hub, dict<string, any> opts): dict<string, any> {
+    for (key in opts.keys()) {
+        if (!["event", "keepAliveMs", "retryMs"].contains(key)) {
+            throw ValueError("gebweb.sseHub: unknown option ${key}");
+        }
+    }
+    any eventOpt = opts.get("event") ?? "";
+    if (!(eventOpt instanceof string)) {
+        throw ValueError("gebweb.sseHub: event must be a string");
+    }
+    string event = eventOpt as string;
+    int keepAliveMs = positiveInt(opts, "keepAliveMs", 15000);
+    int retryMs = opts.contains("retryMs") ? positiveInt(opts, "retryMs", 1) : 0;
+    return responsemod.stream(
+        func(http.StreamHandle handle): void {
+            let subscriber = SseSubscriber(handle, event);
+            if (retryMs > 0) {
+                subscriber.write(sse.retry(retryMs));
+            }
+            let sub = hub.join(subscriber);
+            let ticker = sched.setInterval(keepAliveMs, func(): void {
+                subscriber.ping();
+            });
+            try {
+                subscriber.wait();
+            } finally {
+                ticker.stop();
+                hub.leave(sub);
+                try {
+                    http.streamClose(handle);
+                } catch (Error e) {
+                    /* Already closed by the client. */
+                }
+            }
+        },
+        {
+            "contentType": "text/event-stream; charset=utf-8",
+            "headers": {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        }
+    );
+}

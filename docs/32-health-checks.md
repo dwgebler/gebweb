@@ -320,7 +320,8 @@ observability into a dependency load generator.
 ## Graceful shutdown and drain
 
 `gebweb.shutdown(app, {"timeoutMs": 10000})` marks the app draining and attempts
-to stop tracked listeners/workers and run cleanup within the shutdown budget.
+to stop tracked listeners/workers and run cleanup within the shutdown budget,
+keeping `hooksMs` of it (a quarter by default) for the shutdown hooks.
 It returns false when phases fail or remain incomplete; it does not forcibly
 terminate uncooperative workers or timed-out hooks, which may continue running.
 The readiness handler returns 503 `{"status":"draining"}` instead of running

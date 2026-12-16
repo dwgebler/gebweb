@@ -112,21 +112,21 @@ HTTP flags and graceful shutdown; see [Deployment](37-deployment.md).
 
 ## Install
 
-Gebweb 1.16.0 requires Geblang 1.53.0 or later. Install the Geblang toolchain
+Gebweb 1.17.0 requires Geblang 1.53.1 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.16.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.17.0
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.16.0`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.17.0`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
@@ -143,11 +143,13 @@ non-interactively.
     gebweb new blog --type app --db sqlite --yes
     gebweb new api  --type api --db postgres --docker --port 9000 --security strict --yes
     gebweb new shop --type api --with redis,jobs,broker=kafka,mailer=smtp --docker --yes
+    gebweb new jobs --type worker --auth token --with jobs,scheduler --yes
 
 | Option | Default | Effect |
 |--------|---------|--------|
 | `--namespace NS` | From the name: `my-app` becomes `my_app` | Package name and module namespace; a name geblang already provides, such as `log`, is refused. |
-| `--type app` or `--type api` | `app` | Server-rendered app with templates/assets, or JSON API. |
+| `--type TYPE` | `app` | The kind of project; see [Project types](#project-types). |
+| `--auth SCHEME` | The type's first scheme | How callers authenticate; the schemes depend on the type. |
 | `--db DRIVER` | `sqlite` | `sqlite`, `postgres`, `pgvector` or `mysql`. |
 | `--docker` / `--no-docker` | No Docker files | Generate or explicitly decline Docker files. |
 | `--port PORT` | `8080` | Port written to `src/main.gb`, `.env` and Docker configuration. |
@@ -156,6 +158,28 @@ non-interactively.
 | `--ci` / `--no-ci` | CI workflow | Generate or decline `.github/workflows/ci.yml`. |
 | `--with LIST` | No more services | Comma-separated services, each `name` or `name=variant`; repeatable; `all` picks every service with its default variant. See [More services](#more-services). |
 | `--yes`, `-y` | Interactive on a terminal | Accept unspecified defaults without prompts; a project name is still required. |
+
+### Project types
+
+| Type | Generates | `--auth` schemes (first is the default) |
+|------|-----------|------------------------------------------|
+| `app` | Server-rendered pages with templates, assets, sessions and CSRF. | `none`, `accounts` |
+| `api` | A JSON API. | `none`, `accounts`, `apikey` |
+| `realtime` | A WebSocket and SSE room with a browser page; see [Realtime projects](#realtime-projects). | `none`, `session`, `token` |
+| `mcp` | An MCP server over HTTP with [`gebweb.useMcp`](28a-mcp.md); see [MCP projects](#mcp-projects). | `apikey`, `jwt`, `oauth`, `none` |
+| `agent` | An LLM agent API with tools and streaming; see [Agent projects](#agent-projects). | `none`, `accounts`, `apikey` |
+| `worker` | Jobs, scheduled tasks and message handlers, with health and metrics on a private ops address; see [Worker projects](#worker-projects). | `none`, `token` |
+| `mcp-stdio` | A plain Geblang MCP server over stdio; see [Stdio MCP servers](#stdio-mcp-servers). | |
+
+`--auth accounts` is the `auth` service below, and `--with auth` stays a
+spelling of it on `app` and `api`. `--auth apikey` on `api` and `agent` checks
+one key: callers send `API_KEY` in the `X-API-Key` header, an `ApiKeys`
+resolver compares digests, `@Auth` gates the generated API controllers, and
+production reads the key with `%secret(API_KEY)%`. An option that does not apply to the type
+is refused with a message naming the type, and interactive mode asks only the
+questions that apply: a `worker` takes no `--security` or
+`--trusted-proxies`, and `mcp-stdio` takes only `--namespace`, `--docker` and
+`--ci`.
 
 The security profile chooses the request guards:
 
@@ -424,6 +448,117 @@ backing services for development: Redis, Mailpit for SMTP, MinIO with its
 bucket for S3, and RabbitMQ, Kafka, LocalStack SQS or ActiveMQ for the broker.
 Extra databases on PostgreSQL or MySQL are created by
 `docker/initdb/01-databases.sql` on the database's first start.
+
+### Realtime projects
+
+`--type realtime` is an `app` project plus a room in
+`src/web/room_controller.gb`, built on the shared
+[`gebweb.Hub`](11-websockets-and-sse.md#broadcasting-with-a-hub):
+
+| Route | Does |
+|-------|------|
+| GET `/room` | A page (`templates/room.html`, `assets/room.ts`) that chats and lists announcements. |
+| GET `/room/ws` | A `@WebSocket` chat: each message goes to everyone else in the room. |
+| GET `/room/events` | The room as server-sent events, through [`gebweb.sseHub`](11-websockets-and-sse.md#live-sse-from-a-hub). |
+| POST `/room/widgets` | Creates a widget and broadcasts it to the room. |
+
+`--auth session` adds the accounts pages of the `auth` service and puts
+`@Auth` on every room route, so the upgrade and the feed need the session
+cookie. `--auth token` instead verifies a JWT signed with `JWT_SECRET` (HS256)
+from the `Authorization` header, through a `MemberClaims` resolver; it has no
+page, since browsers cannot send that header on a WebSocket, and the POST route
+is `@CsrfExempt` because the bearer token already authenticates it. With
+`--with redis`, the `broadcast` section uses the Redis backplane, so every
+instance's room sees each message.
+
+`tests/room_test.gb` checks the announcement in process, then starts a real
+listener with `gebweb.listen` and drives the WebSocket and SSE routes, signed
+in or with a token when the project has authentication.
+
+### MCP projects
+
+`--type mcp` serves the widgets to AI clients at `/mcp` instead of a REST API.
+`src/mcp/widget_tools.gb` is the provider named by the `mcp` section of
+`config/services.yaml`: the `listWidgets` and `createWidget` tools, the
+`widgets://all` resource and the `describeWidget` prompt.
+
+| `--auth` | Clients send | Configured as |
+|----------|--------------|---------------|
+| `apikey` | `MCP_API_KEY` as a bearer token | An `apiKey` authenticator whose `McpKeys` resolver compares digests; production reads the key with `%secret(MCP_API_KEY)%`. |
+| `jwt` | A JWT signed with `JWT_SECRET` (HS256) | A `jwt` authenticator with the `MemberClaims` resolver. |
+| `oauth` | An RS256 token from the authorization server at `OAUTH_ISSUER`, with `MCP_RESOURCE` as its audience | A `jwt` authenticator keyed by `OAUTH_PUBLIC_KEY`, and `resourceMetadata` so clients discover the authorization server (RFC 9728). |
+| `none` | Nothing | `auth: false`; `src/main.gb` binds to 127.0.0.1 and the README warns that anyone who can reach the port can call the tools. With `--docker`, compose sets `GEBWEB_HOST: 0.0.0.0` inside the container and publishes the port on the host's 127.0.0.1 only. |
+
+`tests/mcp_test.gb` starts a real listener and calls the tools, resource and
+prompt with `mcp.connect`; with authentication it also checks that a caller
+without a token gets `401`. The endpoint answers loopback host names only, so
+list the public host name in `allowedHosts` before deploying.
+
+### Agent projects
+
+`--type agent` is an `api` project plus an assistant that answers questions
+about the widgets. It turns on the `llm` service (`--with llm` picks the
+provider; Anthropic by default) and skips the `llm` service's summary sample.
+
+| Route | Does |
+|-------|------|
+| POST `/chat` | Runs the conversation and returns `{reply, turns}`; a provider failure is `503`. |
+| POST `/chat/stream` | The same, as server-sent events: `tool` for each tool call, `text` as the reply streams, then `done`, or `error`. |
+
+The request body is `{"messages": [...]}`, up to 20 messages with the role
+`user` or `assistant`: the client keeps the conversation. `Assistant`
+(`src/agent/assistant.gb`) runs `llm.conversation` with the methods of
+`WidgetTools` as tools, streaming with `stream: true` on `/chat/stream`. When
+`AGENT_MCP_URL` is set it also connects to that MCP server, with
+`AGENT_MCP_TOKEN` as the bearer token, and offers its tools.
+
+`ChatLimit`, a route middleware on the chat controller, limits each caller to
+`chat.burst` requests at once and `chat.perSecond` after that. With
+`--auth accounts` or `--auth apikey` the routes need authentication and the
+limit is per account; with `--auth none` it is per IP address.
+`tests/chat_test.gb` registers an `llm.fake` before the first request, so it
+makes no provider calls, and streams over a real listener.
+
+### Stdio MCP servers
+
+`--type mcp-stdio` is a plain Geblang package with no Gebweb dependency, for
+an MCP server that desktop AI applications start as a child process:
+`src/server.gb` builds the server (the `countWords` tool, the `about://server`
+resource and the `explain` prompt) and `src/main.gb` serves it on standard
+input and output. `tests/server_test.gb` calls it in process with
+`mcp.connectTo`. Build it with `geblang build --entry <namespace>.main --out
+build/server`; the README shows the client configuration that points at the
+binary. `--docker` adds a `Dockerfile` for that binary, run by clients with
+`docker run -i --rm`, and no `compose.yaml`. `--db`, `--with`, `--auth`,
+`--port`, `--security` and `--trusted-proxies` do not apply.
+
+### Worker projects
+
+`--type worker` generates a project that serves no public HTTP. `--with` takes
+`redis`, `jobs`, `scheduler`, `broker`, `logging` and `secrets`, and selects
+`jobs` when none of `jobs`, `scheduler` or `broker` is given. The `jobs`
+sample is a `widget.process` job that loads a widget by id; the `broker`
+sample is the `@OnMessage` handler alone, since another app publishes.
+
+`src/worker.gb` builds the app, starts the ops listener with `gebweb.listen`
+on the `ops.address` parameter, then returns `gebweb.workerCli(app, args)`.
+The listener serves `/healthz`, `/readyz` and `/metrics` and nothing else.
+`OPS_ADDRESS` sets it, and the default `127.0.0.1:9090` keeps it off the
+network. With only a broker, the worker runs the message handlers without
+`--messaging-only`.
+
+```sh
+gebweb worker --entry myapp.worker
+```
+
+`--auth token` adds `src/ops/metrics_token.gb`, an `@Middleware` class that
+answers `/metrics` with 401 unless the request carries
+`Authorization: Bearer` and the `OPS_TOKEN` value; the probes stay open for
+the orchestrator. `.env` gets a random token, and with `secrets`
+`config/services_prod.yaml` reads it with `%secret(OPS_TOKEN)%`. With
+`--docker`, the Dockerfile runs `build/worker`, and `compose.yaml` binds the
+ops listener to all interfaces inside the container and publishes it on
+`127.0.0.1:9090` only.
 
 ## `gebweb doctor`
 

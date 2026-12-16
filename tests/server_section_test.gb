@@ -7,11 +7,21 @@ import test;
 import http;
 import io;
 import gebweb;
+import websocket;
+import web.websocket as ws;
 
 class Who {
     @Get("/who")
     func who(gebweb.Request request): dict<string, any> {
         return {"ip": request.clientIp()};
+    }
+}
+
+class Greeter {
+    @Get("/greet")
+    @WebSocket
+    func greet(ws.Connection conn): void {
+        conn.sendText("hello");
     }
 }
 
@@ -28,7 +38,7 @@ class ServerSectionTest extends test.Test {
 
     func configured(string yaml): gebweb.GebwebApp {
         io.writeText(this.dir + "/services.yaml", yaml);
-        let app = gebweb.app([Who], {"docs": false});
+        let app = gebweb.app([Who, Greeter], {"docs": false});
         gebweb.loadConfig(app, this.dir + "/services.yaml");
         return app;
     }
@@ -49,7 +59,9 @@ class ServerSectionTest extends test.Test {
 
     @test
     func sectionOptionsReachTheListener(): void {
-        let app = this.configured("server:\n  trustedProxies: [\"127.0.0.1\"]\n  maxConcurrent: 7\n  queueSize: 3\n");
+        let app = this.configured(
+            "server:\n  trustedProxies: [\"127.0.0.1\"]\n  maxConcurrent: 7\n  queueSize: 3\n"
+        );
         let server = gebweb.listen(app, "127.0.0.1:0");
 
         let client = this.forwardedIp(server);
@@ -62,7 +74,9 @@ class ServerSectionTest extends test.Test {
 
     @test
     func codeOptionsOverrideTheSectionPerKey(): void {
-        let app = this.configured("server:\n  trustedProxies: [\"127.0.0.1\"]\n  maxConcurrent: 7\n");
+        let app = this.configured(
+            "server:\n  trustedProxies: [\"127.0.0.1\"]\n  maxConcurrent: 7\n"
+        );
         let server = gebweb.listen(app, "127.0.0.1:0", {"maxConcurrent": 2});
 
         let client = this.forwardedIp(server);
@@ -84,18 +98,67 @@ class ServerSectionTest extends test.Test {
         this.assertEquals("127.0.0.1", client);
     }
 
+    func greeting(http.ServerHandle server, string origin): string {
+        try {
+            let conn = websocket.connect("ws://" + http.serverAddr(server) + "/greet", {
+                "Origin": origin,
+            });
+            string text = websocket.readText(conn);
+            websocket.close(conn);
+            return text;
+        } catch (IOError e) {
+            return "refused";
+        }
+    }
+
+    @test
+    func allowedWebSocketOriginsReachTheListener(): void {
+        let app = this.configured(
+            "server:\n  webSocketAllowedOrigins: [\"https://app.example.com\"]\n"
+        );
+        let server = gebweb.listen(app, "127.0.0.1:0");
+
+        let allowed = this.greeting(server, "https://app.example.com");
+        let other = this.greeting(server, "https://evil.example.com");
+        gebweb.shutdown(app);
+
+        this.assertEquals("hello", allowed);
+        this.assertEquals("refused", other);
+    }
+
     @test
     func invalidValuesFailAtLoad(): void {
         let negative = this.loadError("server:\n  idleTimeoutMs: -1\n");
         let overload = this.loadError("server:\n  onOverload: queue\n");
         let proxy = this.loadError("server:\n  trustedProxies: [\"10.0.0.0/33\"]\n");
         let unknown = this.loadError("server:\n  port: 8080\n");
-        let privateRange = this.loadError("server:\n  trustedProxies: [private, \"10.0.0.0/8\"]\n  onOverload: wait\n");
+        let privateRange = this.loadError(
+            "server:\n  trustedProxies: [private, \"10.0.0.0/8\"]\n  onOverload: wait\n"
+        );
 
-        this.assertTrue(negative.contains("the server section: idleTimeoutMs must be a non-negative int"));
+        this.assertTrue(
+            negative.contains("the server section: idleTimeoutMs must be a non-negative int")
+        );
         this.assertTrue(overload.contains("onOverload must be reject, wait or drop"));
         this.assertTrue(proxy.contains("trustedProxies entry \"10.0.0.0/33\""));
         this.assertTrue(unknown.contains("port"));
         this.assertEquals("loaded", privateRange);
+        for (bad in ["app.example.com", "https://app.example.com/chat", "ftp://files.example.com", "https://user@app.example.com", "42"]) {
+            let message = this.loadError("server:\n  webSocketAllowedOrigins: [\"" + bad + "\"]\n");
+            this.assertTrue(
+                message.contains("webSocketAllowedOrigins entry \"" + bad + "\" is not an origin")
+            );
+        }
+        this.assertTrue(
+            this.loadError("server:\n  webSocketAllowedOrigins: [42]\n").contains(
+                "webSocketAllowedOrigins entry \"42\""
+            )
+        );
+        this.assertEquals(
+            "loaded",
+            this.loadError(
+                "server:\n  webSocketAllowedOrigins: [\"https://app.example.com:443\", \"http://localhost:5173/\"]\n"
+            )
+        );
     }
 }

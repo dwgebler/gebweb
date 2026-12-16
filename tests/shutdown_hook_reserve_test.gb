@@ -1,0 +1,82 @@
+/**
+ * @title Shutdown hook reserve
+ * @summary gebweb.shutdown keeps hooksMs of its budget for the shutdown hooks,
+ * so they run even when an in-flight request outlives the drain.
+ */
+import test;
+import time;
+import http;
+import gebweb;
+import fixtures.log_capture as logcap;
+
+@Controller("/held")
+class HeldController {
+    @Get("/open")
+    func open(): dict<string, any> {
+        return gebweb.stream(func(http.StreamHandle handle): void {
+            http.streamWrite(handle, "started\n");
+            http.streamFlush(handle);
+            time.sleep(2000);
+        });
+    }
+}
+
+func captured(gebweb.GebwebApp app): logcap.Capture {
+    let capture = logcap.Capture();
+    gebweb.useLogger(app, capture.handle);
+    return capture;
+}
+
+class ShutdownHookReserveTest extends test.Test {
+    @test
+    func theHookReserveOutlastsADrainThatOverruns(): void {
+        let app = gebweb.app([HeldController]);
+        let capture = captured(app);
+        gebweb.onShutdown(app, "db", func(): void {});
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        let stream = http.requestStream({"url": "http://" + http.serverAddr(server) + "/held/open"});
+        stream.read();
+        int started = time.monotonic();
+
+        bool clean = gebweb.shutdown(app, {"timeoutMs": 800, "hooksMs": 400});
+
+        int elapsed = time.monotonic() - started;
+        stream.close();
+        let messages = capture.messages();
+        this.assertFalse(clean);
+        this.assertTrue(messages.contains("in-flight requests did not finish within the timeout"));
+        this.assertTrue(
+            messages.any(func(string m): bool { return m.startsWith("shutdown hook \"db\" done"); })
+        );
+        this.assertTrue(elapsed >= 350 && elapsed < 800);
+    }
+
+    @test
+    func aZeroHookReserveLetsTheDrainUseTheWholeBudget(): void {
+        let app = gebweb.app([HeldController]);
+        let capture = captured(app);
+        gebweb.onShutdown(app, "db", func(): void {});
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        let stream = http.requestStream({"url": "http://" + http.serverAddr(server) + "/held/open"});
+        stream.read();
+
+        bool clean = gebweb.shutdown(app, {"timeoutMs": 300, "hooksMs": 0});
+
+        stream.close();
+        this.assertFalse(clean);
+        this.assertTrue(capture.messages().contains("shutdown hook \"db\" skipped: no time left"));
+    }
+
+    @test
+    func hookReserveOutsideTheBudgetIsRefused(): void {
+        let app = gebweb.app([]);
+        captured(app);
+
+        this.assertThrows(func(): void {
+            gebweb.shutdown(app, {"timeoutMs": 1000, "hooksMs": 1001});
+        }, "hooksMs must be between 0 and timeoutMs");
+        this.assertThrows(func(): void {
+            gebweb.shutdown(app, {"timeoutMs": 1000, "hooksMs": -1});
+        }, "hooksMs must be between 0 and timeoutMs");
+    }
+}

@@ -49,6 +49,7 @@ import gebweb.authentication as authentication;
 import gebweb.authflows as authflowsmod;
 import gebweb.authflowsroutes as authflowsroutesmod;
 import gebweb.broadcast as broadcastmod;
+import gebweb.ssefeed as ssefeed;
 import gebweb.idempotency as idemmod;
 import gebweb.cli as climod;
 import gebweb.config as configmod;
@@ -63,6 +64,7 @@ import gebweb.i18n as i18nmod;
 import gebweb.tenancy as tenancymod;
 import gebweb.health as healthmod;
 import gebweb.hooks as hooksmod;
+import gebweb.mcpserver as mcpserver;
 import gebweb.htmx as htmxmod;
 import gebweb.httpclient as httpclientmod;
 import gebweb.oidc as oidcmod;
@@ -135,10 +137,16 @@ export interface PluginContract extends pluginmod.PluginContract {}
 
 /* Hook interfaces: a configuration section names a class implementing one, and each matching use* call takes an instance. */
 export interface ApiKeyResolver extends hooksmod.ApiKeyResolver {}
+
 export interface WafCheck extends hooksmod.WafCheck {}
+
 export interface WafMatchHook extends hooksmod.WafMatchHook {}
+
 export interface ClientKey extends hooksmod.ClientKey {}
+
 export interface BanHook extends hooksmod.BanHook {}
+
+export interface McpProvider extends mcpserver.McpProvider {}
 
 export interface SessionUserLoader extends hooksmod.SessionUserLoader {}
 
@@ -251,7 +259,11 @@ export func app(list<any> controllers = [], ?dict<string, any> opts = null): app
     return appmod.app(controllers, opts, {
         "auth_flows.routes": registerSectionAuthFlowsRoutes,
         "auth_flows.apply": func(appmod.GebwebApp target, any provider): void {
-            configureAuthFlows(target, provider as authflowsmod.UserProvider, appmod.authFlowsSectionOptions(target));
+            configureAuthFlows(
+                target,
+                provider as authflowsmod.UserProvider,
+                appmod.authFlowsSectionOptions(target)
+            );
         },
     });
 }
@@ -978,7 +990,8 @@ export func useOps(appmod.GebwebApp app, list<any> instances = [], dict<string, 
 
 /**
  * Gracefully drain and stop the app's server: readiness flips to 503,
- * in-flight requests finish within `opts.timeoutMs` (default 10000),
+ * in-flight requests finish within `opts.timeoutMs` (default 10000) less
+ * `opts.hooksMs` (default a quarter of it, kept for the shutdown hooks),
  * then the listener closes and `gebweb.serve` returns. Safe to call
  * from a signal handler.
  */
@@ -2465,6 +2478,15 @@ export func useMaxBodyBytes(appmod.GebwebApp app, int maxBytes): appmod.GebwebAp
     return appmod.useMaxBodyBytes(app, maxBytes);
 }
 
+/**
+ * Serve an MCP server over Streamable HTTP at `opts.path` (default /mcp) through the app's middleware and
+ * authentication. `provider` is an `mcp.Server` or a class implementing McpProvider, built by the container at
+ * startup. Callers must authenticate with a bearer token unless `auth` is false; `roles` restricts them further.
+ */
+export func useMcp(appmod.GebwebApp app, any provider, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useMcp(app, provider, opts);
+}
+
 /** Answer OPTIONS on routed paths with 204 and Allow (on by default); false restores 405. Read at startup. */
 export func useAutoOptions(appmod.GebwebApp app, bool enabled): appmod.GebwebApp {
     return appmod.useAutoOptions(app, enabled);
@@ -2649,6 +2671,20 @@ export func file(string path, ?dict<string, any> opts = null): dict<string, any>
  */
 export func stream(callable handler, ?dict<string, any> opts = null): dict<string, any> {
     return responsemod.stream(handler, opts);
+}
+
+/**
+ * A live `text/event-stream` response fed by `hub`: each broadcast becomes
+ * an SSE frame until the client disconnects. Options: `event` (frame event
+ * name), `keepAliveMs` (default 15000), `retryMs` (client reconnect delay).
+ *
+ *   @Get("/events")
+ *   func events(): dict<string, any> {
+ *       return gebweb.sseHub(this.hub);
+ *   }
+ */
+export func sseHub(broadcastmod.Hub hub, dict<string, any> opts = {}): dict<string, any> {
+    return ssefeed.feed(hub, opts);
 }
 
 /**

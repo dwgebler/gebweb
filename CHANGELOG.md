@@ -1,5 +1,72 @@
 # Gebweb changelog
 
+## 1.17.0
+
+Requires Geblang 1.53.1 or later.
+
+### Added
+
+- `gebweb.useMcp(app, provider, opts)` and the `mcp` section serve an MCP
+  server over Streamable HTTP through the app's middleware, guards and
+  authentication. A provider class implementing `gebweb.McpProvider` is built
+  by the container, so its tools can use services. Callers need a bearer
+  token unless `auth` is false; `roles` and OAuth resource metadata are
+  supported. See the new MCP servers chapter.
+- `server.webSocketAllowedOrigins` lists the origins whose browser pages may
+  open WebSocket connections, such as a separate frontend or a development
+  server. Without it, only pages on the server's own host can, as before.
+  Entries are checked when the configuration loads.
+- `gebweb.sseHub(hub, opts)` streams a hub's broadcasts to a client as
+  server-sent events, with keep-alive comments, until the client disconnects;
+  `event`, `keepAliveMs` and `retryMs` shape the frames.
+- The WebSocket and SSE chapter documents that `@Auth` and role gates on a
+  `@WebSocket` route answer 401 or 403 before the upgrade.
+- `gebweb new --type realtime` scaffolds an app with a room: a WebSocket chat,
+  an SSE feed and widget announcements on the shared hub, a browser page, and
+  tests over a real listener. `--auth session` requires sign-in; `--auth token`
+  verifies a JWT. `--with redis` adds the Redis broadcast backplane.
+- `gebweb new --type mcp` scaffolds an MCP server over HTTP: widget tools, a
+  resource and a prompt served through `gebweb.useMcp`, with `--auth apikey`
+  (the default), `jwt`, `oauth` (RFC 9728 resource metadata) or `none`
+  (loopback only), and tests over a real listener.
+- `gebweb new --type agent` scaffolds an LLM assistant API: `/chat` and a
+  streaming `/chat/stream` that run the model with widget tools (plus an MCP
+  server's tools when `AGENT_MCP_URL` is set), a per-caller rate limit, and
+  tests with `llm.fake`. `--auth none`, `accounts` or `apikey`.
+- `gebweb new --type api --auth apikey` gates the widget API behind one key,
+  sent as `X-API-Key: <API_KEY>`.
+- `gebweb new --type mcp-stdio` scaffolds a plain Geblang MCP server over
+  stdio, with in-process tests, a README showing the client configuration,
+  and an optional Dockerfile.
+- `gebweb new --type worker` scaffolds a background worker with no public
+  HTTP: jobs, scheduled tasks and message handlers, plus `/healthz`,
+  `/readyz` and `/metrics` on a private ops address (`OPS_ADDRESS`, default
+  `127.0.0.1:9090`). `--auth token` puts `/metrics` behind a bearer token.
+- `gebweb new --auth SCHEME` chooses how callers authenticate, per project
+  type. `--auth accounts` is the `auth` service, and `--with auth` still
+  works on `app` and `api`. Options that do not apply to a project type are
+  refused with a message naming the type.
+- `gebweb.shutdown` keeps the last part of its budget for the shutdown hooks
+  (`hooksMs`, a quarter of `timeoutMs` by default), so a request that outlives
+  the drain no longer leaves the hooks without time. The whole shutdown still
+  finishes within `timeoutMs`.
+
+### Fixed
+
+- A route-level `@Middleware(SomeClass)` no longer deep-freezes its instance.
+  The freeze reached every service the middleware held, so a middleware that
+  held a repository, store or client froze it, and one that held the app
+  crashed the process.
+- A hub subscriber whose send fails is now closed as well as removed, as the
+  WebSocket chapter describes, so a WebSocket handler's read loop ends and its
+  `finally` runs instead of waiting for the next read to fail.
+- `gebweb.shutdown` closes the app's broadcast hub before draining the
+  listeners, and `hub.close()` now closes each subscriber, so an open
+  `gebweb.sseHub` feed no longer holds shutdown for the whole timeout.
+- A request still running at the shutdown deadline is reported as a shutdown
+  problem (`gebweb.shutdown` returns `false`) instead of raising `TimeoutError`
+  out of `gebweb.shutdown`.
+
 ## 1.16.0
 
 Requires Geblang 1.53.0 or later.

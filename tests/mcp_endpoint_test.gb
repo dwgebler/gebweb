@@ -1,0 +1,286 @@
+/**
+ * @title MCP endpoints
+ * @summary gebweb.useMcp serves an MCP server over Streamable HTTP through
+ * the app's middleware and authentication, builds provider classes through
+ * the container, and reads the mcp section of services.yaml.
+ */
+import test;
+import http;
+import io;
+import json;
+import mcp;
+import gebweb;
+
+class Member {
+    string name;
+    list<string> roles;
+
+    func Member(string name, list<string> roles) {
+        this.name = name;
+        this.roles = roles;
+    }
+}
+
+@Service
+class Inventory {
+    func count(string item): int {
+        return item.length();
+    }
+}
+
+class StockMcp implements gebweb.McpProvider {
+    Inventory inventory;
+
+    func StockMcp(Inventory inventory) {
+        this.inventory = inventory;
+    }
+
+    /**
+     * How many of an item are in stock.
+     * @param item The item name.
+     */
+    func stock(string item): int {
+        return this.inventory.count(item);
+    }
+
+    /** Who is calling. */
+    func whoami(mcp.Context ctx): string {
+        return ctx.auth == null ? "anonymous" : (ctx.auth as Member).name;
+    }
+
+    func server(): mcp.Server {
+        return mcp.server({"name": "stock"}).tool(this.stock).tool(this.whoami);
+    }
+}
+
+func findMember(string key): any {
+    if (key == "ada-key") {
+        return Member("ada", ["agent"]);
+    }
+    if (key == "bob-key") {
+        return Member("bob", []);
+    }
+    return null;
+}
+
+class McpEndpointTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-mcp-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func securedApp(dict<string, any> opts = {}): gebweb.GebwebApp {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useAuth(app, Member, [gebweb.apiKeyAuthenticator(findMember, {"bearer": true})]);
+        gebweb.useMcp(app, StockMcp, opts);
+        return app;
+    }
+
+    func post(http.ServerHandle server, string path, ?string token = null): any {
+        let body = json.stringify({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"},
+            },
+        });
+        let req = http.request("http://" + http.serverAddr(server) + path).method("POST").body(body)
+            .withHeader("Content-Type", "application/json")
+            .withHeader("Accept", "application/json, text/event-stream");
+        if (token != null) {
+            req = req.withHeader("Authorization", "Bearer " + (token as string));
+        }
+        return req.send();
+    }
+
+    func client(http.ServerHandle server, string token, string path = "/mcp"): mcp.Client {
+        return mcp.connect({"url": "http://" + http.serverAddr(server) + path, "token": token});
+    }
+
+    @test
+    func toolsUseInjectedServicesAndSeeTheCaller(): void {
+        let app = this.securedApp();
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            let client = this.client(server, "ada-key");
+            let names = client.tools().map(func(dict<string, any> t): any { return t["name"]; });
+            let stock = client.callTool("stock", {"item": "teapot"})["structuredContent"];
+            let caller = client.callTool("whoami")["content"][0]["text"];
+            client.close();
+
+            this.assertEquals(["stock", "whoami"], names);
+            this.assertEquals(6, stock);
+            this.assertEquals("ada", caller);
+        } finally {
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func callersWithoutAValidBearerTokenGet401(): void {
+        let app = this.securedApp();
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            let missing = this.post(server, "/mcp");
+            let wrong = this.post(server, "/mcp", "nope");
+
+            this.assertEquals(401, missing.status);
+            this.assertEquals("Bearer", missing.header("WWW-Authenticate"));
+            this.assertEquals(401, wrong.status);
+            this.assertEquals(200, this.post(server, "/mcp", "bob-key").status);
+        } finally {
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func rolesRestrictAuthenticatedCallers(): void {
+        let app = this.securedApp({"roles": ["agent"]});
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            let bob = this.post(server, "/mcp", "bob-key");
+
+            this.assertEquals(403, bob.status);
+            this.assertEquals(200, this.post(server, "/mcp", "ada-key").status);
+        } finally {
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func authFalseServesAnyCaller(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useMcp(app, StockMcp, {"auth": false, "path": "/tools"});
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            let client = mcp.connect({"url": "http://" + http.serverAddr(server) + "/tools"});
+            let caller = client.callTool("whoami")["content"][0]["text"];
+            client.close();
+
+            this.assertEquals("anonymous", caller);
+        } finally {
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func authIsRequiredByDefault(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useMcp(app, StockMcp);
+
+        string message = "";
+        try {
+            gebweb.listen(app, "127.0.0.1:0");
+            gebweb.shutdown(app);
+        } catch (RuntimeError e) {
+            message = e.message;
+        }
+
+        this.assertTrue(message.contains("the MCP endpoint at /mcp needs authentication"));
+    }
+
+    @test
+    func theEndpointRunsThroughTheAppsMiddlewareAndRouting(): void {
+        let app = this.securedApp();
+        gebweb.use(app, func(gebweb.Request request, gebweb.Response response): gebweb.Response {
+            return response.withHeader("X-Served-By", "gebweb");
+        });
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            let ok = this.post(server, "/mcp", "ada-key");
+            let get = http.request("http://" + http.serverAddr(server) + "/mcp").send();
+
+            this.assertEquals("gebweb", ok.header("X-Served-By"));
+            this.assertEquals(405, get.status);
+            this.assertEquals("DELETE, OPTIONS, POST", get.header("Allow"));
+        } finally {
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func resourceMetadataIsPublishedAndNamedInTheChallenge(): void {
+        let app = this.securedApp({
+            "resourceMetadata": {"authorization_servers": ["https://auth.example.com"]},
+        });
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+            let challenge = this.post(server, "/mcp").header("WWW-Authenticate");
+            let metadata = http.request(base + "/.well-known/oauth-protected-resource/mcp").send().json();
+
+            this.assertEquals(
+                "Bearer resource_metadata=\"" + base + "/.well-known/oauth-protected-resource/mcp\"",
+                challenge
+            );
+            this.assertEquals(
+                ["https://auth.example.com"],
+                (metadata as dict<string, any>)["authorization_servers"]
+            );
+        } finally {
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func theMcpSectionNamesTheProviderClass(): void {
+        io.writeText(
+            this.dir + "/services.yaml",
+            "mcp:\n  provider: StockMcp\n  path: /agent\n  auth: false\n"
+        );
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            let client = mcp.connect({"url": "http://" + http.serverAddr(server) + "/agent"});
+            let stock = client.callTool("stock", {"item": "mug"})["structuredContent"];
+            client.close();
+
+            this.assertEquals(3, stock);
+        } finally {
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func invalidConfigurationIsRejected(): void {
+        let app = gebweb.app([], {"docs": false});
+        io.writeText(this.dir + "/missing.yaml", "mcp:\n  path: /agent\n");
+        io.writeText(this.dir + "/unknown.yaml", "mcp:\n  provider: NoSuchMcp\n");
+        io.writeText(this.dir + "/wrong.yaml", "mcp:\n  provider: Inventory\n");
+
+        this.assertThrows(func(): void {
+            gebweb.loadConfig(gebweb.app([], {"docs": false}), this.dir + "/missing.yaml");
+        });
+        this.assertThrows(func(): void {
+            gebweb.loadConfig(gebweb.app([], {"docs": false}), this.dir + "/unknown.yaml");
+        });
+        this.assertThrows(func(): void {
+            gebweb.loadConfig(gebweb.app([], {"docs": false}), this.dir + "/wrong.yaml");
+        });
+        this.assertThrows(func(): void {
+            gebweb.useMcp(app, Inventory);
+        });
+        this.assertThrows(func(): void {
+            gebweb.useMcp(app, StockMcp, {"path": "mcp"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useMcp(app, StockMcp, {"auth": "yes"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useMcp(app, StockMcp, {"tools": []});
+        });
+        gebweb.useMcp(app, StockMcp);
+        this.assertThrows(func(): void {
+            gebweb.useMcp(app, StockMcp);
+        });
+    }
+}

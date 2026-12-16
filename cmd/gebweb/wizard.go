@@ -19,7 +19,8 @@ import (
 type newOptions struct {
 	name      string
 	namespace string
-	typ       string // app | api
+	typ       string // a projectTypes name
+	auth      string // one of the type's auths
 	db        string // sqlite | postgres | pgvector | mysql
 	docker    bool
 	port      int
@@ -42,8 +43,11 @@ var securityProfiles = []string{"minimal", "standard", "strict"}
 
 func securityProfile(profile, typ string) securityOptions {
 	on := profile != "minimal"
-	return securityOptions{profile: profile, abuseGuard: on, waf: on, rateLimit: on, cors: on && typ == "api"}
+	return securityOptions{profile: profile, abuseGuard: on, waf: on, rateLimit: on, cors: on && corsTypes[typ]}
 }
+
+// corsTypes are the JSON APIs a browser on another origin may call.
+var corsTypes = map[string]bool{"api": true, "agent": true}
 
 func runNew(args []string) int {
 	if hasHelpFlag(args) {
@@ -62,6 +66,10 @@ func runNew(args []string) int {
 			i++
 			opts.typ = args[i]
 			set["type"] = true
+		case a == "--auth" && i+1 < len(args):
+			i++
+			opts.auth = args[i]
+			set["auth"] = true
 		case a == "--db" && i+1 < len(args):
 			i++
 			opts.db = args[i]
@@ -134,8 +142,8 @@ func runNew(args []string) int {
 		fmt.Fprintf(os.Stderr, "gebweb new: %v\n", err)
 		return 2
 	}
-	if opts.typ != "app" && opts.typ != "api" {
-		fmt.Fprintf(os.Stderr, "gebweb new: unknown --type %q (want app or api)\n", opts.typ)
+	if err := checkTypeOptions(&opts, set); err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb new: %v\n", err)
 		return 2
 	}
 	if !validDBs[opts.db] {
@@ -146,7 +154,7 @@ func runNew(args []string) int {
 		fmt.Fprintf(os.Stderr, "gebweb new: unknown --security %q (want minimal, standard or strict)\n", opts.security.profile)
 		return 2
 	}
-	if !set["proxies"] && proxySpec == "" && opts.docker {
+	if !set["proxies"] && proxySpec == "" && opts.docker && opts.kind().public {
 		proxySpec = "private"
 	}
 	proxies, err := parseProxies(proxySpec)
@@ -155,7 +163,9 @@ func runNew(args []string) int {
 		return 2
 	}
 	opts.proxies = proxies
-	if !set["securityItems"] {
+	if !opts.kind().public {
+		opts.security = securityOptions{profile: "minimal"}
+	} else if !set["securityItems"] {
 		opts.security = securityProfile(opts.security.profile, opts.typ)
 	}
 	completeServices(&opts)
@@ -169,8 +179,8 @@ func runNew(args []string) int {
 		return 1
 	}
 
-	fmt.Printf("scaffolded %s/ (%s, %s, %s security)\n", opts.name, opts.typ, opts.db, opts.security.profile)
-	fmt.Printf("\n  cd %s\n  geblang install\n  gebweb migrate up\n  gebweb dev\n\n", opts.name)
+	fmt.Println(scaffoldedSummary(opts))
+	fmt.Printf("\n  cd %s\n%s\n", opts.name, nextSteps(opts))
 	return 0
 }
 
@@ -207,25 +217,33 @@ func fillOptions(opts *newOptions, set map[string]bool, proxySpec *string, inter
 		}
 	}
 	if !set["type"] {
-		opts.typ = promptChoice(r, "Project type", []string{"app", "api"}, "app")
+		opts.typ = promptChoice(r, "Project type", typeNames(), "app")
 	}
-	if !set["db"] {
+	t, ok := findType(opts.typ)
+	if !ok {
+		return fmt.Errorf("unknown project type %q (want %s)", opts.typ, strings.Join(typeNames(), ", "))
+	}
+	if !set["db"] && t.gebweb {
 		opts.db = promptChoice(r, "Database", []string{"sqlite", "postgres", "pgvector", "mysql"}, "sqlite")
 	}
 	if !set["docker"] {
 		opts.docker = promptYesNo(r, "Generate Docker files?", false)
 	}
-	if !set["port"] {
+	if !set["auth"] && !opts.services.on("auth") && len(t.auths) > 1 {
+		opts.auth = promptChoice(r, "Authentication", t.auths, t.auths[0])
+		set["auth"] = true
+	}
+	if !set["port"] && t.gebweb {
 		s := promptLine(r, "Port", strconv.Itoa(opts.port))
 		if p, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
 			opts.port = p
 		}
 	}
-	if !set["security"] {
+	if !set["security"] && t.public {
 		opts.security = promptSecurity(r, opts.typ, opts.security.profile)
 		set["securityItems"] = true
 	}
-	if !set["proxies"] {
+	if !set["proxies"] && t.public {
 		def := "none"
 		if opts.docker {
 			def = "private"
@@ -246,8 +264,8 @@ func fillOptions(opts *newOptions, set map[string]bool, proxySpec *string, inter
 	if !set["ci"] {
 		opts.ci = promptYesNo(r, "Generate a GitHub Actions CI workflow?", opts.ci)
 	}
-	if !set["with"] {
-		opts.services = promptServices(r)
+	if !set["with"] && (t.services == nil || len(t.services) > 0) {
+		opts.services = promptServices(r, t)
 	}
 	return nil
 }
@@ -324,7 +342,7 @@ func promptSecurity(r *bufio.Reader, typ, def string) securityOptions {
 	sec.abuseGuard = promptYesNo(r, "Ban clients that probe for credentials (abuse guard)?", sec.abuseGuard)
 	sec.waf = promptYesNo(r, "Inspect requests for attacks (WAF)?", sec.waf)
 	sec.rateLimit = promptYesNo(r, "Rate-limit each client?", sec.rateLimit)
-	if typ == "api" {
+	if corsTypes[typ] {
 		sec.cors = promptYesNo(r, "Allow browser calls from other origins (CORS)?", sec.cors)
 	}
 	return sec
@@ -375,8 +393,11 @@ func promptYesNo(r *bufio.Reader, label string, def bool) bool {
 }
 
 func scaffoldProject(opts newOptions) error {
+	if !opts.kind().gebweb {
+		return scaffoldStdioProject(opts)
+	}
 	dirs := []string{filepath.Join(opts.name, "src"), filepath.Join(opts.name, "migrations"), filepath.Join(opts.name, "config")}
-	if opts.typ == "app" {
+	if opts.pages() {
 		dirs = append(dirs, filepath.Join(opts.name, "templates"), filepath.Join(opts.name, "assets"))
 	}
 	for _, d := range dirs {
@@ -418,14 +439,41 @@ func scaffoldProject(opts newOptions) error {
 	if opts.ci {
 		files[".github/workflows/ci.yml"] = ciContent(opts)
 	}
-	if opts.typ == "app" {
+	if opts.typ == "worker" {
+		delete(files, "src/main.gb")
+		delete(files, "tests/app_test.gb")
+		delete(files, audit[0].path)
+		for path, content := range workerFiles(opts) {
+			files[path] = content
+		}
+	} else if opts.typ == "mcp" {
+		delete(files, "tests/app_test.gb")
+		for path, content := range mcpFiles(opts) {
+			files[path] = content
+		}
+	} else if opts.pages() {
+		if opts.typ == "realtime" {
+			for path, content := range realtimeFiles(opts) {
+				files[path] = content
+			}
+		}
 		files["migrations/002_create_sessions.sql"] = sessionsMigration(opts.db)
 		files[l.path("web", "home_controller")] = appControllerContent(l)
 		files["templates/page.html"] = templateContent(opts.name)
 		files["assets/app.ts"] = "const ready = () => document.querySelector(\"h1\")?.classList.add(\"loaded\");\nready();\n"
 		files["assets/app.css"] = "body { font-family: system-ui, sans-serif; margin: 2rem; }\nh1.loaded { color: teal; }\n"
 	} else {
-		files[l.path("web", "widget_controller")] = apiControllerContent(l)
+		files[l.path("web", "widget_controller")] = apiControllerContent(l, usesAPIKey(opts))
+	}
+	if opts.typ == "agent" {
+		for path, content := range agentFiles(opts) {
+			files[path] = content
+		}
+	}
+	if usesAPIKey(opts) {
+		files["src/domain/member.gb"] = nsSource(opts.namespace, memberDomainSource)
+		files["src/web/api_keys.gb"] = nsSource(opts.namespace, apiKeysSource)
+		files["tests/app_test.gb"] = apiKeyTests(files["tests/app_test.gb"])
 	}
 
 	for rel, content := range files {
@@ -446,7 +494,7 @@ func scaffoldProject(opts newOptions) error {
 			return err
 		}
 		defer os.Chdir(prev)
-		if err := generateDocker(dockerOptions{db: opts.db, port: opts.port, binary: "build/app", services: opts.services, namespace: opts.namespace}); err != nil {
+		if err := generateDocker(dockerOptions{db: opts.db, port: opts.port, binary: "build/app", services: opts.services, namespace: opts.namespace, typ: opts.typ, auth: opts.auth}); err != nil {
 			return err
 		}
 	}
@@ -476,21 +524,28 @@ func manifestContent(opts newOptions) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "name: %s\nversion: 0.1.0\nsource: src\n", opts.namespace)
 	fmt.Fprintf(&b, "dependencies:\n  gebweb:\n    git: https://github.com/dwgebler/gebweb\n    version: v%s\n", version)
-	if opts.typ == "app" {
+	if opts.pages() {
 		b.WriteString("assets:\n")
 		b.WriteString("  sourceDir: assets\n")
 		b.WriteString("  outDir: build/assets\n")
 		b.WriteString("  entryPoints:\n")
 		b.WriteString("    - app.ts\n")
 		b.WriteString("    - app.css\n")
+		if opts.typ == "realtime" && opts.auth != "token" {
+			b.WriteString("    - room.ts\n")
+		}
 	}
 	return b.String()
 }
 
 func envContent(opts newOptions, csrfSecret string, vars []envVar) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "GEBWEB_PORT=%d\nDATABASE_URL=%s\n", opts.port, databaseURL(opts.db, "app"))
-	if opts.typ == "app" {
+	if opts.typ == "worker" {
+		fmt.Fprintf(&b, "OPS_ADDRESS=%s\nDATABASE_URL=%s\n", defaultOpsAddress, databaseURL(opts.db, "app"))
+	} else {
+		fmt.Fprintf(&b, "GEBWEB_PORT=%d\nDATABASE_URL=%s\n", opts.port, databaseURL(opts.db, "app"))
+	}
+	if opts.pages() {
 		b.WriteString("CSRF_SECRET=" + csrfSecret + "\n")
 	}
 	writeEnvVars(&b, vars, func(v envVar) string { return v.dev }, true)
@@ -503,7 +558,7 @@ const scaffoldGitignore = "/build/\n*.db\n.env\n.env.local\n.env.*.local\nconfig
 func envTestContent(opts newOptions, vars []envVar) string {
 	var b strings.Builder
 	b.WriteString("DATABASE_URL=" + databaseURL(opts.db, "app_test") + "\n")
-	if opts.typ == "app" {
+	if opts.pages() {
 		b.WriteString("# Test-only value, committed so a fresh clone's tests run. Never use it elsewhere.\n")
 		b.WriteString("CSRF_SECRET=test-only-csrf-secret-do-not-use-in-production\n")
 	}
@@ -516,15 +571,22 @@ func envExampleContent(opts newOptions, vars []envVar) string {
 	var b strings.Builder
 	b.WriteString("# Copy to .env for local development; never commit .env.\n")
 	b.WriteString("# Production sets these in the real environment, not in a file.\n")
-	fmt.Fprintf(&b, "GEBWEB_PORT=%d\n", opts.port)
+	if opts.typ == "worker" {
+		b.WriteString("# Where health and metrics listen; keep it private.\n")
+		fmt.Fprintf(&b, "OPS_ADDRESS=%s\n", defaultOpsAddress)
+	} else {
+		fmt.Fprintf(&b, "GEBWEB_PORT=%d\n", opts.port)
+	}
 	fmt.Fprintf(&b, "DATABASE_URL=%s\n", databaseURL(opts.db, "app"))
-	if opts.typ == "app" {
+	if opts.pages() {
 		b.WriteString("# Generate one with: openssl rand -hex 32\n")
 		b.WriteString("CSRF_SECRET=\n")
 	}
-	b.WriteString("# Comma-separated proxy IPs/CIDRs (or private) trusted for X-Forwarded-*;\n")
-	b.WriteString("# replaces server.trustedProxies in config/services.yaml.\n")
-	b.WriteString("# GEBWEB_TRUSTED_PROXIES=private\n")
+	if opts.kind().public {
+		b.WriteString("# Comma-separated proxy IPs/CIDRs (or private) trusted for X-Forwarded-*;\n")
+		b.WriteString("# replaces server.trustedProxies in config/services.yaml.\n")
+		b.WriteString("# GEBWEB_TRUSTED_PROXIES=private\n")
+	}
 	if opts.security.cors {
 		b.WriteString("# The browser origin allowed to call the API; unset allows any.\n")
 		b.WriteString("# CORS_ORIGIN=https://app.example.com\n")
@@ -539,7 +601,7 @@ func servicesContent(opts newOptions) string {
 	b.WriteString("## Gebweb manual. The database URL comes from DATABASE_URL.\n")
 	b.WriteString(databaseSection(opts))
 	b.WriteString("requestContext: {}\nsecurity: {}\nhealth: {}\n")
-	if opts.typ == "app" {
+	if opts.pages() {
 		b.WriteString("session:\n  driver: " + sessionDriver(opts) + "\n")
 		b.WriteString("csrf:\n  secret: \"%env(CSRF_SECRET)%\"\n")
 		b.WriteString("views:\n  dir: templates\n")
@@ -663,14 +725,18 @@ export class HomeController extends gebweb.Controller {
 `
 }
 
-func apiControllerContent(l projectLayout) string {
+func apiControllerContent(l projectLayout, gated bool) string {
+	gate := ""
+	if gated {
+		gate = "@Auth\n"
+	}
 	return `module ` + l.module("web", "widget_controller") + `;
 import ` + l.module("domain", "widget") + ` as model;
 import ` + l.module("storage", "widget_repository") + ` as repo;
 import gebweb;
 
 @Controller("/widgets")
-export class WidgetController extends gebweb.Controller {
+` + gate + `export class WidgetController extends gebweb.Controller {
     repo.WidgetRepository repository;
 
     func WidgetController(repo.WidgetRepository repository) {
@@ -769,10 +835,18 @@ func guardSections(sec securityOptions, redis bool) string {
 func appContent(opts newOptions) string {
 	l := projectLayout{ns: opts.namespace, source: "src"}
 	controller := "widget_controller"
-	if opts.typ == "app" {
+	if opts.pages() {
 		controller = "home_controller"
 	}
-	mods := append([]string{l.module("web", "audit_middleware"), l.module("web", controller)}, serviceModules(opts)...)
+	var mods []string
+	switch opts.typ {
+	case "worker":
+	case "mcp":
+		mods = []string{l.module("web", "audit_middleware")}
+	default:
+		mods = []string{l.module("web", "audit_middleware"), l.module("web", controller)}
+	}
+	mods = append(mods, serviceModules(opts)...)
 	slices.Sort(mods)
 	imports := ""
 	for _, m := range mods {
@@ -807,24 +881,28 @@ func templateContent(name string) string {
 }
 
 func mainContent(opts newOptions) string {
+	host := ""
+	if opts.typ == "mcp" && opts.auth == "none" {
+		host = `, "host": "127.0.0.1"`
+	}
 	return fmt.Sprintf(`module main;
 import %s.app as application;
 import gebweb;
 import gebweb.cli as cli;
 
 export func main(list<string> args): int {
-    let defaults = {"name": "%s", "port": %d};
+    let defaults = {"name": "%s", "port": %d%s};
     cli.checkArgs(args, defaults);
     gebweb.cli(application.build(), defaults);
     return 0;
 }
-`, opts.namespace, opts.name, opts.port)
+`, opts.namespace, opts.name, opts.port, host)
 }
 
 func testContent(opts newOptions) string {
 	path := "/widgets"
 	extra := ""
-	if opts.typ == "app" {
+	if opts.pages() {
 		path = "/"
 	} else {
 		extra = `
@@ -886,11 +964,19 @@ class AppTest extends test.Test {
 
 func readmeContent(opts newOptions) string {
 	var b strings.Builder
-	kind := "server-rendered app"
-	if opts.typ == "api" {
-		kind = "JSON API"
+	fmt.Fprintf(&b, "# %s\n\nA Gebweb %s (database: %s).\n\n", opts.name, opts.kind().summary, opts.db)
+	if opts.typ == "realtime" {
+		b.WriteString(realtimeReadme(opts))
 	}
-	fmt.Fprintf(&b, "# %s\n\nA Gebweb %s (database: %s).\n\n", opts.name, kind, opts.db)
+	if opts.typ == "mcp" {
+		b.WriteString(mcpReadme(opts))
+	}
+	if opts.typ == "agent" {
+		b.WriteString(agentReadme(opts))
+	}
+	if usesAPIKey(opts) {
+		b.WriteString("## API key\n\nCallers send `X-API-Key: <API_KEY>`. `@Auth` on a controller or route requires\nit; the generated API controllers have it. Production reads the key with\n`%secret(API_KEY)%`.\n\n")
+	}
 	b.WriteString("## Install dependencies\n\n    geblang install\n\n")
 	b.WriteString("## Configure\n\nconfig/services.yaml turns the framework features on. The environment wins over\nthe files: the process, then .env.local, then .env. DATABASE_URL names the\ndatabase; with GEBWEB_ENV=test, .env.test replaces .env.local. A .env file\ncannot set GEBWEB_ENV.\n\n")
 	b.WriteString("Copy .env.example to .env for local development. .env and key files are\ngitignored; .env.test holds test-only values. In production, set the variables\nin the real environment and keep .env files off the server.\n\n")

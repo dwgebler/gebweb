@@ -421,9 +421,9 @@ off a mode another source turned on.
 listener the entrypoint starts (the main listener, the TLS listener and
 the plain-HTTP sidecar), for example `maxConcurrent`, `queueSize`, `onOverload`, `maxBodyBytes`,
 `trustedProxies`, the read and write timeouts (`readHeaderTimeoutMs`,
-`readBodyTimeoutMs`, `idleTimeoutMs`, `writeTimeoutMs`) or the WebSocket
+`readBodyTimeoutMs`, `idleTimeoutMs`, `writeTimeoutMs`), the WebSocket
 timeouts (`webSocketPingIntervalMs`, `webSocketIdleTimeoutMs`,
-`webSocketWriteTimeoutMs`):
+`webSocketWriteTimeoutMs`) or `webSocketAllowedOrigins`:
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -437,7 +437,9 @@ gebweb.cli(app, {
 The `server` section of `config/services.yaml` holds the same listener
 options that YAML can express: `trustedProxies` (addresses, CIDRs or
 `private`), `maxConcurrent`, `queueSize`, `onOverload` (`reject`, `wait` or
-`drop`), the four read and write timeouts and the three WebSocket timeouts.
+`drop`), the four read and write timeouts, the three WebSocket timeouts and
+`webSocketAllowedOrigins` (see
+[WebSockets](11-websockets-and-sse.md#allowed-origins)).
 It also holds `autoOptions`, which answers `OPTIONS` on routed paths (see
 [Routing](02-routing.md#options)).
 `gebweb.cli`, `gebweb.serve` and `gebweb.listen` apply it to every listener.
@@ -543,9 +545,14 @@ myapp: stopped cleanly in 160ms
 ```
 
 Readiness flips to 503 `{"status": "draining"}` so load balancers stop
-routing new traffic, the listeners stop accepting connections, in-flight
-requests and the in-process job worker get the rest of the 10-second
-budget, then the shutdown hooks run. The process exits 0 when every phase
+routing new traffic, the app's shared broadcast hub closes (ending
+`gebweb.sseHub` feeds and hub-joined WebSockets), the listeners stop accepting
+connections, in-flight requests and the in-process job worker drain, then the
+shutdown hooks run. The last quarter of the 10-second budget is kept for the
+hooks, so the drain gets at most 7.5 seconds; a request still running then is
+logged as a problem rather than raised, and the hooks still run. Change the
+reserve with `hooksMs` (`0` to `timeoutMs`); the whole shutdown stays within
+`timeoutMs`, so it fits the orchestrator's grace period. The process exits 0 when every phase
 finished in time, and 1 when a phase timed out or a hook failed (the last
 line then reads `stopped with N problem(s)`). A second Ctrl+C or SIGTERM
 during shutdown exits immediately with code 130. Pair with the `ops` section
@@ -571,8 +578,9 @@ connection that the `database` hook then closes.
 
 Hooks run at most once, after the listener and job-worker drain phases,
 latest registered first (like `defer`), so something registered later can
-still use what was registered earlier. A hook is skipped and reported as a
-shutdown problem if the overall deadline has already expired. `timeoutMs` caps one hook; without it
+still use what was registered earlier. The hooks get the `hooksMs` reserve plus
+whatever the drain left over; a hook is skipped and reported as a shutdown
+problem if the overall deadline has already expired. `timeoutMs` caps one hook; without it
 a hook may use whatever is left of the overall budget. A hook that throws or
 runs out of time is logged; later hooks run if there is still time. Registering a
 hook after the app starts serving throws a `RuntimeError`.

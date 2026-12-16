@@ -44,7 +44,7 @@ the tenant but does not authorize the caller for it or filter queries.
 | Idempotency keys | `idempotency:` | `Idempotency-Key` replay for unsafe methods | [caching](https://geblang.com/gebweb/docs/caching.html) |
 | Serialization groups | decorators | `@Groups("read")`, `@WriteGroups`, `@SerializedName`, `@NamingStrategy("snake_case")`, `this.json(data, 200, ["admin"])` | [serialization-groups](https://geblang.com/gebweb/docs/serialization-groups.html) |
 | File uploads | a `dict<string, gebweb.UploadedFile>` parameter | `file.bytes()`, `size()`, `saveTo(path)`, `saveToStorage(app, name)`; `TestClient.multipart` | [file-uploads](https://geblang.com/gebweb/docs/file-uploads.html) |
-| WebSockets, SSE | decorators | `@WebSocket` (one `web.websocket.Connection` parameter), `@Sse` (returns frames from `web.sse`), `gebweb.Hub`, `broadcast:` for a shared hub across instances | [websockets-and-sse](https://geblang.com/gebweb/docs/websockets-and-sse.html) |
+| WebSockets, SSE | decorators | `@WebSocket` (one `web.websocket.Connection` parameter), `@Sse` (returns frames from `web.sse`), `gebweb.Hub`, `gebweb.sseHub(hub)` (live SSE feed of a hub), `broadcast:` for a shared hub across instances; `@Auth` gates answer 401 before the upgrade | [websockets-and-sse](https://geblang.com/gebweb/docs/websockets-and-sse.html) |
 | i18n | `i18n:` | `gebweb.Locale` and `gebweb.Translator` parameters, `gebweb.t(app, locale, key, args)`, YAML catalogues | [i18n](https://geblang.com/gebweb/docs/i18n.html) |
 | Feature flags | `features:` | `gebweb.flags(app)`; percentage and named-user rollouts | [feature-flags](https://geblang.com/gebweb/docs/feature-flags.html) |
 | Static assets | `staticAssets:` | `asset` template filter; `gebweb build` bundles and fingerprints | [assets](https://geblang.com/gebweb/docs/assets.html) |
@@ -125,6 +125,7 @@ their methods. Their constructors are injected like controllers.
 | Redis | `redis:` | `gebweb.redisClient(app, name)`; shared by cache, sessions, locks, rate limits | [services-yaml](https://geblang.com/gebweb/docs/services-yaml.html#redis-clients) |
 | Outbound HTTP | `httpClients:` | `gebweb.httpClient(app, name)` with retries, timeouts and a circuit breaker (`CircuitOpenError`) | [http-client](https://geblang.com/gebweb/docs/http-client.html) |
 | LLM | `llm:` | inject `llm.Client`; `gebweb.llmClient(opts)` | [llm](https://geblang.com/gebweb/docs/llm.html) |
+| MCP server | `mcp:` (`provider`, `path`, `auth`, `roles`, `allowedHosts`) | `gebweb.useMcp(app, provider, opts)`; provider is an `mcp.Server` or a DI-built class implementing `gebweb.McpProvider` (`func server(): mcp.Server`); bearer auth required unless `auth: false`; tools read the user from `ctx.auth` | [mcp](https://geblang.com/gebweb/docs/mcp.html) |
 | Health, metrics | `health:`, `metrics:`, `ops:` | `/healthz`, `/readyz`, `gebweb.passing()`, `gebweb.failing(msg)`, `gebweb.isDraining(app)` | [health-checks](https://geblang.com/gebweb/docs/health-checks.html) |
 | Logging | `logger:` (`level`, `format`, `sinks`) | `gebweb.logger(app)`, `gebweb.requestLogger(req)` | [deployment](https://geblang.com/gebweb/docs/deployment.html) |
 | Shutdown hooks | in code | `gebweb.onShutdown(app, name, hook, opts)`, `gebweb.shutdown(app)` | [deployment](https://geblang.com/gebweb/docs/deployment.html) |

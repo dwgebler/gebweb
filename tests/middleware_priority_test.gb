@@ -6,10 +6,12 @@
  * middleware, and @Middleware registers classes app-wide or per route.
  */
 import test;
+import freeze;
 import io;
 import path;
 import store;
 import gebweb;
+import http;
 
 store.Store journal = store.Store();
 
@@ -97,6 +99,42 @@ func rejection(callable build): string {
     return "accepted";
 }
 
+@Service
+class Tally {
+    int hits = 0;
+}
+
+/** Holds a mutable service and the app, which refers back to everything it built. */
+class CountingMiddleware implements gebweb.RequestMiddleware {
+    Tally tally;
+    gebweb.GebwebApp app;
+
+    func CountingMiddleware(Tally tally, gebweb.GebwebApp app) {
+        this.tally = tally;
+        this.app = app;
+    }
+
+    func handle(gebweb.Request request): ?gebweb.Response {
+        this.tally.hits += 1;
+        return null;
+    }
+}
+
+@Controller("/counted")
+@Middleware(CountingMiddleware)
+class CountedController {
+    Tally tally;
+
+    func CountedController(Tally tally) {
+        this.tally = tally;
+    }
+
+    @Get("")
+    func show(): dict<string, any> {
+        return {"hits": this.tally.hits, "frozen": freeze.isFrozen(this.tally)};
+    }
+}
+
 class MiddlewarePriorityTest extends test.Test {
     func setUp(): void {
         journal.set("steps", []);
@@ -140,7 +178,10 @@ class MiddlewarePriorityTest extends test.Test {
         let dir = io.tempDir("gebweb-mwprio-");
         defer io.remove(dir);
         let p = path.join(dir, "gebweb.yaml");
-        io.writeText(p, "security:\n  priority: 2000\n  csp:\n    script-src: [\"'self'\", \"'nonce'\"]\n");
+        io.writeText(
+            p,
+            "security:\n  priority: 2000\n  csp:\n    script-src: [\"'self'\", \"'nonce'\"]\n"
+        );
         let app = gebweb.app([PlainController()]);
         gebweb.loadConfig(app, p);
         gebweb.before(app, func(gebweb.Request request): any {
@@ -184,13 +225,57 @@ class MiddlewarePriorityTest extends test.Test {
     func registrationOptionsAreValidated(): void {
         let app = gebweb.app([]);
 
-        let typo = rejection(func(): void { gebweb.before(app, tracer("x"), {"priorty": 1}); });
-        let text = rejection(func(): void { gebweb.use(app, afterTracer("x"), {"priority": "high"}); });
-        let badName = rejection(func(): void { gebweb.after(app, afterTracer("x"), {"name": 3}); });
+        let typo = rejection(func(): void {
+            gebweb.before(app, tracer("x"), {"priorty": 1});
+        });
+        let text = rejection(func(): void {
+            gebweb.use(app, afterTracer("x"), {"priority": "high"});
+        });
+        let badName = rejection(func(): void {
+            gebweb.after(app, afterTracer("x"), {"name": 3});
+        });
 
         this.assertEquals("gebweb.before: unknown option \"priorty\" (known: name, priority)", typo);
         this.assertEquals("gebweb.use: priority must be an int", text);
         this.assertEquals("gebweb.use: name must be a string", badName);
+    }
+
+    @test
+    func routeMiddlewareKeepsTheServicesItHoldsShared(): void {
+        let c = gebweb.TestClient(gebweb.app([CountedController]));
+
+        c.get("/counted");
+        c.get("/counted");
+        let third = c.get("/counted").json();
+
+        this.assertEquals({"hits": 3, "frozen": false}, third);
+    }
+
+    @test
+    func routeMiddlewareGuardsEveryRequestOnARealListener(): void {
+        let server = gebweb.listen(
+            gebweb.app([GuardedController, CountedController]),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+            list<string> urls = [];
+            for (int i = 0; i < 8; i = i + 1) {
+                urls.push(base + "/counted");
+                urls.push(base + "/m/locked");
+            }
+
+            let responses = await http.getAll(urls);
+            let last = http.get(base + "/counted").json();
+
+            for (int i = 0; i < 8; i = i + 1) {
+                this.assertEquals(200, responses[i * 2].status());
+                this.assertEquals("1", responses[i * 2 + 1].header("X-Audit"));
+            }
+            this.assertEquals({"hits": 9, "frozen": false}, last);
+        } finally {
+            http.close(server);
+        }
     }
 
     @test

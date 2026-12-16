@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.16.0 with Geblang 1.53.0 or later. Consult the
+This manual documents Gebweb 1.17.0 with Geblang 1.53.1 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 
@@ -140,6 +140,7 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | [File storage](21-storage.md) | Memory, disk and S3 backends, uploads and streaming reads. |
 | [Message brokers](22-messaging.md) | Queue/topic configuration, handlers, workers and delivery semantics. |
 | [LLM integration](28-llm.md) | Provider configuration, typed results, test backends and request ownership. |
+| [MCP servers](28a-mcp.md) | Serve MCP tools, resources and prompts over HTTP with the app's services and authentication. |
 | [Outbound webhooks](34-webhooks.md) | Subscriptions, signed jobs, retry thresholds and receiver verification. |
 | [Outbound HTTP clients](34a-http-client.md) | Named clients, retry and backoff, circuit breaker, bulkhead, events and metrics. |
 

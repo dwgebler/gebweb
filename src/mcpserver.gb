@@ -1,0 +1,68 @@
+module gebweb.mcpserver;
+
+import mcp;
+
+/** Builds the MCP server an endpoint serves. The container constructs it, so its constructor can take services. */
+export interface McpProvider {
+    func server(): mcp.Server;
+}
+
+const ENDPOINT_KEYS = [
+    "path",
+    "auth",
+    "roles",
+    "allowedHosts",
+    "allowedOrigins",
+    "sessionTtlMs",
+    "maxSessions",
+    "resourceMetadata",
+];
+
+/** The endpoint options with defaults applied; `where` names the caller in errors. */
+export func endpointOptions(dict<string, any> opts, string where): dict<string, any> {
+    for (key in opts.keys()) {
+        if (!ENDPOINT_KEYS.contains(key as string)) {
+            throw ValueError("${where}: unknown option '${key}'");
+        }
+    }
+    let path = opts["path"] ?? "/mcp";
+    if (!(path instanceof string) || !(path as string).startsWith("/") || (path as string).contains("{")) {
+        throw ValueError("${where}: path must be a fixed path starting with /");
+    }
+    let auth = opts["auth"] ?? true;
+    if (!(auth instanceof bool)) {
+        throw ValueError("${where}: auth must be true or false");
+    }
+    for (key in ["roles", "allowedHosts", "allowedOrigins"]) {
+        for (entry in (opts[key] ?? []) as list<any>) {
+            if (!(entry instanceof string)) {
+                throw ValueError("${where}: ${key} entries must be strings");
+            }
+        }
+    }
+    for (key in ["sessionTtlMs", "maxSessions"]) {
+        let v = opts[key] ?? null;
+        if (v != null && (!(v instanceof int) || (v as int) <= 0)) {
+            throw ValueError("${where}: ${key} must be a positive int");
+        }
+    }
+    let metadata = opts["resourceMetadata"] ?? null;
+    if (metadata != null && !(metadata instanceof dict)) {
+        throw ValueError("${where}: resourceMetadata must be a dict");
+    }
+    dict<string, any> out = opts.copy();
+    out["path"] = path;
+    out["auth"] = auth;
+    return out;
+}
+
+/** The options the MCP transport takes. */
+export func transportOptions(dict<string, any> opts): dict<string, any> {
+    dict<string, any> out = {};
+    for (key in ["allowedHosts", "allowedOrigins", "sessionTtlMs", "maxSessions", "resourceMetadata"]) {
+        if (opts.contains(key)) {
+            out[key] = opts[key];
+        }
+    }
+    return out;
+}

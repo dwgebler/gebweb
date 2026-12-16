@@ -17,17 +17,37 @@ func serviceModules(opts newOptions) []string {
 	if s.on("connections") {
 		mods = append(mods, "web.status_controller")
 	}
-	if s.on("redis") {
+	worker := opts.typ == "worker"
+	if s.on("redis") && !worker {
 		mods = append(mods, "web.token_controller")
 	}
 	if s.on("jobs") {
-		mods = append(mods, "background.welcome_job", "web.welcome_controller")
+		if worker {
+			mods = append(mods, "background.widget_job")
+		} else {
+			mods = append(mods, "background.welcome_job", "web.welcome_controller")
+		}
 	}
 	if s.on("scheduler") {
 		mods = append(mods, "background.widget_report_task")
 	}
 	if s.on("broker") {
-		mods = append(mods, "background.event_handler", "web.event_controller")
+		mods = append(mods, "background.event_handler")
+		if !worker {
+			mods = append(mods, "web.event_controller")
+		}
+	}
+	if worker && opts.auth == "token" {
+		mods = append(mods, "ops.metrics_token")
+	}
+	if opts.typ == "realtime" {
+		mods = append(mods, realtimeModules(opts)...)
+	}
+	if opts.typ == "mcp" {
+		mods = append(mods, mcpModules(opts)...)
+	}
+	if usesAPIKey(opts) {
+		mods = append(mods, "web.api_keys")
 	}
 	if s.on("mailer") {
 		mods = append(mods, "web.contact_controller")
@@ -35,15 +55,18 @@ func serviceModules(opts newOptions) []string {
 	if s.on("storage") {
 		mods = append(mods, "web.upload_controller")
 	}
-	if s.on("llm") {
+	if s.on("llm") && opts.typ != "agent" {
 		mods = append(mods, "web.summary_controller")
+	}
+	if opts.typ == "agent" {
+		mods = append(mods, "web.chat_controller")
 	}
 	if s.on("i18n") {
 		mods = append(mods, "web.greeting_controller")
 	}
 	if s.on("auth") {
 		mods = append(mods, "storage.user_accounts")
-		if opts.typ == "app" {
+		if opts.pages() {
 			mods = append(mods, "web.signup_controller")
 		} else {
 			mods = append(mods, "web.auth_controller")
@@ -71,24 +94,33 @@ func serviceFiles(opts newOptions) map[string]string {
 		add("src/web/status_controller.gb", statusControllerSource(names))
 		add("tests/connections_test.gb", connectionsTestSource(names))
 	}
-	if s.on("redis") {
+	worker := opts.typ == "worker"
+	if s.on("redis") && !worker {
 		add("src/web/token_controller.gb", tokenControllerSource)
 		add("tests/cache_test.gb", cacheTestSource)
 	}
-	if s.on("jobs") {
+	if s.on("jobs") && worker {
+		add("src/background/widget_job.gb", widgetJobSource)
+		add("tests/jobs_test.gb", widgetJobTestSource)
+	} else if s.on("jobs") {
 		add("src/domain/welcome.gb", welcomeDomainSource)
 		add("src/background/welcome_job.gb", welcomeJobSource)
 		add("src/web/welcome_controller.gb", welcomeControllerSource)
 		add("tests/jobs_test.gb", jobsTestSource)
 	}
-	if s.worker() {
+	if worker {
+		add("src/worker.gb", workerTypeSource(opts))
+	} else if s.worker() {
 		add("src/worker.gb", workerSource(s.on("logging")))
 	}
 	if s.on("scheduler") {
 		add("src/background/widget_report_task.gb", widgetReportTaskSource)
 		add("tests/scheduler_test.gb", schedulerTestSource)
 	}
-	if s.on("broker") {
+	if s.on("broker") && worker {
+		add("src/background/event_handler.gb", eventHandlerSource)
+		add("tests/events_test.gb", workerEventsTestSource)
+	} else if s.on("broker") {
 		add("src/domain/event.gb", eventDomainSource)
 		add("src/background/event_handler.gb", eventHandlerSource)
 		add("src/web/event_controller.gb", eventControllerSource)
@@ -109,7 +141,7 @@ func serviceFiles(opts newOptions) map[string]string {
 		add("src/web/upload_controller.gb", uploadControllerSource)
 		add("tests/upload_test.gb", uploadTestSource)
 	}
-	if s.on("llm") {
+	if s.on("llm") && opts.typ != "agent" {
 		add("src/domain/summary.gb", summaryDomainSource)
 		add("src/clients/summariser.gb", summariserSource)
 		add("src/web/summary_controller.gb", summaryControllerSource)
@@ -128,7 +160,7 @@ func serviceFiles(opts newOptions) map[string]string {
 	if s.on("auth") {
 		add("src/domain/user.gb", userDomainSource)
 		files["migrations/003_create_users.sql"] = usersMigration(opts.db)
-		if opts.typ == "app" {
+		if opts.pages() {
 			add("src/storage/user_accounts.gb", userAccountsSource)
 			add("src/web/signup_controller.gb", signupControllerSource)
 			files["templates/signup.html"] = signupTemplate
@@ -155,19 +187,24 @@ func testAppSource(opts newOptions) string {
 		conns += fmt.Sprintf("    connections[\"%s\"] = \"sqlite::memory:\";\n", name)
 	}
 	tables := "    conn.exec(\n        \"CREATE TABLE widgets (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(255) NOT NULL)\"\n    );\n"
-	if opts.typ == "app" {
+	if opts.pages() {
 		tables += "    conn.exec(\n        \"CREATE TABLE sessions (id TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at INTEGER NOT NULL)\"\n    );\n"
 	}
 	if opts.services.on("auth") {
 		tables += "    conn.exec(\n        \"CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email VARCHAR(255) NOT NULL UNIQUE, password_hash VARCHAR(255) NOT NULL, verified BOOLEAN NOT NULL DEFAULT FALSE)\"\n    );\n"
 	}
+	testKeys, cryptImport := "", ""
+	if opts.typ == "mcp" && opts.auth == "oauth" {
+		cryptImport = "import crypt;\n"
+		testKeys = "    string signing = crypt.generateRsaKey(2048);\n    sys.setenv(\"OAUTH_TEST_PRIVATE_KEY\", signing);\n    sys.setenv(\"OAUTH_PUBLIC_KEY\", crypt.publicKey(signing));\n"
+	}
 	visitor := apiVisitorSource
-	if opts.typ == "app" {
+	if opts.pages() {
 		visitor = appVisitorSource
 	}
 	return nsSource(opts.namespace, `module @NS@.tests.support.test_app;
 import @NS@.app as application;
-import gebweb;
+`+cryptImport+`import gebweb;
 import gebweb.testclient as testclient;
 import log;
 import sys;
@@ -175,7 +212,7 @@ import sys;
 /** The app on fresh in-memory SQLite databases; GEBWEB_ENV=test selects config/services_test.yaml and .env.test. */
 export func build(): gebweb.GebwebApp {
     sys.setenv("GEBWEB_ENV", "test");
-    dict<string, string> connections = {"default": "sqlite::memory:"};
+`+testKeys+`    dict<string, string> connections = {"default": "sqlite::memory:"};
 `+conns+`    let app = application.build({"connections": connections});
     gebweb.useLogger(app, log.stdout({"level": "warn"}));
     let conn = gebweb.connection(app);

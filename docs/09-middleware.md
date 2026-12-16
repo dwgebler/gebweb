@@ -637,7 +637,9 @@ class AdminController {
 [middleware classes](#middleware-classes) for those routes only, after
 routing. Class-level middleware wraps method-level middleware, and both add to
 app-wide middleware. Each class is built once through the container on the
-first matching request. Request phases run in order until one answers; every
+first matching request, and that instance serves every request, like a
+singleton service: it may hold services, and shared writes need the same care
+as in a controller. Request phases run in order until one answers; every
 response phase then runs in reverse, including for that answer:
 
 <!-- doctest:run -->

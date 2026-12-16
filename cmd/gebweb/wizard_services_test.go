@@ -114,7 +114,7 @@ func TestCompleteServices_AddsWhatAServiceNeeds(t *testing.T) {
 func TestPromptServices_DecliningTheGateChoosesNothing(t *testing.T) {
 	r := bufio.NewReader(strings.NewReader("n\n"))
 
-	got := promptServices(r)
+	got := promptServices(r, mustType(t, "app"))
 
 	if len(got) != 0 {
 		t.Fatalf("got %v, want none", got)
@@ -136,11 +136,10 @@ func TestPromptServices_AsksEachGroupAndItsVariant(t *testing.T) {
 		"n", // secrets
 		"y", // metrics
 		"n", // i18n
-		"n", // auth
 	}
 	r := bufio.NewReader(strings.NewReader(strings.Join(answers, "\n") + "\n"))
 
-	got := promptServices(r)
+	got := promptServices(r, mustType(t, "app"))
 
 	want := services{"connections": "audit+billing", "scheduler": "", "broker": "kafka", "logging": "json:file", "metrics": ""}
 	if !maps.Equal(got, want) {

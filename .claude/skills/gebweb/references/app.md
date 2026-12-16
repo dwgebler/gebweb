@@ -131,7 +131,7 @@ sections:
 | Connections | `database` (default + `connections`), `redis` |
 | Backends | `secrets`, `logger`, `cache`, `idempotency`, `storage`, `mailer`, `messaging`, `llm`, `httpClients` |
 | Features (each equals a `use*` call) | `session`, `features`, `locks`, `broadcast`, `jobs`, `scheduler`, `events`, `transactions`, `security`, `requestContext`, `admissionControl`, `maxBodyBytes`, `etag`, `serverTiming`, `i18n`, `health`, `metrics`, `ops`, `views`, `staticAssets`, `csrf`, `profilerBar`, `jwks`, `signedUrls`, `webhooks` |
-| Hooks (name an imported class DI builds) | `auth`, `permissions`, `tenant`, `oidc`, `auth_flows`, `docsAuth`, ... |
+| Hooks (name an imported class DI builds) | `auth`, `permissions`, `tenant`, `oidc`, `auth_flows`, `docsAuth`, `mcp`, ... |
 
 - An unknown section fails at load, naming the file. Put your own keys under
   `parameters` and read them with `gebweb.getParameter(app, key)` or a

@@ -208,7 +208,7 @@ func TestFillOptions_StopsRetryingAtEndOfInput(t *testing.T) {
 	opts := newOptions{typ: "app", db: "sqlite", port: 8080}
 	spec := ""
 
-	err = fillOptions(&opts, map[string]bool{"name": true, "namespace": true, "type": true, "db": true, "docker": true, "port": true, "security": true, "ci": true}, &spec, true)
+	err = fillOptions(&opts, map[string]bool{"name": true, "namespace": true, "type": true, "db": true, "docker": true, "port": true, "security": true, "auth": true, "ci": true}, &spec, true)
 
 	if err == nil || !strings.Contains(err.Error(), `"bad"`) {
 		t.Fatalf("fillOptions = %v, want the proxy error after input ends", err)

@@ -132,10 +132,36 @@ class EchoController {
 | `webSocketWriteTimeoutMs` | 10000 | A send that cannot complete in this time fails. |
 
 Set them in the `server` options of `gebweb.cli` (or the options of `serve`
-and `listen`); `0` disables a timeout. A timeout raises `TimeoutError`, which
+and `listen`), or in the `server` section of `config/services.yaml`; `0`
+disables a timeout. A timeout raises `TimeoutError`, which
 is an `IOError`, so the read loops in this chapter end cleanly. Each open
 WebSocket holds a server slot for its whole life; see
 [Database connections](06b-database-connections.md#server-limit).
+
+### Allowed origins
+
+A browser sends an `Origin` header when a page opens a WebSocket. The server
+accepts the upgrade when that origin's host is the host the request was sent
+to and refuses it with `403` otherwise, so a page on another site cannot open
+a socket that carries your users' cookies. Clients that send no `Origin`, such
+as other servers, are accepted.
+
+When the page is served from another origin, such as a separate frontend or a
+development server, list it in `webSocketAllowedOrigins`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+server:
+  webSocketAllowedOrigins:
+    - https://app.example.com
+    - http://localhost:5173
+```
+
+Each entry is a scheme, host and optional port; a path, query or other scheme
+fails when the configuration loads. Matching ignores letter case and the
+scheme's default port (`:443`, `:80`) but is otherwise exact: the entry above
+does not allow `http://app.example.com` or `https://app.example.com:8443`.
+The `cors` section does not apply to WebSocket upgrades.
 
 ## Broadcasting with a hub
 
@@ -223,6 +249,70 @@ class ChatController {
 automatically. For several rooms, keep a hub per room in a shared service,
 using a `store.Store` so concurrent handlers can create rooms safely.
 
+### Live SSE from a hub
+
+`gebweb.sseHub(hub, opts)` returns a streaming `text/event-stream` response
+that joins `hub` and sends each broadcast as an SSE frame until the client
+disconnects or the hub closes. `gebweb.shutdown` closes the app's shared hub
+before it drains the listeners, so open feeds end at once instead of holding
+shutdown until its timeout. Browsers that cannot hold a WebSocket open, or only need to
+listen, read the same hub with `EventSource`:
+
+<!-- doctest:fragment context=script -->
+```gb
+@Controller("/feed")
+class FeedController {
+    gebweb.Hub hub;
+
+    func FeedController(gebweb.Hub hub) {
+        this.hub = hub;
+    }
+
+    @Get("/events")
+    func events(): dict<string, any> {
+        return gebweb.sseHub(this.hub, {"event": "widget"});
+    }
+}
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `event` | none | The `event:` name of every frame; without it clients get `message` events. |
+| `keepAliveMs` | `15000` | How often a `: keep-alive` comment is sent, so proxies keep the connection open and a closed client is noticed. |
+| `retryMs` | none | Sent first as `retry:`, the client's reconnect delay. |
+
+The response sets `Cache-Control: no-cache` and `X-Accel-Buffering: no` so
+proxies pass frames on as they are written. Each open feed holds a server
+slot, as any streaming response does. The client leaves the hub when a write
+to it fails, which the next broadcast or keep-alive finds out.
+
+### Authentication
+
+`@Auth`, `@RequiresRole` and the other gates apply to `@WebSocket` and
+streaming routes as to any other: they run before the upgrade or the first
+byte, so an unauthenticated client gets 401 (403 for a failed role check) and
+no connection. A browser sends its session cookie with the upgrade request,
+which suits session sign-in; a non-browser client sends its token in the
+`Authorization` header of the upgrade request. Browsers cannot set headers on
+a WebSocket or `EventSource`, so pages rely on the cookie, and the
+[allowed origins](#allowed-origins) check stops other sites' pages from using
+it.
+
+<!-- doctest:fragment context=script -->
+```gb
+import web.websocket as ws;
+
+@Controller("/ws")
+class PrivateChat {
+    @Get("/chat")
+    @WebSocket
+    @Auth
+    func chat(ws.Connection conn): void {
+        conn.sendText("signed in");
+    }
+}
+```
+
 ## Concurrent work in a handler
 
 A WebSocket handler often has other work to do alongside reading: forward
@@ -246,7 +336,9 @@ whose queue is full (64 messages by default) is dropped: it leaves the hub, its
 pending messages are discarded and the hub calls its `close()`, so the read loop
 of a dropped WebSocket raises and its `finally` runs. A subscriber whose send
 fails is dropped the same way. `leave` and `hub.close()` (which leaves every
-subscriber) wait for messages already queued to be delivered.
+subscriber) wait for messages already queued to be delivered; `hub.close()`
+then calls each subscriber's `close()`, and closes any connection that joins
+afterwards straight away.
 
 Set the queue length with `queueSize` in the `broadcast` section (see
 [Configuring the shared hub](#configuring-the-shared-hub)).
@@ -423,6 +515,8 @@ behaviour against a real server started with `gebweb.listen`, using
 - `@WebSocket`: the handler takes one `web.websocket.Connection`.
 - `this.stream(handler, opts)` / `gebweb.stream(handler, opts)`: write a
   response as it is produced; see [Responses](04-responses.md#streaming).
+- `gebweb.sseHub(hub, {event, keepAliveMs, retryMs})`: a live SSE response
+  fed by a hub; see [Live SSE from a hub](#live-sse-from-a-hub).
 - `gebweb.Hub`: `join(subscriber)`, `leave(sub)`, `broadcast(message)`,
   `broadcastExcept(message, sub)`, `size()`, `withChannel(name)`, `close()`
   (which also stops receiving from the backplane); also

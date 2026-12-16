@@ -1016,13 +1016,14 @@ function's options:
 | `transactions` | `useTransactions(app)` | see [Transactions](06c-transactions.md#configuration) |
 | `security` | `useSecurity(app)` | see [Security](27-security.md#configuration) |
 | `requestContext` | `useRequestContext(app)` | none; see [Middleware](09-middleware.md#configuration) |
-| `server` | read by `gebweb.cli`, `serve` and `listen`; `autoOptions` by the dispatcher | `autoOptions` (see [Routing](02-routing.md#options)), `trustedProxies`, `maxConcurrent`, `queueSize`, `onOverload`, the read, write and WebSocket timeouts; code options override per key; see [Deployment](37-deployment.md#options-and-precedence) |
+| `server` | read by `gebweb.cli`, `serve` and `listen`; `autoOptions` by the dispatcher | `autoOptions` (see [Routing](02-routing.md#options)), `trustedProxies`, `maxConcurrent`, `queueSize`, `onOverload`, the read, write and WebSocket timeouts, `webSocketAllowedOrigins`; code options override per key; see [Deployment](37-deployment.md#options-and-precedence) |
 | `cors` | `useCors(app)` | `origin` (string or list), `methods`, `headers`, `credentials`, `maxAge`; see [CORS](09-middleware.md#cors) |
 | `rateLimit` | `useRateLimit(app)` | `perSecond`, `burst`, `message`, `driver` (`memory` or `redis`), for redis `client`, `prefix`, `failOpen`, and `hooks`; see [Rate limiting](09-middleware.md#rate-limiting) |
 | `abuseGuard` | `useAbuseGuard(app)` | the `abuseGuard` options, `blocklist: true` and `hooks`; see [WAF](27a-waf.md#configuration) |
 | `waf` | `useWaf(app)` | the `waf` options, `blocklist: true`, `checks` and `hooks`; see [WAF](27a-waf.md#configuration) |
 | `admissionControl` | `useAdmissionControl(app, opts)` | `maxConcurrent` |
 | `maxBodyBytes` | `useMaxBodyBytes(app, maxBytes)` | `maxBytes` (required) |
+| `mcp` | `useMcp(app, provider, opts)` | `provider` (required, an imported class implementing `McpProvider`), `path`, `auth`, `roles`, `allowedHosts`, `allowedOrigins`, `sessionTtlMs`, `maxSessions`, `resourceMetadata`; see [MCP servers](28a-mcp.md#configuration) |
 | `etag` | `useEtag(app)` | `minBytes`, `maxBytes`, `weak` |
 | `serverTiming` | `useServerTiming(app)` | none |
 | `i18n` | `useI18n(app)` | see [Internationalisation](30-i18n.md#configuration) |

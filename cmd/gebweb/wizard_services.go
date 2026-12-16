@@ -169,7 +169,11 @@ func (s services) worker() bool {
 }
 
 func completeServices(opts *newOptions) {
-	if opts.services.on("auth") && opts.typ == "app" && !opts.services.on("mailer") {
+	if opts.typ == "worker" {
+		completeWorker(opts)
+	}
+	completeAgent(opts)
+	if opts.services.on("auth") && opts.pages() && !opts.services.on("mailer") {
 		opts.services["mailer"] = "log"
 	}
 	if opts.services.on("scheduler") {
@@ -177,12 +181,16 @@ func completeServices(opts *newOptions) {
 	}
 }
 
-func promptServices(r *bufio.Reader) services {
+// promptServices asks about each group the type accepts; accounts come from the auth question instead.
+func promptServices(r *bufio.Reader, t projectType) services {
 	chosen := services{}
 	if !promptYesNo(r, "Configure more services (databases, Redis, jobs, broker, mail, storage, LLM, ...)?", false) {
 		return chosen
 	}
 	for _, g := range serviceGroups {
+		if g.name == "auth" || !t.accepts(g.name) {
+			continue
+		}
 		if !promptYesNo(r, g.label, false) {
 			continue
 		}
