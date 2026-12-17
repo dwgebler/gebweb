@@ -80,7 +80,7 @@ lifetime for one route, so one store can serve routes with different TTLs.
 `get(key)` and `set(key, value)`.
 
 The `cache` section builds the store: `driver: memory` (the default, with
-`ttl`, default 300, and `capacity`) or `driver: redis` (with `ttl`, on the
+`ttl`, default 300, and `capacity`, default 10000 entries) or `driver: redis` (with `ttl`, on the
 default or named client of the `redis` section):
 
 ```yaml
@@ -344,8 +344,9 @@ Output:
 Keys are scoped to the route and method. On a route that requires a user they
 are also scoped to that user, so another user's identical key is a separate
 request; on public routes all clients share keys, so clients must use random,
-unguessable values such as UUIDs. Use `gebweb.memoryIdempotencyStore()` for
-one process, and `gebweb.redisCacheStore(opts)` or
+unguessable values such as UUIDs. A key longer than 255 characters gets a
+400 response. Use `gebweb.memoryIdempotencyStore(maxRecords = 10000)` for one
+process (the oldest record is dropped beyond `maxRecords`), and `gebweb.redisCacheStore(opts)` or
 `gebweb.databaseIdempotencyStore(conn)` for several: each claims a key
 atomically, so two concurrent duplicates never both run. A file cache store
 cannot guarantee that. The database store keeps records in
@@ -378,6 +379,6 @@ are applied once if it fails halfway; keep writes inside a transaction as in
 | `gebweb.redisCacheStore(opts)` / `gebweb.redisPool(opts)` | Redis-backed store and shared connection pool. |
 | `gebweb.useIdempotencyStore(app, store = null)` | Register the idempotency store, or with none the `idempotency` section's. |
 | `gebweb.databaseIdempotencyStore(conn, table = "gebweb_idempotency", install = true)` | Idempotency records in a database table. |
-| `gebweb.memoryIdempotencyStore()` | In-process idempotency store. |
+| `gebweb.memoryIdempotencyStore(maxRecords = 10000)` | In-process idempotency store. |
 | `@Idempotent(required, ttl, header, methods)` | Replay retried writes by key. |
 | `import gebweb.cache` | Helpers for custom stores: `cacheKey`, `envelope`, `openEnvelope` and the decorator readers. |

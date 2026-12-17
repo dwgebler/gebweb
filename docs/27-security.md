@@ -103,6 +103,13 @@ section. A positive limit is also passed to the HTTP server unless server option
 override it. The server limit protects buffering at the transport boundary;
 route-level checks run after the request is available to the framework.
 
+A body that is parsed as JSON (`@Body`, `Request.json()`, `@ApiResource`) or as
+a urlencoded form has a lower limit, `maxJsonBytes`, of 1024 * 1024 bytes by
+default; a larger one gets 413. Multipart uploads and raw bodies keep the
+`maxBytes` limit. A urlencoded form with more than 10000 fields gets 400. Set
+`maxJsonBytes` in the section, or pass it as the third argument of
+`gebweb.useMaxBodyBytes(app, maxBytes, maxJsonBytes)`; `0` disables it.
+
 This example accepts a small upload and rejects one above a tighter route cap:
 
 <!-- doctest:run -->

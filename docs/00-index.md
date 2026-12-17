@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.17.0 with Geblang 1.53.1 or later. Consult the
+This manual documents Gebweb 1.18.0 with Geblang 1.53.2 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 

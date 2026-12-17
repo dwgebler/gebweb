@@ -273,7 +273,7 @@ class ProfileController extends gebweb.Controller {
 while that request is handled. A controller is constructed only once, so a
 per-request service injected into its constructor is the first instance
 forever; resolve per-request services during the request instead. See
-[Dependency injection](06a-dependency-injection.md#lifecycle-model).
+[Dependency injection](06a-dependency-injection.md#lifetimes).
 
 ## Make shared writes one operation
 
@@ -790,7 +790,7 @@ class ReportController extends gebweb.Controller {
 streaming response, the stream's producer owns it from then on and closes it
 when the stream ends. For resources recorded on the request, register
 `gebweb.onRequestEnd`, which runs after every request, including failed ones;
-see [Middleware](09-middleware.md#guaranteed-request-cleanup).
+see [Middleware](09-middleware.md#cleanup-that-always-runs).
 
 Work that must finish after the response, such as sending email or calling a
 slow API, needs an owner that sees its result. A background task started from

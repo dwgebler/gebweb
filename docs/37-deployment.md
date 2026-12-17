@@ -364,7 +364,7 @@ serving banner. When `cli.checkArgs` sees `--dev` it also switches the process
 environment to `dev`, so everything that reads `gebweb.currentEnv()` agrees:
 the [profiler bar](36-profiler-bar.md) mounts, `services_dev.yaml` overlays
 load, and 500 responses carry error details (see
-[Responses](04-responses.md#development-error-details)). Call `checkArgs` before
+[Responses](04-responses.md#server-error-details)). Call `checkArgs` before
 building the app so those setup-time decisions see it. Beyond that, the app
 decides what dev mode relaxes. A typical use is accepting a built-in development secret so a built
 binary can run locally, while production (no flag, `GEBWEB_ENV` unset or any

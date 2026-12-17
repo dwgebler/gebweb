@@ -348,6 +348,7 @@ func readJsonBody(dict<string, any> request): string {
         if (body.isEmpty()) {
             throw errors.BadRequestError("request body is required");
         }
+        reqmod.requireParsableBodySize(request, body);
         return body;
     }
     if (rawBody instanceof dict || rawBody instanceof list) {
@@ -377,7 +378,7 @@ func bindBody(dict<string, any> request, string declaredType, dict<string, any> 
     if (ctype != null && (ctype as string).lower().contains("application/x-www-form-urlencoded")) {
         let raw = request["body"] ?? "";
         return formFieldsToBody(
-            parseFormUrlEncoded(raw instanceof string ? raw as string : ""),
+            parseFormBody(request, raw),
             declaredType,
             param,
             request
@@ -423,7 +424,7 @@ func untypedBody(dict<string, any> request, bool needObject): any {
     let ctype = lookupHeader(request, "Content-Type");
     if (ctype != null && (ctype as string).lower().contains("application/x-www-form-urlencoded")) {
         let raw = request["body"] ?? "";
-        return parseFormUrlEncoded(raw instanceof string ? raw as string : "");
+        return parseFormBody(request, raw);
     }
     if (ctype != null && (ctype as string).lower().contains("multipart/form-data")) {
         return parsedMultipart(request)["fields"];
@@ -513,12 +514,22 @@ func formFieldsToBody(dict<string, any> form, string declaredType, dict<string, 
     }
 }
 
+func parseFormBody(dict<string, any> request, any raw): dict<string, string> {
+    string body = raw instanceof string ? raw as string : "";
+    reqmod.requireParsableBodySize(request, body);
+    return parseFormUrlEncoded(body);
+}
+
 func parseFormUrlEncoded(string body): dict<string, string> {
     dict<string, string> out = {};
     if (body.isEmpty()) {
         return out;
     }
-    for (pair in body.split("&")) {
+    list<string> pairs = body.split("&");
+    if (pairs.length() > 10000) {
+        throw errors.BadRequestError("form body has more than 10000 fields");
+    }
+    for (pair in pairs) {
         if (pair.isEmpty()) {
             continue;
         }

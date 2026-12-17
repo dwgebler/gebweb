@@ -48,6 +48,7 @@ import gebweb.authz as authzmod;
 import gebweb.authentication as authentication;
 import gebweb.authflows as authflowsmod;
 import gebweb.authflowsroutes as authflowsroutesmod;
+import gebweb.migrationfiles as migrationfilesmod;
 import gebweb.broadcast as broadcastmod;
 import gebweb.ssefeed as ssefeed;
 import gebweb.idempotency as idemmod;
@@ -1463,6 +1464,19 @@ export func migrateAuthFlows(appmod.GebwebApp app, string connection = "default"
     authflowsmod.install(appmod.featureConnection(app, connection, "gebweb.migrateAuthFlows"));
 }
 
+/** Applies the unrecorded `gebweb migrate` SQL files in `dir`, in version order; returns the applied `<version>_<name>` stems. */
+export func migrateFiles(db.Connection conn, string dir = "migrations"): list<string> {
+    return migrationfilesmod.apply(conn, dir);
+}
+
+/** Applies the unrecorded `gebweb migrate` SQL files in `dir` on the app's default or named connection. */
+export func migrateFiles(appmod.GebwebApp app, string dir = "migrations", string connection = "default"): list<string> {
+    return migrationfilesmod.apply(
+        appmod.featureConnection(app, connection, "gebweb.migrateFiles"),
+        dir
+    );
+}
+
 /** The RFC 6238 code for a base32 secret at `unixSeconds` (opts: algorithm, digits, period). */
 export func totpCode(string secret, int unixSeconds, dict<string, any> opts = {}): string {
     return authflowsmod.totpCode(secret, unixSeconds, opts);
@@ -1943,6 +1957,8 @@ export func registerMessageHandlers(appmod.GebwebApp app, list<any> instances): 
  * single broker handle per worker process; pass `opts.handle` to
  * pin the worker to that handle, or wrap the call in an
  * `async.scope` to run multiple handle loops concurrently.
+ * `onFailure`, `maxDeliveries` and `deadLetters` set what happens to a
+ * message whose handler throws.
  */
 export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     appmod.startup(app);
@@ -2471,11 +2487,12 @@ export func useSessionAuth(appmod.GebwebApp app, any store, any userClass, hooks
  * Set the app-wide request body cap in bytes (default 10 MB; 0
  * disables). Enforced at the HTTP server and the dispatcher with a
  * 413 Problem response; `@MaxBody(bytes)` tightens it per route.
+ * `maxJsonBytes` (default 1 MB; 0 disables) caps a JSON or form body.
  *
  *   gebweb.useMaxBodyBytes(app, 1024 * 1024);
  */
-export func useMaxBodyBytes(appmod.GebwebApp app, int maxBytes): appmod.GebwebApp {
-    return appmod.useMaxBodyBytes(app, maxBytes);
+export func useMaxBodyBytes(appmod.GebwebApp app, int maxBytes, ?int maxJsonBytes = null): appmod.GebwebApp {
+    return appmod.useMaxBodyBytes(app, maxBytes, maxJsonBytes);
 }
 
 /**
@@ -2552,8 +2569,8 @@ export func useIdempotencyStore(appmod.GebwebApp app, any store = null): appmod.
     return appmod.useIdempotencyStore(app, store);
 }
 
-export func memoryIdempotencyStore(): idemmod.MemoryIdempotencyStore {
-    return idemmod.memoryIdempotencyStore();
+export func memoryIdempotencyStore(int maxRecords = 10000): idemmod.MemoryIdempotencyStore {
+    return idemmod.memoryIdempotencyStore(maxRecords);
 }
 
 /** Idempotency records in a database table, created when `install` is true. */

@@ -183,7 +183,8 @@ served by `src/main.gb`; see the project layout in
    separate from output classes so a client can never set fields such as `id`.
 8. **`@ApiResource` needs `static func repositoryClass(): any`** on the
    decorated class, returning the repository class (or
-   `gebweb.SqlRepository`). Without it startup fails.
+   `gebweb.SqlRepository`). Without it startup fails. A request body sets
+   only fields tagged `@Groups("write")` (or the `writeGroups` option).
 9. **There is no `gebweb.redirect`.** Use `this.redirect(location, status)`;
    after a form post use 303.
 10. **Templates are Twig-style with differences**: `{% elseif %}` (not

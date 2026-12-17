@@ -500,8 +500,8 @@ production code needs.
   `maxIdleConns`, `connMaxLifetimeMs`, `connMaxIdleTimeMs`; for SQLite also
   `wal`, `busyTimeoutMs`, `txLock` and the other pragmas in the Geblang
   database reference.
-- `conn.begin(timeoutMs = null)`, `queryWithTimeout(ms, sql, args...)`,
-  `execWithTimeout(ms, sql, args...)`, `conn.stats()`, `conn.close()`.
+- Connection methods such as `begin`, the timeout query variants, `stats` and
+  `close`: see the Geblang manual's database reference.
 - `gebweb.cli(app, {"server": {"maxConcurrent", "queueSize", "onOverload"}})`.
 - `gebweb.useAdmissionControl(app, {"maxConcurrent": N, "onOverload": fn})`.
 - `http.serverStats(handle)`: `active`, `queued`, `rejected`.

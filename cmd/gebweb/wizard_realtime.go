@@ -202,8 +202,11 @@ func roomTestSource(auth string) string {
 import gebweb;
 import http;
 import json;
-import sys;
-import test;
+`)
+	if auth == "token" {
+		b.WriteString("import sys;\n")
+	}
+	b.WriteString(`import test;
 import web.websocket as ws;
 `)
 	b.WriteString(`
@@ -226,13 +229,6 @@ class RoomTest extends test.Test {
 
     func tearDown(): void {
         gebweb.shutdown(this.app);
-    }
-
-    func waitForSubscribers(int count): void {
-        for (int i = 0; i < 500 && this.hub.size() < count; i += 1) {
-            sys.sleep(10);
-        }
-        this.assertEquals(count, this.hub.size());
     }
 `)
 	switch auth {
@@ -310,7 +306,7 @@ class RoomTest extends test.Test {
             string url = "ws://" + http.serverAddr(server) + "/room/ws";
             let ada = ws.connectWithHeaders(url, this.headers());
             let lin = ws.connectWithHeaders(url, this.headers());
-            this.waitForSubscribers(2);
+            this.hub.waitForSize(2);
 
             ada.sendText("hello");
             let received = json.parse(lin.readText());
@@ -331,7 +327,7 @@ class RoomTest extends test.Test {
                 "url": "http://" + http.serverAddr(server) + "/room/events",
                 "headers": this.headers(),
             });
-            this.waitForSubscribers(1);
+            this.hub.waitForSize(1);
 
             this.create("Lamp");
             let event = stream.nextEvent() as dict<string, any>;

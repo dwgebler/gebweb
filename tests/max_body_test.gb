@@ -34,7 +34,80 @@ class SmallBodyController {
     }
 }
 
+class RawBodyController {
+    @Post("/raw")
+    func raw(gebweb.Request req): dict<string, any> {
+        return {"length": req.text().length()};
+    }
+
+    @Post("/parsed")
+    func parsed(@Body dict<string, any> data): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Post("/form")
+    func form(@Body dict<string, any> fields): dict<string, any> {
+        return {"count": fields.length()};
+    }
+}
+
 class MaxBodyTest extends test.Test {
+    @test
+    func jsonBodyOverMaxJsonBytesIsRejected(): void {
+        let app = gebweb.app([RawBodyController()]);
+        gebweb.useMaxBodyBytes(app, 1000, 64);
+        let client = gebweb.TestClient(app);
+        string big = "{\"data\": \"" + "y".repeat(100) + "\"}";
+
+        let asJson = client.request("POST", "/parsed", big, {"Content-Type": "application/json"});
+        let mislabelled = client.request("POST", "/parsed", big, {"Content-Type": "text/plain"});
+
+        this.assertEquals(413, asJson.status);
+        this.assertEquals(413, mislabelled.status);
+    }
+
+    @test
+    func defaultMaxJsonBytesIsOneMegabyte(): void {
+        let client = gebweb.TestClient(gebweb.app([RawBodyController()]));
+        string within = "{\"d\": \"" + "z".repeat(1024 * 1024 - 16) + "\"}";
+        string over = "{\"d\": \"" + "z".repeat(1024 * 1024) + "\"}";
+        let headers = {"Content-Type": "application/json"};
+
+        let ok = client.request("POST", "/parsed", within, headers);
+        let big = client.request("POST", "/parsed", over, headers);
+
+        this.assertEquals(200, ok.status);
+        this.assertEquals(413, big.status);
+    }
+
+    @test
+    func rawBodiesKeepTheMaxBodyBytesLimit(): void {
+        let app = gebweb.app([RawBodyController()]);
+        gebweb.useMaxBodyBytes(app, 1000, 64);
+        let client = gebweb.TestClient(app);
+
+        let r = client.request("POST", "/raw", "x".repeat(500), {
+            "Content-Type": "application/octet-stream",
+        });
+
+        this.assertEquals(200, r.status);
+        this.assertEquals(500, r.json()["length"]);
+    }
+
+    @test
+    func formBodiesOverMaxJsonBytesOrTenThousandFieldsAreRejected(): void {
+        let app = gebweb.app([RawBodyController()]);
+        let client = gebweb.TestClient(app);
+        let headers = {"Content-Type": "application/x-www-form-urlencoded"};
+
+        let many = client.request("POST", "/form", "a=1&".repeat(10001), headers);
+        let fine = client.request("POST", "/form", "a=1&b=2", headers);
+
+        this.assertEquals(400, many.status);
+        this.assertEquals(200, fine.status);
+        this.assertEquals(2, fine.json()["count"]);
+    }
+
     @test
     func appCapRejectsOversizeBody(): void {
         let app = gebweb.app([EchoController()]);
@@ -42,7 +115,9 @@ class MaxBodyTest extends test.Test {
         let client = gebweb.TestClient(app);
         let ok = client.post("/echo", {"data": "x"});
         this.assertEquals(200, ok.status);
-        let big = client.request("POST", "/echo", "{\"data\": \"" + "y".repeat(100) + "\"}", {"Content-Type": "application/json"});
+        let big = client.request("POST", "/echo", "{\"data\": \"" + "y".repeat(100) + "\"}", {
+            "Content-Type": "application/json",
+        });
         this.assertEquals(413, big.status);
         this.assertTrue((big.body as string).contains("Payload Too Large"));
     }
@@ -51,7 +126,9 @@ class MaxBodyTest extends test.Test {
     func routeCapTightensAppCap(): void {
         let app = gebweb.app([EchoController()]);
         let client = gebweb.TestClient(app);
-        let small = client.request("POST", "/small", "{\"d\": \"" + "z".repeat(40) + "\"}", {"Content-Type": "application/json"});
+        let small = client.request("POST", "/small", "{\"d\": \"" + "z".repeat(40) + "\"}", {
+            "Content-Type": "application/json",
+        });
         this.assertEquals(413, small.status);
         let fine = client.post("/echo", {"d": "z"});
         this.assertEquals(200, fine.status);
@@ -62,7 +139,9 @@ class MaxBodyTest extends test.Test {
         let app = gebweb.app([EchoController()]);
         gebweb.useMaxBodyBytes(app, 0);
         let client = gebweb.TestClient(app);
-        let big = client.request("POST", "/echo", "{\"data\": \"" + "y".repeat(200) + "\"}", {"Content-Type": "application/json"});
+        let big = client.request("POST", "/echo", "{\"data\": \"" + "y".repeat(200) + "\"}", {
+            "Content-Type": "application/json",
+        });
         this.assertEquals(200, big.status);
     }
 

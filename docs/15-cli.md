@@ -112,21 +112,21 @@ HTTP flags and graceful shutdown; see [Deployment](37-deployment.md).
 
 ## Install
 
-Gebweb 1.17.0 requires Geblang 1.53.1 or later. Install the Geblang toolchain
+Gebweb 1.18.0 requires Geblang 1.53.2 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.17.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.18.0
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.17.0`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.18.0`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
@@ -172,7 +172,7 @@ non-interactively.
 | `mcp-stdio` | A plain Geblang MCP server over stdio; see [Stdio MCP servers](#stdio-mcp-servers). | |
 
 `--auth accounts` is the `auth` service below, and `--with auth` stays a
-spelling of it on `app` and `api`. `--auth apikey` on `api` and `agent` checks
+spelling of it on `app`, `api` and `agent`. `--auth apikey` on `api` and `agent` checks
 one key: callers send `API_KEY` in the `X-API-Key` header, an `ApiKeys`
 resolver compares digests, `@Auth` gates the generated API controllers, and
 production reads the key with `%secret(API_KEY)%`. An option that does not apply to the type
@@ -186,7 +186,7 @@ The security profile chooses the request guards:
 | Profile | Generates |
 |---------|-----------|
 | `minimal` | Security headers only. |
-| `standard` | Security headers, the [abuse guard](27a-waf.md#the-abuse-guard) with its defaults, the [WAF](27a-waf.md) in `log` mode, a rate limit of 20 requests a second (burst 40) per client and, for an `api` project, CORS. |
+| `standard` | Security headers, the [abuse guard](27a-waf.md#the-abuse-guard) with its defaults, the [WAF](27a-waf.md) in `log` mode, a rate limit of 20 requests a second (burst 40) per client and, for an `api` or `agent` project, CORS. |
 | `strict` | As `standard`, but the WAF blocks and bans a client after 5 matches in 10 minutes for 15 minutes, the abuse guard bans after 2 probes, both ban into the [connection blocklist](09-middleware.md#connection-blocklist), and the rate limit is 10 a second (burst 20). |
 
 The profile writes the `cors`, `abuseGuard`, `rateLimit` and `waf` sections of
@@ -675,8 +675,9 @@ Processes assets/templates and wraps `geblang build` for the bundling step:
 | `--port PORT` | `8080` | Port for generated Docker files, not a compiled-in HTTP setting. |
 | `--force` | Disabled | Overwrite Docker files when used with `--docker`. |
 
-`--geblang` and `GEBLANG_BIN` select the compiler for `build`; the `dev`,
-`routes` and legacy worker commands invoke `geblang` from `PATH`.
+`--geblang` and `GEBLANG_BIN` select the compiler for `build`, and `doctor`
+honours `GEBLANG_BIN`. Every other command that runs Geblang invokes
+`geblang` from `PATH`.
 
 With an `assets:` block in `geblang.yaml`, the asset entry points are
 compiled and minified (JS/TS/JSX/CSS via esbuild, SASS via dart-sass),

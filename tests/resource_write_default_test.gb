@@ -1,0 +1,146 @@
+/**
+ * @title @ApiResource write default
+ * @summary A resource accepts only the fields in its write groups unless
+ * it sets `writeGroups: "all"`; a writable resource with no such field
+ * fails at startup.
+ */
+import test;
+import gebweb;
+import gebweb.repository as repository;
+import reflect;
+
+class MemoryRepo implements repository.Repository<any> {
+    dict<string, any> rows = {};
+
+    func find(string id): any {
+        return this.rows.get(id);
+    }
+
+    func list(repository.Page page): list<any> {
+        return this.rows.values();
+    }
+
+    func save(any entity): any {
+        if (reflect.getField(entity, "id") == "") {
+            reflect.setField(entity, "id", "n" + ((this.rows.length() + 1) as string));
+        }
+        this.rows[reflect.getField(entity, "id") as string] = entity;
+        return entity;
+    }
+
+    func delete(string id): void {
+        this.rows.remove(id);
+    }
+}
+
+@ApiResource("/strict-notes")
+class StrictNote {
+    @Groups("read")
+    string id = "";
+
+    @Groups("read", "write")
+    string title = "";
+
+    string owner = "system";
+
+    static func repositoryClass(): any {
+        return MemoryRepo;
+    }
+}
+
+@ApiResource("/open-notes", {"writeGroups": "all"})
+class OpenNote {
+    string id = "";
+    string title = "";
+    string owner = "system";
+
+    static func repositoryClass(): any {
+        return MemoryRepo;
+    }
+}
+
+@ApiResource("/untagged-notes")
+class UntaggedNote {
+    string id = "";
+    string title = "";
+
+    static func repositoryClass(): any {
+        return MemoryRepo;
+    }
+}
+
+@ApiResource("/listed-notes", {"operations": ["LIST", "READ"]})
+class ListedNote {
+    string id = "";
+
+    static func repositoryClass(): any {
+        return MemoryRepo;
+    }
+}
+
+@ApiResource("/misconfigured-notes", {"writeGroups": "some"})
+class MisconfiguredNote {
+    string id = "";
+
+    static func repositoryClass(): any {
+        return MemoryRepo;
+    }
+}
+
+class ResourceWriteDefaultTest extends test.Test {
+    @test
+    func untaggedFieldsAreIgnoredByDefault(): void {
+        let client = gebweb.TestClient(gebweb.app([StrictNote], {"docs": false}));
+
+        let created = client.post("/strict-notes", {"title": "Plan", "owner": "mallory", "id": "x"});
+        let patched = client.request("PATCH", "/strict-notes/n1", {"owner": "mallory"}, {});
+
+        created.assertStatus(201);
+        this.assertEquals("Plan", created.json()["title"]);
+        this.assertEquals("system", created.json()["owner"]);
+        this.assertEquals("n1", created.json()["id"]);
+        this.assertEquals("system", patched.json()["owner"]);
+    }
+
+    @test
+    func writeGroupsAllAcceptsUntaggedFields(): void {
+        let client = gebweb.TestClient(gebweb.app([OpenNote], {"docs": false}));
+
+        let created = client.post("/open-notes", {"title": "Plan", "owner": "mallory"});
+
+        created.assertStatus(201);
+        this.assertEquals("mallory", created.json()["owner"]);
+    }
+
+    @test
+    func writableResourceWithoutWriteFieldsFailsAtStartup(): void {
+        this.assertThrowsOf(func(): void {
+            gebweb.app([UntaggedNote], {"docs": false});
+        }, RuntimeError, "@ApiResource(\"/untagged-notes\") on UntaggedNote has no field in the write groups write; tag writable fields with @Groups(\"write\"), set writeGroups, or set writeGroups to \"all\"");
+    }
+
+    @test
+    func readOnlyResourceNeedsNoWriteFields(): void {
+        let client = gebweb.TestClient(gebweb.app([ListedNote], {"docs": false}));
+
+        client.get("/listed-notes").assertStatus(200);
+    }
+
+    @test
+    func writeGroupsRejectsOtherStrings(): void {
+        this.assertThrowsOf(func(): void {
+            gebweb.app([MisconfiguredNote], {"docs": false});
+        }, RuntimeError, "@ApiResource(\"/misconfigured-notes\") writeGroups must be a list of group names or \"all\"");
+    }
+
+    @test
+    func openApiRequestBodyListsOnlyWriteFields(): void {
+        let client = gebweb.TestClient(gebweb.app([StrictNote], {"docs": true}));
+
+        let spec = client.get("/openapi.json").json();
+        string reference = spec["paths"]["/strict-notes"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"] as string;
+        let schema = spec["components"]["schemas"][reference.split("/").last()];
+
+        this.assertEquals(["title"], (schema["properties"] as dict<string, any>).keys());
+    }
+}

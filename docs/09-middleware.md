@@ -336,7 +336,8 @@ per-request nonces and HSTS, use the `security` section from
 ### Request ids and correlation
 
 `gebweb.requestId()` echoes an incoming `X-Request-ID`, or generates one, on
-every response. A `requestContext` section goes further: the id is also
+every response. An incoming id is used only if it is 1 to 128 letters, digits,
+`.`, `_` or `-`; any other value is replaced with a generated one. A `requestContext` section goes further: the id is also
 available to handlers and attached to their log entries:
 
 <!-- doctest:file config/services.yaml -->

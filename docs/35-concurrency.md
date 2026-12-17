@@ -133,55 +133,139 @@ do not treat storing a handle as a way to synchronize all operations on the
 resource it represents. For custom shared object invariants, use a lock around
 all relevant reads and writes, with release in a `finally` block.
 
-## Atomic operations and snapshots
+## Shared lists and objects
 
-Individual Store operations are synchronized. `get` followed by `set` is still
-two operations: another request may change the value between them. Use `incr`
-for integer counters, `compareAndSet` for conditional replacement, or `update`
-for a read-modify-write on one key.
+A `store.Store` copies values in and out, so it is not the right place for a
+list that requests keep appending to. Keep the list in a service and guard it
+with an `async.sync` lock instead. Take the lock for every read and write, and
+give callers a copy taken under the lock. Put it in `src/activity_app.gb`:
 
-Store values are isolated snapshots for ordinary mutable data. Changing a
-retrieved dictionary does not change the stored value until you write it back.
-This example puts an entire invariant under one key:
+<!-- doctest:file activity_app.gb -->
+```gb
+module activity_app;
+import async.sync as sync;
+import gebweb;
+
+export class RecentActivity {
+    list<string> paths = [];
+    sync.Mutex guard;
+
+    func RecentActivity() {
+        this.guard = sync.Mutex();
+    }
+
+    func record(string path): void {
+        this.guard.lock();
+        try {
+            this.paths.push(path);
+            if (this.paths.length() > 50) {
+                this.paths.removeAt(0);
+            }
+        } finally {
+            this.guard.unlock();
+        }
+    }
+
+    func snapshot(): list<string> {
+        this.guard.lock();
+        try {
+            return this.paths.copy();
+        } finally {
+            this.guard.unlock();
+        }
+    }
+}
+
+class Recorded {
+    int seen;
+
+    func Recorded(int seen) {
+        this.seen = seen;
+    }
+}
+
+@Controller("/activity")
+class ActivityController {
+    RecentActivity activity;
+
+    func ActivityController(RecentActivity activity) {
+        this.activity = activity;
+    }
+
+    @Post("/visit")
+    func visit(): Recorded {
+        this.activity.record("/activity/visit");
+        return Recorded(this.activity.snapshot().length());
+    }
+}
+
+export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
+    return gebweb.app([], opts);
+}
+```
+
+`record` holds the lock across the append and the trim, so the list never goes
+over 50 entries. `snapshot` returns a copy: callers can iterate it, encode it
+or pass it to a database or HTTP call while requests keep recording. The check
+below records from one request and from eight tasks at once:
 
 <!-- doctest:run -->
 ```gb
+import async;
+import gebweb;
 import io;
-import store;
+import activity_app;
 
-let inventory = store.Store();
-inventory.set("stock", {"remaining": 2, "reserved": 0});
-let updated = inventory.update("stock", func(any old): any {
-    let stock = old as dict<string, int>;
-    if (stock["remaining"] > 0) {
-        stock["remaining"] = stock["remaining"] - 1;
-        stock["reserved"] = stock["reserved"] + 1;
-    }
-    return stock;
-}) as dict<string, int>;
-io.println(updated["remaining"]);
-io.println(updated["reserved"]);
+let app = activity_app.build();
+let activity = gebweb.resolve(app, activity_app.RecentActivity) as activity_app.RecentActivity;
+let response = gebweb.TestClient(app).request("POST", "/activity/visit", null, {});
+io.println(response.status);
 
-let snapshot = inventory.get("stock") as dict<string, int>;
-snapshot["remaining"] = 99;
-io.println((inventory.get("stock") as dict<string, int>)["remaining"]);
+list<Task<int>> tasks = [];
+for (i in range(1, 8)) {
+    tasks.push(async.run(func(): int {
+        for (j in range(1, 10)) {
+            activity.record("/background");
+        }
+        return 10;
+    }));
+}
+for (task in tasks) {
+    async.await(task);
+}
+let recent = activity.snapshot();
+io.println(recent.length());
+io.println(recent[recent.length() - 1]);
 ```
 
 ```text
-1
-1
-1
+200
+50
+/background
 ```
 
-`update` retries its callback when a concurrent change prevents replacement.
-Keep the callback free of external effects: no email, payment, enqueue or
-response writes inside it. Do not depend on its invocation count. The callback
-may run more than once even though only one resulting value is stored.
+The same rule covers every callback that runs alongside requests: WebSocket and
+SSE handlers, event subscribers, message handlers, scheduled tasks and
+in-process background tasks. State they share with requests or with each other
+goes through a lock, a Store, an atomic or a channel to one owning task. Each
+single read or write of a list, dict or set is safe on its own; a sequence of
+them, such as a length check followed by an index, is not. The Geblang manual's
+async chapter shows these patterns in full.
 
-Several keys do not form a transaction. Neither do `keys()` followed by
-individual `get()` calls: that produces a best-effort view, not a consistent
-snapshot of the whole store. Store related state under one key when practical,
-or use a lock or database transaction for a wider invariant.
+## Atomic operations and snapshots
+
+Each Store operation is synchronized, but `get` followed by `set` is two
+operations: another request may change the value between them. Use `incr`,
+`compareAndSet` or `update` for a read-modify-write on one key. Store values are
+isolated snapshots; changing a retrieved dictionary does not change the stored
+value until you write it back.
+
+`update` may run its callback more than once, so keep external effects such as
+email, payment, enqueue or response writes out of it. Several keys do not form a
+transaction, and neither do `keys()` followed by individual `get()` calls. Store
+a related invariant under one key, or use a lock or database transaction. The
+Geblang manual's async reference, under "Sharing state safely", describes Store
+semantics in full.
 
 ## Beyond one process
 
@@ -197,14 +281,11 @@ does not make unobserved tasks finish successfully. Use the framework's
 ownership and shutdown for in-process work. Size request concurrency and the
 database pool together; see [database connections](06b-database-connections.md).
 
-## How the framework itself does it
+## Framework state
 
-The rate limiter uses a Store update for each bucket's refill-and-consume
-operation. `MemoryStorage` uses a Store for its entries. The WebSocket broadcast
-Hub locks membership changes, copies the subscriber list under the lock and
-hands each message to a bounded per-subscriber queue drained by its own task.
-These are specific synchronization mechanisms, rather than a promise
-that arbitrary application state or callbacks are safe to mutate concurrently.
+The framework's own shared state, such as rate-limit buckets, `MemoryStorage`
+entries and WebSocket broadcast membership, is synchronized. This does not make
+application state or callbacks safe to mutate concurrently.
 
 ## Reference
 

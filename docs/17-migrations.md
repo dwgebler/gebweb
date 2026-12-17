@@ -133,7 +133,8 @@ export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
 See [Getting started](01-getting-started.md) for the complete
 `main(args)` -> `cli.checkArgs` -> `build()` -> `gebweb.cli` pattern. Do not
 shell out to the CLI to prepare a private in-memory test database: a separate
-process opens a different database.
+process opens a different database. To apply the CLI's SQL files in process,
+use [`gebweb.migrateFiles`](#applying-the-files-from-code).
 
 ## CLI quickstart
 
@@ -235,6 +236,45 @@ This is an inclusive upper bound, not a requirement that a file with that exact
 version exist. `status` lists local files; it does not report ledger entries
 whose files have been removed. `down` likewise needs the applied migration's
 file and its rollback SQL. Preserve those files in the deployed migration set.
+
+### Applying the files from code
+
+`gebweb.migrateFiles(conn)` applies the same files in process: each
+unrecorded `up` block in version order, in its own transaction, recorded in
+`gebweb_schema_migrations`. It returns the `<version>_<name>` of each file it
+applied. Use it to prepare a test database, including a private in-memory one,
+from the migrations the project deploys:
+
+<!-- doctest:code-config a private test database the example opens and closes itself -->
+<!-- doctest:run -->
+```gb
+import db;
+import gebweb;
+import io;
+
+let conn = db.connect("sqlite::memory:");
+io.println(gebweb.migrateFiles(conn));
+io.println(gebweb.migrateFiles(conn));
+conn.exec("INSERT INTO users (name) VALUES ('Ada')");
+io.println(conn.queryOne("SELECT name FROM users")["name"]);
+conn.close();
+```
+
+Output:
+
+```text
+["20260101120000_add_users"]
+[]
+Ada
+```
+
+The directory defaults to `migrations`, relative to the working directory;
+pass another as the second argument. `gebweb.migrateFiles(app, dir,
+connection)` uses the app's default connection, or the named one. Both runners
+share the ledger, so `gebweb migrate status` reports files applied in process
+and `gebweb migrate down` can roll them back. `migrateFiles` has no rollback
+or `--target`; a failing file stops the run with a `RuntimeError` naming its
+version, after the earlier files have been applied.
 
 ## Generating a migration from entities
 
@@ -488,6 +528,7 @@ queue's schema.
 |---------|-------------------|--------|------------------|
 | `conn.migrate(migrations)` | Ordered `{id, sql}` values in application code | `geblang_migrations` | No automatic down migration. |
 | `gebweb migrate up/down/status` | Versioned SQL files in `./migrations/` | `gebweb_schema_migrations` | Explicit SQL `down` blocks. |
+| `gebweb.migrateFiles(conn, dir)` | The same SQL files, applied in process | `gebweb_schema_migrations` | Through `gebweb migrate down`. |
 | `gebweb migrate diff` | `@Entity` classes against the live schema | Writes a file for `up` | Generated `down` block. |
 
 Related chapters: [Getting started](01-getting-started.md),

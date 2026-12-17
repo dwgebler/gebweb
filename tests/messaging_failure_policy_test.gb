@@ -1,0 +1,340 @@
+/**
+ * @title Message worker failure policy
+ * @summary A failing queue handler is requeued until maxDeliveries, then
+ * rejected or moved to its dead-letter handle, and the worker keeps running;
+ * broker delivery counts are used when reported; a queue that cannot requeue
+ * rejects at once; failed topic messages are logged and dropped; onFailure
+ * "stop" keeps the stopping behaviour.
+ */
+import test;
+import gebweb;
+import messaging.contract as contract;
+import messaging.managed as managed;
+import async;
+import async.channel as channel;
+import time;
+import fixtures.log_capture as logcap;
+
+class UntrackedQueue implements contract.MessageQueue, contract.ManagedMessageQueue {
+    channel.Channel<dict<string, any>> ready;
+    channel.Channel<string> events;
+    bool reportCount;
+    bool canRequeue;
+    any settled;
+
+    func UntrackedQueue(bool reportCount, bool canRequeue) {
+        this.ready = channel.Channel<dict<string, any>>(16);
+        this.events = channel.Channel<string>(64);
+        this.reportCount = reportCount;
+        this.canRequeue = canRequeue;
+        this.settled = null;
+    }
+
+    func publish(any payload): void {
+        this.events.send("published ${payload}");
+        this.deliver(payload as string, 1);
+    }
+
+    func deliver(string id, int n): void {
+        this.ready.send({
+            "id": id,
+            "handle": "${id}#${n}",
+            "body": id,
+            "n": n,
+            "deliveryCount": this.reportCount ? n : null,
+        });
+    }
+
+    func receive(int timeoutMs): ?dict<string, any> {
+        let next = this.ready.tryRecv();
+        if (next == null) {
+            async.await(async.sleep(1));
+        }
+        return next;
+    }
+
+    func ack(any receipt): void {
+        this.events.send("ack ${receipt}");
+        this.settled = receipt;
+    }
+
+    func nack(any message, bool requeue = true): void {
+        let m = message as dict<string, any>;
+        if (requeue && !this.canRequeue) {
+            throw contract.NotSupportedError("cannot requeue");
+        }
+        this.events.send("nack ${m["handle"]} ${requeue}");
+        this.settled = m["handle"];
+        if (requeue) {
+            this.deliver(m["id"] as string, (m["n"] as int) + 1);
+        }
+    }
+
+    func consume(callable handler): void {
+        this.consumeUntil(handler, func(): bool { return false; });
+    }
+
+    func consumeUntil(callable handler, callable stop): void {
+        managed.consume(this, handler, stop);
+    }
+
+    func close(): void {}
+}
+
+class TrackedQueue extends UntrackedQueue implements managed.SettlementTracking {
+    func TrackedQueue(bool reportCount, bool canRequeue) {
+        parent(reportCount, canRequeue);
+    }
+
+    func settledHandle(): any {
+        return this.settled;
+    }
+
+    func clearSettled(): void {
+        this.settled = null;
+    }
+}
+
+class MemoryTopic implements contract.MessageTopic, contract.ManagedMessageTopic {
+    channel.Channel<string> ready;
+
+    func MemoryTopic() {
+        this.ready = channel.Channel<string>(16);
+    }
+
+    func publish(any payload): void {
+        this.ready.send(payload as string);
+    }
+
+    func subscribe(callable handler): void {
+        this.subscribeUntil(handler, func(): bool { return false; });
+    }
+
+    func subscribeUntil(callable handler, callable stop): void {
+        while (!(stop() as bool)) {
+            let next = this.ready.tryRecv();
+            if (next == null) {
+                async.await(async.sleep(1));
+                continue;
+            }
+            handler({"id": next, "handle": next, "body": next});
+        }
+    }
+
+    func close(): void {}
+}
+
+class FailingHandlers {
+    channel.Channel<string> handled;
+
+    func FailingHandlers(channel.Channel<string> handled) {
+        this.handled = handled;
+    }
+
+    @OnMessage("q")
+    func onQueue(any msg): void {
+        this.check(msg);
+    }
+
+    @OnMessage("t")
+    func onTopic(any msg): void {
+        this.check(msg);
+    }
+
+    func check(any msg): void {
+        string body = (msg as dict<string, any>)["body"] as string;
+        if (body.startsWith("bad")) {
+            throw RuntimeError("cannot process ${body}");
+        }
+        this.handled.send(body);
+    }
+}
+
+/** Collects events until `last` arrives or five seconds pass. */
+func until(channel.Channel<string> events, string last): list<string> {
+    list<string> seen = [];
+    int deadline = time.monotonic() + 5000;
+    while (time.monotonic() < deadline) {
+        let event = events.tryRecv();
+        if (event == null) {
+            async.await(async.sleep(1));
+            continue;
+        }
+        seen.push(event as string);
+        if (event == last) {
+            return seen;
+        }
+    }
+    throw RuntimeError("expected ${last}, saw ${seen}");
+}
+
+func waitFor(channel.Channel<string> ch, string value): void {
+    until(ch, value);
+}
+
+class MessagingFailurePolicyTest extends test.Test {
+    func start(any app, dict<string, any> opts): any {
+        return async.run(func(): void {
+            gebweb.runMessageWorker(app, opts);
+        });
+    }
+
+    @test
+    func failedMessageIsRequeuedUntilMaxDeliveriesThenRejected(): void {
+        let q = TrackedQueue(false, true);
+        let handled = channel.Channel<string>(8);
+        let capture = logcap.Capture();
+        let app = gebweb.app([]);
+        gebweb.useLogger(app, capture.handle);
+        gebweb.useMessageQueue(app, "q", q);
+        gebweb.registerMessageHandlers(app, [FailingHandlers(handled)]);
+
+        let worker = this.start(app, {"maxDeliveries": 3});
+        q.publish("bad");
+        let events = until(q.events, "nack bad#3 false");
+        q.publish("good");
+        waitFor(handled, "good");
+        let after = until(q.events, "ack good#1");
+        gebweb.shutdown(app);
+        async.await(worker);
+
+        this.assertEquals(
+            ["published bad", "nack bad#1 true", "nack bad#2 true", "nack bad#3 false"],
+            events
+        );
+        this.assertEquals(["published good", "ack good#1"], after);
+        this.assertContains(
+            capture.messages(),
+            "message handler failed on q; requeued (delivery 1 of 3): gebweb.messaging: 1 handler(s) failed for 'q': FailingHandlers.onQueue: cannot process bad"
+        );
+        this.assertEquals(
+            "error",
+            capture.levelOf(
+                "message handler failed on q; rejected: gebweb.messaging: 1 handler(s) failed for 'q': FailingHandlers.onQueue: cannot process bad"
+            )
+        );
+    }
+
+    @test
+    func brokerDeliveryCountDecidesWhenToReject(): void {
+        let q = TrackedQueue(true, true);
+        let app = gebweb.app([]);
+        gebweb.useLogger(app, logcap.Capture().handle);
+        gebweb.useMessageQueue(app, "q", q);
+        gebweb.registerMessageHandlers(app, [FailingHandlers(channel.Channel<string>(8))]);
+
+        let worker = this.start(app, {});
+        q.deliver("bad", 4);
+        let events = until(q.events, "nack bad#5 false");
+        gebweb.shutdown(app);
+        async.await(worker);
+
+        this.assertEquals(["nack bad#4 true", "nack bad#5 false"], events);
+    }
+
+    @test
+    func rejectedMessageMovesToItsDeadLetterHandle(): void {
+        let q = TrackedQueue(false, true);
+        let dlq = TrackedQueue(false, true);
+        let app = gebweb.app([]);
+        gebweb.useLogger(app, logcap.Capture().handle);
+        gebweb.useMessageQueue(app, "q", q);
+        gebweb.useMessageQueue(app, "dlq", dlq);
+        gebweb.registerMessageHandlers(app, [FailingHandlers(channel.Channel<string>(8))]);
+
+        let worker = this.start(app, {"maxDeliveries": 2, "deadLetters": {"q": "dlq"}});
+        q.publish("bad");
+        let events = until(q.events, "ack bad#2");
+        let moved = until(dlq.events, "published bad");
+        gebweb.shutdown(app);
+        async.await(worker);
+
+        this.assertEquals(["published bad", "nack bad#1 true", "ack bad#2"], events);
+        this.assertEquals(["published bad"], moved);
+    }
+
+    @test
+    func queueThatCannotRequeueRejectsAtOnce(): void {
+        let q = TrackedQueue(false, false);
+        let app = gebweb.app([]);
+        gebweb.useLogger(app, logcap.Capture().handle);
+        gebweb.useMessageQueue(app, "q", q);
+        gebweb.registerMessageHandlers(app, [FailingHandlers(channel.Channel<string>(8))]);
+
+        let worker = this.start(app, {});
+        q.publish("bad");
+        let events = until(q.events, "nack bad#1 false");
+        gebweb.shutdown(app);
+        async.await(worker);
+
+        this.assertEquals(["published bad", "nack bad#1 false"], events);
+    }
+
+    @test
+    func failedTopicMessageIsLoggedAndTheSubscriptionContinues(): void {
+        let t = MemoryTopic();
+        let handled = channel.Channel<string>(8);
+        let capture = logcap.Capture();
+        let app = gebweb.app([]);
+        gebweb.useLogger(app, capture.handle);
+        gebweb.useMessageTopic(app, "t", t);
+        gebweb.registerMessageHandlers(app, [FailingHandlers(handled)]);
+
+        let worker = this.start(app, {});
+        t.publish("bad");
+        t.publish("good");
+        waitFor(handled, "good");
+        gebweb.shutdown(app);
+        async.await(worker);
+
+        this.assertEquals(
+            "error",
+            capture.levelOf(
+                "message handler failed on t; message dropped: gebweb.messaging: 1 handler(s) failed for 't': FailingHandlers.onTopic: cannot process bad"
+            )
+        );
+    }
+
+    @test
+    func onFailureStopRequeuesAndStopsTheWorker(): void {
+        let q = TrackedQueue(false, true);
+        let app = gebweb.app([]);
+        gebweb.useMessageQueue(app, "q", q);
+        gebweb.registerMessageHandlers(app, [FailingHandlers(channel.Channel<string>(8))]);
+        q.publish("bad");
+
+        this.assertThrowsOf(func(): void {
+            gebweb.runMessageWorker(app, {"onFailure": "stop"});
+        }, RuntimeError, "broker worker failed");
+        this.assertEquals(["published bad", "nack bad#1 true"], until(q.events, "nack bad#1 true"));
+    }
+
+    @test
+    func queueWithoutSettlementTrackingStopsTheWorker(): void {
+        let q = UntrackedQueue(false, true);
+        let app = gebweb.app([]);
+        gebweb.useMessageQueue(app, "q", q);
+        gebweb.registerMessageHandlers(app, [FailingHandlers(channel.Channel<string>(8))]);
+        q.publish("bad");
+
+        this.assertThrowsOf(func(): void {
+            gebweb.runMessageWorker(app, {});
+        }, RuntimeError, "broker worker failed");
+    }
+
+    @test
+    func invalidPolicyOptionsAreRejected(): void {
+        let app = gebweb.app([]);
+        gebweb.useMessageQueue(app, "q", TrackedQueue(false, true));
+
+        this.assertThrowsOf(func(): void {
+            gebweb.runMessageWorker(app, {"onFailure": "ignore"});
+        }, ValueError, "onFailure must be");
+        this.assertThrowsOf(func(): void {
+            gebweb.runMessageWorker(app, {"maxDeliveries": 0});
+        }, ValueError, "maxDeliveries must be positive");
+        this.assertThrowsOf(func(): void {
+            gebweb.runMessageWorker(app, {"deadLetters": {"q": "missing"}});
+        }, ValueError, "deadLetters must map registered handles: q -> missing");
+    }
+}

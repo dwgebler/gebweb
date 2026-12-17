@@ -1401,8 +1401,9 @@ logger:
 The `logger` section configures the framework logger described in
 [Deployment](37-deployment.md#logging): `level` is the lowest level written
 and `format: json` writes one JSON object per line, as
-`GEBWEB_LOG_FORMAT=json` does. Without `sinks` or `driver` the logger writes
-to stdout and stderr as before. `gebweb.useLogger(app, handle)` replaces it.
+`GEBWEB_LOG_FORMAT=json` does. Without `sinks` or `driver`, text lines go to
+stdout with warnings and errors on stderr, and JSON lines go to stdout.
+`gebweb.useLogger(app, handle)` replaces it.
 
 ### Logger sinks
 
@@ -1670,7 +1671,7 @@ locks:
 
 `gebweb.redisClient(app, name = "default")` returns a client's pool, for
 code such as `gebweb.redisRateLimit({"pool": gebweb.redisClient(app)})`. A
-`client` value that starts with `@` is a service id, as before; a bare name
+`client` value that starts with `@` is a service id; a bare name
 is a client of the section first, then a service id.
 
 A `rediss://` URL connects over TLS (default port 6379), verifying the server

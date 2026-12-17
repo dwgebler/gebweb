@@ -27,9 +27,8 @@ module gebweb.messaging;
  *         @OnMessage("orders")
  *         func handle(any msg): void {
  *             let order = json.parse(msg["body"] as string);
- *             // do work; throw to surface the error in the
- *             // worker log (queue backends will redeliver per
- *             // their visibility-timeout / requeue rules).
+ *             // do work; a throw is logged and the message is
+ *             // retried, then dead-lettered or rejected.
  *         }
  *     }
  *
@@ -50,6 +49,7 @@ import store;
 import time;
 import gebweb.logging as loggingmod;
 import messaging.contract as contract;
+import messaging.managed as managed;
 import gebweb.decorators as gwdec;
 import errors;
 
@@ -168,6 +168,20 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
     if (maxRestarts < 0 || restartDelay < 1 || restartReset < 1) {
         throw ValueError("gebweb: invalid broker restart policy");
     }
+    string onFailure = (opts["onFailure"] ?? "retry") as string;
+    if (onFailure != "retry" && onFailure != "stop") {
+        throw ValueError("gebweb: onFailure must be \"retry\" or \"stop\"");
+    }
+    int maxDeliveries = (opts["maxDeliveries"] ?? 5) as int;
+    if (maxDeliveries < 1) {
+        throw ValueError("gebweb: maxDeliveries must be positive");
+    }
+    dict<string, string> deadLetters = (opts["deadLetters"] ?? {}) as dict<string, string>;
+    for (source, target in deadLetters) {
+        if (!config.handles.contains(source) || !config.handles.contains(target)) {
+            throw ValueError("gebweb: deadLetters must map registered handles: " + source + " -> " + target);
+        }
+    }
     list<dict<string, any>> tasks = [];
     list<dict<string, any>> prepared = [];
     for (handleName in config.handles.keys()) {
@@ -196,9 +210,11 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
         string handleName = record["name"] as string;
         let dispatcher = makeDispatcher(app, handleName, config.handlers[handleName]);
         string name = handleName;
+        ?string deadLetterName = deadLetters.get(handleName);
         let task = async.run(func(): void {
             any current = handle;
             int restarts = 0;
+            let counts = DeliveryCounts(10000);
             dict<string, any> factories = (opts["factories"] ?? {}) as dict<string, any>;
             try {
                 while (true) {
@@ -207,14 +223,15 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
                         let stop = func(): bool {
                             return state.get("stop") == true || (drain != null && ((drain as callable)() as bool));
                         };
+                        let deliver = onFailure == "stop" ? dispatcher : withFailurePolicy(config, name, kind, current, dispatcher, maxDeliveries, deadLetterName, counts);
                         if (kind == "queue" && current instanceof contract.ManagedMessageQueue) {
-                            current.consumeUntil(dispatcher, stop);
+                            current.consumeUntil(deliver, stop);
                         } else if (kind == "topic" && current instanceof contract.ManagedMessageTopic) {
-                            current.subscribeUntil(dispatcher, stop);
+                            current.subscribeUntil(deliver, stop);
                         } else if (kind == "queue") {
-                            current.consume(dispatcher);
+                            current.consume(deliver);
                         } else {
-                            current.subscribe(dispatcher);
+                            current.subscribe(deliver);
                         }
                         return;
                     } catch (Error e) {
@@ -225,10 +242,14 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
                             throw e;
                         }
                         current.close();
-                        (config.logSink)("warn", "broker " + name + " failed; reconnecting: " + e.message, {
-                            "broker": name,
-                            "error": e.message,
-                        });
+                        (config.logSink)(
+                            "warn",
+                            "broker " + name + " failed; reconnecting: " + e.message,
+                            {
+                                "broker": name,
+                                "error": e.message,
+                            }
+                        );
                         restarts += 1;
                         int delay = restartDelay;
                         if (delay < 1) {
@@ -282,7 +303,11 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
             if (pending > 0 && !overdue && time.monotonic() >= deadline) {
                 overdue = true;
                 failures.push("broker drain deadline exceeded");
-                (config.logSink)("warn", "broker drain deadline exceeded; waiting for owned consumers to return", {});
+                (config.logSink)(
+                    "warn",
+                    "broker drain deadline exceeded; waiting for owned consumers to return",
+                    {}
+                );
             }
         }
         if (pending > 0) {
@@ -332,6 +357,93 @@ export func runHandleLoop(any app, MessagingConfig config, string handleName): v
     } else {
         handle.consume(dispatcher);
     }
+}
+
+/** Failure counts for messages the broker gives no delivery count, keyed by message id and capped at `limit` ids. */
+class DeliveryCounts {
+    dict<string, int> counts = {};
+    list<string> order = [];
+    int limit;
+
+    func DeliveryCounts(int limit) {
+        this.limit = limit;
+    }
+
+    func bump(string id): int {
+        int next = (this.counts.get(id) ?? 0) + 1;
+        if (next == 1) {
+            this.order.push(id);
+            while (this.counts.length() >= this.limit && this.order.length() > 0) {
+                this.counts.delete(this.order.takeFirst() as string);
+            }
+            if (this.order.length() > this.limit * 2) {
+                this.order = this.order.filter(
+                    func(string k): bool { return this.counts.contains(k); }
+                );
+            }
+        }
+        this.counts[id] = next;
+        return next;
+    }
+
+    func forget(string id): void {
+        this.counts.delete(id);
+    }
+}
+
+/** Retries a failed queue message up to maxDeliveries, then dead-letters or rejects it; logs a failed topic message. */
+func withFailurePolicy(MessagingConfig config, string name, string kind, any queue, callable dispatcher, int maxDeliveries, ?string deadLetterName, DeliveryCounts counts): callable {
+    return func(any msg): void {
+        let m = msg as dict<string, any>;
+        string id = (m.get("id") ?? "") as string;
+        try {
+            dispatcher(msg);
+        } catch (Error e) {
+            if (kind == "topic") {
+                (config.logSink)(
+                    "error",
+                    "message handler failed on " + name + "; message dropped: " + e.message,
+                    {"broker": name, "error": e.message}
+                );
+                return;
+            }
+            if (!(queue instanceof managed.SettlementTracking)) {
+                throw e;
+            }
+            ?int reported = m.get("deliveryCount") as ?int;
+            int deliveries = reported ?? (id == "" ? maxDeliveries : counts.bump(id));
+            if (deliveries < maxDeliveries) {
+                try {
+                    queue.nack(m, true);
+                    (config.logSink)(
+                        "warn",
+                        "message handler failed on " + name + "; requeued (delivery " + (deliveries as string) + " of " + (maxDeliveries as string) + "): " + e.message,
+                        {"broker": name, "error": e.message, "delivery": deliveries}
+                    );
+                    return;
+                } catch (contract.NotSupportedError unsupported) {}
+            }
+            counts.forget(id);
+            if (deadLetterName != null) {
+                config.handles[deadLetterName as string]["handle"].publish(m["body"]);
+                queue.ack(m["handle"]);
+                (config.logSink)(
+                    "error",
+                    "message handler failed on " + name + "; moved to " + (deadLetterName as string) + ": " + e.message,
+                    {"broker": name, "error": e.message, "deadLetter": deadLetterName}
+                );
+                return;
+            }
+            queue.nack(m, false);
+            (config.logSink)(
+                "error",
+                "message handler failed on " + name + "; rejected: " + e.message,
+                {"broker": name, "error": e.message}
+            );
+            return;
+        }
+        counts.forget(id);
+    };
 }
 
 /** Build a single callable that fans the message out to every

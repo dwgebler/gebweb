@@ -46,6 +46,7 @@ import http;
 import json;
 import log;
 import net;
+import re;
 import secrets;
 import store;
 import time;
@@ -240,17 +241,21 @@ export func securityHeaders(dict<string, any> opts): callable {
     };
 }
 
+/** An inbound id of 1-128 letters, digits, '.', '_' or '-', else a fresh one. */
+func inboundRequestId(any inbound): string {
+    if (inbound instanceof string && re.test("^[A-Za-z0-9._-]{1,128}$", inbound as string)) {
+        return inbound as string;
+    }
+    return secrets.randomHex(16);
+}
+
 /**
  * Request-ID propagation: sets `X-Request-ID` on outgoing
  * responses (or copies it from the request when present).
  */
 export func requestId(): callable {
     return func(any request, any response): any {
-        string id = (request.header("X-Request-ID") ?? "") as string;
-        if (id.isEmpty()) {
-            id = secrets.randomHex(16);
-        }
-        return response.withHeader("X-Request-ID", id);
+        return response.withHeader("X-Request-ID", inboundRequestId(request.header("X-Request-ID")));
     };
 }
 
@@ -262,11 +267,7 @@ export func requestId(): callable {
  */
 export func requestContext(): callable {
     return func(any request): any {
-        string id = (request.header("X-Request-Id") ?? "") as string;
-        if (id.isEmpty()) {
-            id = secrets.randomHex(16);
-        }
-        request["_requestId"] = id;
+        request["_requestId"] = inboundRequestId(request.header("X-Request-Id"));
         return null;
     };
 }

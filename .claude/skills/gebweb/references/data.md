@@ -263,7 +263,9 @@ DROP TABLE notes;
 The commands read the `database` section and `DATABASE_URL`. Never edit an
 applied migration; add a new one. An app that owns its schema can instead
 apply an ordered list in process with `conn.migrate([{"id": ..., "sql":
-...}])`, which skips recorded ids.
+...}])`, which skips recorded ids. To apply the CLI's own files in process
+(for example to prepare a test database), call `gebweb.migrateFiles(conn)` or
+`gebweb.migrateFiles(app)`; it shares the CLI's ledger.
 
 Manual: [migrations](https://geblang.com/gebweb/docs/migrations.html).
 
@@ -363,8 +365,9 @@ io.println("${client.get("/products/9").status} ${client.get("/products?limit=50
   generated routes. The list drops items `view` denies and then omits `total`.
   Generated creates call `create(user, entity)`; a one-argument `create(user)`
   is the type-level rule `@Can("create", ...)` runs and is skipped there.
-- Without `writeGroups` or any field in a write group, every field is
-  writable; startup warns about such resources outside dev.
+- Only fields tagged with a write group are writable; untagged fields are
+  read-only. A writable resource with no such field fails at startup.
+  `writeGroups: "all"` also accepts untagged fields (startup warns outside dev).
 - A repository with `listCursor(Cursor): CursorPage<T>` switches LIST to
   `?after=` cursor paging.
 - A hand-written repository implements

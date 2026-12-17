@@ -508,6 +508,10 @@ handshake or read a stream as it is written. Test hubs directly
 with in-memory subscribers, as in the hub example, and test the wire
 behaviour against a real server started with `gebweb.listen`, using
 `websocket.connect(url)` or `http.fetchStream(url)` as the client.
+A client's connect call can return before the server's handler has joined the
+hub, so call `hub.waitForSize(count)` before broadcasting. It returns as soon
+as the hub has exactly `count` subscribers and throws `TimeoutError` after
+`timeoutMs` (default 10000).
 
 ## Reference
 
@@ -518,7 +522,8 @@ behaviour against a real server started with `gebweb.listen`, using
 - `gebweb.sseHub(hub, {event, keepAliveMs, retryMs})`: a live SSE response
   fed by a hub; see [Live SSE from a hub](#live-sse-from-a-hub).
 - `gebweb.Hub`: `join(subscriber)`, `leave(sub)`, `broadcast(message)`,
-  `broadcastExcept(message, sub)`, `size()`, `withChannel(name)`, `close()`
+  `broadcastExcept(message, sub)`, `size()`, `waitForSize(count, timeoutMs)`,
+  `withChannel(name)`, `close()`
   (which also stops receiving from the backplane); also
   `gebweb.newHub({queueSize, backplane, channel, instanceId})`.
 - `gebweb.useBroadcast(app, opts)` / `gebweb.broadcastHub(app)`: the shared

@@ -196,8 +196,8 @@ Output:
 
 The client's `role` and `id` were ignored on create and on update, because
 only `name` is in the `write` group. Without options, resources read through
-`["read"]` and write through `["write"]`; untagged fields retain legacy default behavior unless explicit write groups
-select a tagged-fields-only contract. See [Repositories](06-repositories.md).
+`["read"]` and write through `["write"]`, and an untagged field is read but
+never written. See [Repositories](06-repositories.md).
 
 ## Groups outside a request
 
@@ -305,11 +305,10 @@ Class naming strategies are inherited; a subclass can declare its own strategy.
 
 ### Resources and partial updates
 
-`@ApiResource` already has `readGroups` and `writeGroups` options. Explicit
-`writeGroups` uses the same tagged-fields-only policy as `@WriteGroups`. An
-explicit `writeGroups: []` blocks every input field.
-The implicit resource defaults preserve legacy behavior: untagged fields remain
-included. Declare write groups and tag writable fields for new resources.
+`@ApiResource` has `readGroups` and `writeGroups` options. Its writes use the
+same tagged-fields-only policy as `@WriteGroups`, through `["write"]` when
+`writeGroups` is not set. An explicit `writeGroups: []` blocks every input
+field, and `writeGroups: "all"` also accepts untagged fields.
 
 `PATCH` updates supplied fields; an absent field keeps its value. Explicit null
 sets a nullable field to null. A nested object updates only the fields it

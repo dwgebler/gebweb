@@ -704,4 +704,4 @@ for connection examples.
 - Requests: `get`, `post`, `put`, `patch`, `delete`, `request`, `send`, `multipart`.
 - Results: `TestResponse.status`, `headers`, `body`, `json()`, `text()`,
   `header(name)`, `assertStatus(want)` and `assertMatchesSchema()`.
-- Runner: `geblang test tests/`; repeat with `--runtime=evaluator` for parity.
+- Runner: `geblang test tests/`; repeat with `--runtime=evaluator` to run on both runtimes.

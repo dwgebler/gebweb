@@ -78,6 +78,7 @@ export class Hub {
     callable logSink;
     int _remoteId;
     bool _closed;
+    list<ch.Channel<bool>> _waiters;
 
     func Hub() {
         this.nextId = 0;
@@ -90,6 +91,7 @@ export class Hub {
         this.logSink = loggingmod.stderrSink();
         this._remoteId = -1;
         this._closed = false;
+        this._waiters = [];
     }
 
     /** A hub on `channel` sharing this hub's backplane, instance id and queue size. */
@@ -117,6 +119,7 @@ export class Hub {
             }
             if (!refused) {
                 this.subscribers = this.subscribers.copy().push(sub);
+                this._wakeWaiters();
             }
         } finally {
             this._lock.unlock();
@@ -162,6 +165,51 @@ export class Hub {
         int sent = this._fanOut(msg, except.id);
         this._publish(msg);
         return sent;
+    }
+
+    /**
+     * Block until the hub has exactly `count` subscribers. Throws
+     * `TimeoutError` if that has not happened within `timeoutMs`.
+     */
+    func waitForSize(int count, int timeoutMs = 10000): void {
+        let deadline = ch.Channel<bool>(1);
+        let timer = async.run(func(): void {
+            await async.sleep(timeoutMs);
+            deadline.trySend(true);
+        });
+        try {
+            while (true) {
+                let wake = ch.Channel<bool>(1);
+                this._lock.lock();
+                int current = this.subscribers.length();
+                if (current != count) {
+                    this._waiters.push(wake);
+                }
+                this._lock.unlock();
+                if (current == count) {
+                    return;
+                }
+                select {
+                    case wake.recv(): {}
+                    case deadline.recv(): {
+                        throw TimeoutError("hub has ${this.size()} subscribers after ${timeoutMs}ms, expected ${count}");
+                    }
+                }
+            }
+        } finally {
+            timer.cancel();
+            try {
+                async.await(timer);
+            } catch (CancelledError e) {}
+        }
+    }
+
+    /* Called with the lock held. */
+    func _wakeWaiters(): void {
+        for (waiter in this._waiters) {
+            (waiter as ch.Channel<bool>).trySend(true);
+        }
+        this._waiters = [];
     }
 
     /** Current number of active subscribers. */
@@ -319,6 +367,7 @@ export class Hub {
                 }
             }
             this.subscribers = kept;
+            this._wakeWaiters();
             if (sub.queue != null) {
                 (sub.queue as ch.Channel<string>).close();
             }

@@ -32,16 +32,6 @@ class HeldStreamController {
 }
 
 class SseHubTest extends test.Test {
-    func waitFor(gebweb.Hub hub, int size): bool {
-        for (int i = 0; i < 200; i += 1) {
-            if (hub.size() == size) {
-                return true;
-            }
-            sys.sleep(10);
-        }
-        return false;
-    }
-
     @test
     func broadcastsReachAConnectedClientUntilItLeaves(): void {
         let app = gebweb.app([FeedController]);
@@ -53,7 +43,7 @@ class SseHubTest extends test.Test {
             });
             let contentType = stream.headerValues("Content-Type");
             let retry = stream.read();
-            this.assertTrue(this.waitFor(hub, 1));
+            hub.waitForSize(1);
 
             hub.broadcast("first");
             hub.broadcast("second");
@@ -65,7 +55,7 @@ class SseHubTest extends test.Test {
             this.assertEquals(["text/event-stream; charset=utf-8"], contentType);
             this.assertEquals(["widget", "first"], [first["event"], first["data"]]);
             this.assertEquals(["widget", "second"], [second["event"], second["data"]]);
-            this.assertTrue(this.waitFor(hub, 0));
+            hub.waitForSize(0);
         } finally {
             http.close(server);
             gebweb.shutdown(app);
@@ -81,7 +71,7 @@ class SseHubTest extends test.Test {
             "url": "http://" + http.serverAddr(server) + "/feed/events",
         });
         stream.read();
-        this.assertTrue(this.waitFor(hub, 1));
+        hub.waitForSize(1);
         int started = time.monotonic();
 
         bool clean = gebweb.shutdown(app, {"timeoutMs": 3000});

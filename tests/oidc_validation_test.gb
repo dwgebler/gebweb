@@ -110,7 +110,7 @@ class IdTokenClaimsTest extends test.Test {
         let noIssuer = oidc.generic({
             "name": "bare",
             "authEndpoint": "a",
-            "tokenEndpoint": "t",
+            "tokenEndpoint": "https://idp.example/token",
             "clientId": "client-1",
         });
         try {
@@ -188,6 +188,43 @@ class ResolveClaimsTest extends test.Test {
             oidc.google("c", "s").jwksUri
         );
         this.assertEquals("", oidc.github("c", "s").jwksUri);
+    }
+}
+
+class UnsignedTokenEndpointTest extends test.Test {
+    func provider(string tokenEndpoint, dict<string, any> extra = {}): oidc.OidcProvider {
+        dict<string, any> opts = {
+            "name": "corp",
+            "authEndpoint": "https://idp.example/auth",
+            "tokenEndpoint": tokenEndpoint,
+            "clientId": "client-1",
+        };
+        for (key, value in extra) {
+            opts[key] = value;
+        }
+        return oidc.generic(opts);
+    }
+
+    @test
+    func plainHttpWithoutJwksIsRejected(): void {
+        for (endpoint in ["http://idp.example/token", "http://localhost.evil.example/token", "http://127.0.0.1.nip.io/token", "token"]) {
+            this.assertThrowsOf(func(): void {
+                this.provider(endpoint);
+            }, ValueError, "provider corp has no jwksUri, so its tokenEndpoint must use https");
+        }
+    }
+
+    @test
+    func httpsLoopbackOrAKeySetIsAccepted(): void {
+        for (endpoint in ["https://idp.example/token", "http://localhost:8080/token", "http://127.0.0.1/token", "http://[::1]:9000/token"]) {
+            this.assertEquals(endpoint, this.provider(endpoint).tokenEndpoint);
+        }
+        let signed = this.provider("http://idp.example/token", {
+            "jwksUri": "https://idp.example/keys",
+        });
+        this.assertEquals("https://idp.example/keys", signed.jwksUri);
+        let github = this.provider("http://idp.example/token", {"flavor": "github"});
+        this.assertEquals("github", github.flavor);
     }
 }
 
@@ -469,8 +506,13 @@ class OidcCallbackFailureTest extends test.Test {
             "stateSecret": "state-secret",
             "userResolver": func(dict<string, any> claims, oidc.OidcProvider p): any { return null; },
         });
-        this.assertFailure(this.callback(gebweb.TestClient(app), "code=c1"), "/login?error=user_rejected");
-        let entry = capture.entries().filter(func(dict<string, any> e): bool { return (e["message"] as string).startsWith("oidc sign-in failed"); });
+        this.assertFailure(
+            this.callback(gebweb.TestClient(app), "code=c1"),
+            "/login?error=user_rejected"
+        );
+        let entry = capture.entries().filter(func(dict<string, any> e): bool {
+            return (e["message"] as string).startsWith("oidc sign-in failed");
+        });
         this.assertEquals(1, entry.length());
         this.assertEquals("warn", entry[0]["level"]);
         this.assertEquals("user_rejected", entry[0]["fields"]["code"]);

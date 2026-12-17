@@ -67,6 +67,7 @@ export class ResourceInfo {
     list<string> readGroupsConfig;
     list<string> writeGroupsConfig;
     bool explicitWriteGroups = false;
+    bool strictWrites = true;
 }
 
 /**
@@ -89,6 +90,7 @@ export func scan(any classRef): ?ResourceInfo {
     list<string> readGroups = [];
     list<string> writeGroups = [];
     bool explicitWriteGroups = false;
+    bool strictWrites = true;
     string path = "";
     for (decoratorValue in deco.decoratorsOf(classRef)) {
         let decorator = decoratorValue as dict<string, any>;
@@ -123,8 +125,14 @@ export func scan(any classRef): ?ResourceInfo {
             readGroups = stringListFromAny(options["readGroups"]);
         }
         if (options.contains("writeGroups")) {
-            explicitWriteGroups = true;
-            writeGroups = stringListFromAny(options["writeGroups"]);
+            if (options["writeGroups"] == "all") {
+                strictWrites = false;
+            } else if (options["writeGroups"] instanceof list) {
+                explicitWriteGroups = true;
+                writeGroups = stringListFromAny(options["writeGroups"]);
+            } else {
+                throw RuntimeError("@ApiResource(\"${path}\") writeGroups must be a list of group names or \"all\"");
+            }
         }
     }
     if (path == "") {
@@ -146,8 +154,14 @@ export func scan(any classRef): ?ResourceInfo {
     info.readGroupsConfig = readGroups;
     info.writeGroupsConfig = writeGroups;
     info.explicitWriteGroups = explicitWriteGroups;
-    if (explicitWriteGroups) {
+    info.strictWrites = strictWrites;
+    if (strictWrites) {
         serialization.checkWritable(classRef);
+        if (!explicitWriteGroups && writesEntities(info) && !hasWritableField(info)) {
+            throw RuntimeError("@ApiResource(\"${path}\") on ${info.entityName} has no field in the write groups "
+                + resourceWriteGroups(info).join(", ")
+                + "; tag writable fields with @Groups(\"write\"), set writeGroups, or set writeGroups to \"all\"");
+        }
     }
     return info;
 }
@@ -279,22 +293,23 @@ func resourceWriteGroups(ResourceInfo info): list<string> {
     return defaultWriteGroups;
 }
 
-/** True when the resource writes entities but neither the options nor any field's `@Groups` names a write group, so every field is mass-assignable. */
+/** True when the resource opted out with `writeGroups: "all"` and no field names a write group, so every untagged field is mass-assignable. */
 export func acceptsEveryField(ResourceInfo info): bool {
-    if (info.explicitWriteGroups) {
-        return false;
-    }
-    bool writes = operationEnabled(info.operations, "CREATE") || operationEnabled(info.operations, "REPLACE") || operationEnabled(info.operations, "PATCH");
-    if (!writes) {
-        return false;
-    }
+    return !info.strictWrites && writesEntities(info) && !hasWritableField(info);
+}
+
+func writesEntities(ResourceInfo info): bool {
+    return operationEnabled(info.operations, "CREATE") || operationEnabled(info.operations, "REPLACE") || operationEnabled(info.operations, "PATCH");
+}
+
+func hasWritableField(ResourceInfo info): bool {
     let groups = resourceWriteGroups(info);
     for (field in serialization.fields(info.entityClass)) {
         if (serialization.fieldWritable(field, groups)) {
-            return false;
+            return true;
         }
     }
-    return true;
+    return false;
 }
 
 func listRoute(any app, ResourceInfo info, callable repoLookup, string path): dict<string, any> {
@@ -432,9 +447,9 @@ func createRoute(any app, ResourceInfo info, callable repoLookup, validation.Ass
          * that don't include "write" are silently dropped. */
         let entity = entityClass();
         dict<string, any> body = readJsonBodyAsDict(request);
-        serialization.applyInput(entity, body, writes, {"strict": info.explicitWriteGroups});
+        serialization.applyInput(entity, body, writes, {"strict": info.strictWrites});
         authz.authorizeSubjectIfPolicy(app, request, "create", entity);
-        validateEntity(assertions, entity, info.explicitWriteGroups ? writes : null);
+        validateEntity(assertions, entity, info.strictWrites ? writes : null);
         let saved = repo.save(entity);
         return jsonResponse(201, serialization.serialize(saved, reads));
     };
@@ -486,14 +501,14 @@ func replaceRoute(any app, ResourceInfo info, callable repoLookup, validation.As
         }
         let entity = entityClass();
         dict<string, any> body = readJsonBodyAsDict(request);
-        serialization.applyInput(entity, body, writes, {"strict": info.explicitWriteGroups});
+        serialization.applyInput(entity, body, writes, {"strict": info.strictWrites});
         /* Force the URL id onto the entity even when the client
          * omitted it or the id field isn't in writeGroups. */
         reflect.setField(entity, "id", typedId(entity, id));
         if (current == null) {
             authz.authorizeSubjectIfPolicy(app, request, "create", entity);
         }
-        validateEntity(assertions, entity, info.explicitWriteGroups ? writes : null);
+        validateEntity(assertions, entity, info.strictWrites ? writes : null);
         let saved = repo.save(entity);
         return jsonResponse(200, serialization.serialize(saved, reads));
     };
@@ -532,9 +547,9 @@ func patchRoute(any app, ResourceInfo info, callable repoLookup, validation.Asse
         authz.authorizeIfPolicy(app, request, "update", existing);
         dict<string, any> body = readJsonBodyAsDict(request);
         let existingId = reflect.getField(existing, "id");
-        serialization.applyInput(existing, body, writes, {"strict": info.explicitWriteGroups});
+        serialization.applyInput(existing, body, writes, {"strict": info.strictWrites});
         reflect.setField(existing, "id", existingId);
-        validateEntity(assertions, existing, info.explicitWriteGroups ? writes : null);
+        validateEntity(assertions, existing, info.strictWrites ? writes : null);
         let saved = repo.save(existing);
         return jsonResponse(200, serialization.serialize(saved, reads));
     };
@@ -606,7 +621,7 @@ func synthRoute(string method, string path, callable inner, ResourceInfo info, s
             "syntheticResource": info,
             "resourceReads": resourceReadGroups(info),
             "resourceWrites": resourceWriteGroups(info),
-            "resourceStrictWrites": info.explicitWriteGroups,
+            "resourceStrictWrites": info.strictWrites,
         },
     };
 }
@@ -643,6 +658,7 @@ func readJsonBody(dict<string, any> request): string {
         if (body.isEmpty()) {
             throw errors.BadRequestError("request body is required");
         }
+        reqmod.requireParsableBodySize(request, body);
         return body;
     }
     if (raw instanceof dict || raw instanceof list) {

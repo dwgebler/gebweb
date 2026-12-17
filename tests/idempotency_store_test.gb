@@ -36,6 +36,39 @@ class MemoryIdempotencyStoreTest extends test.Test {
     }
 
     @test
+    func oldestRecordIsEvictedBeyondMaxRecords(): void {
+        let small = idem.memoryIdempotencyStore(3);
+        for (i in 0..4) {
+            small.putIfAbsent("key${i}", i, 60);
+        }
+
+        this.assertEquals(3, small.size());
+        this.assertEquals(null, small.get("key0"));
+        this.assertEquals(3, small.get("key3"));
+    }
+
+    @test
+    func sweepRemovesExpiredRecords(): void {
+        this.s.putIfAbsent("gone", 1, 0);
+        this.s.putIfAbsent("kept", 2, 60);
+
+        int removed = this.s.sweep();
+
+        this.assertEquals(1, removed);
+        this.assertEquals(2, this.s.get("kept"));
+    }
+
+    @test
+    func longKeysAreStoredByDigest(): void {
+        string longKey = "x".repeat(100000);
+
+        this.s.putIfAbsent(longKey, "v", 60);
+
+        this.assertEquals("v", this.s.get(longKey));
+        this.assertEquals(64, ((this.s.s.keys() as list<any>)[0] as string).length());
+    }
+
+    @test
     func setGetDeleteRoundTrip(): void {
         this.s.set("k4", "hello", 60);
         let v = this.s.get("k4");
@@ -85,7 +118,10 @@ class RedisPutIfAbsentTest extends test.Test {
 
     @test
     func putIfAbsentFirstClaimTrue(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string key = "gbtest:idem:claim1";
         this.store.delete(key);
         bool first = this.store.putIfAbsent(key, {"state": "claimed"}, 30);
@@ -95,7 +131,10 @@ class RedisPutIfAbsentTest extends test.Test {
 
     @test
     func putIfAbsentSecondClaimFalse(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string key = "gbtest:idem:claim2";
         this.store.delete(key);
         this.store.putIfAbsent(key, {"state": "first"}, 30);
@@ -106,7 +145,10 @@ class RedisPutIfAbsentTest extends test.Test {
 
     @test
     func putIfAbsentPreservesFirstValue(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string key = "gbtest:idem:claim3";
         this.store.delete(key);
         this.store.putIfAbsent(key, {"state": "original"}, 30);

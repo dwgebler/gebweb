@@ -3,7 +3,7 @@
 <!-- doctest:strict -->
 
 This is a framework cheatsheet for editing Gebweb applications. Use Geblang
-1.49.0 or later with Gebweb 1.13.1. Consult the language manual for syntax and
+1.53.2 or later with Gebweb 1.18.0. Consult the language manual for syntax and
 runtime primitives, and the linked chapters for complete framework contracts.
 Ground APIs in the installed version rather than borrowing conventions from
 another language or framework.
@@ -164,7 +164,7 @@ and [uploads](12-file-uploads.md).
 ## Validation
 
 Use `@Assert.email`, `url`, `uuid`, `notBlank`, `minLength`, `maxLength`,
-`range`, `regex` and `in` with their documented arguments. Names are exact and
+`range`, `regex` and `choice` with their documented arguments. Names are exact and
 case-sensitive; unknown assertions fail during app preparation. Custom rules
 use `registerAssertion` and return null on success or an error string on failure.
 

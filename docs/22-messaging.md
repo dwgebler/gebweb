@@ -328,8 +328,9 @@ throws an `Error`, peers still run; afterward the framework throws one aggregate
 `RuntimeError`. Unlike the in-process event bus, an `HttpException` is not a
 special early-rejection mechanism here.
 
-This example shows a failed delivery remaining unacknowledged even though a
-peer handler ran:
+A queue class of your own that does not implement
+`messaging.managed.SettlementTracking`, such as this fixture, leaves a failed
+delivery unacknowledged and stops the worker, even though a peer handler ran:
 
 <!-- doctest:code-config a test fixture queue stands in for a broker and has no section form -->
 <!-- doctest:run -->
@@ -372,12 +373,21 @@ true
 true
 ```
 
-A successful dispatch is followed by backend acknowledgement. A failed dispatch
-is not acknowledged by the managed queue loop. Redelivery depends on the broker,
-visibility timeout, connection closure and subscription configuration; the
-framework does not add a universal nack policy or dead-letter queue. Make each
-handler's effects idempotent because a peer failure can repeat work that already
-succeeded.
+A successful dispatch is followed by backend acknowledgement. With the built-in
+queue drivers, a failed dispatch is logged and the worker keeps running:
+
+- While the message has been delivered fewer than `maxDeliveries` times (default
+  5), it is nacked with requeue. The broker's `deliveryCount` is used when it
+  reports one; otherwise the worker counts failures by message `id`.
+- After that, it moves to the handle named in `deadLetters` (published there,
+  then acknowledged), or is rejected with `nack(message, false)`.
+- A broker that cannot requeue one message (Kafka) rejects it on the first
+  failure, as does a message with no `id` and no delivery count.
+- A failed topic message is logged and dropped; the subscription continues.
+
+`onFailure: "stop"` restores the stopping behaviour: the message is requeued and
+the worker fails. Make each handler's effects idempotent because a retried
+delivery or a peer failure can repeat work that already succeeded.
 
 ## Running a module worker
 
@@ -447,6 +457,9 @@ Call it once with the intended selection rather than starting unobserved loops.
 | `maxRestarts` | `5` | Reconnection limit per consumer; no factory means the failure propagates. |
 | `restartDelayMs` | `1000` | Positive pause before reconnecting. |
 | `restartResetMs` | `60000` | Positive healthy-runtime threshold after which the reconnect count resets on failure. |
+| `onFailure` | `"retry"` | `"retry"` applies the failed-message policy above; `"stop"` requeues the message and fails the worker. |
+| `maxDeliveries` | `5` | Deliveries before a failed queue message is dead-lettered or rejected. |
+| `deadLetters` | `{}` | Map from a queue handle name to the registered handle that receives its rejected messages. |
 
 With neither selector supplied, `GEBWEB_WORKER_HANDLES` provides a comma-separated
 list when set. Explicit selectors override it. Unregistered selections and

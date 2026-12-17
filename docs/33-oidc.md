@@ -342,7 +342,7 @@ not override all endpoint fields. Generic provider options are:
 | `clientSecret` | Empty string. |
 | `flavor` | `"oidc"`; `"github"` selects the separate profile flow. |
 | `issuer` | Empty, but required by OIDC claim validation. |
-| `jwksUri` | Empty; configure the provider's trusted key-set URL for signature verification. |
+| `jwksUri` | Empty; configure the provider's trusted key-set URL for signature verification. Without it, `tokenEndpoint` must use HTTPS (or a loopback host). |
 | `scopes` | `["openid", "profile", "email"]` |
 | `userinfoEndpoint` | Empty; used by the GitHub flavor, not for generic OIDC profile enrichment. |
 | `httpClient` | A client named `oidc.<name>`; a `gebweb.HttpClient` for the provider's calls. |
@@ -367,8 +367,11 @@ verification failure triggers one refetch attempt for that resolution call.
 The Google preset configures its JWKS URL.
 
 Without `jwksUri`, the implementation only decodes the token and validates
-claims; it does not verify its signature. Configure signature verification and
-trusted HTTPS endpoints for production rather than relying on this fallback.
+claims; it does not verify its signature. It then relies on the TLS connection
+to the token endpoint, so a provider without `jwksUri` must use an `https://`
+`tokenEndpoint`; `http://localhost`, `http://127.0.0.1` and `http://[::1]` are
+accepted for local development. Any other endpoint raises a `ValueError` when
+the provider is created. Configure `jwksUri` to verify signatures as well.
 
 | Claim | Enforced check |
 |-------|----------------|

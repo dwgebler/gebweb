@@ -1,0 +1,156 @@
+/**
+ * @title gebweb.migrateFiles
+ * @summary Applies `gebweb migrate` SQL files from application code in
+ * version order, recording them in `gebweb_schema_migrations`.
+ */
+import test;
+import db;
+import gebweb;
+import io;
+
+class MigrateFilesTest extends test.Test {
+    string root = "";
+    string dir = "";
+
+    func setUp(): void {
+        this.root = io.tempDir("gebweb-migrations-*");
+        this.dir = this.root + "/migrations";
+        io.mkdir(this.dir, 0o755);
+    }
+
+    func tearDown(): void {
+        io.remove(this.root);
+    }
+
+    func write(string file, string content): void {
+        io.writeText(this.dir + "/" + file, content);
+    }
+
+    func tableNames(db.Connection conn): list<string> {
+        list<string> names = [];
+        for (row in conn.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()) {
+            names.push(row["name"] as string);
+        }
+        return names;
+    }
+
+    @test
+    func appliesPendingFilesInVersionOrderOnce(): void {
+        this.write(
+            "20260102000000_add_email.sql",
+            "-- +gebweb up\nALTER TABLE users ADD COLUMN email TEXT;\n-- +gebweb down\nSELECT 1;\n"
+        );
+        this.write(
+            "20260101000000_create_users.sql",
+            "-- +gebweb up\nCREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\nCREATE INDEX users_name ON users (name);\n\n-- +gebweb down\nDROP TABLE users;\n"
+        );
+        this.write("README.md", "not a migration");
+        let conn = db.connect("sqlite::memory:");
+        defer conn.close();
+
+        let first = gebweb.migrateFiles(conn, this.dir);
+        let second = gebweb.migrateFiles(conn, this.dir);
+
+        this.assertEquals(["20260101000000_create_users", "20260102000000_add_email"], first);
+        this.assertEquals([], second);
+        conn.exec("INSERT INTO users (name, email) VALUES ('Ada', 'ada@example.test')");
+        let ledger = conn.query("SELECT version FROM gebweb_schema_migrations ORDER BY version").all();
+        this.assertEquals(
+            ["20260101000000", "20260102000000"],
+            ledger.map(func(dict<string, any> row): any { return row["version"]; })
+        );
+        this.assertEquals(
+            1,
+            conn.query("SELECT name FROM sqlite_master WHERE name = 'users_name'").all().length()
+        );
+    }
+
+    @test
+    func aFailingFileRollsBackAndStopsTheRun(): void {
+        this.write(
+            "20260101000000_create_users.sql",
+            "-- +gebweb up\nCREATE TABLE users (id INTEGER PRIMARY KEY);\n"
+        );
+        this.write(
+            "20260102000000_broken.sql",
+            "-- +gebweb up\nCREATE TABLE notes (id INTEGER PRIMARY KEY);\nINSERT INTO missing VALUES (1);\n"
+        );
+        this.write(
+            "20260103000000_later.sql",
+            "-- +gebweb up\nCREATE TABLE later (id INTEGER PRIMARY KEY);\n"
+        );
+        let conn = db.connect("sqlite::memory:");
+        defer conn.close();
+
+        this.assertThrowsOf(func(): void {
+            gebweb.migrateFiles(conn, this.dir);
+        }, RuntimeError, "gebweb.migrateFiles: 20260102000000:");
+
+        this.assertEquals(["gebweb_schema_migrations", "users"], this.tableNames(conn));
+        this.assertEquals(
+            1,
+            conn.query("SELECT version FROM gebweb_schema_migrations").all().length()
+        );
+    }
+
+    @test
+    func rejectsAFileWithoutAnUpBlock(): void {
+        this.write("20260101000000_empty.sql", "-- +gebweb down\nDROP TABLE users;\n");
+        let conn = db.connect("sqlite::memory:");
+        defer conn.close();
+
+        this.assertThrowsOf(func(): void {
+            gebweb.migrateFiles(conn, this.dir);
+        }, RuntimeError, "has no `-- +gebweb up` block");
+    }
+
+    @test
+    func rejectsAMalformedFilename(): void {
+        this.write("create_users.sql", "-- +gebweb up\nSELECT 1;\n");
+        this.write("_x.sql", "-- +gebweb up\nSELECT 1;\n");
+        let conn = db.connect("sqlite::memory:");
+        defer conn.close();
+
+        this.assertThrowsOf(func(): void {
+            gebweb.migrateFiles(conn, this.dir);
+        }, RuntimeError, "malformed migration filename \"_x.sql\" (expected <version>_<name>.sql)");
+    }
+
+    @test
+    func aMissingDirectoryAppliesNothing(): void {
+        let conn = db.connect("sqlite::memory:");
+        defer conn.close();
+
+        this.assertEquals([], gebweb.migrateFiles(conn, this.dir + "/absent"));
+    }
+
+    @test
+    func appVariantUsesTheDefaultOrANamedConnection(): void {
+        this.write(
+            "20260101000000_create_users.sql",
+            "-- +gebweb up\nCREATE TABLE users (id INTEGER PRIMARY KEY);\n"
+        );
+        string config = this.root + "/services.yaml";
+        io.writeText(
+            config,
+            "database:\n  url: \"sqlite:" + this.root + "/main.db\"\n  connections:\n    replica:\n      url: \"sqlite:" + this.root + "/replica.db\"\n"
+        );
+        let app = gebweb.app([]);
+        gebweb.loadConfig(app, config);
+
+        let main = gebweb.migrateFiles(app, this.dir);
+        let replica = gebweb.migrateFiles(app, this.dir, "replica");
+
+        this.assertEquals(["20260101000000_create_users"], main);
+        this.assertEquals(["20260101000000_create_users"], replica);
+        this.assertEquals(
+            ["gebweb_schema_migrations", "users"],
+            this.tableNames(gebweb.connection(app))
+        );
+        this.assertEquals(
+            ["gebweb_schema_migrations", "users"],
+            this.tableNames(gebweb.connection(app, "replica"))
+        );
+        gebweb.shutdown(app);
+    }
+}

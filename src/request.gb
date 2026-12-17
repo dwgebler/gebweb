@@ -264,7 +264,9 @@ export class Request {
         if (b instanceof dict || b instanceof list) {
             return b;
         }
-        return json.parse(this.text());
+        string text = this.text();
+        requireParsableBodySize(this.data, text);
+        return json.parse(text);
     }
 
     /* Matched path parameter by name, or null. */
@@ -342,6 +344,15 @@ export class Request {
 
 
 /** Decodes a percent-encoded URL component as UTF-8; a malformed escape is kept literally. */
+/** Rejects a JSON or form body larger than the app's maxJsonBytes with 413. */
+export func requireParsableBodySize(dict<string, any> request, string body): void {
+    int limit = (request["_maxJsonBytes"] ?? 0) as int;
+    /* Rune count * 4 bounds the UTF-8 byte length so small bodies skip the byte copy. */
+    if (limit > 0 && body.length() * 4 > limit && (body as bytes).length() > limit) {
+        throw errors.PayloadTooLargeError("JSON or form body exceeds " + (limit as string) + " bytes");
+    }
+}
+
 export func urlDecode(string s): string {
     return validUtf8(encoding.urlDecode(escapeStrayPercents(s)));
 }

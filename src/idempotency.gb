@@ -14,51 +14,143 @@ import web;
 import gebweb.decorators as gwdec;
 import gebweb.transactions as txmod;
 
+/** In-process records keyed by the SHA-256 of the record key, holding at most `maxRecords`; the oldest is evicted first. */
 export class MemoryIdempotencyStore {
     any s; /* store.Store */
+    store.Store order;
+    store.Store state;
+    int maxRecords;
 
-    func MemoryIdempotencyStore() {
+    func MemoryIdempotencyStore(int maxRecords = 10000) {
+        if (maxRecords <= 0) {
+            throw ValueError("MemoryIdempotencyStore maxRecords must be positive");
+        }
+        this.maxRecords = maxRecords;
         this.s = store.Store();
+        this.order = store.Store();
+        this.state = store.Store();
+        this.state.set("next", 0);
+        this.state.set("head", 0);
+        this.state.set("sweptAt", time.monotonic());
     }
 
     /* Atomic claim: returns true only if the key was absent (or expired). */
     func putIfAbsent(string key, any value, int ttl): bool {
+        this._maybeSweep();
+        string id = crypt.sha256(key);
         string token = secrets.randomHex(16);
         int exp = time.monotonic() + ttl * 1000;
-        let entry = {"token": token, "value": value, "expiresAt": exp};
+        let entry = {"token": token, "value": value, "expiresAt": exp, "seq": 0};
         int now = time.monotonic();
-        let stored = (this.s).update(key, func(any old): any {
+        let stored = (this.s).update(id, func(any old): any {
             if (old == null || ((old as dict<string, any>)["expiresAt"] as int) <= now) {
                 return entry;
             }
             return old;
         });
-        return ((stored as dict<string, any>)["token"] as string) == token;
+        if (((stored as dict<string, any>)["token"] as string) != token) {
+            return false;
+        }
+        this._track(id, token);
+        return true;
     }
 
     func set(string key, any value, int ttl): void {
+        string id = crypt.sha256(key);
         int exp = time.monotonic() + ttl * 1000;
-        (this.s).set(key, {"token": "set", "value": value, "expiresAt": exp});
+        let old = (this.s).get(id);
+        int seq = old == null ? 0 : ((old as dict<string, any>)["seq"] as int);
+        (this.s).set(id, {"token": "set", "value": value, "expiresAt": exp, "seq": seq});
+        if (seq == 0) {
+            this._track(id, "set");
+        }
     }
 
     func get(string key): any {
-        let raw = (this.s).get(key);
-        if (raw == null) { return null; }
+        string id = crypt.sha256(key);
+        let raw = (this.s).get(id);
+        if (raw == null) {
+            return null;
+        }
         let e = raw as dict<string, any>;
         if ((e["expiresAt"] as int) <= time.monotonic()) {
-            (this.s).delete(key);
+            (this.s).delete(id);
             return null;
         }
         return e["value"];
     }
 
     func delete(string key): void {
-        (this.s).delete(key);
+        (this.s).delete(crypt.sha256(key));
+    }
+
+    ## Number of records held, including expired ones not yet swept.
+    func size(): int {
+        return (this.s).len();
+    }
+
+    ## Removes every expired record now; returns how many were removed.
+    func sweep(): int {
+        int now = time.monotonic();
+        int removed = 0;
+        for (id in (this.s).keys()) {
+            let record = (this.s).get(id);
+            if (record != null && ((record as dict<string, any>)["expiresAt"] as int) <= now) {
+                (this.s).delete(id);
+                removed += 1;
+            }
+        }
+        return removed;
+    }
+
+    func _maybeSweep(): void {
+        int now = time.monotonic();
+        let last = this.state.get("sweptAt");
+        if (now - (last as int) >= 60000 && this.state.compareAndSet("sweptAt", last, now)) {
+            this.sweep();
+        }
+    }
+
+    func _track(string id, string token): void {
+        int seq = this.state.incr("next");
+        this.order.set(seq, id);
+        (this.s).update(id, func(any current): any {
+            if (current == null || ((current as dict<string, any>)["token"] as string) != token) {
+                return current;
+            }
+            let updated = (current as dict<string, any>).copy();
+            updated["seq"] = seq;
+            return updated;
+        });
+        while ((this.s).len() > this.maxRecords && this._evictOldest()) {}
+    }
+
+    func _evictOldest(): bool {
+        while (true) {
+            int head = this.state.get("head") as int;
+            if (head >= (this.state.get("next") as int)) {
+                return false;
+            }
+            if (!this.state.compareAndSet("head", head, head + 1)) {
+                continue;
+            }
+            let id = this.order.get(head + 1);
+            if (id == null) {
+                continue;
+            }
+            this.order.delete(head + 1);
+            let record = (this.s).get(id);
+            if (record != null && (record as dict<string, any>)["seq"] == head + 1) {
+                (this.s).delete(id);
+                return true;
+            }
+        }
+        return false;
     }
 }
 
-export func memoryIdempotencyStore(): MemoryIdempotencyStore {
-    return MemoryIdempotencyStore();
+export func memoryIdempotencyStore(int maxRecords = 10000): MemoryIdempotencyStore {
+    return MemoryIdempotencyStore(maxRecords);
 }
 
 /** Records in a table keyed by the SHA-256 of the record key, so any key length fits; expiry uses the app clock. */
@@ -80,7 +172,9 @@ export class DatabaseIdempotencyStore {
     }
 
     func install(): void {
-        this.conn.exec("CREATE TABLE IF NOT EXISTS " + this.table + " (record_key CHAR(64) NOT NULL PRIMARY KEY, record TEXT NOT NULL, expires_at BIGINT NOT NULL)");
+        this.conn.exec(
+            "CREATE TABLE IF NOT EXISTS " + this.table + " (record_key CHAR(64) NOT NULL PRIMARY KEY, record TEXT NOT NULL, expires_at BIGINT NOT NULL)"
+        );
     }
 
     func putIfAbsent(string key, any value, int ttl): bool {
@@ -96,13 +190,7 @@ export class DatabaseIdempotencyStore {
         if (affectedRows(this.sql.exec(insert, id, payload, now + ttl * 1000)) > 0) {
             return true;
         }
-        return affectedRows(this.sql.exec(
-            "UPDATE " + this.table + " SET record = ?, expires_at = ? WHERE record_key = ? AND expires_at <= ?",
-            payload,
-            now + ttl * 1000,
-            id,
-            now
-        )) > 0;
+        return affectedRows(this.sql.exec("UPDATE " + this.table + " SET record = ?, expires_at = ? WHERE record_key = ? AND expires_at <= ?", payload, now + ttl * 1000, id, now)) > 0;
     }
 
     func set(string key, any value, int ttl): void {
@@ -115,7 +203,11 @@ export class DatabaseIdempotencyStore {
     }
 
     func get(string key): any {
-        let row = this.sql.queryOne("SELECT record FROM " + this.table + " WHERE record_key = ? AND expires_at > ?", crypt.sha256(key), time.now());
+        let row = this.sql.queryOne(
+            "SELECT record FROM " + this.table + " WHERE record_key = ? AND expires_at > ?",
+            crypt.sha256(key),
+            time.now()
+        );
         if (row == null) {
             return null;
         }
@@ -147,7 +239,9 @@ func namedBool(dict<string, any> dec, string name, bool fallback): bool {
     let named = dec["namedArgs"] as dict<string, any>;
     if (named.contains(name)) {
         let v = named[name];
-        if (v instanceof bool) { return v as bool; }
+        if (v instanceof bool) {
+            return v as bool;
+        }
     }
     return fallback;
 }
@@ -157,7 +251,9 @@ func namedInt(dict<string, any> dec, string name, int fallback): int {
     let named = dec["namedArgs"] as dict<string, any>;
     if (named.contains(name)) {
         let v = named[name];
-        if (v instanceof int) { return v as int; }
+        if (v instanceof int) {
+            return v as int;
+        }
     }
     return fallback;
 }
@@ -167,7 +263,9 @@ func namedString(dict<string, any> dec, string name, string fallback): string {
     let named = dec["namedArgs"] as dict<string, any>;
     if (named.contains(name)) {
         let v = named[name];
-        if (v instanceof string) { return v as string; }
+        if (v instanceof string) {
+            return v as string;
+        }
     }
     return fallback;
 }
@@ -193,7 +291,9 @@ export func fingerprint(dict<string, any> request): string {
     string method = ((request["method"] ?? "GET") as string).upper();
     string path = (request["path"] ?? "") as string;
     string query = (request["query"] ?? "") as string;
-    if (!query.isEmpty() && path.indexOf("?") < 0) { path = path + "?" + query; }
+    if (!query.isEmpty() && path.indexOf("?") < 0) {
+        path = path + "?" + query;
+    }
     let body = request["body"] ?? "";
     string bodyText;
     if (body instanceof dict || body instanceof list) {
@@ -207,7 +307,9 @@ export func fingerprint(dict<string, any> request): string {
 /* Case-insensitive header lookup on a raw request dict. */
 func headerFromRequest(dict<string, any> request, string name): ?string {
     let raw = request["headers"] ?? {};
-    if (!(raw instanceof dict)) { return null; }
+    if (!(raw instanceof dict)) {
+        return null;
+    }
     let headers = raw as dict<string, any>;
     string lower = name.lower();
     for (k in headers.keys()) {
@@ -239,7 +341,11 @@ func replayResponse(dict<string, any> stored): dict<string, any> {
     dict<string, any> headers = (env["headers"] ?? {}) as dict<string, any>;
     headers["Idempotent-Replayed"] = "true";
     if (env.contains("__serveFilePath")) {
-        return {"status": status, "headers": headers, "__serveFile": web.serveFileMarker({"path": env["__serveFilePath"] as string})};
+        return {
+            "status": status,
+            "headers": headers,
+            "__serveFile": web.serveFileMarker({"path": env["__serveFilePath"] as string}),
+        };
     }
     return {
         "status": status,
@@ -253,7 +359,7 @@ func replayResponse(dict<string, any> stored): dict<string, any> {
  * `runHandler` is a thunk that invokes the handler and returns the response dict.
  * Returns the response dict (either from cache/short-circuit or from runHandler).
  */
-export func applyIdempotency(any store, dict<string, any> dec, dict<string, any> request, callable runHandler, string scope = ""): dict<string, any> {
+export func applyIdempotency(any records, dict<string, any> dec, dict<string, any> request, callable runHandler, string scope = ""): dict<string, any> {
     bool required = namedBool(dec, "required", false);
     int ttl = namedInt(dec, "ttl", 86400);
     string headerName = namedString(dec, "header", "Idempotency-Key");
@@ -276,11 +382,24 @@ export func applyIdempotency(any store, dict<string, any> dec, dict<string, any>
     let keyVal = headerFromRequest(request, headerName);
     if (keyVal == null) {
         if (required) {
-            return problemDict(400, "Bad Request", "idempotency-key-required", "Idempotency-Key header is required for this endpoint.");
+            return problemDict(
+                400,
+                "Bad Request",
+                "idempotency-key-required",
+                "Idempotency-Key header is required for this endpoint."
+            );
         }
         return runHandler() as dict<string, any>;
     }
     string key = keyVal as string;
+    if (key.length() > 255) {
+        return problemDict(
+            400,
+            "Bad Request",
+            "idempotency-key-invalid",
+            "Idempotency-Key must be at most 255 characters."
+        );
+    }
 
     string path = (request["path"] ?? "") as string;
     /* `scope` keeps one user's records from being replayed to, or colliding with, another's. */
@@ -288,50 +407,64 @@ export func applyIdempotency(any store, dict<string, any> dec, dict<string, any>
     string fp = fingerprint(request);
 
     /* Atomic claim. */
-    let claimed = store.putIfAbsent(recordKey, {"state": "in-progress", "fingerprint": fp}, ttl) as bool;
+    let claimed = records.putIfAbsent(recordKey, {"state": "in-progress", "fingerprint": fp}, ttl) as bool;
 
     if (!claimed) {
         /* Key already exists - read current state. */
-        let existing = store.get(recordKey);
+        let existing = records.get(recordKey);
         if (existing == null) {
             /* Expired between putIfAbsent and get: treat as fresh claim. */
-            store.set(recordKey, {"state": "in-progress", "fingerprint": fp}, ttl);
-            return runAndFinalize(store, recordKey, fp, ttl, runHandler);
+            records.set(recordKey, {"state": "in-progress", "fingerprint": fp}, ttl);
+            return runAndFinalize(records, recordKey, fp, ttl, runHandler);
         }
         let rec = existing as dict<string, any>;
         string state = rec["state"] as string;
         if (state == "in-progress") {
-            return problemDict(409, "Conflict", "idempotency-in-progress", "A request with this idempotency key is already in progress.");
+            return problemDict(
+                409,
+                "Conflict",
+                "idempotency-in-progress",
+                "A request with this idempotency key is already in progress."
+            );
         }
         /* completed */
         string storedFp = rec["fingerprint"] as string;
         if (storedFp != fp) {
-            return problemDict(422, "Unprocessable Entity", "idempotency-key-reused", "Idempotency key reused for a different request.");
+            return problemDict(
+                422,
+                "Unprocessable Entity",
+                "idempotency-key-reused",
+                "Idempotency key reused for a different request."
+            );
         }
         return replayResponse(rec);
     }
 
     /* We own the claim: run the handler. */
-    return runAndFinalize(store, recordKey, fp, ttl, runHandler);
+    return runAndFinalize(records, recordKey, fp, ttl, runHandler);
 }
 
 /* Runs the handler and finalizes the idempotency record (store on 2xx, release otherwise). */
-func runAndFinalize(any store, string recordKey, string fp, int ttl, callable runHandler): dict<string, any> {
+func runAndFinalize(any records, string recordKey, string fp, int ttl, callable runHandler): dict<string, any> {
     try {
         let resp = runHandler() as dict<string, any>;
         int s = resp["status"] as int;
         if (s >= 200 && s < 300) {
-            dict<string, any> stored = {"status": s, "headers": resp["headers"] ?? {}, "body": resp["body"] ?? ""};
+            dict<string, any> stored = {
+                "status": s,
+                "headers": resp["headers"] ?? {},
+                "body": resp["body"] ?? "",
+            };
             if (resp.contains("__serveFile")) {
                 stored["__serveFilePath"] = web.serveFilePath(resp["__serveFile"]);
             }
-            store.set(recordKey, {"state": "completed", "fingerprint": fp, "response": stored}, ttl);
+            records.set(recordKey, {"state": "completed", "fingerprint": fp, "response": stored}, ttl);
         } else {
-            store.delete(recordKey);
+            records.delete(recordKey);
         }
         return resp;
     } catch (Error err) {
-        store.delete(recordKey);
+        records.delete(recordKey);
         throw err;
     }
 }

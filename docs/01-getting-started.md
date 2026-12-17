@@ -24,7 +24,7 @@ Every example in it runs as shown.
 ## Install Gebweb
 
 Install the [Geblang toolchain](https://github.com/dwgebler/geblang), version
-1.53.1 or later, first.
+1.53.2 or later, first.
 Gebweb has two parts: the framework package that your program imports and an
 optional CLI for creating, developing, and building projects.
 
@@ -34,7 +34,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.17.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.18.0
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -80,7 +80,7 @@ In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.17.0
+geblang install github.com/dwgebler/gebweb@v1.18.0
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is
@@ -120,8 +120,8 @@ so this example needs no running server.
 
 For a live server, replace the last two lines with `gebweb.cli(app)` and run
 `geblang run src/hello.gb`. Open `/hello?name=Ada` on the reported address.
-Use `geblang run src/hello.gb -- --help` for application flags: the `--`
-separator passes the remaining arguments to the program. The
+Use `geblang run src/hello.gb --help` for application flags: arguments after
+the script path go to the program, so do not insert a `--` separator. The
 [deployment chapter](37-deployment.md) explains serving and shutdown ownership.
 
 Discovery sees loaded classes. A controller in another module must be imported
@@ -536,10 +536,10 @@ as `tls`, `maxConcurrent`, `queueSize`, `onOverload` and `trustedProxies`.
 - `gebweb.app(list<any> controllers = [], ?dict<string, any> opts = null): GebwebApp`
 - `gebweb.setInfo(GebwebApp app, dict<string, any> info): GebwebApp`
 - `gebweb.cli(GebwebApp app, dict<string, any> opts = {}): void`
-- `gebweb.cli.checkArgs(list<string> args, dict<string, any> opts = {}): dict<string, any>`
+- `cli.checkArgs(list<string> args, dict<string, any> opts = {}): dict<string, any>`, from `import gebweb.cli as cli;`
 - `gebweb.connection(GebwebApp app, string name = "default"): db.Connection`
 - `gebweb.serve(GebwebApp app, string address, ?dict<string, any> opts = null): void`
 - `gebweb.listen(GebwebApp app, string address, ?dict<string, any> opts = null): http.ServerHandle`
 - `gebweb.dispatcher(GebwebApp app): callable`
 - `gebweb.routes(GebwebApp app): list<dict<string, any>>`
-- `gebweb.TestClient(GebwebApp app): TestClient`
+- `gebweb.TestClient(GebwebApp app, dict<string, any> opts = {}): TestClient`

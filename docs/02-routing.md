@@ -199,7 +199,7 @@ An `OPTIONS` request to a routed path gets `204 No Content` with the same
 with its own route for each path, so middleware, logs and metrics see the 204
 like any other response. An `@Options` route on the path answers instead, and
 CORS preflights still go to `gebweb.cors` or `@Cors` (see
-[Middleware](09-middleware.md)). To answer `OPTIONS` with 405 as before, set
+[Middleware](09-middleware.md)). To answer `OPTIONS` with 405 instead, set
 `autoOptions: false` in the `server` section of `config/services.yaml`, or call
 `gebweb.useAutoOptions(app, false)`, which wins over the section. Both are read
 when the app starts. Routes added straight to `gebweb.router(app)` get no
@@ -222,7 +222,7 @@ A segment that does not convert gets a 400 Problem Details response, such as
 `path parameter 'authorId' expects int, got 'abc'`, before the handler runs.
 To use a different parameter name than the segment, mark it
 `@PathParam("authorId") int id`; see
-[Parameter binding](03-parameter-binding.md#explicit-parameter-decorators).
+[Parameter binding](03-parameter-binding.md#explicit-binding-decorators).
 
 A fixed segment takes precedence over a parameter in the same position, so
 `/users/new` and `/users/{id}` can be declared together, in any order and in

@@ -165,9 +165,7 @@ class BroadcastHubTest extends test.Test {
         let hub = bcast.newHub();
         hub.join(BrokenConn());
         this.assertEquals(1, hub.broadcast("x"));
-        while (hub.size() > 0) {
-            time.sleep(1);
-        }
+        hub.waitForSize(0);
         this.assertEquals(0, hub.broadcast("y"));
     }
 
@@ -223,6 +221,41 @@ class BroadcastHubTest extends test.Test {
         this.assertEquals(20, hub.size());
         hub.close();
         this.assertEquals(0, hub.size());
+    }
+
+    @test
+    func waitForSizeReturnsAtOnceWhenTheSizeMatches(): void {
+        let hub = bcast.newHub();
+        hub.join(FakeConn("a"));
+        hub.waitForSize(1, 1);
+        this.assertEquals(1, hub.size());
+        hub.close();
+    }
+
+    @test
+    func waitForSizeWakesOnJoinAndLeave(): void {
+        let hub = bcast.newHub();
+        let joined = async.run(func(): void {
+            hub.waitForSize(1);
+        });
+        let sub = hub.join(FakeConn("a"));
+        async.await(joined);
+        let left = async.run(func(): void {
+            hub.waitForSize(0);
+        });
+        hub.leave(sub);
+        async.await(left);
+        this.assertEquals(0, hub.size());
+        hub.close();
+    }
+
+    @test
+    func waitForSizeThrowsTimeoutErrorWithTheCurrentSize(): void {
+        let hub = bcast.newHub();
+        this.assertThrowsOf(func(): void {
+            hub.waitForSize(1, 20);
+        }, TimeoutError, "hub has 0 subscribers after 20ms, expected 1");
+        hub.close();
     }
 }
 

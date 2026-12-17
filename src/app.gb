@@ -136,6 +136,7 @@ class GebwebApp {
     ?cachemod.CacheConfig cache;
     ?any idempotencyStore;
     int maxBodyBytes;
+    int maxJsonBytes;
     ?bool autoOptions;
     bool autoOptionsLive;
     dict<string, any> routePaths;
@@ -279,6 +280,7 @@ class GebwebApp {
         this.cache = null;
         this.idempotencyStore = null;
         this.maxBodyBytes = 10 * 1024 * 1024;
+        this.maxJsonBytes = 1024 * 1024;
         this.autoOptions = null;
         this.autoOptionsLive = false;
         this.routePaths = {};
@@ -2151,11 +2153,15 @@ func attachAuthHooks(GebwebApp app, bool required): void {
  * Set the app-wide request body cap in bytes (default 10 MB). The cap
  * is enforced at the HTTP server (413 before any handler work) and in
  * the dispatcher for in-process clients. 0 disables the cap. A route
- * can lower it further with `@MaxBody(bytes)`.
+ * can lower it further with `@MaxBody(bytes)`. `maxJsonBytes` (default
+ * 1 MB, 0 disables) caps a body parsed as JSON or a urlencoded form.
  */
-export func useMaxBodyBytes(GebwebApp app, int maxBytes): GebwebApp {
+export func useMaxBodyBytes(GebwebApp app, int maxBytes, ?int maxJsonBytes = null): GebwebApp {
     claimFeature(app, "maxBodyBytes", {}, true, "useMaxBodyBytes");
     app.maxBodyBytes = maxBytes;
+    if (maxJsonBytes != null) {
+        app.maxJsonBytes = maxJsonBytes as int;
+    }
     return app;
 }
 
@@ -2386,7 +2392,7 @@ func cacheStoreFromSection(GebwebApp app, dict<string, any> settings): any {
             "logger": redisWarnings(app),
         });
     }
-    let capacity = settings["capacity"] ?? 0;
+    let capacity = settings["capacity"] ?? 10000;
     if (!(capacity instanceof int)) {
         throw ValueError("gebweb config: section cache: capacity must be an int");
     }
@@ -5177,11 +5183,18 @@ func unmountEndpoints(GebwebApp app, string feature): void {
 }
 
 func applyMaxBodyBytesSection(GebwebApp app): void {
-    let value = sectionOptions(app, "maxBodyBytes").get("maxBytes");
-    if (!(value instanceof int)) {
-        throw ValueError("gebweb config: the maxBodyBytes section needs maxBytes, an int number of bytes");
+    let options = sectionOptions(app, "maxBodyBytes");
+    let value = options.get("maxBytes");
+    let jsonValue = options.get("maxJsonBytes");
+    if (value == null && jsonValue == null) {
+        throw ValueError("gebweb config: the maxBodyBytes section needs maxBytes or maxJsonBytes, an int number of bytes");
     }
-    app.maxBodyBytes = value as int;
+    if (value != null) {
+        app.maxBodyBytes = value as int;
+    }
+    if (jsonValue != null) {
+        app.maxJsonBytes = jsonValue as int;
+    }
 }
 
 export func markCodeOwned(GebwebApp app, string section, string call): void {
@@ -5723,7 +5736,7 @@ func warnPermissiveResources(GebwebApp app): void {
         logAt(
             app,
             "warn",
-            "@ApiResource " + name + " accepts every field on create and update; tag writable fields with @Groups(\"write\") or set the writeGroups option",
+            "@ApiResource " + name + " accepts every field on create and update because writeGroups is \"all\"; tag writable fields with @Groups(\"write\") instead",
             {"resource": name}
         );
     }
@@ -6752,6 +6765,7 @@ func dispatchObservedRequest(GebwebApp app, dict<string, any> request): dict<str
 }
 
 func dispatchRequest(GebwebApp app, dict<string, any> request): dict<string, any> {
+    request["_maxJsonBytes"] = app.maxJsonBytes;
     if (app.assetConfig != null) {
         let cfg = app.assetConfig as assetsmod.AssetConfig;
         string path = request["path"] as string;

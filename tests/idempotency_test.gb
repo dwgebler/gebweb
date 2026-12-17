@@ -78,6 +78,25 @@ class IdempotencyTest extends test.Test {
         this.assertEquals(1, callCounts.get("count"));
     }
 
+    @test
+    func overlongKeyIsRejectedWithoutRunningTheHandler(): void {
+        let headers = {"Idempotency-Key": "k".repeat(256)};
+
+        let response = this.client.request("POST", "/items", {"x": 1}, headers);
+
+        response.assertStatus(400);
+        this.assertEquals(0, callCounts.get("count"));
+    }
+
+    @test
+    func keyOf255CharactersIsAccepted(): void {
+        let headers = {"Idempotency-Key": "k".repeat(255)};
+
+        let response = this.client.request("POST", "/items", {"x": 1}, headers);
+
+        response.assertStatus(200);
+    }
+
     /* Same key + different body -> 422. */
     @test
     func sameKeyDifferentBody422(): void {
@@ -95,9 +114,18 @@ class IdempotencyTest extends test.Test {
     @test
     func inProgress409(): void {
         /* Seed an in-progress record manually with the same recordKey the handler would use. */
-        string fp = idemmod.fingerprint({"method": "POST", "path": "/items", "body": "{\"x\":1}", "headers": {"Idempotency-Key": "test-key-3"}});
+        string fp = idemmod.fingerprint({
+            "method": "POST",
+            "path": "/items",
+            "body": "{\"x\":1}",
+            "headers": {"Idempotency-Key": "test-key-3"},
+        });
         string recordKey = "idem:POST:/items:test-key-3";
-        (this.store as idemmod.MemoryIdempotencyStore).set(recordKey, {"state": "in-progress", "fingerprint": fp}, 3600);
+        (this.store as idemmod.MemoryIdempotencyStore).set(
+            recordKey,
+            {"state": "in-progress", "fingerprint": fp},
+            3600
+        );
 
         let headers = {"Idempotency-Key": "test-key-3"};
         let r = this.client.request("POST", "/items", {"x": 1}, headers);
@@ -240,7 +268,10 @@ class RedisIdempotencyTest extends test.Test {
     /* Same key + same body -> handler runs once; second response carries Idempotent-Replayed: true. */
     @test
     func redisSameKeySameBodyReplays(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string ikey = "redis-replay-" + this.runId;
         let headers = {"Idempotency-Key": ikey};
         let a = this.client.request("POST", "/items", {"x": 1}, headers);
@@ -259,7 +290,10 @@ class RedisIdempotencyTest extends test.Test {
     /* Same key + different body -> 422. */
     @test
     func redisSameKeyDifferentBody422(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string ikey = "redis-422-" + this.runId;
         let headers = {"Idempotency-Key": ikey};
         let a = this.client.request("POST", "/items", {"x": 1}, headers);

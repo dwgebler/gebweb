@@ -252,17 +252,17 @@ The second argument of `@ApiResource` is an options dict:
 |-----|---------|--------|
 | `operations` | all six | The operations to generate, by the names in the table above. |
 | `readGroups` | `["read"]` | Groups used to serialize responses. |
-| `writeGroups` | `["write"]` | Groups a request body may set; other fields are ignored. |
+| `writeGroups` | `["write"]` | Groups a request body may set, or `"all"`; other fields are ignored. |
 
-Fields without `@Groups` are read and written in every group. Tag fields the
-server controls, such as `id` or timestamps, with read groups only. See
-[Serialization groups](07-serialization-groups.md).
+A request body can set only the fields tagged with one of the write groups;
+untagged fields are read in every group but never written. A resource that
+creates or updates entities and has no field in a write group fails at
+startup. Tag fields the server controls, such as `id` or timestamps, with
+read groups only. See [Serialization groups](07-serialization-groups.md).
 
-A resource that creates or updates entities, sets no `writeGroups` and has no
-field in a write group accepts every field from a request body. Outside the
-dev environment, startup logs a warning naming each such resource. Tag the
-writable fields with `@Groups("write")`, or set `writeGroups`, to restrict the
-input; a `create` policy (see
+`"writeGroups": "all"` also accepts every untagged field from a request body.
+Outside the dev environment, startup logs a warning for each such resource
+that tags no field for writing. A `create` policy (see
 [Policies on `@ApiResource` routes](08-auth.md#policies-on-apiresource-routes))
 can also check each new entity.
 
@@ -348,7 +348,7 @@ class ProductRepository {
 ```
 
 The response is `{"items": [...], "nextCursor": "..."}`, with `nextCursor`
-null on the last page. `limit` sets `cursor.size` as before; `offset`,
+null on the last page. `limit` sets `cursor.size`; `offset`,
 `direction` and `count` are not used. A filtered request still goes to
 `findPage` or `findBy`. The repository decodes and validates the cursor, and clients must
 treat it as opaque. The [cursor resources example](examples/cursor_resources.html)

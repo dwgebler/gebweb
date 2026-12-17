@@ -1,0 +1,119 @@
+module gebweb.migrationfiles;
+
+/**
+ * Applies `gebweb migrate` SQL files from application code, sharing the
+ * CLI's `gebweb_schema_migrations` ledger.
+ */
+import datetime;
+import db;
+import io;
+
+const SCHEMA_TABLE = "gebweb_schema_migrations";
+
+class MigrationFile {
+    string version;
+    string name;
+    string path;
+    string up;
+
+    func MigrationFile(string version, string name, string path, string up) {
+        this.version = version;
+        this.name = name;
+        this.path = path;
+        this.up = up;
+    }
+}
+
+/** Applies each unrecorded file in `dir` in version order and returns the applied `<version>_<name>` stems. */
+export func apply(db.Connection conn, string dir): list<string> {
+    ensureLedger(conn);
+    let files = load(dir);
+    let applied = appliedVersions(conn);
+    list<string> done = [];
+    for (file in files) {
+        if (applied.contains(file.version)) {
+            continue;
+        }
+        if (file.up.isEmpty()) {
+            throw RuntimeError("gebweb.migrateFiles: ${file.path} has no `-- +gebweb up` block");
+        }
+        let tx = conn.begin();
+        try {
+            tx.exec(file.up);
+            tx.exec(
+                "INSERT INTO " + SCHEMA_TABLE + " (version, applied_at) VALUES (?, ?)",
+                file.version,
+                datetime.unix(datetime.nowUnix())
+            );
+            tx.commit();
+        } catch (Error error) {
+            tx.rollback();
+            throw RuntimeError("gebweb.migrateFiles: ${file.version}: ${error.message}");
+        }
+        done.push(file.version + "_" + file.name);
+    }
+    return done;
+}
+
+func ensureLedger(db.Connection conn): void {
+    /* MySQL cannot index an unbounded TEXT primary key. */
+    string versionType = conn.driver() == "mysql" ? "VARCHAR(255)" : "TEXT";
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS " + SCHEMA_TABLE + " (version " + versionType + " PRIMARY KEY, applied_at TEXT NOT NULL)"
+    );
+}
+
+func appliedVersions(db.Connection conn): set<string> {
+    set<string> out = [] as set<string>;
+    for (row in conn.query("SELECT version FROM " + SCHEMA_TABLE)) {
+        out.add(row["version"] as string);
+    }
+    return out;
+}
+
+func load(string dir): list<MigrationFile> {
+    list<MigrationFile> out = [];
+    if (!io.exists(dir)) {
+        return out;
+    }
+    for (entry in io.listDir(dir).sorted()) {
+        string path = dir + "/" + entry;
+        if (!entry.endsWith(".sql") || io.stat(path)["isDir"] as bool) {
+            continue;
+        }
+        string stem = entry.removeSuffix(".sql");
+        int cut = stem.indexOf("_");
+        if (cut <= 0) {
+            throw RuntimeError("gebweb.migrateFiles: malformed migration filename \"${entry}\" (expected <version>_<name>.sql)");
+        }
+        out.push(
+            MigrationFile(
+                stem.substring(0, cut),
+                stem.substring(cut + 1),
+                path,
+                upBlock(io.readText(path))
+            )
+        );
+    }
+    return out.sortBy(func(MigrationFile file): string { return file.version; });
+}
+
+func upBlock(string content): string {
+    list<string> lines = [];
+    bool inUp = false;
+    for (line in content.split("\n")) {
+        string trimmed = line.trim();
+        if (trimmed.startsWith("-- +gebweb up")) {
+            inUp = true;
+            continue;
+        }
+        if (trimmed.startsWith("-- +gebweb down")) {
+            inUp = false;
+            continue;
+        }
+        if (inUp) {
+            lines.push(line);
+        }
+    }
+    return lines.join("\n").trim();
+}
