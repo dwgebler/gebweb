@@ -51,18 +51,22 @@ io.println(serialization.serialize(user, ["admin"]));
 Output:
 
 ```text
-{"createdAt": "2026-01-01", "id": 7, "name": "Ada"}
-{"createdAt": "2026-01-01", "email": "ada@example.com", "id": 7, "name": "Ada"}
-{"createdAt": "2026-01-01", "email": "ada@example.com", "id": 7, "name": "Ada", "role": "editor"}
+{"id": 7, "name": "Ada"}
+{"email": "ada@example.com", "id": 7, "name": "Ada"}
+{"email": "ada@example.com", "id": 7, "name": "Ada", "role": "editor"}
 ```
 
 - A field is included when one of its groups is among the requested groups.
-- A field without `@Groups`, like `createdAt`, belongs to every view.
+- A field without `@Groups`, like `createdAt`, is in no view: once any field
+  of a class has `@Groups`, every field must name its views. A class with no
+  `@Groups` at all keeps all its fields in every view.
 - `@Groups("a", "b")` and `@Groups(["a", "b"])` mean the same.
 - `password` is only in `write`, so no read view ever includes it.
 
 Filtering only happens when groups are requested. A route that returns a
-`User` with no group set sends every field, `password` included. Give every
+`User` with no group set sends every field, `password` included, although
+the class's OpenAPI component schema leaves untagged fields out, so that
+route's documented response lists fewer fields than it sends. Give every
 route that returns a class with private or write-only fields an explicit
 group set, as below.
 
@@ -143,6 +147,7 @@ import gebweb.repository as repository;
 import io;
 import store;
 
+@Public
 @ApiResource("/accounts", {"readGroups": ["read"], "writeGroups": ["write"]})
 class Account {
     @Groups("read")
@@ -196,8 +201,8 @@ Output:
 
 The client's `role` and `id` were ignored on create and on update, because
 only `name` is in the `write` group. Without options, resources read through
-`["read"]` and write through `["write"]`, and an untagged field is read but
-never written. See [Repositories](06-repositories.md).
+`["read"]` and write through `["write"]`. An untagged field is never written,
+and is read only when the class tags none of its fields. See [Repositories](06-repositories.md).
 
 ## Groups outside a request
 
@@ -206,7 +211,7 @@ payloads itself, such as a job writing to a queue:
 
 | Function | Effect |
 |----------|--------|
-| `serialization.serialize(instance, groups)` | A dict of the fields visible in `groups`; an empty list means every field. |
+| `serialization.serialize(instance, groups)` | A dict of the fields visible in `groups`; an empty list means every field, untagged ones included. |
 | `serialization.applyInput(instance, data, groups, opts = {})` | Sets fields from `data`, skipping those outside `groups`; returns the instance. |
 | `serialization.handlerGroups(handler)` | The groups declared on a handler. |
 
@@ -228,7 +233,10 @@ Untagged fields and fields in other groups are discarded before type conversion
 and validation. They retain their initial values on a new DTO and their existing
 values when `applyInput` updates an object. Unknown JSON keys are ignored.
 An empty `@WriteGroups([])` permits no fields; no write policy preserves normal
-typed-body binding. Groups control field exposure, not who may call the route;
+typed-body binding. A class that builds itself with a static `__deserialize`
+is protected the same way: the fields outside the write context are removed
+from its input before the hook runs, while keys that are not fields reach it
+unchanged (see [Request bodies](03-parameter-binding.md#request-bodies)). Groups control field exposure, not who may call the route;
 use authentication and authorization for that decision.
 
 ## JSON names and a complete read/write contract
@@ -236,7 +244,8 @@ use authentication and authorization for that decision.
 `@SerializedName("public_name")` changes one field's name on the wire.
 `@NamingStrategy("snake_case")` on a class converts its field names, including
 inherited fields. An explicit field name wins over the strategy. These names
-apply to JSON and form input, JSON output, validation paths and OpenAPI.
+apply to JSON and form input, JSON output, validation paths, the field
+names in a 400 input error detail, and OpenAPI.
 `@Column` still controls database columns independently.
 
 <!-- doctest:run -->
@@ -355,7 +364,8 @@ and documentation must agree.
 ## Reference
 
 - `@Groups("a", "b")` or `@Groups(["a", "b"])` on a field: the views it
-  belongs to; untagged fields belong to every view.
+  belongs to. In a class that tags any field, untagged fields are in no view;
+  in a class that tags none, every field is in every view.
 - `@Groups(...)` on a handler: the view applied to returned instances.
 - `@ApiResource(path, {"readGroups": [...], "writeGroups": [...]})`: defaults
   `["read"]` and `["write"]`.

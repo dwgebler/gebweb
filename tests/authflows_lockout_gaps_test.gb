@@ -1,0 +1,253 @@
+/**
+ * @title Lockout keys and the routes that count toward them
+ * @summary Client-address lockout keys IPv6 by its /64; wrong current
+ * passwords on a password change and wrong codes on the two-factor confirm,
+ * recovery-code and disable routes count toward the same lockouts as
+ * failed sign-ins.
+ */
+import test;
+import gebweb;
+import authflows_donor as donor;
+
+class LockoutKeysTest extends test.Test {
+    ?donor.Harness h = null;
+
+    func setUp(): void {
+        this.h = donor.Harness();
+        this.harness().addAccount("ada@example.test", "correct horse");
+    }
+
+    func tearDown(): void {
+        (this.h as donor.Harness).close();
+    }
+
+    func harness(): donor.Harness {
+        return this.h as donor.Harness;
+    }
+
+    @test
+    func ipv6FailuresCountForTheWhole64(): void {
+        let flows = this.harness().flows;
+        for (i in zrange(20)) {
+            flows.attempt("user${i}@example.test", "wrong", "2001:db8:0:1::${i + 1}");
+        }
+
+        let sameNetwork = flows.attempt("ada@example.test", "correct horse", "2001:db8:0:1::99").status;
+        let otherNetwork = flows.attempt("ada@example.test", "correct horse", "2001:db8:0:2::99").status;
+
+        this.assertEquals("locked", sameNetwork);
+        this.assertEquals("ok", otherNetwork);
+    }
+
+    @test
+    func ipv4FailuresStillCountPerAddress(): void {
+        let flows = this.harness().flows;
+        for (i in zrange(20)) {
+            flows.attempt("user${i}@example.test", "wrong", "198.51.100.${i + 1}");
+        }
+
+        let fresh = flows.attempt("ada@example.test", "correct horse", "198.51.100.99").status;
+        for (i in zrange(20)) {
+            flows.attempt("user${i}@example.test", "wrong", "198.51.100.7");
+        }
+        let repeated = flows.attempt("ada@example.test", "correct horse", "198.51.100.7").status;
+
+        this.assertEquals("ok", fresh);
+        this.assertEquals("locked", repeated);
+    }
+
+    @test
+    func wrongCurrentPasswordsLockTheAccount(): void {
+        let h = this.harness();
+        let account = h.reload(h.accounts.findBy({"email": "ada@example.test"})[0]);
+        for (i in zrange(5)) {
+            this.assertFalse(h.flows.changePassword(account, "wrong", "a brand new secret"));
+        }
+
+        let change = h.flows.changePassword(account, "correct horse", "a brand new secret");
+        let login = h.flows.attempt("ada@example.test", "correct horse", "203.0.113.5").status;
+
+        this.assertFalse(change);
+        this.assertEquals("locked", login);
+    }
+
+    @test
+    func wrongCurrentPasswordsCountForTheClientAddress(): void {
+        let h = donor.Harness({"ipMaxFailures": 3});
+        let account = h.addAccount("bob@example.test", "correct horse");
+        h.addAccount("cy@example.test", "correct horse");
+        for (i in zrange(3)) {
+            h.flows.changePassword(account, "wrong", "a brand new secret", "2001:db8:0:5::1");
+        }
+
+        let neighbour = h.flows.attempt("cy@example.test", "correct horse", "2001:db8:0:5::2").status;
+        h.close();
+
+        this.assertEquals("locked", neighbour);
+    }
+
+    @test
+    func aCorrectCurrentPasswordResetsTheAccountCounter(): void {
+        let h = this.harness();
+        let account = h.reload(h.accounts.findBy({"email": "ada@example.test"})[0]);
+        for (i in zrange(4)) {
+            h.flows.changePassword(account, "wrong", "a brand new secret");
+        }
+        this.assertTrue(h.flows.changePassword(account, "correct horse", "a brand new secret"));
+        for (i in zrange(4)) {
+            h.flows.changePassword(account, "wrong", "another new secret");
+        }
+
+        let login = h.flows.attempt("ada@example.test", "a brand new secret", "203.0.113.5").status;
+
+        this.assertEquals("ok", login);
+    }
+}
+
+class LockoutRoutesTest extends test.Test {
+    ?donor.Harness h = null;
+
+    func setUp(): void {
+        this.h = donor.Harness();
+        this.harness().addAccount("ada@example.test", "correct horse");
+    }
+
+    func tearDown(): void {
+        (this.h as donor.Harness).close();
+    }
+
+    func harness(): donor.Harness {
+        return this.h as donor.Harness;
+    }
+
+    func session(): string {
+        let r = this.harness().client.post("/auth/login", {
+            "email": "ada@example.test",
+            "password": "correct horse",
+        });
+        return donor.cookieHeader(donor.setCookies(r));
+    }
+
+    func post(string path, dict<string, any> body, string cookie): any {
+        return this.harness().client.request("POST", path, body, {"Cookie": cookie});
+    }
+
+    func code(string secret): string {
+        return gebweb.totpCode(secret, this.harness().clock.now);
+    }
+
+    func startEnrolment(string cookie): string {
+        return this.post("/auth/two-factor/enroll", {}, cookie).json()["secret"] as string;
+    }
+
+    @test
+    func passwordChangeRouteAnswers429AfterWrongCurrentPasswords(): void {
+        string cookie = this.session();
+        for (i in zrange(5)) {
+            this.assertEquals(
+                422,
+                this.post("/auth/password/change", {"current": "wrong", "password": "a brand new secret"}, cookie).status
+            );
+        }
+
+        let locked = this.post(
+            "/auth/password/change",
+            {"current": "correct horse", "password": "a brand new secret"},
+            cookie
+        );
+
+        this.assertEquals(429, locked.status);
+        this.assertEquals("900", locked.headers["Retry-After"]);
+    }
+
+    @test
+    func confirmRouteLocksAfterWrongCodes(): void {
+        string cookie = this.session();
+        string secret = this.startEnrolment(cookie);
+        for (i in zrange(5)) {
+            this.assertEquals(
+                422,
+                this.post("/auth/two-factor/confirm", {"code": "000000"}, cookie).status
+            );
+        }
+
+        let locked = this.post("/auth/two-factor/confirm", {"code": this.code(secret)}, cookie);
+
+        this.assertEquals(429, locked.status);
+        this.assertEquals("900", locked.headers["Retry-After"]);
+    }
+
+    @test
+    func recoveryCodesRouteLocksAfterWrongCodes(): void {
+        let h = this.harness();
+        string cookie = this.session();
+        string secret = this.startEnrolment(cookie);
+        this.assertEquals(
+            200,
+            this.post("/auth/two-factor/confirm", {"code": this.code(secret)}, cookie).status
+        );
+        h.clock.advance(30);
+        for (i in zrange(5)) {
+            this.assertEquals(
+                422,
+                this.post("/auth/two-factor/recovery-codes", {"code": "000000"}, cookie).status
+            );
+        }
+
+        let locked = this.post(
+            "/auth/two-factor/recovery-codes",
+            {"code": this.code(secret)},
+            cookie
+        );
+        string pending = donor.cookieHeader(
+            donor.setCookies(
+                h.client.post("/auth/login", {
+                    "email": "ada@example.test",
+                    "password": "correct horse",
+                })
+            )
+        );
+        let signIn = this.post("/auth/two-factor", {"code": this.code(secret)}, pending);
+
+        this.assertEquals(429, locked.status);
+        this.assertEquals(429, signIn.status);
+    }
+
+    @test
+    func disableRouteAnswers429WhenLocked(): void {
+        let h = this.harness();
+        string cookie = this.session();
+        string secret = this.startEnrolment(cookie);
+        this.assertEquals(
+            200,
+            this.post("/auth/two-factor/confirm", {"code": this.code(secret)}, cookie).status
+        );
+        h.clock.advance(30);
+        for (i in zrange(5)) {
+            this.assertEquals(
+                422,
+                this.post("/auth/two-factor/disable", {"code": "000000"}, cookie).status
+            );
+        }
+
+        let locked = this.post("/auth/two-factor/disable", {"code": this.code(secret)}, cookie);
+
+        this.assertEquals(429, locked.status);
+    }
+
+    @test
+    func wrongCodesCountForTheClientAddress(): void {
+        let h = donor.Harness({"ipMaxFailures": 3});
+        let account = h.addAccount("bob@example.test", "correct horse");
+        h.addAccount("cy@example.test", "correct horse");
+        h.flows.beginTotpEnrollment(account);
+        for (i in zrange(3)) {
+            h.flows.confirmTotpEnrollment(account, "000000", "2001:db8:0:9::1");
+        }
+
+        let neighbour = h.flows.attempt("cy@example.test", "correct horse", "2001:db8:0:9::2").status;
+        h.close();
+
+        this.assertEquals("locked", neighbour);
+    }
+}

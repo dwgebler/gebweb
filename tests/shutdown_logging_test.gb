@@ -37,16 +37,24 @@ class ShutdownHookTest extends test.Test {
         let app = gebweb.app([]);
         let capture = captured(app);
         list<string> order = [];
-        gebweb.onShutdown(app, "db", func(): void { order.push("db"); });
-        gebweb.onShutdown(app, "cache", func(): void { order.push("cache"); });
+        gebweb.onShutdown(app, "db", func(): void {
+            order.push("db");
+        });
+        gebweb.onShutdown(app, "cache", func(): void {
+            order.push("cache");
+        });
         gebweb.listen(app, "127.0.0.1:0");
         this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 2000, "reason": "received SIGINT"}));
         this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 2000}));
         this.assertEquals("cache,db", order.join(","));
-        let messages = capture.messages().filter(func(string m): bool { return !m.startsWith("discovery wired"); });
+        let messages = capture.messages().filter(
+            func(string m): bool { return !m.startsWith("discovery wired"); }
+        );
         this.assertTrue(capture.messages()[0].startsWith("discovery wired: controllers 0"));
         this.assertEquals("received SIGINT, shutting down (timeout 2s)", messages[0]);
-        this.assertTrue(messages[1].startsWith("stopped accepting connections; in-flight requests finished ("));
+        this.assertTrue(
+            messages[1].startsWith("stopped accepting connections; in-flight requests finished (")
+        );
         this.assertTrue(messages[2].startsWith("shutdown hook \"cache\" done ("));
         this.assertTrue(messages[3].startsWith("shutdown hook \"db\" done ("));
         this.assertTrue(messages[4].startsWith("stopped cleanly in "));
@@ -58,16 +66,24 @@ class ShutdownHookTest extends test.Test {
         let app = gebweb.app([]);
         let capture = captured(app);
         list<string> order = [];
-        gebweb.onShutdown(app, "first", func(): void { order.push("first"); });
-        gebweb.onShutdown(app, "slow", func(): void { time.sleep(1000); }, {"timeoutMs": 100});
-        gebweb.onShutdown(app, "broken", func(): void { throw RuntimeError("disk gone"); });
+        gebweb.onShutdown(app, "first", func(): void {
+            order.push("first");
+        });
+        gebweb.onShutdown(app, "slow", func(): void {
+            time.sleep(1000);
+        }, {"timeoutMs": 100});
+        gebweb.onShutdown(app, "broken", func(): void {
+            throw RuntimeError("disk gone");
+        });
         this.assertFalse(gebweb.shutdown(app, {"timeoutMs": 3000}));
         this.assertEquals("first", order.join(","));
         let messages = capture.messages();
         this.assertTrue(messages.contains("shutdown hook \"broken\" failed: disk gone"));
         this.assertTrue(messages.contains("shutdown hook \"slow\" timed out after 100ms"));
         this.assertTrue(messages[messages.length() - 1].startsWith("stopped with 2 problem(s) in "));
-        let levels = capture.entries().map(func(dict<string, any> e): string { return e["level"] as string; });
+        let levels = capture.entries().map(
+            func(dict<string, any> e): string { return e["level"] as string; }
+        );
         this.assertTrue(levels.contains("error"));
         this.assertTrue(levels.contains("warn"));
     }
@@ -77,7 +93,9 @@ class ShutdownHookTest extends test.Test {
         let app = gebweb.app([]);
         let capture = captured(app);
         gebweb.onShutdown(app, "late", func(): void {});
-        gebweb.onShutdown(app, "hog", func(): void { time.sleep(400); });
+        gebweb.onShutdown(app, "hog", func(): void {
+            time.sleep(400);
+        });
         this.assertFalse(gebweb.shutdown(app, {"timeoutMs": 150}));
         this.assertTrue(capture.messages().contains("shutdown hook \"late\" skipped: no time left"));
     }
@@ -97,11 +115,17 @@ class ShutdownHookTest extends test.Test {
     @test
     func registrationIsValidatedAndFreezesOnceServing(): void {
         let app = gebweb.app([]);
-        this.assertThrows(func(): void { gebweb.onShutdown(app, "", func(): void {}); });
-        this.assertThrows(func(): void { gebweb.onShutdown(app, "x", func(): void {}, {"timeoutMs": -1}); });
+        this.assertThrows(func(): void {
+            gebweb.onShutdown(app, "", func(): void {});
+        });
+        this.assertThrows(func(): void {
+            gebweb.onShutdown(app, "x", func(): void {}, {"timeoutMs": -1});
+        });
         gebweb.listen(app, "127.0.0.1:0");
         try {
-            this.assertThrows(func(): void { gebweb.onShutdown(app, "late", func(): void {}); });
+            this.assertThrows(func(): void {
+                gebweb.onShutdown(app, "late", func(): void {});
+            });
         } finally {
             gebweb.shutdown(app, {"timeoutMs": 500});
         }
@@ -121,7 +145,9 @@ class FrameworkLoggerTest extends test.Test {
         let capture = captured(app);
         gebweb.TestClient(app).get("/ping").assertStatus(200);
         gebweb.TestClient(app).get("/missing").assertStatus(404);
-        let entries = capture.entries().filter(func(dict<string, any> e): bool { return (e["message"] as string).startsWith("GET "); });
+        let entries = capture.entries().filter(
+            func(dict<string, any> e): bool { return (e["message"] as string).startsWith("GET "); }
+        );
         this.assertEquals(2, entries.length());
         this.assertTrue((entries[0]["message"] as string).startsWith("GET /ping 200 ("));
         this.assertEquals(404, entries[1]["fields"]["status"]);
@@ -136,7 +162,9 @@ class FrameworkLoggerTest extends test.Test {
         let own = logcap.Capture();
         gebweb.use(app, gebweb.requestLog({"logger": own.handle}));
         gebweb.TestClient(app).get("/ping").assertStatus(200);
-        this.assertFalse(capture.messages().any(func(string m): bool { return m.startsWith("GET "); }));
+        this.assertFalse(
+            capture.messages().any(func(string m): bool { return m.startsWith("GET "); })
+        );
         this.assertEquals(["http request"], own.messages());
     }
 
@@ -154,7 +182,9 @@ class FrameworkLoggerTest extends test.Test {
         let app = gebweb.app([PingController()]);
         let capture = captured(app);
         gebweb.TestClient(app).get("/fail").assertStatus(500);
-        let errorsLogged = capture.entries().filter(func(dict<string, any> e): bool { return e["level"] == "error"; });
+        let errorsLogged = capture.entries().filter(
+            func(dict<string, any> e): bool { return e["level"] == "error"; }
+        );
         this.assertEquals(1, errorsLogged.length());
         this.assertEquals("unhandled RuntimeError on GET /fail: broken", errorsLogged[0]["message"]);
         this.assertFalse((errorsLogged[0]["fields"]["trace"] as string).isEmpty());

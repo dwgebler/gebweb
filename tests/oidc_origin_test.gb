@@ -2,6 +2,7 @@ import gebweb;
 import http;
 import json;
 import store;
+import sys;
 import test;
 import web.http as webhttp;
 
@@ -23,8 +24,11 @@ class OidcOriginTest extends test.Test {
     ?http.ServerHandle relay = null;
     store.Store state;
     gebweb.GebwebApp app;
+    ?string savedEnv = null;
 
     func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "test");
         this.state = store.Store();
         let state = this.state;
         this.providerServer = http.listen("127.0.0.1:0", func(dict<string, any> request): dict<string, any> {
@@ -44,7 +48,7 @@ class OidcOriginTest extends test.Test {
         this.app = gebweb.app([OidcOriginStartController], {"docs": false});
         gebweb.useOidc(this.app, {
             "providers": [provider],
-            "stateSecret": "example-state-secret",
+            "stateSecret": "test-only-oidc-state-secret-0123456789",
             "successRedirect": "/signed-in",
             "userResolver": func(dict<string, any> claims, gebweb.OidcProvider provider): dict<string, any> {
                 return {"id": claims["sub"]};
@@ -57,6 +61,11 @@ class OidcOriginTest extends test.Test {
             http.shutdown(this.relay as http.ServerHandle, 1000);
         }
         http.shutdown(this.providerServer, 1000);
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
     }
 
     @test

@@ -237,7 +237,7 @@ class ConfigHooksSectionsTest extends test.Test {
         return "session:\n  driver: file\n  directory: \""
             + this.dir
             + "/sessions\"\n"
-            + "oidc:\n  stateSecret: state-secret\n  userResolver: ClaimsToSession\n  successRedirect: /home\n  providers:\n"
+            + "oidc:\n  publicBaseUrl: https://app.example.test\n  stateSecret: test-only-oidc-state-secret-0123456789\n  userResolver: ClaimsToSession\n  successRedirect: /home\n  providers:\n"
             + "    google:\n      clientId: google-client\n      clientSecret: google-secret\n"
             + "    local:\n      issuer: \""
             + ISSUER
@@ -299,7 +299,7 @@ class ConfigHooksSectionsTest extends test.Test {
         let login = oidc.loginUrl(
             cfg.providers[1],
             "http://localhost/auth/local/callback",
-            "state-secret"
+            "test-only-oidc-state-secret-0123456789"
         );
         string cookie = login["stateCookie"] as string;
         string state = (cookie.split(".")[0] as string).replace("+", "%2B").replace("/", "%2F").replace(
@@ -327,8 +327,9 @@ class ConfigHooksSectionsTest extends test.Test {
     func oidcCodeCallWinsAndAcceptsAResolverInstance(): void {
         let app = this.configured(this.oidcYaml("http://127.0.0.1:1"));
         gebweb.useOidc(app, {
+            "publicBaseUrl": "https://app.example.test",
             "providers": [gebweb.oidcGithub("gh-client", "gh-secret")],
-            "stateSecret": "code-secret",
+            "stateSecret": "test-only-oidc-state-secret-0123456789",
             "userResolver": donor.ClaimsToSession(),
         });
         this.assertTrue(paths(app).contains("/auth/github/callback"));
@@ -433,8 +434,12 @@ class ConfigHooksSectionsTest extends test.Test {
     func authFlowsCodeCallIgnoresTheWholeSection(): void {
         let app = this.configured(this.flowsYaml(""));
         let accounts = donor.FlowAccounts(gebweb.connection(app));
-        this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([], {"docs": false}), accounts); }, "gebweb.authFlows: opts.secret must be at least 32 characters (or add a csrf section to config/services.yaml)");
-        let flows = gebweb.authFlows(app, accounts, {"secret": "code-auth-flow-secret-0123456789abcdef"});
+        this.assertThrows(func(): void {
+            gebweb.authFlows(gebweb.app([], {"docs": false}), accounts);
+        }, "gebweb.authFlows: opts.secret must be at least 32 characters (or add a csrf section to config/services.yaml)");
+        let flows = gebweb.authFlows(app, accounts, {
+            "secret": "code-auth-flow-secret-0123456789abcdef",
+        });
         this.assertFalse(paths(app).contains("/auth/login"));
         this.assertEquals(8, flows.passwordMinLength);
         gebweb.useAuthFlows(app, {"homePath": "/code"});

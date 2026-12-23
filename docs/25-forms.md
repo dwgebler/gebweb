@@ -211,6 +211,8 @@ turn every failed request into a redirect.
 | HTML preferred, no session configured | Normal 422 Problem Details. |
 | JSON preferred, no Accept header or no HTML media type | Normal 422 Problem Details; no automatic form-state save. |
 
+When the request body is JSON that is malformed or over `maxBodyValues`, the redirect saves only the errors and clears any earlier old input.
+
 The current Accept check searches for the literal `text/html` and
 `application/json` strings. HTML wins when it appears before JSON, or when HTML
 is present and JSON is absent. It does not evaluate quality weights (`q=`) as a
@@ -402,7 +404,7 @@ rich objects, use `request.toDict()` and `response.toDict()` at this boundary.
 
 | Helper | Contract |
 |--------|----------|
-| `forms.preserveInput(store, response, request, options?)` | Save the filtered extracted fields as old input; return the updated response. |
+| `forms.preserveInput(store, response, request, options?)` | Save the filtered extracted fields as old input; return the updated response. A JSON body that is malformed or over `maxBodyValues` throws a 400 `BadRequestError`. |
 | `forms.withErrors(store, response, request, fieldErrors, options?)` | Save a `dict<string, list<string>>` error map; return the updated response. |
 | `forms.currentOldInput(store, request)` | Read saved input without consuming it. |
 | `forms.currentErrors(store, request)` | Read saved field errors without consuming them. |

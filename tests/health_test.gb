@@ -9,6 +9,7 @@
 import test;
 import gebweb;
 import json;
+import sys;
 
 class HealthyProbes {
     @HealthCheck(name: "memory", kind: "liveness")
@@ -43,16 +44,19 @@ class ThrowingProbes {
 
 class CustomPathProbes {
     @HealthCheck(name: "alive", kind: "liveness")
-    func alive(): bool { return true; }
+    func alive(): bool {
+        return true;
+    }
 }
 
 class NoArgsProbes {
     @HealthCheck(kind: "readiness")
-    func ready(): bool { return true; }
+    func ready(): bool {
+        return true;
+    }
 }
 
 class HealthEndpointTest extends test.Test {
-
     @test
     func livenessReturns200AndJson(): void {
         let app = gebweb.app([]);
@@ -85,7 +89,9 @@ class HealthEndpointTest extends test.Test {
     @test
     func failingProbeReturns503(): void {
         let app = gebweb.app([]);
+        sys.setenv("GEBWEB_ENV", "test");
         gebweb.useHealth(app, [FailingProbes()]);
+        sys.setenv("GEBWEB_ENV", "");
         let client = gebweb.TestClient(app);
         let r = client.get("/readyz");
         this.assertEquals(503, r.status);
@@ -100,7 +106,9 @@ class HealthEndpointTest extends test.Test {
     @test
     func throwingProbeCountsAsFailing(): void {
         let app = gebweb.app([]);
+        sys.setenv("GEBWEB_ENV", "test");
         gebweb.useHealth(app, [ThrowingProbes()]);
+        sys.setenv("GEBWEB_ENV", "");
         let client = gebweb.TestClient(app);
         let r = client.get("/readyz");
         this.assertEquals(503, r.status);
@@ -114,7 +122,10 @@ class HealthEndpointTest extends test.Test {
     @test
     func customEndpointPathsHonoured(): void {
         let app = gebweb.app([]);
-        gebweb.useHealth(app, [CustomPathProbes()], {"livenessPath": "/alive", "readinessPath": "/ready"});
+        gebweb.useHealth(app, [CustomPathProbes()], {
+            "livenessPath": "/alive",
+            "readinessPath": "/ready",
+        });
         let client = gebweb.TestClient(app);
         this.assertEquals(200, client.get("/alive").status);
         this.assertEquals(404, client.get("/healthz").status);

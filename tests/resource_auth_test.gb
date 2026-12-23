@@ -61,39 +61,53 @@ class ItemRepo implements repository.Repository<Item> {
     }
 }
 
+@Public
 @ApiResource("/open-items", {"writeGroups": "all"})
 class OpenItem extends Item {
-    static func repositoryClass(): any { return ItemRepo; }
+    static func repositoryClass(): any {
+        return ItemRepo;
+    }
 }
 
 @Auth
 @ApiResource("/auth-items", {"writeGroups": "all"})
 class AuthItem extends Item {
-    static func repositoryClass(): any { return ItemRepo; }
+    static func repositoryClass(): any {
+        return ItemRepo;
+    }
 }
 
 @RequiresRole("admin")
 @ApiResource("/role-items", {"writeGroups": "all"})
 class RoleItem extends Item {
-    static func repositoryClass(): any { return ItemRepo; }
+    static func repositoryClass(): any {
+        return ItemRepo;
+    }
 }
 
 @RequiresPermission("items.write")
 @ApiResource("/perm-items", {"writeGroups": "all"})
 class PermItem extends Item {
-    static func repositoryClass(): any { return ItemRepo; }
+    static func repositoryClass(): any {
+        return ItemRepo;
+    }
 }
 
 @Can("manage", "CanItem")
 @ApiResource("/can-items", {"writeGroups": "all"})
 class CanItem extends Item {
-    static func repositoryClass(): any { return ItemRepo; }
+    static func repositoryClass(): any {
+        return ItemRepo;
+    }
 }
 
 @CsrfExempt
+@Public
 @ApiResource("/exempt-items", {"writeGroups": "all"})
 class ExemptItem extends Item {
-    static func repositoryClass(): any { return ItemRepo; }
+    static func repositoryClass(): any {
+        return ItemRepo;
+    }
 }
 
 class CanItemPolicy {
@@ -114,10 +128,14 @@ func headerAuthenticator(any request): ?any {
     list<string> roles = [];
     list<string> perms = [];
     if (parts.length() > 1 && !(parts[1] as string).isEmpty()) {
-        for (r in (parts[1] as string).split(",")) { roles.push(r as string); }
+        for (r in (parts[1] as string).split(",")) {
+            roles.push(r as string);
+        }
     }
     if (parts.length() > 2 && !(parts[2] as string).isEmpty()) {
-        for (p in (parts[2] as string).split(",")) { perms.push(p as string); }
+        for (p in (parts[2] as string).split(",")) {
+            perms.push(p as string);
+        }
     }
     return Actor(parts[0] as string, roles, perms);
 }
@@ -148,7 +166,7 @@ func statusAs(any client, string method, string path, string actor): int {
 
 class ResourceAuthTest extends test.Test {
     @test
-    func undecoratedResourceStaysOpen(): void {
+    func publicResourceStaysOpen(): void {
         let client = gebweb.TestClient(authedApp());
         this.assertEquals(200, statusAs(client, "GET", "/open-items", ""));
         this.assertEquals(201, statusAs(client, "POST", "/open-items", ""));
@@ -157,8 +175,14 @@ class ResourceAuthTest extends test.Test {
     @test
     func authGatesEveryOperation(): void {
         let client = gebweb.TestClient(authedApp());
-        let ops = [["GET", "/auth-items"], ["POST", "/auth-items"], ["GET", "/auth-items/i1"],
-            ["PUT", "/auth-items/i1"], ["PATCH", "/auth-items/i1"], ["DELETE", "/auth-items/i1"]];
+        let ops = [
+            ["GET", "/auth-items"],
+            ["POST", "/auth-items"],
+            ["GET", "/auth-items/i1"],
+            ["PUT", "/auth-items/i1"],
+            ["PATCH", "/auth-items/i1"],
+            ["DELETE", "/auth-items/i1"],
+        ];
         for (op in ops) {
             this.assertEquals(401, statusAs(client, op[0], op[1], ""));
         }
@@ -218,7 +242,7 @@ class ResourceOpenApiTest extends test.Test {
 
 class ResourceCsrfTest extends test.Test {
     func csrfApp(): any {
-        return gebweb.useCsrf(authedApp(), {"secret": "test-secret-32bytes-AAAAAAAAAA"});
+        return gebweb.useCsrf(authedApp(), {"secret": "test-secret-32bytes-AAAAAAAAAAAA"});
     }
 
     func token(any client): string {
@@ -246,8 +270,12 @@ class ResourceCsrfTest extends test.Test {
     @test
     func simpleContentTypeWithoutTokenIsRejected(): void {
         let client = gebweb.TestClient(this.csrfApp());
-        let r = client.request("POST", "/open-items", "{\"id\":\"x\",\"name\":\"forged\"}",
-            {"Content-Type": "text/plain"});
+        let r = client.request(
+            "POST",
+            "/open-items",
+            "{\"id\":\"x\",\"name\":\"forged\"}",
+            {"Content-Type": "text/plain"}
+        );
         this.assertEquals(403, r.status);
     }
 
@@ -255,8 +283,12 @@ class ResourceCsrfTest extends test.Test {
     func wrongTokenIsRejected(): void {
         let client = gebweb.TestClient(this.csrfApp());
         string token = this.token(client);
-        let r = client.request("POST", "/open-items", {"id": "x", "name": "n"},
-            {"Cookie": "geb_csrf=" + token, "X-CSRF-Token": "not-the-token"});
+        let r = client.request(
+            "POST",
+            "/open-items",
+            {"id": "x", "name": "n"},
+            {"Cookie": "geb_csrf=" + token, "X-CSRF-Token": "not-the-token"}
+        );
         this.assertEquals(403, r.status);
     }
 
@@ -266,8 +298,14 @@ class ResourceCsrfTest extends test.Test {
         string token = this.token(client);
         this.assertFalse(token.isEmpty());
         dict<string, any> headers = {"Cookie": "geb_csrf=" + token, "X-CSRF-Token": token};
-        this.assertEquals(201, client.request("POST", "/open-items", {"id": "x", "name": "n"}, headers).status);
-        this.assertEquals(200, client.request("PATCH", "/open-items/i1", {"name": "m"}, headers).status);
+        this.assertEquals(
+            201,
+            client.request("POST", "/open-items", {"id": "x", "name": "n"}, headers).status
+        );
+        this.assertEquals(
+            200,
+            client.request("PATCH", "/open-items/i1", {"name": "m"}, headers).status
+        );
         this.assertEquals(204, client.request("DELETE", "/open-items/i1", null, headers).status);
     }
 

@@ -48,9 +48,9 @@ class GroupsUnitTest extends test.Test {
     }
 
     @test
-    func untaggedFieldsAlwaysIncluded(): void {
+    func untaggedFieldsAreHiddenWhenTheClassUsesGroups(): void {
         let d = serialization.serialize(this.sample, ["read"]);
-        this.assertTrue(d.contains("updatedAt"));
+        this.assertFalse(d.contains("updatedAt"));
     }
 
     @test
@@ -64,11 +64,15 @@ class GroupsUnitTest extends test.Test {
         let u = GroupedUser();
         u.email = "old@example.com";
         u.passwordHash = "previously";
-        serialization.applyInput(u, {
-            "email": "new@example.com",
-            "passwordHash": "snuck-in",
-            "name": "Ada",
-        }, ["write"]);
+        serialization.applyInput(
+            u,
+            {
+                "email": "new@example.com",
+                "passwordHash": "snuck-in",
+                "name": "Ada",
+            },
+            ["write"]
+        );
         this.assertEquals("new@example.com", u.email);
         this.assertEquals("Ada", u.name);
         /* passwordHash is @Groups("admin") only - not in writeGroups,
@@ -85,6 +89,7 @@ class GroupsUnitTest extends test.Test {
     }
 }
 
+@Public
 @ApiResource("/grouped")
 class GroupedEntity {
     @Groups("read") string id;
@@ -184,8 +189,10 @@ class ApiResourceGroupsTest extends test.Test {
 
     @test
     func postBodyDropsAdminOnlyFields(): void {
-        let r = this.client.post("/grouped",
-            {"name": "Ada", "secret": "INJECTED"});
+        let r = this.client.post(
+            "/grouped",
+            {"name": "Ada", "secret": "INJECTED"}
+        );
         r.assertStatus(201);
         /* Server-side: the entity was created but secret was
          * dropped from the input (it's @Groups("admin") only and
@@ -207,8 +214,10 @@ class ApiResourceGroupsTest extends test.Test {
         e.secret = "originally";
         this.repo.save(e);
 
-        let r = this.client.patch("/grouped/patchme",
-            {"name": "after", "secret": "INJECTED"});
+        let r = this.client.patch(
+            "/grouped/patchme",
+            {"name": "after", "secret": "INJECTED"}
+        );
         r.assertStatus(200);
         let stored = this.repo.find("patchme") as GroupedEntity;
         this.assertEquals("after", stored.name);

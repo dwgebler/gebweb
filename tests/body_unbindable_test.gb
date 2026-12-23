@@ -1,0 +1,131 @@
+/**
+ * @title Unbindable @Body types
+ * @summary An `@Body` parameter whose type a request body cannot fill, such
+ * as `dict<int, string>`, `bytes`, `list<bytes>` or an enum, stops the app at
+ * startup with a message naming the controller, method and parameter; the
+ * bindable shapes still start.
+ */
+import test;
+import gebweb;
+
+enum Tone {
+    Light,
+    Dark
+}
+
+class Item {
+    string name;
+}
+
+class IntKeys {
+    @Post("/a")
+    func handle(@Body dict<int, string> payload): string {
+        return "a";
+    }
+}
+
+class RawBytes {
+    @Post("/b")
+    func handle(@Body bytes payload): string {
+        return "b";
+    }
+}
+
+class BytesList {
+    @Post("/c")
+    func handle(@Body list<bytes> payload): string {
+        return "c";
+    }
+}
+
+class NestedIntKeys {
+    @Post("/d")
+    func handle(@Body list<dict<int, Item>> payload): string {
+        return "d";
+    }
+}
+
+class EnumBody {
+    @Post("/e")
+    func handle(@Body Tone payload): string {
+        return "e";
+    }
+}
+
+class Bindable {
+    @Post("/f")
+    func items(@Body list<?Item> items): string {
+        return "f";
+    }
+
+    @Post("/g")
+    func named(@Body dict<string, list<Item>> groups): string {
+        return "g";
+    }
+
+    @Post("/h")
+    func scalar(@Body ?decimal amount): string {
+        return "h";
+    }
+
+    @Post("/i")
+    func raw(@Body dict<string, any> body): string {
+        return "i";
+    }
+
+    @Post("/j")
+    func tags(@Body set<string> tags): string {
+        return "j";
+    }
+}
+
+func startupError(any controller): string {
+    try {
+        let client = gebweb.TestClient(gebweb.app([controller], {"docs": false}));
+        client.get("/");
+    } catch (Error e) {
+        return e.message;
+    }
+    return "started";
+}
+
+class BodyUnbindableTest extends test.Test {
+    @test
+    func unbindableBodyTypesStopTheApp(): void {
+        let messages = [
+            startupError(IntKeys()),
+            startupError(RawBytes()),
+            startupError(BytesList()),
+            startupError(NestedIntKeys()),
+            startupError(EnumBody()),
+        ];
+
+        this.assertEquals(
+            "@Body parameter 'payload' of IntKeys.handle has type dict<int, string>, which a request body cannot bind",
+            messages[0]
+        );
+        this.assertContains(
+            messages[1],
+            "@Body parameter 'payload' of RawBytes.handle has type bytes"
+        );
+        this.assertContains(messages[2], "of BytesList.handle has type list<bytes>");
+        this.assertContains(messages[3], "of NestedIntKeys.handle has type list<dict<int, Item>>");
+        this.assertContains(messages[4], "of EnumBody.handle has type Tone");
+    }
+
+    @test
+    func bindableBodyTypesStart(): void {
+        let client = gebweb.TestClient(gebweb.app([Bindable()], {"docs": false}));
+        dict<string, string> json = {"Content-Type": "application/json"};
+
+        let statuses = [
+            client.request("POST", "/f", "[{\"name\": \"a\"}, null]", json).status,
+            client.request("POST", "/g", "{\"k\": [{\"name\": \"a\"}]}", json).status,
+            client.request("POST", "/h", "1.5", json).status,
+            client.request("POST", "/i", "{\"x\": 1}", json).status,
+            client.request("POST", "/j", "[\"a\", \"a\"]", json).status,
+        ];
+
+        this.assertEquals([200, 200, 200, 200, 200], statuses);
+    }
+}

@@ -36,6 +36,13 @@ func workerServicesContent(opts newOptions) string {
 	b.WriteString("requestContext: {}\n")
 	b.WriteString("\n## The ops listener (OPS_ADDRESS): /healthz, /readyz and Prometheus text at /metrics.\n")
 	b.WriteString("health: {}\nmetrics:\n  path: /metrics\n")
+	if opts.auth == "token" {
+		b.WriteString("  token: \"%ops.token%\"\n")
+	} else {
+		b.WriteString("  ## Outside dev and test, only these addresses may read /metrics.\n")
+		b.WriteString(proxyAllowIpsNote("  "))
+		b.WriteString("  allowIps: [\"127.0.0.1\"]\n")
+	}
 	b.WriteString(serviceSections(opts))
 	b.WriteString("parameters:\n")
 	fmt.Fprintf(&b, "  ops.address: \"%%env(OPS_ADDRESS:-%s)%%\"\n", defaultOpsAddress)

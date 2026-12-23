@@ -1,0 +1,43 @@
+module profiler_data;
+import db;
+import log;
+import gebweb;
+
+export class BookRepo {
+    db.Connection conn;
+
+    func BookRepo(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    func title(int id): string {
+        let rows = this.conn.query("select title from books where id = ?", id).all();
+        return rows.isEmpty() ? "" : rows[0]["title"] as string;
+    }
+}
+
+@Controller("/books")
+export class BookPages extends gebweb.Controller {
+    BookRepo repo;
+    ?gebweb.GebwebApp app = null;
+
+    func BookPages(BookRepo repo) {
+        parent();
+        this.repo = repo;
+    }
+
+    @Get("/each")
+    func each(): dict<string, any> {
+        list<string> titles = [];
+        for (id in [1, 2, 3, 1]) {
+            titles.push(this.repo.title(id as int));
+        }
+        log.info(gebweb.logger(this.app as gebweb.GebwebApp), "listed books", {
+            "count": titles.length(),
+        });
+        string page = gebweb.view(this.app as gebweb.GebwebApp, "child.html", {
+            "name": titles.join(","),
+        });
+        return gebweb.html("<html><body>" + page + "</body></html>");
+    }
+}

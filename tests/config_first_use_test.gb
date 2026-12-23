@@ -69,7 +69,9 @@ class FirstUseTest extends test.Test {
 
     @test
     func templateMailableSendsBeforeStartup(): void {
-        let app = this.configured(this.views() + "mailer:\n  url: \"memory:\"\n  from: board@example.test\n");
+        let app = this.configured(
+            this.views() + "mailer:\n  url: \"memory:\"\n  from: board@example.test\n"
+        );
         donor.welcome(app, "ada");
         gebweb.send(app, donor.Welcome("bo"));
         this.assertNotStarted(app);
@@ -82,7 +84,9 @@ class FirstUseTest extends test.Test {
 
     @test
     func translateReadsTheI18nSectionBeforeStartup(): void {
-        let app = this.configured("i18n:\n  locales: [en, de]\n  default: en\n  messages: \"" + this.dir + "/messages\"\n");
+        let app = this.configured(
+            "i18n:\n  locales: [en, de]\n  default: en\n  messages: \"" + this.dir + "/messages\"\n"
+        );
         this.assertEquals("Hallo", gebweb.t(app, "de", "home.greeting"));
         this.assertEquals("Hello", gebweb.t(app, "en", "home.greeting"));
         this.assertNotStarted(app);
@@ -91,7 +95,9 @@ class FirstUseTest extends test.Test {
 
     @test
     func webhooksSubscribeAndDispatchBeforeStartup(): void {
-        let app = this.configured("database:\n  url: \"sqlite::memory:\"\njobs: {}\nwebhooks:\n  signatureHeader: X-Board-Sig\n");
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\njobs: {}\nwebhooks:\n  signatureHeader: X-Board-Sig\n"
+        );
         gebweb.subscribeWebhook(app, "task.done", "https://hooks.example.test/a");
         gebweb.subscribeWebhook(app, "task.done", "https://hooks.example.test/b");
         this.assertEquals(2, gebweb.dispatchWebhook(app, "task.done", {"id": 1}));
@@ -104,7 +110,9 @@ class FirstUseTest extends test.Test {
 
     @test
     func signedUrlsUseTheirSectionOrTheCsrfSecret(): void {
-        let signed = this.configured("signedUrls:\n  keys: [section-key-0123456789abcdef0123456789]\n  publicBaseUrl: https://board.example.test\n");
+        let signed = this.configured(
+            "signedUrls:\n  keys: [section-key-0123456789abcdef0123456789]\n  publicBaseUrl: https://board.example.test\n"
+        );
         string url = gebweb.signedUrl(signed, "/files/report", {}, 600);
         this.assertTrue(url.startsWith("https://board.example.test/files/report?"));
         let viaCsrf = this.configured("csrf:\n  secret: csrf-secret-0123456789abcdef0123456789\n");
@@ -117,25 +125,44 @@ class FirstUseTest extends test.Test {
     func signedUrlsTakeTheOidcBaseUrlBeforeStartup(): void {
         string yaml = "csrf:\n  secret: csrf-secret-0123456789abcdef0123456789\noidc:\n  publicBaseUrl: https://login.example.test/\n  stateSecret: state-secret-0123456789abcdef0123456789\n  userResolver: OidcUsers\n  providers:\n    google:\n      clientId: c\n      clientSecret: s\n";
         let early = this.configured(yaml);
-        this.assertTrue(gebweb.signedUrl(early, "/files/report", {}, 600).startsWith("https://login.example.test/files/report?"));
+        this.assertTrue(
+            gebweb.signedUrl(early, "/files/report", {}, 600).startsWith(
+                "https://login.example.test/files/report?"
+            )
+        );
         let started = this.configured(yaml);
         gebweb.TestClient(started);
-        this.assertTrue(gebweb.signedUrl(started, "/files/report", {}, 600).startsWith("https://login.example.test/files/report?"));
+        this.assertTrue(
+            gebweb.signedUrl(started, "/files/report", {}, 600).startsWith(
+                "https://login.example.test/files/report?"
+            )
+        );
     }
 
     @test
     func transactionsUseTheConfiguredConnectionBeforeStartup(): void {
-        let app = this.configured("database:\n  url: \"sqlite::memory:\"\n  connections:\n    reports:\n      url: \"sqlite::memory:\"\ntransactions:\n  connection: reports\n");
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\n  connections:\n    reports:\n      url: \"sqlite::memory:\"\ntransactions:\n  connection: reports\n"
+        );
         gebweb.connection(app, "reports").exec("CREATE TABLE marks (n INTEGER)");
         gebweb.database(app).exec("INSERT INTO marks VALUES (1)");
-        this.assertEquals(1, gebweb.connection(app, "reports").queryOne("SELECT COUNT(*) AS c FROM marks")["c"]);
+        this.assertEquals(
+            1,
+            gebweb.connection(app, "reports").queryOne("SELECT COUNT(*) AS c FROM marks")["c"]
+        );
         gebweb.shutdown(app);
     }
 
     @test
     func authenticateReadsTheAuthSectionBeforeStartup(): void {
         let app = this.configured("auth:\n  user: Member\n  apiKey:\n    resolver: Keys\n");
-        let request = reqmod.Request({"method": "GET", "path": "/", "headers": {"X-API-Key": "key-ada"}, "query": {}, "body": ""});
+        let request = reqmod.Request({
+            "method": "GET",
+            "path": "/",
+            "headers": {"X-API-Key": "key-ada"},
+            "query": {},
+            "body": "",
+        });
         let result = gebweb.authenticate(app, request);
         this.assertEquals("ada", (result.user as donor.Member).id);
         this.assertNotStarted(app);
@@ -143,7 +170,9 @@ class FirstUseTest extends test.Test {
 
     @test
     func accountFlowsTakeTheCsrfSecretBeforeStartup(): void {
-        let app = this.configured("database:\n  url: \"sqlite::memory:\"\ncsrf:\n  secret: csrf-secret-0123456789abcdef0123456789\n");
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\ncsrf:\n  secret: csrf-secret-0123456789abcdef0123456789\n"
+        );
         let flows = gebweb.authFlows(app, hookdonor.FlowAccounts(gebweb.connection(app)));
         this.assertTrue(gebweb.authFlows(app) == flows);
         this.assertNotStarted(app);
@@ -155,9 +184,7 @@ class FirstUseTest extends test.Test {
         let app = this.configured("broadcast:\n  queueSize: 8\n");
         list<any> tasks = [];
         for (let int i = 0; i < 20; i++) {
-            tasks.push(async.run(func(): any {
-                return gebweb.broadcastHub(app);
-            }));
+            tasks.push(async.run(func(): any { return gebweb.broadcastHub(app); }));
         }
         let first = async.await(tasks[0]);
         for (t in tasks) {
@@ -174,9 +201,11 @@ class FirstUseTest extends test.Test {
         list<any> tasks = [];
         for (let int i = 0; i < 20; i++) {
             let n = i;
-            tasks.push(async.run(func(): string {
-                return gebweb.view(app, "page.html", {"name": "u${n}"});
-            }));
+            tasks.push(
+                async.run(
+                    func(): string { return gebweb.view(app, "page.html", {"name": "u${n}"}); }
+                )
+            );
         }
         for (let int i = 0; i < 20; i++) {
             this.assertEquals("section u${i}", async.await(tasks[i]) as string);

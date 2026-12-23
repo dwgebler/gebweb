@@ -21,7 +21,7 @@ The API covers:
 - a TypeScript page, built by the asset pipeline, that lists, adds and moves
   tasks with `fetch`.
 
-It targets Geblang 1.53.2 or later and Gebweb 1.18.0. Read
+It targets Geblang 1.54.0 or later and Gebweb 1.19.0. Read
 [Getting started](01-getting-started.md) and [Configuration](29-services-yaml.md)
 first.
 

@@ -1,0 +1,273 @@
+/**
+ * @title Rate limit on the auth routes
+ * @summary Outside dev and test the account-flow routes and `@AuthRateLimit`
+ * routes allow 10 requests a minute per client; `rateLimit` in `auth_flows`,
+ * `gebweb.authFlows` or the `auth` section changes or switches it off.
+ */
+import io;
+import sys;
+import test;
+import gebweb;
+import gebweb.middleware as mw;
+import authflows_donor as flowsDonor;
+import config_hooks_donor as hooksDonor;
+
+@Controller("/accounts")
+class SignUp {
+    @Post("/register")
+    @AuthRateLimit
+    @Public
+    func register(): dict<string, any> {
+        return {"status": "registered"};
+    }
+}
+
+class Ticks {
+    int now = 0;
+}
+
+class AuthRateLimitTest extends test.Test {
+    ?string savedEnv = null;
+    string dir = "";
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+        this.dir = io.tempDir("gebweb-auth-rate-limit-");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func login(gebweb.TestClient client, int i): any {
+        return client.post("/auth/login", {"email": "user${i}@example.test", "password": "wrong"});
+    }
+
+    func limitedAt(flowsDonor.Harness h, string path, dict<string, any> body, int attempts): int {
+        for (i in 1..attempts) {
+            if (h.client.post(path, body).status == 429) {
+                h.close();
+                return i;
+            }
+        }
+        h.close();
+        return 0;
+    }
+
+    @test
+    func signInAllowsTenAMinutePerClientOutsideDevAndTest(): void {
+        let h = flowsDonor.Harness();
+        let other = gebweb.TestClient(h.app, {"clientIp": "198.51.100.7"});
+
+        list<int> statuses = [];
+        for (i in 1..10) {
+            statuses.push(this.login(h.client, i).status);
+        }
+        let limited = this.login(h.client, 11);
+        let otherClient = this.login(other, 12);
+        h.close();
+
+        this.assertFalse(statuses.contains(429));
+        this.assertEquals(429, limited.status);
+        this.assertEquals("6", limited.header("Retry-After"));
+        this.assertEquals("https://gebweb.dev/errors/rate-limit", limited.json()["type"]);
+        this.assertEquals(401, otherClient.status);
+    }
+
+    @test
+    func resetRequestsAndSecondFactorAreLimitedToo(): void {
+        let forgot = this.limitedAt(
+            flowsDonor.Harness(),
+            "/auth/password/forgot",
+            {"email": "a@example.test"},
+            12
+        );
+        let twoFactor = this.limitedAt(
+            flowsDonor.Harness(),
+            "/auth/two-factor",
+            {"code": "000000"},
+            12
+        );
+        let confirm = this.limitedAt(
+            flowsDonor.Harness(),
+            "/auth/two-factor/confirm",
+            {"code": "000000"},
+            12
+        );
+        let recovery = this.limitedAt(
+            flowsDonor.Harness(),
+            "/auth/two-factor/recovery-codes",
+            {"code": "000000"},
+            12
+        );
+
+        this.assertEquals([11, 11, 11, 11], [forgot, twoFactor, confirm, recovery]);
+    }
+
+    @test
+    func devAndTestDoNotLimitUnlessAsked(): void {
+        list<int> limited = [];
+        for (env in ["dev", "test"]) {
+            sys.setenv("GEBWEB_ENV", env);
+            limited.push(
+                this.limitedAt(
+                    flowsDonor.Harness(),
+                    "/auth/password/forgot",
+                    {"email": "a@example.test"},
+                    15
+                )
+            );
+        }
+        let asked = this.limitedAt(
+            flowsDonor.Harness({"rateLimit": true}),
+            "/auth/password/forgot",
+            {"email": "a@example.test"},
+            15
+        );
+
+        this.assertEquals([0, 0], limited);
+        this.assertEquals(11, asked);
+    }
+
+    @test
+    func limitAndWindowAreConfigurable(): void {
+        let h = flowsDonor.Harness({"rateLimit": {"limit": 2, "window": 30}});
+
+        let first = this.login(h.client, 1).status;
+        let second = this.login(h.client, 2).status;
+        let third = this.login(h.client, 3);
+        h.close();
+
+        this.assertEquals([401, 401], [first, second]);
+        this.assertEquals(429, third.status);
+        this.assertEquals("15", third.header("Retry-After"));
+    }
+
+    @test
+    func falseSwitchesTheLimitOff(): void {
+        let off = this.limitedAt(
+            flowsDonor.Harness({"rateLimit": false}),
+            "/auth/password/forgot",
+            {"email": "a@example.test"},
+            15
+        );
+
+        this.assertEquals(0, off);
+    }
+
+    @test
+    func invalidSettingsAreRejected(): void {
+        list<string> messages = [];
+        for (value in [{"limit": 0}, {"max": 3}, "often"]) {
+            try {
+                flowsDonor.Harness({"rateLimit": value}).close();
+                messages.push("");
+            } catch (Error e) {
+                messages.push(e.message);
+            }
+        }
+
+        this.assertEquals("gebweb.authFlows: rateLimit.limit must be a positive int", messages[0]);
+        this.assertEquals(
+            "gebweb.authFlows: unknown rateLimit option 'max' (allowed: limit, window)",
+            messages[1]
+        );
+        this.assertEquals(
+            "gebweb.authFlows: rateLimit must be true, false or a dict with limit and window",
+            messages[2]
+        );
+    }
+
+    func sectionApp(string rateLimit): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"sqlite:" + this.dir + "/app.db\"\nauth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\n" + rateLimit
+        );
+        let app = gebweb.app([hooksDonor.Pages, SignUp], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    func registerLimitedAt(gebweb.GebwebApp app, int attempts): int {
+        let client = gebweb.TestClient(app);
+        for (i in 1..attempts) {
+            if (client.post("/accounts/register", {}).status == 429) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    @test
+    func authRateLimitDecoratorUsesTheAuthSection(): void {
+        let defaults = this.registerLimitedAt(gebweb.app([SignUp], {"docs": false}), 12);
+        let configured = this.registerLimitedAt(this.sectionApp("  rateLimit:\n    limit: 3\n"), 5);
+        let off = this.registerLimitedAt(this.sectionApp("  rateLimit: false\n"), 15);
+
+        this.assertEquals(11, defaults);
+        this.assertEquals(4, configured);
+        this.assertEquals(0, off);
+    }
+
+    @test
+    func anInvalidAuthSectionSettingFailsAtLoad(): void {
+        string message = "";
+        try {
+            this.sectionApp("  rateLimit:\n    window: 0\n");
+        } catch (Error e) {
+            message = e.message;
+        }
+
+        this.assertContains(
+            message,
+            "the auth section: rateLimit.window must be a positive int"
+        );
+    }
+
+    @test
+    func settingItInBothPlacesIsRejected(): void {
+        string file = this.dir + "/both.yaml";
+        io.writeText(file, "auth:\n  user: Account\n  rateLimit: false\n");
+        string message = "";
+
+        try {
+            flowsDonor.Harness({"rateLimit": true}, {}, false, file).close();
+        } catch (Error e) {
+            message = e.message;
+        }
+
+        this.assertEquals(
+            "gebweb.authFlows: rateLimit is also set in the auth section; keep one",
+            message
+        );
+    }
+
+    @test
+    func aTokenReturnsAfterTheWindowShare(): void {
+        let ticks = Ticks();
+        let limited = mw.wrapRoutePolicyLimitWithClock(
+            func(dict<string, any> request): dict<string, any> { return {"status": 200}; },
+            func(): any { return {"limit": 2, "window": 10}; },
+            func(): int { return ticks.now; }
+        );
+        dict<string, any> request = {"clientIp": "203.0.113.5"};
+
+        list<int> statuses = [];
+        for (i in 1..3) {
+            statuses.push(limited(request)["status"] as int);
+        }
+        ticks.now = 4999;
+        statuses.push(limited(request)["status"] as int);
+        ticks.now = 5000;
+        statuses.push(limited(request)["status"] as int);
+
+        this.assertEquals([200, 200, 429, 429, 200], statuses);
+    }
+}

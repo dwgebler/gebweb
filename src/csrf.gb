@@ -12,6 +12,21 @@ import secrets;
 import crypt;
 import time;
 import web.http as whttp;
+import gebweb.rejection as rejection;
+
+/** Raises ValueError unless `secret` has at least 32 characters, at least 8 of them different; `subject` starts the message. */
+export func requireStrongSecret(string subject, string secret): void {
+    if (secret.length() < 32) {
+        throw ValueError("${subject} must be at least 32 characters");
+    }
+    set<string> distinct = {};
+    for (c in secret.chars()) {
+        distinct.add(c as string);
+    }
+    if (distinct.length() < 8) {
+        throw ValueError("${subject} must contain at least 8 different characters");
+    }
+}
 
 /**
  * Per-app CSRF configuration. Set via gebweb.useCsrf(app, opts).
@@ -26,6 +41,7 @@ export class CsrfConfig {
     callable sessionCookie;
 
     func CsrfConfig(string secret, string cookieName = "geb_csrf", dict<string, any> cookieOptions = {}, int ttlSeconds = 7200) {
+        requireStrongSecret("gebweb.useCsrf: secret", secret);
         this.secret = secret;
         this.cookieName = cookieName;
         this.cookieOptions = cookieOptions;
@@ -64,8 +80,14 @@ export func wrapRouteCsrf(callable adapter, callable lookup): callable {
         let config = cfg as CsrfConfig;
         string sid = requestSessionId(config, request);
         string token = whttp.requestObject(request).cookie(cookieNameFor(config, request));
-        let claims = tokenClaims(config, token);
-        bool valid = claims != null && boundTo(claims as dict<string, any>, sid);
+        let cookie = checkToken(config, token);
+        string failure = cookie["failure"] as string;
+        if (!failure.isEmpty()) {
+            failure = "cookie_" + failure;
+        } else if (!boundTo(cookie["claims"] as dict<string, any>, sid)) {
+            failure = "session_mismatch";
+        }
+        bool valid = failure.isEmpty();
         if (!valid) {
             token = mint(config, secrets.randomHex(32), sid);
         }
@@ -73,11 +95,15 @@ export func wrapRouteCsrf(callable adapter, callable lookup): callable {
 
         string method = request.contains("method") ? (request["method"] as string).upper() : "GET";
         if (isUnsafeMethod(method)) {
-            if (!valid || !submittedMatches(config, request, claims as dict<string, any>)) {
+            if (valid) {
+                failure = submittedFailure(config, request, cookie["claims"] as dict<string, any>);
+            }
+            if (!failure.isEmpty()) {
+                rejection.reject(request, "csrf", failure, 403);
                 return {
                     "status": 403,
                     "body": "CSRF token invalid",
-                    "headers": {"Content-Type": "text/plain; charset=utf-8"}
+                    "headers": {"Content-Type": "text/plain; charset=utf-8"},
                 };
             }
         }
@@ -114,7 +140,12 @@ export func rebindAfterSessionChange(CsrfConfig config, dict<string, any> reques
         return response;
     }
     string nonce = rotate || (newSid as string).isEmpty() ? secrets.randomHex(32) : (claims as dict<string, any>)["csrf"] as string;
-    return writeCsrfCookie(dropCookie(response, name), mint(config, nonce, newSid as string), config, request);
+    return writeCsrfCookie(
+        dropCookie(response, name),
+        mint(config, nonce, newSid as string),
+        config,
+        request
+    );
 }
 
 /** The cookie value the response sets last for `name`, or null; "" when it deletes the cookie. */
@@ -154,46 +185,60 @@ func sessionHash(string sid): string {
 }
 
 func mint(CsrfConfig config, string nonce, string sid): string {
-    return crypt.jwtSign({
-        "csrf": nonce,
-        "sid": sessionHash(sid),
-        "exp": time.now() // 1000 + config.ttlSeconds,
-    }, config.secret);
+    return crypt.jwtSign(
+        {
+            "csrf": nonce,
+            "sid": sessionHash(sid),
+            "exp": time.now() // 1000 + config.ttlSeconds,
+        },
+        config.secret
+    );
 }
 
 func tokenClaims(CsrfConfig config, string token): ?dict<string, any> {
+    return checkToken(config, token)["claims"] as ?dict<string, any>;
+}
+
+/* `failure` is "" for a usable token, otherwise "missing", "expired" or "invalid"; `claims` is null on failure. */
+func checkToken(CsrfConfig config, string token): dict<string, any> {
     if (token.isEmpty()) {
-        return null;
+        return {"claims": null, "failure": "missing"};
     }
-    let verified = crypt.jwtVerify(token, config.secret);
-    if (verified == null || !(verified instanceof dict)) {
-        return null;
+    let result = crypt.jwtVerifyDetailed(token, config.secret) as dict<string, any>;
+    if (result["valid"] != true || !(result["payload"] instanceof dict)) {
+        return {"claims": null, "failure": result["reason"] == "expired" ? "expired" : "invalid"};
     }
-    let claims = verified as dict<string, any>;
+    let claims = result["payload"] as dict<string, any>;
     if (!(claims["csrf"] instanceof string) || !(claims["sid"] instanceof string) || !(claims["exp"] instanceof int)) {
-        return null;
+        return {"claims": null, "failure": "invalid"};
     }
     if ((claims["exp"] as int) <= time.now() // 1000) {
-        return null;
+        return {"claims": null, "failure": "expired"};
     }
-    return claims;
+    return {"claims": claims, "failure": ""};
 }
 
 func boundTo(dict<string, any> claims, string sid): bool {
     return secrets.constantTimeEqual(claims["sid"] as string, sessionHash(sid));
 }
 
-func submittedMatches(CsrfConfig config, dict<string, any> request, dict<string, any> cookieClaims): bool {
+/* Why the submitted token does not match the cookie, or "" when it does. */
+func submittedFailure(CsrfConfig config, dict<string, any> request, dict<string, any> cookieClaims): string {
     let req = whttp.requestObject(request);
     string submitted = req.header("X-CSRF-Token");
     if (submitted.isEmpty()) {
         submitted = req.formValue("_csrf");
     }
-    let claims = tokenClaims(config, submitted);
-    if (claims == null) {
-        return false;
+    let checked = checkToken(config, submitted);
+    string failure = checked["failure"] as string;
+    if (!failure.isEmpty()) {
+        return "token_" + failure;
     }
-    return secrets.constantTimeEqual((claims as dict<string, any>)["csrf"] as string, cookieClaims["csrf"] as string);
+    bool matches = secrets.constantTimeEqual(
+        (checked["claims"] as dict<string, any>)["csrf"] as string,
+        cookieClaims["csrf"] as string
+    );
+    return matches ? "" : "token_mismatch";
 }
 
 func isHttps(dict<string, any> request): bool {
@@ -251,7 +296,14 @@ func writeCsrfCookie(dict<string, any> response, string token, CsrfConfig config
             headers.delete(key as string);
         }
     }
-    setCookies.push(buildCookieHeader(cookieNameFor(config, request), token, config.cookieOptions, isHttps(request)));
+    setCookies.push(
+        buildCookieHeader(
+            cookieNameFor(config, request),
+            token,
+            config.cookieOptions,
+            isHttps(request)
+        )
+    );
     headers["Set-Cookie"] = setCookies;
     response["headers"] = headers;
     return response;

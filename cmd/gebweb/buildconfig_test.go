@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -49,7 +50,7 @@ func TestStageConfigWithoutConfigDirectory(t *testing.T) {
 	}
 }
 
-func TestManifestSecretWarningsNameEmbeddedSecrets(t *testing.T) {
+func TestManifestSecretsConflictsNameEmbeddedSecrets(t *testing.T) {
 	root := t.TempDir()
 	chdir(t, root)
 	writeFile(t, root, "config/services.yaml", "parameters: {}\n")
@@ -64,9 +65,100 @@ func TestManifestSecretWarningsNameEmbeddedSecrets(t *testing.T) {
 	}
 	for manifest, want := range cases {
 		writeFile(t, root, "geblang.yaml", manifest)
-		got, err := manifestSecretWarnings("geblang.yaml")
+		got, err := manifestSecretsConflicts("geblang.yaml")
 		if err != nil || len(got) != want {
-			t.Errorf("%q: warnings %v (%v), want %d", manifest, got, err, want)
+			t.Errorf("%q: conflicts %v (%v), want %d", manifest, got, err, want)
 		}
+	}
+}
+
+func symlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+}
+
+func TestManifestSecretsConflictsResolveLinksAndAliases(t *testing.T) {
+	root := t.TempDir()
+	chdir(t, root)
+	writeFile(t, root, "config/services.yaml", "parameters: {}\n")
+	writeFile(t, root, "config/secrets/prod.key", "key")
+	writeFile(t, root, "assets/app.css", "body {}\n")
+	symlink(t, "config/secrets/prod.key", filepath.Join(root, "keylink.txt"))
+	symlink(t, "config", filepath.Join(root, "cfglink"))
+	writeFile(t, root, "public/robots.txt", "")
+	symlink(t, "../config/secrets/prod.key", filepath.Join(root, "public", "k.txt"))
+	outside := t.TempDir()
+	writeFile(t, outside, "other.txt", "x")
+	base := filepath.Base(root)
+	cases := map[string]int{
+		"resources:\n  - keylink.txt\n":                                 1,
+		"resources:\n  - cfglink\n":                                     1,
+		"resources:\n  - ../" + base + "/config\n":                      1,
+		"resources:\n  - ../" + base + "/config/secrets/prod.key\n":     1,
+		"resources:\n  - " + filepath.Join(root, "config") + "\n":       1,
+		"resources:\n  - public\n":                                      1,
+		"resources:\n  - " + filepath.Join(outside, "other.txt") + "\n": 1,
+		"resources:\n  - assets\n":                                      0,
+	}
+	for manifest, want := range cases {
+		writeFile(t, root, "geblang.yaml", manifest)
+
+		got, err := manifestSecretsConflicts("geblang.yaml")
+
+		if err != nil || len(got) != want {
+			t.Errorf("%q: conflicts %v (%v), want %d", manifest, got, err, want)
+		}
+	}
+}
+
+func TestManifestSecretsConflictsRefuseEntriesOutsideTheProject(t *testing.T) {
+	root := t.TempDir()
+	chdir(t, root)
+	outside := t.TempDir()
+	writeFile(t, outside, "data.txt", "x")
+	writeFile(t, root, "geblang.yaml", "resources:\n  - "+filepath.Join(outside, "data.txt")+"\n")
+
+	got, err := manifestSecretsConflicts("geblang.yaml")
+
+	if err != nil || len(got) != 1 || !strings.Contains(got[0], "resolves outside the project") {
+		t.Fatalf("conflicts %v (%v), want one outside-the-project refusal", got, err)
+	}
+}
+
+func TestResourceSecretsConflictsCheckStagedCopiesAtTheirSource(t *testing.T) {
+	root := t.TempDir()
+	chdir(t, root)
+	writeFile(t, root, "config/secrets/prod.key", "key")
+	writeFile(t, root, "templates/home.html", "<p>hi</p>")
+	symlink(t, "../config/secrets/prod.key", filepath.Join(root, "templates", "key.html"))
+	writeFile(t, root, filepath.Join(stageDir, "templates", "home.html"), "<p>hi</p>")
+
+	got, err := resourceSecretsConflicts([]string{filepath.Join(stageDir, "templates") + "=templates"})
+
+	if err != nil || len(got) != 1 || !strings.Contains(got[0], "config/secrets/prod.key") {
+		t.Fatalf("conflicts %v (%v), want the linked key", got, err)
+	}
+}
+
+func TestStageConfigLeavesOutALinkToASecretsFile(t *testing.T) {
+	root := t.TempDir()
+	chdir(t, root)
+	writeFile(t, root, "config/secrets/prod.key", "key")
+	writeFile(t, root, "config/services.yaml", "parameters: {}\n")
+	symlink(t, "secrets/prod.key", filepath.Join(root, "config", "copy.txt"))
+
+	_, skipped, err := stageConfig(filepath.Join(stageDir, "config"))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(skipped)
+	if want := []string{"config/copy.txt", "config/secrets/prod.key"}; !reflect.DeepEqual(skipped, want) {
+		t.Fatalf("skipped = %v, want %v", skipped, want)
+	}
+	if _, err := os.Stat(filepath.Join(stageDir, "config", "copy.txt")); err == nil {
+		t.Fatal("the link to the key was staged")
 	}
 }

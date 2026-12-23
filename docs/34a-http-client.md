@@ -151,7 +151,7 @@ class RepoStats {
 | `circuitBreaker` | on | Breaker settings (below), or `false`. |
 | `bulkhead` | off | Concurrency cap (below). |
 | `onEvent` | none | `func(dict<string, any> event): void`, called for each event. |
-| `tls`, `proxy`, `proxyFromEnv`, `followRedirects`, `maxResponseBytes`, `maxIdleConns`, `keepAlive` | engine defaults | Passed to the engine's `http.newClient`. |
+| `tls`, `proxy`, `proxyFromEnv`, `followRedirects`, `maxResponseBytes`, `maxIdleConns`, `keepAlive`, `blockPrivateNetworks` | engine defaults | Passed to the engine's `http.newClient`. |
 
 An unknown option is an error, so a misspelt key fails at startup instead of
 being ignored. `connectTimeoutMs` and `readTimeoutMs` apply under

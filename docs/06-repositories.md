@@ -28,6 +28,7 @@ import db;
 import gebweb.query as query;
 import gebweb.repository as repository;
 
+@Public
 @ApiResource("/products")
 export class Product {
     @Groups("read")
@@ -227,6 +228,9 @@ resource only when it carries its own `@ApiResource`.
 | Update | `PATCH` | `PATCH /products/{id}` | `find(id)`, changes only the fields sent, then `save(entity)` |
 | Delete | `DELETE` | `DELETE /products/{id}` | `delete(id)`, 204 |
 
+A create, replace or update body that is malformed JSON, or holds more values
+than `maxBodyValues`, is answered 400.
+
 To expose fewer operations, list them:
 `@ApiResource("/products", {"operations": ["LIST", "READ"]})`. An unknown name
 stops the app with the list of valid names. A controller route on the same
@@ -244,6 +248,31 @@ class ProductSearch {
 }
 ```
 
+## Who may call the routes
+
+A resource carries either a gate (`@Auth`, `@RequiresRole`,
+`@RequiresPermission`, `@Can` or `@RequiresVerified`), which applies to every
+generated route, or `@Public`, which serves them to anyone; either may come
+from a class the resource class extends, and the nearest one decides. When `GEBWEB_ENV`
+is not `dev` or `test`, a resource with neither stops `gebweb.app` with an
+error naming the class and its path; `dev` and `test` log a warning at startup.
+See [Policies on `@ApiResource` routes](08-auth.md#policies-on-apiresource-routes).
+
+### Decorators on the resource class
+
+A decorator that works on a controller class works on an `@ApiResource`
+class too, and applies to every generated route: `@Auth`, `@RequiresRole`,
+`@RequiresPermission`, `@Can`, `@RequiresVerified`, `@RateLimit`,
+`@MaxBody`, `@Cors`, `@Waf`, `@Middleware`, `@CsrfExempt`,
+`@ValidSignature`, `@Transactional`, `@Feature`, `@Cache`, `@Deprecated`,
+`@ApiVersion` and `@Tag`. `@ApiVersion("v2")` moves the routes under `/v2`.
+`@Cache` stores only the GET routes; creating, replacing, updating or
+deleting a row does not clear it, so give it a short `ttl` or clear its tags
+after writes. A class-level `@RateLimit` gives each generated route its own
+limit, as it does on a controller. Auth gates also come from the classes the
+resource class extends; `@RateLimit`, `@AuthRateLimit`, `@MaxBody`, `@Cors`
+and `@Waf` apply only from the resource class itself.
+
 ## Options
 
 The second argument of `@ApiResource` is an options dict:
@@ -255,7 +284,8 @@ The second argument of `@ApiResource` is an options dict:
 | `writeGroups` | `["write"]` | Groups a request body may set, or `"all"`; other fields are ignored. |
 
 A request body can set only the fields tagged with one of the write groups;
-untagged fields are read in every group but never written. A resource that
+untagged fields are never written, and are left out of responses when any
+field of the class has `@Groups`. A resource that
 creates or updates entities and has no field in a write group fails at
 startup. Tag fields the server controls, such as `id` or timestamps, with
 read groups only. See [Serialization groups](07-serialization-groups.md).

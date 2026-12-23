@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.18.0 with Geblang 1.53.2 or later. Consult the
+This manual documents Gebweb 1.19.0 with Geblang 1.54.0 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 
@@ -52,7 +52,7 @@ a user store with verification, password reset, remember-me and two-factor sign-
 
 The framework CLI and imported package install separately. Examples use modern
 Geblang types and framework-owned HTTP plumbing; consult the language manual for
-syntax. Read [Security](27-security.md) before exposing an app publicly.
+syntax. Read the [Security overview](27-security-overview.md) before exposing an app publicly.
 
 ## For AI agents
 
@@ -113,6 +113,7 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 
 | Chapter | Covers |
 |---------|--------|
+| [Security overview](27-security-overview.md) | What is protected by default, by attack, with the options, the limits and a production checklist. |
 | [Authentication, JWTs and authorization](08-auth.md) | Authenticators, user injection, signed tokens, roles and policies. |
 | [Security](27-security.md) | Browser headers, CSP, HSTS, request limits and related security guides. |
 | [Web application firewall and abuse guard](27a-waf.md) | Request guards: rolling out, tuning, custom rules, bans and the abuse guard. |
@@ -152,7 +153,7 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | [The `gebweb` CLI](15-cli.md) | Project creation, dev, build, routes, generators, migrations, seeding, workers and secrets. |
 | [Health checks](32-health-checks.md) | Liveness/readiness, the ops bundle, metrics and graceful drain. |
 | [Concurrency and shared state](35-concurrency.md) | Shared lifetimes, Store operations, snapshots and transaction limits. |
-| [Dev profiler bar](36-profiler-bar.md) | Environment gating, timing entries, process measurements and CSP nonces. |
+| [Profiler](36-profiler-bar.md) | Per-request profiles of queries, HTTP calls, templates, logs and more; the bar, the `/_profiler` pages and their access rules, and `response.profile()` in tests. |
 | [Deployment: the standard server entrypoint](37-deployment.md) | CLI options, HTTPS, trusted proxies, logging and shutdown. |
 
 ## Conventions

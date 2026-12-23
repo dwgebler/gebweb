@@ -28,6 +28,7 @@ module gebweb.cache;
  * can override the store's coarser TTL.
  */
 
+import bytes;
 import datetime;
 import gebweb.decorators as gwdec;
 import gebweb.i18n as i18nmod;
@@ -240,8 +241,10 @@ export func cacheKey(dict<string, any> request, list<string> varyHeaders): strin
     string method = (request["method"] ?? "GET") as string;
     string path = (request["path"] ?? "") as string;
     string query = (request["query"] ?? "") as string;
-    if (!query.isEmpty() && path.indexOf("?") < 0) { path = path + "?" + query; }
-    string key = method + " " + path;
+    if (!query.isEmpty() && path.indexOf("?") < 0) {
+        path = path + "?" + query;
+    }
+    string key = method + " " + ((request["host"] ?? "") as string).lower() + path;
     let locale = request["_locale"];
     if (locale instanceof i18nmod.Locale) {
         key = key + " locale=" + (locale as i18nmod.Locale).tag;
@@ -257,6 +260,79 @@ export func cacheKey(dict<string, any> request, list<string> varyHeaders): strin
         suffix = suffix + (name as string) + "=" + value + ";";
     }
     return key + " " + suffix;
+}
+
+/** True for the methods whose responses `@Cache` may store: GET and HEAD. */
+export func cacheableMethod(dict<string, any> request): bool {
+    string method = ((request["method"] ?? "GET") as string).upper();
+    return method == "GET" || method == "HEAD";
+}
+
+/** True for a streamed, Server-Sent Events or WebSocket response. */
+export func isStreamed(dict<string, any> response): bool {
+    if (response.contains("stream") || response.contains("websocket")) {
+        return true;
+    }
+    let headers = (response["headers"] ?? {}) as dict<string, any>;
+    string contentType = headerValueLower(headers, "Content-Type");
+    return contentType.lower().startsWith("text/event-stream");
+}
+
+/** Stores a 2xx response that is not streamed, sets no cookie and holds no visitor state, then indexes its tags; true when stored. */
+export func storeResponse(CacheConfig cfg, string key, int ttl, list<any> tags, dict<string, any> tagGens, dict<string, any> request, dict<string, any> response): bool {
+    int status = (response["status"] ?? 200) as int;
+    /* Replaying a cookie-setting response would share that state across clients. */
+    for (name in ((response["headers"] ?? {}) as dict<string, any>).keys()) {
+        if ((name as string).lower() == "set-cookie") {
+            return false;
+        }
+    }
+    if (status < 200 || status >= 300 || isStreamed(response) || carriesVisitorState(request, response)) {
+        return false;
+    }
+    cfg.store.set(key, envelope(response, ttl, tagGens));
+    if (tags.length() > 0) {
+        list<string> tagStrings = [];
+        for (t in tags) {
+            tagStrings.push(t as string);
+        }
+        indexTags(cfg, resolveTags(tagStrings, request), key);
+    }
+    return true;
+}
+
+/** True when `response` holds this visitor's flash messages, form state, CSRF token or CSP nonce. */
+export func carriesVisitorState(dict<string, any> request, dict<string, any> response): bool {
+    if (request.contains("_consumeFlash") || request.contains("_consumeFormState")) {
+        return true;
+    }
+    list<string> values = [];
+    for (name in ["_csrfToken", "_cspNonce"]) {
+        let value = request[name] ?? null;
+        if (value instanceof string && !(value as string).isEmpty()) {
+            values.push(value as string);
+        }
+    }
+    if (values.isEmpty()) {
+        return false;
+    }
+    let body = response["body"] ?? "";
+    string headerText = "";
+    for (name, header in ((response["headers"] ?? {}) as dict<string, any>).items()) {
+        headerText = headerText + "\n" + "${header}";
+    }
+    for (value in values) {
+        if (headerText.contains(value)) {
+            return true;
+        }
+        if (body instanceof string && (body as string).contains(value)) {
+            return true;
+        }
+        if (body instanceof bytes && (body as bytes).contains(bytes.fromString(value))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 func sortedCopy(list<string> xs): list<string> {

@@ -11,7 +11,6 @@ import http;
 import io;
 
 class CliConfigTest extends test.Test {
-
     func tearDown(): void {
         sys.setenv("GEBWEB_PORT", "");
         sys.setenv("GEBWEB_HTTP_PORT", "");
@@ -42,7 +41,9 @@ class CliConfigTest extends test.Test {
 
     @test
     func serverOptionsPassThrough(): void {
-        let cfg = cli.resolveConfig([], {"server": {"maxConns": 64, "trustedProxies": ["10.0.0.1"]}});
+        let cfg = cli.resolveConfig([], {
+            "server": {"maxConns": 64, "trustedProxies": ["10.0.0.1"]},
+        });
         let server = cfg["server"] as dict<string, any>;
         this.assertEquals(64, server["maxConns"]);
         this.assertEquals(["10.0.0.1"], server["trustedProxies"]);
@@ -111,7 +112,9 @@ class CliConfigTest extends test.Test {
     @test
     func tlsAndDomainFlags(): void {
         let cfg = cli.resolveConfig(
-            ["--domain", "docs.example.com", "--acme-email", "ops@example.com", "--no-tls"], {});
+            ["--domain", "docs.example.com", "--acme-email", "ops@example.com", "--no-tls"],
+            {}
+        );
         this.assertEquals("docs.example.com", cfg["domain"] as string);
         this.assertEquals("ops@example.com", cfg["acmeEmail"] as string);
         this.assertTrue(cfg["noTls"] as bool);
@@ -140,7 +143,10 @@ class CliConfigTest extends test.Test {
     func versionFlag(): void {
         this.assertTrue(cli.resolveConfig(["--version"], {})["version"] as bool);
         this.assertFalse(cli.resolveConfig([], {})["version"] as bool);
-        this.assertEquals(["--version does not take a value"], cli.resolveConfig(["--version=1"], {})["errors"]);
+        this.assertEquals(
+            ["--version does not take a value"],
+            cli.resolveConfig(["--version=1"], {})["errors"]
+        );
     }
 
     @test
@@ -148,7 +154,10 @@ class CliConfigTest extends test.Test {
         sys.setenv("GEBWEB_ENV", "");
         this.assertFalse(cli.resolveConfig([], {})["dev"] as bool);
         this.assertTrue(cli.resolveConfig(["--dev"], {})["dev"] as bool);
-        this.assertEquals(["--dev does not take a value"], cli.resolveConfig(["--dev=1"], {})["errors"]);
+        this.assertEquals(
+            ["--dev does not take a value"],
+            cli.resolveConfig(["--dev=1"], {})["errors"]
+        );
         for (value in ["dev", "development", "DEV", "Development"]) {
             sys.setenv("GEBWEB_ENV", value);
             this.assertTrue(cli.resolveConfig([], {})["dev"] as bool);
@@ -216,11 +225,38 @@ class CliHttpModeTest extends test.Test {
         let req = {"host": "example.com:8080", "path": "/x", "query": "a=1"};
         let pinned = cli.redirectResponse(req, "example.org", "443");
         this.assertEquals(301, pinned["status"] as int);
-        this.assertEquals("https://example.org/x?a=1", (pinned["headers"] as dict<string, any>)["Location"] as string);
+        this.assertEquals(
+            "https://example.org/x?a=1",
+            (pinned["headers"] as dict<string, any>)["Location"] as string
+        );
         let derived = cli.redirectResponse(req, "", "8443");
-        this.assertEquals("https://example.com:8443/x?a=1", (derived["headers"] as dict<string, any>)["Location"] as string);
+        this.assertEquals(
+            "https://example.com:8443/x?a=1",
+            (derived["headers"] as dict<string, any>)["Location"] as string
+        );
         let v6 = cli.redirectResponse({"host": "[::1]:8080", "path": "/"}, "", "443");
-        this.assertEquals("https://[::1]/", (v6["headers"] as dict<string, any>)["Location"] as string);
+        this.assertEquals(
+            "https://[::1]/",
+            (v6["headers"] as dict<string, any>)["Location"] as string
+        );
+    }
+
+    @test
+    func hostDerivedRedirectIsNotStoredBySharedCaches(): void {
+        let req = {"host": "attacker.example", "path": "/x"};
+
+        let derived = cli.redirectResponse(req, "", "443");
+        let pinned = cli.redirectResponse(req, "example.org", "443");
+
+        this.assertEquals(
+            "no-store",
+            (derived["headers"] as dict<string, any>)["Cache-Control"] as string
+        );
+        this.assertEquals(
+            "https://example.org/x",
+            (pinned["headers"] as dict<string, any>)["Location"] as string
+        );
+        this.assertFalse((pinned["headers"] as dict<string, any>).contains("Cache-Control"));
     }
 }
 

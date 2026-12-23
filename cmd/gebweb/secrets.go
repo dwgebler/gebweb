@@ -16,9 +16,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -173,8 +175,9 @@ func printSecretsHelp(w io.Writer) {
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  init                  Generate a fresh key (and, for the legacy vault, an")
 	fmt.Fprintln(w, "                        empty vault) with mode 0600, and add the key path to")
-	fmt.Fprintln(w, "                        .gitignore when the project has one. Refuses to")
-	fmt.Fprintln(w, "                        overwrite existing files unless --force is passed.")
+	fmt.Fprintln(w, "                        .gitignore, creating it when the project has none.")
+	fmt.Fprintln(w, "                        Refuses to overwrite existing files unless --force")
+	fmt.Fprintln(w, "                        is passed.")
 	fmt.Fprintln(w, "  set <name> [<value>]  Store one secret, replacing an existing one. With")
 	fmt.Fprintln(w, "                        --stdin the value is read from standard input (one")
 	fmt.Fprintln(w, "                        trailing newline removed), keeping it out of shell")
@@ -395,29 +398,47 @@ func runSecretsEdit(opts secretsOptions) int {
 	if editor == "" {
 		return fail("$EDITOR is not set")
 	}
-	tmp, err := os.CreateTemp("", "gebweb-secrets-*.json")
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	dir, err := os.MkdirTemp("", "gebweb-secrets-")
 	if err != nil {
 		return fail("%v", err)
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	defer tmp.Close()
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fail("%v", err)
+	}
+	tmpPath := filepath.Join(dir, "secrets.json")
 	pretty, err := json.MarshalIndent(vault, "", "  ")
 	if err != nil {
 		return fail("%v", err)
 	}
-	if _, err := tmp.Write(append(pretty, '\n')); err != nil {
+	if err := os.WriteFile(tmpPath, append(pretty, '\n'), 0o600); err != nil {
 		return fail("%v", err)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		return fail("%v", err)
-	}
-	tmp.Close()
 
-	cmd := exec.Command("sh", "-c", editor+" "+shellQuote(tmpPath))
+	// exec makes the editor the child process, so a kill reaches it rather than only the shell.
+	cmd := exec.Command("sh", "-c", "exec "+editor+" "+shellQuote(tmpPath))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fail("editor exited with error: %v", err)
+	if err := cmd.Start(); err != nil {
+		return fail("starting the editor: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fail("editor exited with error: %v", err)
+		}
+	case sig := <-signals:
+		_ = cmd.Process.Kill()
+		<-done
+		fmt.Fprintf(os.Stderr, "gebweb secrets: %v; the vault is unchanged\n", sig)
+		if sig == syscall.SIGINT {
+			return 130
+		}
+		return 143
 	}
 	updated, err := os.ReadFile(tmpPath)
 	if err != nil {

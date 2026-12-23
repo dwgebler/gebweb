@@ -1,10 +1,11 @@
 module webhooks;
-
 import http;
 import json;
 import crypt;
 import datetime;
 import secrets as secstdlib;
+import gebweb.config as configmod;
+import gebweb.csrf as csrfmod;
 import gebweb.httpclient as httpclientmod;
 import gebweb.jobs as jobsmod;
 
@@ -15,6 +16,7 @@ export class WebhookSubscription {
     int createdAt;
 
     func WebhookSubscription(string event, string url, string secret = "") {
+        requireSigningSecret("webhook subscription secret", secret);
         this.event = event;
         this.url = url;
         this.secret = secret;
@@ -51,10 +53,14 @@ export class WebhookConfig {
         if (client != null && !(client instanceof httpclientmod.HttpClient)) {
             throw ValueError("useWebhooks: httpClient must be a gebweb HttpClient or a registered client name");
         }
+        let allowPrivate = opts["allowPrivateNetworks"] ?? null;
+        if (allowPrivate != null && !(allowPrivate instanceof bool)) {
+            throw ValueError("useWebhooks: allowPrivateNetworks must be a bool");
+        }
+        string env = configmod.currentEnv();
+        bool block = allowPrivate == null ? env != "dev" && env != "test" : !(allowPrivate as bool);
         /* One breaker across every subscriber URL would let one failing endpoint block the rest. */
-        this.client = client != null
-            ? client as httpclientmod.HttpClient
-            : httpclientmod.HttpClient("webhooks", {"retry": false, "circuitBreaker": false});
+        this.client = client != null ? client as httpclientmod.HttpClient : httpclientmod.HttpClient("webhooks", {"retry": false, "circuitBreaker": false, "blockPrivateNetworks": block});
     }
 }
 
@@ -92,12 +98,22 @@ export func subscriptionsFor(WebhookConfig cfg, string event): list<WebhookSubsc
     return out;
 }
 
+/** An empty secret means unsigned; any other must meet the CSRF secret rule. */
+export func requireSigningSecret(string subject, string secret): void {
+    if (!secret.isEmpty()) {
+        csrfmod.requireStrongSecret(subject, secret);
+    }
+}
+
 /**
  * Computes the default HMAC-SHA256 signature for `body` using
  * `secret`. Returns `sha256=<hex>` in the Stripe/GitHub shape.
  */
 export func defaultSign(string body, string secret): string {
-    if (secret.isEmpty()) { return ""; }
+    if (secret.isEmpty()) {
+        return "";
+    }
+    requireSigningSecret("webhook signing secret", secret);
     return "sha256=" + crypt.hmacSha256(secret, body);
 }
 
@@ -106,7 +122,11 @@ export func defaultSign(string body, string secret): string {
  * compare to avoid timing oracles. An empty secret or header never verifies.
  */
 export func verifySignature(string body, string secret, string headerValue): bool {
-    if (secret.isEmpty() || headerValue.isEmpty()) {
+    if (secret.isEmpty()) {
+        return false;
+    }
+    requireSigningSecret("webhook verification secret", secret);
+    if (headerValue.isEmpty()) {
         return false;
     }
     let expected = defaultSign(body, secret);
@@ -127,7 +147,11 @@ export class WebhookJobHandler {
     @Job("gebweb.webhook.send")
     func send(jobsmod.Job job): void {
         let p = job.payload;
-        let sub = WebhookSubscription(p["event"] as string, p["url"] as string, (p["secret"] ?? "") as string);
+        let sub = WebhookSubscription(
+            p["event"] as string,
+            p["url"] as string,
+            (p["secret"] ?? "") as string
+        );
         let event = p["event"] as string;
         let payload = (p["data"] ?? {}) as dict<string, any>;
         try {
@@ -154,7 +178,11 @@ export func deliverNow(WebhookConfig cfg, WebhookSubscription sub, string event,
         string sig = cfg.signer != null ? (cfg.signer)(body, sub.secret) as string : defaultSign(body, sub.secret);
         headers[cfg.signatureHeader] = sig;
     }
-    let response = cfg.client.post(sub.url, null, {"headers": headers, "body": body, "retry": false});
+    let response = cfg.client.post(sub.url, null, {
+        "headers": headers,
+        "body": body,
+        "retry": false,
+    });
     if (response.isSuccessful()) {
         return response;
     }

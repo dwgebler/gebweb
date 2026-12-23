@@ -6,6 +6,7 @@ module gebweb.authflows;
  * and login lockout. State lives in the `gebweb_auth_*` tables.
  */
 
+import async;
 import crypt;
 import db;
 import async.sync as sync;
@@ -14,6 +15,7 @@ import secrets;
 import time;
 import gebweb.app as appmod;
 import gebweb.authentication as authentication;
+import gebweb.bans as bansmod;
 import gebweb.csrf as csrfmod;
 import gebweb.forms as formsmod;
 import gebweb.mailing as mailingmod;
@@ -86,11 +88,31 @@ let SESSION_PENDING_AT = "authFlowsPendingAt";
 let SESSION_PENDING_REMEMBER = "authFlowsPendingRemember";
 
 let OPTION_NAMES = [
-    "connection", "secret", "clock", "issuer", "passwordMinLength", "verifyTtl", "resetTtl",
-    "rememberTtl", "rememberCookie", "pendingTtl", "lockoutMaxFailures", "lockoutWindow",
-    "lockoutSeconds", "ipMaxFailures", "totpAlgorithm", "totpDigits", "totpPeriod", "totpWindow",
-    "recoveryCodeCount", "mailFrom", "verifySubject", "resetSubject", "verifyMailTemplate",
+    "connection",
+    "secret",
+    "clock",
+    "issuer",
+    "passwordMinLength",
+    "verifyTtl",
+    "resetTtl",
+    "rememberTtl",
+    "rememberCookie",
+    "pendingTtl",
+    "lockoutMaxFailures",
+    "lockoutWindow",
+    "lockoutSeconds",
+    "ipMaxFailures",
+    "totpAlgorithm",
+    "totpDigits",
+    "totpPeriod",
+    "totpWindow",
+    "recoveryCodeCount",
+    "mailFrom",
+    "verifySubject",
+    "resetSubject",
+    "verifyMailTemplate",
     "resetMailTemplate",
+    "maxPendingResets",
 ];
 
 /** CREATE statements for the flow tables, portable across SQLite, PostgreSQL and MySQL. */
@@ -110,11 +132,7 @@ export func install(db.Connection conn): void {
         conn.exec(sql as string);
     }
     if (conn.driver() == "mysql") {
-        let found = conn.query(
-            "SELECT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?",
-            "gebweb_auth_tokens",
-            "gebweb_auth_tokens_user"
-        ).all();
+        let found = conn.query("SELECT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?", "gebweb_auth_tokens", "gebweb_auth_tokens_user").all();
         if (found.isEmpty()) {
             conn.exec("CREATE INDEX gebweb_auth_tokens_user ON gebweb_auth_tokens (user_id)");
         }
@@ -160,10 +178,7 @@ func totpHmac(string algorithm, bytes key, bytes message): bytes {
 func totpAt(string algorithm, bytes key, int step, int digits): string {
     let mac = totpHmac(algorithm, key, counterBytes(step));
     int offset = (mac.get(mac.length() - 1) as int) & 15;
-    int binary = (((mac.get(offset) as int) & 127) << 24)
-        | (((mac.get(offset + 1) as int) & 255) << 16)
-        | (((mac.get(offset + 2) as int) & 255) << 8)
-        | ((mac.get(offset + 3) as int) & 255);
+    int binary = (((mac.get(offset) as int) & 127) << 24) | (((mac.get(offset + 1) as int) & 255) << 16) | (((mac.get(offset + 2) as int) & 255) << 8) | ((mac.get(offset + 3) as int) & 255);
     int modulus = 1;
     for (i in zrange(digits)) {
         modulus *= 10;
@@ -191,7 +206,12 @@ func totpSettings(dict<string, any> opts): dict<string, any> {
 /** The RFC 6238 code for a base32 `secret` at `unixSeconds` (opts: algorithm, digits, period). */
 export func totpCode(string secret, int unixSeconds, dict<string, any> opts = {}): string {
     let s = totpSettings(opts);
-    return totpAt(s["algorithm"] as string, encoding.base32Decode(secret), unixSeconds // (s["period"] as int), s["digits"] as int);
+    return totpAt(
+        s["algorithm"] as string,
+        encoding.base32Decode(secret),
+        unixSeconds // (s["period"] as int),
+        s["digits"] as int
+    );
 }
 
 func labelEncode(string text): string {
@@ -201,12 +221,20 @@ func labelEncode(string text): string {
 /** An `otpauth://totp/` URI for authenticator apps and QR codes. */
 export func totpUri(string secret, string issuer, string account, dict<string, any> opts = {}): string {
     let s = totpSettings(opts);
-    return "otpauth://totp/" + labelEncode(issuer) + ":" + labelEncode(account)
-        + "?secret=" + secret
-        + "&issuer=" + labelEncode(issuer)
-        + "&algorithm=" + (s["algorithm"] as string)
-        + "&digits=" + (s["digits"] as string)
-        + "&period=" + (s["period"] as string);
+    return "otpauth://totp/"
+        + labelEncode(issuer)
+        + ":"
+        + labelEncode(account)
+        + "?secret="
+        + secret
+        + "&issuer="
+        + labelEncode(issuer)
+        + "&algorithm="
+        + (s["algorithm"] as string)
+        + "&digits="
+        + (s["digits"] as string)
+        + "&period="
+        + (s["period"] as string);
 }
 
 func newSecret(): string {
@@ -272,10 +300,16 @@ export func appendCookie(dict<string, any> response, string header): dict<string
 }
 
 func bumpEpoch(txmod.StoreConnection sql, string userId): void {
-    let bumped = sql.exec("UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?", userId);
+    let bumped = sql.exec(
+        "UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?",
+        userId
+    );
     if ((bumped["rowsAffected"] as int) == 0) {
         if (!sql.tryExec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES (?, 1)", userId)) {
-            sql.exec("UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?", userId);
+            sql.exec(
+                "UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?",
+                userId
+            );
         }
     }
 }
@@ -289,6 +323,8 @@ export class AuthFlows {
     bool _installed;
     ?txmod.StoreConnection _sql;
     sync.Mutex _installLock;
+    sync.Mutex _taskLock;
+    list<any> _backgroundTasks;
     callable clock;
     callable sendMail;
     string issuer;
@@ -302,6 +338,7 @@ export class AuthFlows {
     int lockoutWindow;
     int lockoutSeconds;
     int ipMaxFailures;
+    int maxPendingResets;
     dict<string, any> totp;
     int totpWindow;
     int recoveryCodeCount;
@@ -334,6 +371,7 @@ export class AuthFlows {
         if (secret == null || (secret as string).length() < 32) {
             throw ValueError("gebweb.authFlows: opts.secret must be at least 32 characters (or add a csrf section to config/services.yaml)");
         }
+        csrfmod.requireStrongSecret("gebweb.authFlows: opts.secret", secret as string);
         let clock = opts["clock"] ?? null;
         if (clock != null && !(clock instanceof callable)) {
             throw ValueError("gebweb.authFlows: clock must be a callable returning Unix seconds");
@@ -345,6 +383,8 @@ export class AuthFlows {
         this._installed = false;
         this._sql = null;
         this._installLock = sync.Mutex();
+        this._taskLock = sync.Mutex();
+        this._backgroundTasks = [];
         this.clock = clock == null ? systemClock : clock as callable;
         this.sendMail = sendMail;
         this.issuer = stringOption(opts, "issuer", (app.info["title"] ?? "Gebweb") as string);
@@ -358,6 +398,7 @@ export class AuthFlows {
         this.lockoutWindow = intOption(opts, "lockoutWindow", 900, 1);
         this.lockoutSeconds = intOption(opts, "lockoutSeconds", 900, 1);
         this.ipMaxFailures = intOption(opts, "ipMaxFailures", 20, 1);
+        this.maxPendingResets = intOption(opts, "maxPendingResets", 8, 1);
         this.totp = totpSettings({
             "algorithm": stringOption(opts, "totpAlgorithm", "SHA1"),
             "digits": intOption(opts, "totpDigits", 6, 6),
@@ -382,7 +423,11 @@ export class AuthFlows {
         defer this._installLock.unlock();
         if (!this._installed) {
             if (this.conn == null) {
-                this.conn = appmod.featureConnection(this.app, this.connectionSource, "gebweb.authFlows");
+                this.conn = appmod.featureConnection(
+                    this.app,
+                    this.connectionSource,
+                    "gebweb.authFlows"
+                );
             }
             install(this.conn as db.Connection);
             this._installed = true;
@@ -420,11 +465,20 @@ export class AuthFlows {
         }
     }
 
-    /** Verifies the current password, then sets a new one and signs out other sessions. */
-    func changePassword(any user, string current, string newPassword): bool {
-        if (!crypt.passwordVerify(current, this.provider.passwordHashOf(user))) {
+    /** Verifies the current password, then sets a new one and signs out other sessions; a wrong password counts toward the sign-in lockout. */
+    func changePassword(any user, string current, string newPassword, string clientIp = ""): bool {
+        string account = this.accountKey(this.provider.emailOf(user));
+        if (this.signInLockRemaining(user, clientIp) > 0) {
             return false;
         }
+        if (!crypt.passwordVerify(current, this.provider.passwordHashOf(user))) {
+            this.recordFailure(account, this.lockoutMaxFailures);
+            if (!clientIp.isEmpty()) {
+                this.recordFailure(this.ipKey(clientIp), this.ipMaxFailures);
+            }
+            return false;
+        }
+        this.clearThrottle(account);
         this.requireAcceptablePassword(newPassword);
         this.setPassword(user, newPassword);
         return true;
@@ -445,6 +499,27 @@ export class AuthFlows {
 
     func accountKey(string email): string {
         return this.throttleKey("account", email.trim().lower());
+    }
+
+    /* IPv6 by /64, since one host usually controls a whole /64. */
+    func ipKey(string clientIp): string {
+        return this.throttleKey("ip", bansmod.networkKey(clientIp));
+    }
+
+    func withIpLock(int locked, string clientIp): int {
+        if (clientIp.isEmpty()) {
+            return locked;
+        }
+        int ipLocked = this.lockRemaining(this.ipKey(clientIp));
+        return ipLocked > locked ? ipLocked : locked;
+    }
+
+    /** Seconds until the user's account, or this client address, may try a password again, or 0. */
+    func signInLockRemaining(any user, string clientIp = ""): int {
+        return this.withIpLock(
+            this.lockRemaining(this.accountKey(this.provider.emailOf(user))),
+            clientIp
+        );
     }
 
     /** Seconds until `key` unlocks, or 0. */
@@ -483,7 +558,10 @@ export class AuthFlows {
                     );
                     if (!inserted) {
                         /* A concurrent failure inserted the row first. */
-                        sql.exec("UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ?", key);
+                        sql.exec(
+                            "UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ?",
+                            key
+                        );
                     }
                 }
             }
@@ -510,12 +588,8 @@ export class AuthFlows {
     /** Checks a password sign-in, counting failures per account and per client address. */
     func attempt(string email, string password, string clientIp): LoginResult {
         string account = this.accountKey(email);
-        string ip = this.throttleKey("ip", clientIp);
-        int locked = this.lockRemaining(account);
-        int ipLocked = this.lockRemaining(ip);
-        if (ipLocked > locked) {
-            locked = ipLocked;
-        }
+        string ip = this.ipKey(clientIp);
+        int locked = this.withIpLock(this.lockRemaining(account), clientIp);
         if (locked > 0) {
             return LoginResult("locked", null, locked);
         }
@@ -581,9 +655,20 @@ export class AuthFlows {
     }
 
     func startSession(dict<string, any> request, dict<string, any> response, dict<string, any> data, bool rotateCsrf): dict<string, any> {
-        let out = formsmod.regenerateSession(this.requireSessionStore(), response, data, this.cookieOptions(request), request);
+        let out = formsmod.regenerateSession(
+            this.requireSessionStore(),
+            response,
+            data,
+            this.cookieOptions(request),
+            request
+        );
         if (this.app.csrfConfig != null) {
-            out = csrfmod.rebindAfterSessionChange(this.app.csrfConfig as csrfmod.CsrfConfig, request, out, rotateCsrf);
+            out = csrfmod.rebindAfterSessionChange(
+                this.app.csrfConfig as csrfmod.CsrfConfig,
+                request,
+                out,
+                rotateCsrf
+            );
         }
         return out;
     }
@@ -593,18 +678,32 @@ export class AuthFlows {
         string id = this.provider.idOf(user);
         let out = this.startSession(request, response, this.sessionData(id), true);
         if (remember) {
-            out = appendCookie(out, cookieHeader(this.rememberCookie, this.issueRememberToken(id), this.rememberTtl, request, this.app.sessionCookieOptions));
+            out = appendCookie(
+                out,
+                cookieHeader(
+                    this.rememberCookie,
+                    this.issueRememberToken(id),
+                    this.rememberTtl,
+                    request,
+                    this.app.sessionCookieOptions
+                )
+            );
         }
         return out;
     }
 
     /** Parks a password-verified user until the second factor is checked. */
     func beginTwoFactor(dict<string, any> request, dict<string, any> response, any user, bool remember): dict<string, any> {
-        return this.startSession(request, response, {
-            "authFlowsPendingUser": this.provider.idOf(user),
-            "authFlowsPendingAt": this.now(),
-            "authFlowsPendingRemember": remember,
-        }, true);
+        return this.startSession(
+            request,
+            response,
+            {
+                "authFlowsPendingUser": this.provider.idOf(user),
+                "authFlowsPendingAt": this.now(),
+                "authFlowsPendingRemember": remember,
+            },
+            true
+        );
     }
 
     /** The user awaiting a second factor in this request's session, or null. */
@@ -638,10 +737,18 @@ export class AuthFlows {
         if (store != null) {
             out = store.clear(out, request) as dict<string, any>;
             if (this.app.csrfConfig != null) {
-                out = csrfmod.rebindAfterSessionChange(this.app.csrfConfig as csrfmod.CsrfConfig, request, out, true);
+                out = csrfmod.rebindAfterSessionChange(
+                    this.app.csrfConfig as csrfmod.CsrfConfig,
+                    request,
+                    out,
+                    true
+                );
             }
         }
-        return appendCookie(out, cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions));
+        return appendCookie(
+            out,
+            cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions)
+        );
     }
 
     /* ----- selector/validator tokens ----- */
@@ -672,16 +779,15 @@ export class AuthFlows {
             return null;
         }
         string selector = token.substring(0, dot);
-        let rows = this.sql().query(
-            "SELECT selector, user_id, validator_hash, expires_at FROM gebweb_auth_tokens WHERE selector = ? AND purpose = ?",
-            selector,
-            purpose
-        ).all();
+        let rows = this.sql().query("SELECT selector, user_id, validator_hash, expires_at FROM gebweb_auth_tokens WHERE selector = ? AND purpose = ?", selector, purpose).all();
         if (rows.isEmpty()) {
             return null;
         }
         let row = rows[0] as dict<string, any>;
-        row["validatorMatches"] = secrets.constantTimeEqual(crypt.sha256(token.substring(dot + 1)), row["validator_hash"] as string);
+        row["validatorMatches"] = secrets.constantTimeEqual(
+            crypt.sha256(token.substring(dot + 1)),
+            row["validator_hash"] as string
+        );
         return row;
     }
 
@@ -699,7 +805,10 @@ export class AuthFlows {
         string userId = row["user_id"] as string;
         if (row["validatorMatches"] != true) {
             this.sql().durable(func(txmod.StoreConnection sql): void {
-                sql.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'remember'", userId);
+                sql.exec(
+                    "DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'remember'",
+                    userId
+                );
                 bumpEpoch(sql, userId);
             });
             return null;
@@ -729,7 +838,11 @@ export class AuthFlows {
         if ((rotated["rowsAffected"] as int) != 1) {
             return null;
         }
-        return {"user": user, "token": (row["selector"] as string) + "." + validator, "maxAge": remaining};
+        return {
+            "user": user,
+            "token": (row["selector"] as string) + "." + validator,
+            "maxAge": remaining,
+        };
     }
 
     func revokeRememberToken(string token): void {
@@ -737,13 +850,19 @@ export class AuthFlows {
         if (dot > 0) {
             string selector = token.substring(0, dot);
             this.sql().durable(func(txmod.StoreConnection sql): void {
-                sql.exec("DELETE FROM gebweb_auth_tokens WHERE selector = ? AND purpose = 'remember'", selector);
+                sql.exec(
+                    "DELETE FROM gebweb_auth_tokens WHERE selector = ? AND purpose = 'remember'",
+                    selector
+                );
             });
         }
     }
 
     func revokeRememberTokens(string userId): void {
-        this.sql().exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'remember'", userId);
+        this.sql().exec(
+            "DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'remember'",
+            userId
+        );
     }
 
     /** Session first, then a remember-me cookie; a valid session wins. */
@@ -788,11 +907,28 @@ export class AuthFlows {
         if (request.contains("_authFlowsRemembered")) {
             let r = request["_authFlowsRemembered"] as dict<string, any>;
             if (this.app.sessionStore != null) {
-                out = this.startSession(request, out, this.sessionData(this.provider.idOf(r["user"])), false);
+                out = this.startSession(
+                    request,
+                    out,
+                    this.sessionData(this.provider.idOf(r["user"])),
+                    false
+                );
             }
-            out = appendCookie(out, cookieHeader(this.rememberCookie, r["token"] as string, r["maxAge"] as int, request, this.app.sessionCookieOptions));
+            out = appendCookie(
+                out,
+                cookieHeader(
+                    this.rememberCookie,
+                    r["token"] as string,
+                    r["maxAge"] as int,
+                    request,
+                    this.app.sessionCookieOptions
+                )
+            );
         } else if (request.contains("_authFlowsForget")) {
-            out = appendCookie(out, cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions));
+            out = appendCookie(
+                out,
+                cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions)
+            );
         }
         return out;
     }
@@ -821,14 +957,16 @@ export class AuthFlows {
         string url = this.verificationUrl(user);
         string email = this.provider.emailOf(user);
         string safe = encoding.htmlEscape(url);
-        (this.sendMail)(AuthFlowMail(
-            email,
-            this.mailFrom,
-            this.verifySubject,
-            this.verifyMailTemplate,
-            {"url": url, "email": email, "expiresInHours": this.verifyTtl // 3600},
-            "<p>Confirm your email address by opening this link:</p><p><a href=\"" + safe + "\">" + safe + "</a></p>"
-        ));
+        (this.sendMail)(
+            AuthFlowMail(
+                email,
+                this.mailFrom,
+                this.verifySubject,
+                this.verifyMailTemplate,
+                {"url": url, "email": email, "expiresInHours": this.verifyTtl // 3600},
+                "<p>Confirm your email address by opening this link:</p><p><a href=\"" + safe + "\">" + safe + "</a></p>"
+            )
+        );
         return true;
     }
 
@@ -849,12 +987,51 @@ export class AuthFlows {
 
     /* ----- password reset ----- */
 
-    /** Mails a single-use reset link when the address belongs to an account; silent otherwise. */
+    /** Mails a single-use reset link in the background when the address belongs to an account; silent otherwise. */
     func requestPasswordReset(string email): void {
         if (appmod.mailer(this.app) == null) {
             throw RuntimeError("gebweb auth flows: password reset needs a mailer; add a mailer section to config/services.yaml or call gebweb.useMailer(app, transport)");
         }
-        let user = this.provider.findByEmail(email.trim());
+        let flows = this;
+        this._taskLock.lock();
+        defer this._taskLock.unlock();
+        list<any> running = [];
+        for (pending in this._backgroundTasks) {
+            if (!async.done(pending)) {
+                running.push(pending);
+            }
+        }
+        this._backgroundTasks = running;
+        if (running.length() >= this.maxPendingResets) {
+            appmod.logAt(this.app, "warn", "password reset dropped: too many pending", {
+                "pending": running.length(),
+            });
+            return;
+        }
+        running.push(async.run(func(): void {
+            try {
+                flows._sendResetLink(email.trim());
+            } catch (Error e) {
+                appmod.logAt(flows.app, "error", "password reset request failed", {
+                    "error": e.message,
+                });
+            }
+        }));
+    }
+
+    /** Waits for password-reset requests still running in the background. */
+    func drain(): void {
+        this._taskLock.lock();
+        list<any> pending = this._backgroundTasks;
+        this._backgroundTasks = [];
+        this._taskLock.unlock();
+        for (task in pending) {
+            async.await(task);
+        }
+    }
+
+    func _sendResetLink(string email): void {
+        let user = this.provider.findByEmail(email);
         if (user == null) {
             return;
         }
@@ -863,28 +1040,42 @@ export class AuthFlows {
             sql.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'reset'", id);
         });
         string token = this.newToken("reset", id, this.resetTtl);
-        string url = appmod.signedUrl(this.app, "/auth/password/reset", {"token": token}, this.resetTtl);
+        string url = appmod.signedUrl(
+            this.app,
+            "/auth/password/reset",
+            {"token": token},
+            this.resetTtl
+        );
         string address = this.provider.emailOf(user);
         string safe = encoding.htmlEscape(url);
         try {
-            (this.sendMail)(AuthFlowMail(
-                address,
-                this.mailFrom,
-                this.resetSubject,
-                this.resetMailTemplate,
-                {"url": url, "email": address, "expiresInMinutes": this.resetTtl // 60},
-                "<p>Reset your password by opening this link:</p><p><a href=\"" + safe + "\">" + safe + "</a></p>"
-                    + "<p>If you did not ask for this, you can ignore this email.</p>"
-            ));
+            (this.sendMail)(
+                AuthFlowMail(
+                    address,
+                    this.mailFrom,
+                    this.resetSubject,
+                    this.resetMailTemplate,
+                    {"url": url, "email": address, "expiresInMinutes": this.resetTtl // 60},
+                    "<p>Reset your password by opening this link:</p><p><a href=\""
+                        + safe
+                        + "\">"
+                        + safe
+                        + "</a></p>"
+                        + "<p>If you did not ask for this, you can ignore this email.</p>"
+                )
+            );
         } catch (Error e) {
-            appmod.logAt(this.app, "error", "password reset email could not be sent", {"error": e.message});
+            appmod.logAt(this.app, "error", "password reset email could not be sent", {
+                "error": e.message,
+            });
         }
     }
 
     /** True when `token` is a current, unused reset token. */
     func resetTokenValid(string token): bool {
         let row = this.tokenRow("reset", token);
-        return row != null && (row as dict<string, any>)["validatorMatches"] == true
+        return row != null
+            && (row as dict<string, any>)["validatorMatches"] == true
             && ((row as dict<string, any>)["expires_at"] as int) > this.now();
     }
 
@@ -953,7 +1144,10 @@ export class AuthFlows {
             this.sealSecret(id, secret),
             this.now()
         );
-        return {"secret": secret, "uri": totpUri(secret, this.issuer, this.provider.emailOf(user), this.totp)};
+        return {
+            "secret": secret,
+            "uri": totpUri(secret, this.issuer, this.provider.emailOf(user), this.totp),
+        };
     }
 
     /* Accepts a code within the skew window once; returns the matched step or -1. */
@@ -997,9 +1191,9 @@ export class AuthFlows {
     }
 
     /** Confirms enrolment with a first code; returns the recovery codes, or null for a wrong code. */
-    func confirmTotpEnrollment(any user, string code): ?list<string> {
+    func confirmTotpEnrollment(any user, string code, string clientIp = ""): ?list<string> {
         string id = this.provider.idOf(user);
-        if (this.matchTotp(id, code, false) < 0) {
+        if (!this.checkSecondFactor(user, clientIp, func(): bool { return this.matchTotp(id, code, false) >= 0; })) {
             return null;
         }
         this.sql().exec("UPDATE gebweb_auth_totp SET confirmed = 1 WHERE user_id = ?", id);
@@ -1007,29 +1201,42 @@ export class AuthFlows {
     }
 
     /** Checks a TOTP code or an unused recovery code for a second-factor sign-in. */
-    func verifySecondFactor(any user, string code): bool {
+    func verifySecondFactor(any user, string code, string clientIp = ""): bool {
         string id = this.provider.idOf(user);
-        string key = this.throttleKey("totp", id);
-        if (this.lockRemaining(key) > 0) {
-            return false;
-        }
-        bool ok = this.matchTotp(id, code, true) >= 0 || this.useRecoveryCode(id, code);
-        if (ok) {
-            this.clearThrottle(key);
-        } else {
-            this.recordFailure(key, this.lockoutMaxFailures);
-        }
-        return ok;
+        return this.checkSecondFactor(user, clientIp, func(): bool {
+            return this.matchTotp(id, code, true) >= 0 || this.useRecoveryCode(id, code);
+        });
     }
 
-    /** Seconds until second-factor attempts are allowed again for the user, or 0. */
-    func twoFactorLockRemaining(any user): int {
-        return this.lockRemaining(this.throttleKey("totp", this.provider.idOf(user)));
+    /* Wrong codes count per user and per client address, like wrong passwords. */
+    func checkSecondFactor(any user, string clientIp, callable check): bool {
+        string key = this.throttleKey("totp", this.provider.idOf(user));
+        if (this.twoFactorLockRemaining(user, clientIp) > 0) {
+            return false;
+        }
+        bool ok = check() as bool;
+        if (ok) {
+            this.clearThrottle(key);
+            return true;
+        }
+        this.recordFailure(key, this.lockoutMaxFailures);
+        if (!clientIp.isEmpty()) {
+            this.recordFailure(this.ipKey(clientIp), this.ipMaxFailures);
+        }
+        return false;
+    }
+
+    /** Seconds until second-factor attempts are allowed again for the user, or this client address, or 0. */
+    func twoFactorLockRemaining(any user, string clientIp = ""): int {
+        return this.withIpLock(
+            this.lockRemaining(this.throttleKey("totp", this.provider.idOf(user))),
+            clientIp
+        );
     }
 
     /** Turns two-factor off after checking a current code or recovery code. */
-    func disableTwoFactor(any user, string code): bool {
-        if (!this.verifySecondFactor(user, code)) {
+    func disableTwoFactor(any user, string code, string clientIp = ""): bool {
+        if (!this.verifySecondFactor(user, code, clientIp)) {
             return false;
         }
         string id = this.provider.idOf(user);
@@ -1054,15 +1261,22 @@ export class AuthFlows {
                 continue;
             }
             codes.push(code);
-            this.sql().exec("INSERT INTO gebweb_auth_recovery_codes (user_id, code_hash) VALUES (?, ?)", userId, this.recoveryHash(code));
+            this.sql().exec(
+                "INSERT INTO gebweb_auth_recovery_codes (user_id, code_hash) VALUES (?, ?)",
+                userId,
+                this.recoveryHash(code)
+            );
         }
         return codes;
     }
 
     /** Replaces the user's recovery codes after checking a current TOTP code. */
-    func regenerateRecoveryCodes(any user, string code): ?list<string> {
+    func regenerateRecoveryCodes(any user, string code, string clientIp = ""): ?list<string> {
         string id = this.provider.idOf(user);
-        if (!this.hasTwoFactor(id) || this.matchTotp(id, code, true) < 0) {
+        if (!this.hasTwoFactor(id)) {
+            return null;
+        }
+        if (!this.checkSecondFactor(user, clientIp, func(): bool { return this.matchTotp(id, code, true) >= 0; })) {
             return null;
         }
         return this.newRecoveryCodes(id);
@@ -1070,10 +1284,7 @@ export class AuthFlows {
 
     /** How many unused recovery codes the user has. */
     func recoveryCodesRemaining(any user): int {
-        return this.sql().query(
-            "SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?",
-            this.provider.idOf(user)
-        ).all().length();
+        return this.sql().query("SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?", this.provider.idOf(user)).all().length();
     }
 
     func useRecoveryCode(string userId, string code): bool {
@@ -1090,7 +1301,11 @@ export class AuthFlows {
         }
         string spentHash = matched as string;
         let spent = this.sql().durable(func(txmod.StoreConnection sql): dict<string, any> {
-            return sql.exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ? AND code_hash = ?", userId, spentHash);
+            return sql.exec(
+                "DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ? AND code_hash = ?",
+                userId,
+                spentHash
+            );
         }) as dict<string, any>;
         return (spent["rowsAffected"] as int) == 1;
     }

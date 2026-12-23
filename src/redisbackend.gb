@@ -11,6 +11,7 @@ import http;
 import io;
 import json;
 import gebweb.bans as bansmod;
+import gebweb.rejection as rejection;
 import gebweb.waf as wafmod;
 import gebweb.config as configmod;
 
@@ -38,7 +39,9 @@ export class RedisPool {
         this.size = size;
         this.closed = false;
         this.free = ch.Channel<any>(size);
-        for (i in zrange(0, size)) { (this.free as ch.Channel<any>).send(null); }
+        for (i in zrange(0, size)) {
+            (this.free as ch.Channel<any>).send(null);
+        }
     }
 
     /* Closes idle connections now; one in use closes when it is returned. */
@@ -47,15 +50,21 @@ export class RedisPool {
         for (i in zrange(0, this.size)) {
             let slot = (this.free as ch.Channel<any>).tryRecv();
             if (slot != null) {
-                try { slot.close(); } catch (Error e) { }
+                try {
+                    slot.close();
+                } catch (Error e) {}
             }
         }
     }
 
     func connectOne(): any {
         let c = this.tls == null ? redis.connect(this.address) : redis.connect(this.address, {"tls": this.tls});
-        if (this.password != null) { c.auth(this.password as string); }
-        if (this.db != 0) { c.select(this.db); }
+        if (this.password != null) {
+            c.auth(this.password as string);
+        }
+        if (this.db != 0) {
+            c.select(this.db);
+        }
         return c;
     }
 
@@ -67,7 +76,9 @@ export class RedisPool {
         let slot = (this.free as ch.Channel<any>).recv();
         bool returned = false;
         try {
-            if (slot == null) { slot = this.connectOne(); }
+            if (slot == null) {
+                slot = this.connectOne();
+            }
             let result = fn(slot);
             if (this.closed) {
                 slot.close();
@@ -79,7 +90,11 @@ export class RedisPool {
             return result;
         } catch (Error e) {
             if (!returned) {
-                if (slot != null) { try { slot.close(); } catch (Error e2) { } }
+                if (slot != null) {
+                    try {
+                        slot.close();
+                    } catch (Error e2) {}
+                }
                 (this.free as ch.Channel<any>).trySend(null);
             }
             throw e;
@@ -173,9 +188,14 @@ export class RedisCacheStore {
         let p = this.pool;
         try {
             let raw = p.withClient(func(any c): any { return c.get(key); });
-            if (raw == null) { return null; }
+            if (raw == null) {
+                return null;
+            }
             return json.parse(raw as string);
-        } catch (Error e) { this.warn("get", e); return null; }
+        } catch (Error e) {
+            this.warn("get", e);
+            return null;
+        }
     }
 
     func set(string key, any value): void {
@@ -184,7 +204,9 @@ export class RedisCacheStore {
         string serialized = json.stringify(value);
         try {
             p.withClient(func(any c): any { return c.setex(key, t, serialized); });
-        } catch (Error e) { this.warn("set", e); }
+        } catch (Error e) {
+            this.warn("set", e);
+        }
     }
 
     /* Idempotency store interface: set with an explicit per-call TTL. */
@@ -193,14 +215,18 @@ export class RedisCacheStore {
         string serialized = json.stringify(value);
         try {
             p.withClient(func(any c): any { return c.setex(key, ttl, serialized); });
-        } catch (Error e) { this.warn("set", e); }
+        } catch (Error e) {
+            this.warn("set", e);
+        }
     }
 
     func delete(string key): void {
         let p = this.pool;
         try {
             p.withClient(func(any c): any { return c.del(key); });
-        } catch (Error e) { this.warn("delete", e); }
+        } catch (Error e) {
+            this.warn("delete", e);
+        }
     }
 
     func putIfAbsent(string key, any value, int ttl): bool {
@@ -208,16 +234,23 @@ export class RedisCacheStore {
         string payload = json.stringify(value);
         string ms = (ttl * 1000) as string;
         try {
-            let r = p.withClient(func(any c): any {
-                return c.eval(SET_NX_PX, [key], [payload, ms]);
-            });
+            let r = p.withClient(
+                func(any c): any { return c.eval(SET_NX_PX, [key], [payload, ms]); }
+            );
             return (r as int) == 1;
-        } catch (Error e) { this.warn("putIfAbsent", e); return false; }
+        } catch (Error e) {
+            this.warn("putIfAbsent", e);
+            return false;
+        }
     }
 
     func warn(string op, any e): void {
         string msg = "gebweb.redisCacheStore ${op}: redis error (failing open): ${e}";
-        if (this.logger != null) { (this.logger as callable)(msg); } else { io.println(msg); }
+        if (this.logger != null) {
+            (this.logger as callable)(msg);
+        } else {
+            io.println(msg);
+        }
     }
 }
 
@@ -247,9 +280,18 @@ export class RedisBanStore implements bansmod.BanStore {
 
     /* Guards call this per request, so a Redis outage lets requests through rather than failing them. */
     func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any> {
-        string entry = json.stringify({"guard": guard, "rule": rule, "reason": "", "hits": threshold});
+        string entry = json.stringify({
+            "guard": guard,
+            "rule": rule,
+            "reason": "",
+            "hits": threshold,
+        });
         try {
-            let count = this.run(BAN_OFFEND, [this.prefix + "offences:" + key, this.prefix + "ban:" + key, this.prefix + "index"], [guard, windowMs as string, threshold as string, entry, banMs as string, key]);
+            let count = this.run(
+                BAN_OFFEND,
+                [this.prefix + "offences:" + key, this.prefix + "ban:" + key, this.prefix + "index"],
+                [guard, windowMs as string, threshold as string, entry, banMs as string, key]
+            );
             if ((count as int) == 0) {
                 return null;
             }
@@ -261,7 +303,11 @@ export class RedisBanStore implements bansmod.BanStore {
     }
 
     func ban(string key, dict<string, any> entry, int banMs): void {
-        this.run(BAN_SET, [this.prefix + "ban:" + key, this.prefix + "index"], [json.stringify(entry), banMs as string, key]);
+        this.run(BAN_SET, [this.prefix + "ban:" + key, this.prefix + "index"], [
+            json.stringify(entry),
+            banMs as string,
+            key,
+        ]);
     }
 
     func get(string key): ?dict<string, any> {
@@ -271,7 +317,11 @@ export class RedisBanStore implements bansmod.BanStore {
                 return null;
             }
             let parts = reply as list<any>;
-            return bansmod.describe(key, json.parse(parts[0] as string) as dict<string, any>, parts[1] as int);
+            return bansmod.describe(
+                key,
+                json.parse(parts[0] as string) as dict<string, any>,
+                parts[1] as int
+            );
         } catch (Error e) {
             this.warn("get", e);
             return null;
@@ -286,7 +336,13 @@ export class RedisBanStore implements bansmod.BanStore {
         let flat = this.run(BAN_LIST, [this.prefix + "index"], [this.prefix + "ban:"]) as list<any>;
         list<dict<string, any>> out = [];
         for (let int i = 0; i + 2 < flat.length(); i = i + 3) {
-            out.push(bansmod.describe(flat[i] as string, json.parse(flat[i + 1] as string) as dict<string, any>, flat[i + 2] as int));
+            out.push(
+                bansmod.describe(
+                    flat[i] as string,
+                    json.parse(flat[i + 1] as string) as dict<string, any>,
+                    flat[i + 2] as int
+                )
+            );
         }
         return out.sortBy(func(dict<string, any> e): string { return e["key"] as string; });
     }
@@ -301,7 +357,11 @@ export class RedisBanStore implements bansmod.BanStore {
 
     func warn(string op, any e): void {
         string msg = "gebweb.RedisBanStore ${op}: redis error (failing open): ${e}";
-        if (this.logger != null) { (this.logger as callable)(msg); } else { io.println(msg); }
+        if (this.logger != null) {
+            (this.logger as callable)(msg);
+        } else {
+            io.println(msg);
+        }
     }
 }
 
@@ -313,7 +373,21 @@ let TOKEN_BUCKET = "if redis.replicate_commands then redis.replicate_commands() 
  * keyFn (default clientIp), message, failOpen (default true), prefix ("rl:"), logger. */
 export func redisRateLimit(dict<string, any> opts): callable {
     string label = "redisRateLimit";
-    wafmod.rejectUnknownOptions(label, opts, ["address", "burst", "db", "failOpen", "keyFn", "logger", "message", "password", "perSecond", "pool", "poolSize", "prefix", "tls"]);
+    wafmod.rejectUnknownOptions(label, opts, [
+        "address",
+        "burst",
+        "db",
+        "failOpen",
+        "keyFn",
+        "logger",
+        "message",
+        "password",
+        "perSecond",
+        "pool",
+        "poolSize",
+        "prefix",
+        "tls",
+    ]);
     if (opts.contains("pool") && !(opts["pool"] instanceof RedisPool)) {
         throw ValueError(label + ": pool must be a RedisPool");
     }
@@ -329,10 +403,10 @@ export func redisRateLimit(dict<string, any> opts): callable {
     string message = wafmod.optionString(label, opts, "message", "rate limit exceeded");
     bool failOpen = (opts.get("failOpen") ?? true) as bool;
     any logger = wafmod.optionCallable(label, opts, "logger");
-    callable keyFn = func(any request): string {
-        return wafmod.networkKey(request.clientIp());
-    };
-    if (opts.contains("keyFn")) { keyFn = wafmod.optionCallable(label, opts, "keyFn") as callable; }
+    callable keyFn = func(any request): string { return wafmod.networkKey(request.clientIp()); };
+    if (opts.contains("keyFn")) {
+        keyFn = wafmod.optionCallable(label, opts, "keyFn") as callable;
+    }
     /* Optional pool key: pass a pre-built RedisPool to share across backends. */
     let pool = opts.contains("pool") ? (opts["pool"] as RedisPool) : RedisPool(opts);
     /* Capture pool/perSecond/burst/prefix/message/failOpen/logger/keyFn for closure. */
@@ -351,12 +425,22 @@ export func redisRateLimit(dict<string, any> opts): callable {
             let allowed = _pool.withClient(func(any c): any {
                 return c.eval(TOKEN_BUCKET, [key], [_ps as string, _burst as string, "1"]);
             }) as int;
-            if (allowed == 0) { return rlResponse(_message, 429); }
+            if (allowed == 0) {
+                rejection.reject(request, "rateLimit", "exceeded", 429);
+                return rlResponse(_message, 429);
+            }
             return null;
         } catch (Error e) {
             string m = "gebweb.redisRateLimit: redis error: ${e}";
-            if (_logger != null) { (_logger as callable)(m); } else { io.println(m); }
-            if (_failOpen) { return null; }
+            if (_logger != null) {
+                (_logger as callable)(m);
+            } else {
+                io.println(m);
+            }
+            if (_failOpen) {
+                return null;
+            }
+            rejection.reject(request, "rateLimit", "backend_unavailable", 503);
             return rlResponse("service unavailable", 503);
         }
     };
@@ -369,6 +453,8 @@ func rlResponse(string message, int status): http.Response {
         "status": status,
         "detail": message,
     }, status).withHeader("Content-Type", "application/problem+json");
-    if (status == 429) { r = r.withHeader("Retry-After", "1"); }
+    if (status == 429) {
+        r = r.withHeader("Retry-After", "1");
+    }
     return r;
 }

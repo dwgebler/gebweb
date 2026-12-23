@@ -62,30 +62,36 @@ class WafTest extends test.Test {
 
     @test
     func denyIpBlocks(): void {
-        let client = gebweb.TestClient(this.wafApp({
-            "denyIps": ["203.0.113.0/24"],
-            "keyFn": headerKeyFn,
-        }));
+        let client = gebweb.TestClient(
+            this.wafApp({
+                "denyIps": ["203.0.113.0/24"],
+                "keyFn": headerKeyFn,
+            })
+        );
         let r = client.request("GET", "/ok", null, {"X-Client-Ip": "203.0.113.9"});
         this.assertEquals(403, r.status);
     }
 
     @test
     func denyIpMissDoesNotBlock(): void {
-        let client = gebweb.TestClient(this.wafApp({
-            "denyIps": ["203.0.113.0/24"],
-            "keyFn": headerKeyFn,
-        }));
+        let client = gebweb.TestClient(
+            this.wafApp({
+                "denyIps": ["203.0.113.0/24"],
+                "keyFn": headerKeyFn,
+            })
+        );
         let r = client.request("GET", "/ok", null, {"X-Client-Ip": "203.0.114.1"});
         this.assertEquals(200, r.status);
     }
 
     @test
     func allowIpBypassesRules(): void {
-        let client = gebweb.TestClient(this.wafApp({
-            "allowIps": ["10.0.0.0/8"],
-            "keyFn": headerKeyFn,
-        }));
+        let client = gebweb.TestClient(
+            this.wafApp({
+                "allowIps": ["10.0.0.0/8"],
+                "keyFn": headerKeyFn,
+            })
+        );
         /* malicious payload but IP is allowlisted: must pass */
         let r = client.request("GET", "/ok?q=1' OR 1=1 --", null, {"X-Client-Ip": "10.1.2.3"});
         this.assertEquals(200, r.status);
@@ -115,10 +121,14 @@ class WafTest extends test.Test {
     @test
     func logModeDoesNotBlock(): void {
         let hits = store.Store();
-        let client = gebweb.TestClient(this.wafApp({
-            "mode": "log",
-            "onBlock": func(any req, any m): void { hits.incr("n"); },
-        }));
+        let client = gebweb.TestClient(
+            this.wafApp({
+                "mode": "log",
+                "onBlock": func(any req, any m): void {
+                    hits.incr("n");
+                },
+            })
+        );
         let r = client.request("GET", "/ok?q=1' OR 1=1 --", null, {});
         this.assertEquals(200, r.status);
         this.assertTrue((hits.get("n") as int) >= 1);
@@ -126,10 +136,12 @@ class WafTest extends test.Test {
 
     @test
     func banEscalatesRepeatOffender(): void {
-        let client = gebweb.TestClient(this.wafApp({
-            "ban": {"threshold": 2, "banSeconds": 3600},
-            "keyFn": headerKeyFn,
-        }));
+        let client = gebweb.TestClient(
+            this.wafApp({
+                "ban": {"threshold": 2, "banSeconds": 3600},
+                "keyFn": headerKeyFn,
+            })
+        );
         let ip = {"X-Client-Ip": "1.2.3.4"};
         /* two blocked requests reach the threshold */
         client.request("GET", "/ok?q=1' OR 1=1 --", null, ip);
@@ -141,9 +153,7 @@ class WafTest extends test.Test {
 
     @test
     func blockedHeaderBlocks(): void {
-        let client = gebweb.TestClient(this.wafApp({
-            "blockedHeaders": ["x-attack-header"],
-        }));
+        let client = gebweb.TestClient(this.wafApp({"blockedHeaders": ["x-attack-header"]}));
         let r = client.request("GET", "/ok", null, {"X-Attack-Header": "evil"});
         this.assertEquals(403, r.status);
     }
@@ -187,11 +197,9 @@ class WafTest extends test.Test {
     func onBlockReportsRuleSetName(): void {
         let captured = store.Store();
         let app = gebweb.app([WafEchoController()]);
-        gebweb.before(app, gebweb.waf({
-            "onBlock": func(any req, any m): void {
-                captured.set("rule", (m as dict<string, any>)["rule"]);
-            },
-        }));
+        gebweb.before(app, gebweb.waf({"onBlock": func(any req, any m): void {
+            captured.set("rule", (m as dict<string, any>)["rule"]);
+        }}));
         let client = gebweb.TestClient(app);
 
         client.request("GET", "/ok?q=1' OR 1=1 --", null, {});

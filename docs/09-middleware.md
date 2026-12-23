@@ -110,7 +110,7 @@ run. Register them during startup.
 | `name` | none | Lets earlier middleware skip this one. |
 
 Framework middleware has fixed priorities, from `requestContext` at 1100 down
-to `profilerBar` at 100, listed under
+to `tenant` at 200, listed under
 [middleware order](29-services-yaml.md#middleware-order). Application
 middleware without a priority runs inside all of it. A priority between two
 framework entries places middleware between them: 950 runs after
@@ -248,8 +248,13 @@ in code. The sections go in `config/services.yaml`, and `cors`, `rateLimit`,
 ### CORS
 
 Browsers block a page from calling an API on another origin unless the API
-allows it with CORS headers. For requests with a JSON body or custom headers,
-the browser first sends an `OPTIONS` preflight; `gebweb.cors` answers it:
+allows it with CORS headers. By default an app sends no CORS headers, so only
+pages on the API's own origin can call it from a browser. Configure CORS when
+a front end on another origin, such as `https://app.example.com` calling
+`https://api.example.com`, must call the API.
+
+For requests with a JSON body or custom headers, the browser first sends an
+`OPTIONS` preflight; `gebweb.cors` answers it:
 
 <!-- doctest:run -->
 ```gb
@@ -295,43 +300,68 @@ Output:
 200 GET,POST
 ```
 
+A preflight is an `OPTIONS` request carrying both an `Origin` and an
+`Access-Control-Request-Method` header. Any other `OPTIONS` request goes on to
+the routes as if CORS were not configured: an `@Options` route answers it, or
+the automatic `OPTIONS` answer with `Allow`, or 405 when that is off.
+
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `origin` | `"*"` | The allowed origin, sent as `Access-Control-Allow-Origin`, or a list of allowed origins. |
+| `origin` | required | The allowed origin, sent as `Access-Control-Allow-Origin`, or a list of allowed origins; `"*"` allows any origin. |
 | `methods` | `GET,POST,PUT,PATCH,DELETE,OPTIONS` | Allowed methods. |
 | `headers` | `Content-Type,Authorization` | Allowed request headers. |
 | `credentials` | `false` | Send `Access-Control-Allow-Credentials: true`, allowing cookies. |
-| `maxAge` | none | Seconds the browser may cache a preflight answer. |
+| `maxAge` | none | Seconds, 0 to 86400, the browser may cache a preflight answer. |
 
-With a list, a request whose `Origin` is in the list gets it back as
-`Access-Control-Allow-Origin`; any other origin gets no CORS headers, so the
-browser blocks the call. Each listed origin is `scheme://host[:port]` without a
-path, as browsers send it. The response carries `Vary: Origin`, so caches keep
-one copy per origin. `credentials: true` needs explicit origins, since browsers
-refuse credentials with `*`. An unknown option, a wrong type or an invalid
-origin raises `ValueError` when `gebweb.cors` is called. For CORS on some
-routes only, see [Per-route overrides](#per-route-overrides).
+- **Several origins.** With a list, a request whose `Origin` is in the list
+  gets it back as `Access-Control-Allow-Origin`; any other origin gets no
+  CORS headers, so the browser blocks the call. The response carries
+  `Vary: Origin`, so caches keep one copy per origin.
+- **Origin format.** A single origin other than `"*"`, and each listed
+  origin, is `scheme://host[:port]` with an `http` or `https` scheme and no
+  path or wildcard, as browsers send it. `"null"`, a trailing slash and
+  `https://*.example.com` raise `ValueError`.
+- **Cookies.** `credentials: true` needs explicit origins, since browsers
+  refuse credentials with `*`.
+- **Mistakes fail at startup.** A missing `origin`, an unknown option, a
+  wrong type or an invalid origin raises `ValueError` when `gebweb.cors` is
+  called. The `cors` section, `useCors` and `@Cors` raise the same way, so a
+  `@Cors` without an origin stops `gebweb.app`.
 
-The `cors` section, or `gebweb.useCors(app, opts)`, installs the same policy
-ahead of the request guards, at priority 850: a preflight is answered before
-the abuse guard, rate limit and WAF see it, and their 403 and 429 refusals
-carry the CORS headers, so a browser client can read them. The origin can come
-from the environment:
+For CORS on some routes only, see [Per-route overrides](#per-route-overrides).
+
+For an app-wide policy, prefer the `cors` section, or
+`gebweb.useCors(app, opts)`, over `gebweb.cors`. It takes the same options
+and installs the policy ahead of the request guards, at priority 850: a
+preflight is answered before the abuse guard, rate limit and WAF see it, and
+their 403 and 429 refusals carry the CORS headers, so a browser client can
+read them.
+
+The section can be switched on and given its origin from the environment.
+With `CORS_ENABLED` unset it stays off and sends no CORS headers:
 
 ```yaml
 cors:
-  origin: "%env(CORS_ORIGIN:-*)%"
+  enabled: "%env(bool:CORS_ENABLED:-false)%"
+  origin: "%env(CORS_ORIGIN)%"
   credentials: false
   maxAge: 600
 ```
 
 ### Security headers
 
-`gebweb.securityHeaders({})` adds `X-Content-Type-Options: nosniff`,
+Every app already sends security headers without any configuration:
+`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, a baseline
+Content-Security-Policy with a per-request nonce and, on HTTPS requests
+outside `dev`, HSTS. Tune or switch them off with the `security` section; see
+[Security](27-security.md#defaults). The `csp` policy is read when the app is
+set up; changing the dict afterwards has no effect.
+
+`gebweb.securityHeaders({})` is a lower-level middleware for code that
+registers headers itself. It adds `X-Content-Type-Options: nosniff`,
 `X-Frame-Options: DENY` and `Referrer-Policy: strict-origin-when-cross-origin`;
-`extra` adds or replaces headers. For a full policy including CSP with
-per-request nonces and HSTS, use the `security` section from
-[Security headers](27-security.md) instead.
+its `extra` option, a dict of header names to values, adds or replaces
+headers.
 
 ### Request ids and correlation
 
@@ -392,13 +422,28 @@ and not compressed; precompress static assets instead
 
 ### ETags
 
-An `etag` section tags 2xx responses
-with a SHA-256 ETag and answers a GET or HEAD whose `If-None-Match` matches
-with an empty 304. Keys and options:
-`minBytes` (default 0) and `maxBytes` (default 1048576) bound which bodies are
-hashed, and `weak` (default `true`) chooses weak or strong tags. Responses
-that already carry an ETag are left alone. `gebweb.etag(opts)` is the same as
-a middleware to register with `gebweb.use`.
+ETags let a browser or client revalidate a response it already holds and get
+an empty 304 when nothing changed, saving the body transfer. They are off by
+default. An `etag` section tags every 2xx response with a SHA-256 ETag and
+answers a GET or HEAD whose `If-None-Match` matches with an empty 304:
+
+```yaml
+etag:
+  minBytes: 256
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `minBytes` | `0` | Bodies smaller than this, in bytes, are not tagged. |
+| `maxBytes` | `1048576` | Bodies larger than this are not tagged, so large bodies are not hashed. |
+| `weak` | `true` | `true` sends weak tags (`W/"..."`), `false` strong ones. |
+
+`If-None-Match` can list several tags or be `*`, and a weak tag matches the
+strong tag with the same value. Responses that already carry an ETag are left
+alone, and an empty body is not tagged.
+
+`gebweb.etag(opts)` is the same middleware for code: it takes the same keys
+and behaves the same way. Register it with `gebweb.use(app, gebweb.etag({"minBytes": 256}))`.
 
 ### Server timing
 
@@ -440,13 +485,17 @@ gebweb.before(app, gebweb.rateLimit({"perSecond": 20, "burst": 40}));
 | `message` | `"rate limit exceeded"` | The 429 `detail`. |
 
 An unknown option or a value out of range raises `ValueError` when
-`gebweb.rateLimit` is called. The default key is the client IP as resolved through `trustedProxies`, so a
-direct client cannot spoof it with `X-Forwarded-For`; IPv6 clients share a
-bucket per /64 network, since one host usually controls a whole /64.
-`gebweb.middleware.rateLimitClientKey(ip)` returns that default key for a
-custom `keyFn` to build on. Idle buckets are swept, so memory stays bounded.
-Refills are timed on the process's monotonic clock, so a system clock
-adjustment cannot refill or starve a bucket early.
+`gebweb.rateLimit` is called.
+
+- **Who shares a bucket.** The default key is the client IP as resolved
+  through `trustedProxies`, so a direct client cannot spoof it with
+  `X-Forwarded-For`. IPv6 clients share a bucket per /64 network, since one
+  host usually controls a whole /64. `gebweb.middleware.rateLimitClientKey(ip)`
+  returns that default key for a custom `keyFn` to build on, for example to
+  limit per API key instead.
+- **Memory.** Idle buckets are swept, so memory stays bounded.
+- **Clock.** Refills are timed on the process's monotonic clock, so a system
+  clock adjustment cannot refill or starve a bucket early.
 
 Each process keeps its own buckets. With several instances, use
 `gebweb.redisRateLimit`, which keeps the buckets in Redis so the limit applies
@@ -499,7 +548,7 @@ gebweb.before(app, gebweb.abuseGuard({"threshold": 1, "banSeconds": 3600}));
 ```
 
 Probes match on path segment boundaries, against the path and the raw path
-decoded once; cross-site and subresource requests never count. See
+decoded once; `no-cors` subresource requests never count. See
 [The abuse guard](27a-waf.md#the-abuse-guard) for the matching rules, the
 options and the built-in probe list.
 
@@ -628,11 +677,26 @@ class AdminController {
 
 - A method decorator replaces the class one for that route.
 - A class `@RateLimit` gives each route its own bucket at that rate.
-- `@Cors` takes the same options as `gebweb.cors`; each `@Cors` route also
-  answers its preflight unless the app declares an `@Options` route for it.
-- Class decorators are not inherited; a subclass repeats them.
+- `@Cors` takes the same options as `gebweb.cors`, `origin` included; each
+  `@Cors` route also answers its preflight unless the app declares an
+  `@Options` route for it. Other `OPTIONS` requests to the path are handled as
+  if `@Cors` were absent.
 - They add to app-wide middleware: a global `rateLimit` of 100 per second and
   `@RateLimit(5, 10)` on `/login` both apply.
+
+In a controller hierarchy:
+
+- A subclass inherits `@RateLimit`, `@AuthRateLimit`, `@MaxBody`, `@Waf`,
+  `@Cors` and `@ValidSignature` from the nearest class it extends that
+  carries them, in any module and at any depth. The subclass's own instance
+  replaces the parent's, and a method decorator still replaces the class one.
+- Other class policy decorators, such as `@Transactional`, `@CsrfExempt`,
+  `@Middleware`, `@Deprecated` and `@Feature`, are not inherited; a subclass
+  repeats them.
+- Auth gates (`@Auth`, `@RequiresRole` and the others) are inherited; see
+  [Gating routes](08-auth.md#gating-routes).
+- An `@ApiResource` class inherits none of these policy decorators: only the
+  ones on the resource class itself apply to its generated routes.
 
 `@Middleware(SomeClass, ...)` on a controller or method runs
 [middleware classes](#middleware-classes) for those routes only, after
@@ -682,6 +746,113 @@ Output:
 200
 ```
 
+## Finding out why a request was refused
+
+A 403 or 429 in a log does not say which guard answered.
+`request.rejection()` does: it returns a `gebweb.Rejection` with a `source`,
+a `code`, the `status` and an optional `detail`, or `null` when nothing
+refused the request. Read it in after-middleware:
+
+<!-- doctest:code-config a self-contained program with no project files -->
+<!-- doctest:run -->
+```gb
+import gebweb;
+import http;
+import io;
+
+@Controller("/orders")
+class OrderController {
+    @Post("")
+    func place(): dict<string, any> {
+        return {"placed": true};
+    }
+
+    @Get("/{id}")
+    func show(int id): dict<string, any> {
+        throw gebweb.forbidden("not your order");
+    }
+}
+
+let app = gebweb.app();
+gebweb.useCsrf(app, {"secret": "0123456789abcdefghijklmnopqrstuvwxyz"});
+gebweb.before(app, func(gebweb.Request request): any {
+    if (request.header("X-Region") != "blocked") {
+        return null;
+    }
+    gebweb.reject(request, "region", "not_served", 451, "region blocked");
+    return http.response("Not available here", 451);
+});
+gebweb.use(app, func(gebweb.Request request, http.Response response): http.Response {
+    let rejection = request.rejection();
+    if (rejection != null) {
+        let r = rejection as gebweb.Rejection;
+        io.println(
+            "${request.method()} ${request.path()} ${r.status} ${r.source}/${r.code} ${r.detail}".trim()
+        );
+    }
+    return response;
+});
+
+let client = gebweb.TestClient(app);
+client.post("/orders", {});
+client.get("/orders/7");
+client.request("GET", "/orders/7", null, {"X-Region": "blocked"});
+```
+
+Output:
+
+```text
+POST /orders 403 csrf/cookie_missing
+GET /orders/7 403 handler/forbidden not your order
+GET /orders/7 451 region/not_served region blocked
+```
+
+`gebweb.reject(request, source, code, status, detail = "")` records a reason
+for a guard of your own. It only records: the guard still returns its
+response. When a request is recorded more than once, the last call wins.
+Neither the code nor `detail` is added to the response, and the built-in
+guards never put tokens, cookies or credentials in `detail`.
+
+| Source | Codes |
+|--------|-------|
+| `csrf` | `cookie_missing`, `cookie_invalid`, `cookie_expired`, `session_mismatch`, `token_missing`, `token_invalid`, `token_expired`, `token_mismatch` |
+| `auth` | `unauthenticated` (`detail` is `absent` when no credentials were sent and `rejected` when they were refused), `role`, `permission` and `policy` (`detail` names what was required), `email_unverified` |
+| `rateLimit` | `exceeded`; `backend_unavailable` when `redisRateLimit` refuses because Redis is down |
+| `waf` | `blocked` (`detail` is the rule name), `banned` |
+| `abuseGuard` | `ban_started` for the request that triggered the ban, `banned` for later ones |
+| `maxBody` | `too_large` |
+| `signedUrl` | `missing`, `invalid`, `expired` |
+| `admission` | `overloaded` |
+| `handler` | `unauthenticated` or `forbidden`, for a thrown HTTP 401 or 403 that nothing else explained; `detail` is its message |
+
+`status` is the status of the refusal. An authentication failure handler or
+login redirect may send the client a different one.
+
+The app-wide body limit (`useMaxBodyBytes`) and
+[admission control](#admission-control) answer before any middleware runs. Read
+those from a [`request.finish`](19-events.md#framework-lifecycle-events)
+listener, which also sees every other rejection:
+
+<!-- doctest:fragment context=app -->
+```gb
+gebweb.on(app, "request.finish", func(gebweb.Event event): void {
+    let rejection = (event.payload["request"] as gebweb.Request).rejection();
+    if (rejection != null) {
+        let r = rejection as gebweb.Rejection;
+        io.println("${r.source}/${r.code}");
+    }
+});
+```
+
+Not recorded: other 4xx errors such as 404 and 422, failed sign-ins and
+lockouts on the [authentication pages](40-authentication.md), and the access
+checks on the docs, metrics and MCP endpoints. A request refused by the
+server itself, such as a connection on the blocklist, never reaches the app.
+
+With metrics enabled, refusals are also counted in
+[`gebweb_rejections_total`](32-health-checks.md), and the
+[profiler](36-profiler-bar.md#panels) lists them in its security panel.
+
 ## Middleware, events and authentication
 
 Middleware shapes requests and responses; events observe the request
@@ -729,7 +900,9 @@ its section, and `gebweb doctor` reports the section it overrides. See
 | `gebweb.onRequestEnd(app, fn)` | Finalizer after every request: `fn(dict<string, any> request)`. |
 | `requestContext`, `etag`, `serverTiming`, `admissionControl` sections | Framework middleware; the `use*` calls of the same names replace them in code. |
 | `gebweb.useAdmissionControl(app, opts)` | Concurrency limit in code: `maxConcurrent`, `onOverload`. |
+| `req.rejection()` | Why the request was refused, as a `gebweb.Rejection` (`source`, `code`, `status`, `detail`), or `null`. |
+| `gebweb.reject(request, source, code, status, detail = "")` | Records why a guard is refusing the request; the caller returns the response. |
 | `gebweb.requestLogger(req)` | Logger carrying the request id. |
 | `gebweb.measureTiming(request, label, fn)` / `gebweb.recordTiming(request, label, ms)` | Server timing entries; pass `req.toDict()`. |
 | Factories | `cors`, `securityHeaders`, `requestId`, `requestLog`, `compress`, `etag`, `rateLimit`, `redisRateLimit`, `abuseGuard`, `waf`, on `gebweb` and `gebweb.middleware`. |
-| Decorators | `@RateLimit(perSecond, burst)`, `@Cors(opts)`, `@MaxBody(bytes)`, `@Middleware(opts)` on a middleware class, `@Middleware(Class, ...)` on a controller or method. |
+| Decorators | `@RateLimit(perSecond, burst)`, `@AuthRateLimit` (see [Authentication](40-authentication.md#configuration)), `@Cors(opts)`, `@MaxBody(bytes)`, `@Middleware(opts)` on a middleware class, `@Middleware(Class, ...)` on a controller or method. |

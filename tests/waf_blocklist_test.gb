@@ -36,14 +36,24 @@ class WafBlocklistTest extends test.Test {
     func serve(callable middleware, any blocklist): http.ServerHandle {
         let app = gebweb.app([BlocklistEchoController()]);
         gebweb.before(app, middleware);
-        return gebweb.listen(app, "127.0.0.1:0", {"ipBlocklist": blocklist, "trustedProxies": ["127.0.0.1/32"]});
+        return gebweb.listen(app, "127.0.0.1:0", {
+            "ipBlocklist": blocklist,
+            "trustedProxies": ["127.0.0.1/32"],
+        });
     }
 
     @tag("integration")
     @test
     func wafBansReachTheConnectionBlocklist(): void {
         let blocklist = net.ipSet();
-        let server = this.serve(gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60}, "blocklist": blocklist, "logger": func(string line): void {}}), blocklist);
+        let server = this.serve(
+            gebweb.waf({
+                "ban": {"threshold": 1, "banSeconds": 60},
+                "blocklist": blocklist,
+                "logger": func(string line): void {},
+            }),
+            blocklist
+        );
         let base = "http://${http.serverAddr(server)}";
         let attack = this.status(base + "/ok?q=%3Cscript%3Ealert(1)%3C/script%3E", "198.51.100.20");
         let banned = this.status(base + "/ok", "198.51.100.20");
@@ -59,7 +69,10 @@ class WafBlocklistTest extends test.Test {
     @test
     func abuseGuardBansReachTheConnectionBlocklist(): void {
         let blocklist = net.ipSet();
-        let server = this.serve(gebweb.abuseGuard({"threshold": 1, "banSeconds": 60, "blocklist": blocklist}), blocklist);
+        let server = this.serve(
+            gebweb.abuseGuard({"threshold": 1, "banSeconds": 60, "blocklist": blocklist}),
+            blocklist
+        );
         let base = "http://${http.serverAddr(server)}";
         let probe = this.status(base + "/.env", "203.0.113.5");
         let banned = this.status(base + "/ok", "203.0.113.5");
@@ -76,7 +89,9 @@ class WafBlocklistTest extends test.Test {
         registry.attach(blocklist);
         registry.ban("api-key-123", 60);
         registry.ban("192.0.2.1", 60);
-        this.assertThrows(func(): void { registry.ban("", 60); });
+        this.assertThrows(func(): void {
+            registry.ban("", 60);
+        });
         this.assertEquals(1, blocklist.size());
         this.assertTrue(blocklist.contains("192.0.2.1"));
     }

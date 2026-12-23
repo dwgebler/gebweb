@@ -1,0 +1,146 @@
+/**
+ * @title Serve-mode adapter
+ * @summary serveHandler, serveOptions and stopServing give a `geblang serve`
+ * entry the app's dispatcher, listen options and shutdown.
+ */
+import test;
+import gebweb;
+import json;
+import sys;
+import fixtures.log_capture as logcap;
+
+@Controller("/serve-mode")
+class ServeModeController {
+    int calls = 0;
+
+    @Get("")
+    func index(): dict<string, any> {
+        this.calls = this.calls + 1;
+        return {"calls": this.calls};
+    }
+}
+
+func serveModeRequest(): dict<string, any> {
+    return {"method": "GET", "path": "/serve-mode", "headers": {}, "query": "", "body": ""};
+}
+
+class ServeModeAdapterTest extends test.Test {
+    @test
+    func serveHandlerStartsTheAppAndDispatchesToOneSharedController(): void {
+        let app = gebweb.app([ServeModeController]);
+
+        let handle = gebweb.serveHandler(app);
+        let first = handle(serveModeRequest()) as dict<string, any>;
+        let second = handle(serveModeRequest()) as dict<string, any>;
+        gebweb.stopServing(app);
+
+        this.assertEquals(200, first["status"]);
+        this.assertEquals({"calls": 1}, json.parse(first["body"] as string));
+        this.assertEquals({"calls": 2}, json.parse(second["body"] as string));
+    }
+
+    @test
+    func serveOptionsShareTheHandlerAndTakeTrustedProxiesFromTheEnvironment(): void {
+        let app = gebweb.app([]);
+        let saved = sys.getenv("GEBWEB_TRUSTED_PROXIES");
+        sys.setenv("GEBWEB_TRUSTED_PROXIES", "10.0.0.0/8, 127.0.0.1");
+        dict<string, any> opts = {};
+        try {
+            opts = gebweb.serveOptions(app);
+        } finally {
+            sys.setenv("GEBWEB_TRUSTED_PROXIES", (saved ?? "") as string);
+        }
+
+        this.assertEquals(true, opts["shareHandler"]);
+        this.assertEquals(["10.0.0.0/8", "127.0.0.1"], opts["trustedProxies"]);
+        this.assertFalse(opts.contains("tls"));
+    }
+
+    @test
+    func serveOptionsWithoutTheEnvironmentLeaveTrustedProxiesUnset(): void {
+        let app = gebweb.app([]);
+        let saved = sys.getenv("GEBWEB_TRUSTED_PROXIES");
+        sys.setenv("GEBWEB_TRUSTED_PROXIES", "");
+        dict<string, any> opts = {};
+        try {
+            opts = gebweb.serveOptions(app);
+        } finally {
+            sys.setenv("GEBWEB_TRUSTED_PROXIES", (saved ?? "") as string);
+        }
+
+        this.assertFalse(opts.contains("trustedProxies"));
+    }
+
+    @test
+    func serveHandlerWarnsAboutListenerVariablesItIgnores(): void {
+        let app = gebweb.app([]);
+        let capture = logcap.Capture();
+        gebweb.useLogger(app, capture.handle);
+        let saved = sys.getenv("GEBWEB_PORT");
+        sys.setenv("GEBWEB_PORT", "9999");
+        try {
+            gebweb.serveHandler(app);
+        } finally {
+            sys.setenv("GEBWEB_PORT", (saved ?? "") as string);
+            gebweb.stopServing(app);
+        }
+
+        let message = "geblang serve ignores GEBWEB_PORT; use its --host, --port and HTTPS flags";
+        this.assertEquals(message, capture.messages()[0]);
+        this.assertEquals("warn", capture.levelOf(message));
+    }
+
+    @test
+    func serveHandlerWithoutListenerVariablesDoesNotWarn(): void {
+        let app = gebweb.app([]);
+        let capture = logcap.Capture();
+        gebweb.useLogger(app, capture.handle);
+        let saved = sys.getenv("GEBWEB_PORT");
+        sys.setenv("GEBWEB_PORT", "");
+        try {
+            gebweb.serveHandler(app);
+        } finally {
+            sys.setenv("GEBWEB_PORT", (saved ?? "") as string);
+            gebweb.stopServing(app);
+        }
+
+        this.assertTrue(capture.messages()[0].startsWith("discovery wired"));
+    }
+
+    @test
+    func stopServingRunsShutdownHooksOnce(): void {
+        let app = gebweb.app([]);
+        list<string> ran = [];
+        gebweb.onShutdown(app, "resource", func(): void {
+            ran.push("closed");
+        });
+        gebweb.serveHandler(app);
+
+        gebweb.stopServing(app);
+        gebweb.stopServing(app);
+
+        this.assertEquals(["closed"], ran);
+        this.assertTrue(gebweb.isDraining(app));
+    }
+
+    @test
+    func stopServingThrowsWhenAShutdownHookFails(): void {
+        let app = gebweb.app([]);
+        let capture = logcap.Capture();
+        gebweb.useLogger(app, capture.handle);
+        gebweb.onShutdown(app, "failing", func(): void {
+            throw RuntimeError("boom");
+        });
+        gebweb.serveHandler(app);
+
+        string thrown = "";
+        try {
+            gebweb.stopServing(app);
+        } catch (RuntimeError e) {
+            thrown = e.message;
+        }
+
+        this.assertEquals("gebweb: shutdown had problems; see the log above", thrown);
+        this.assertEquals("error", capture.levelOf("shutdown hook \"failing\" failed: boom"));
+    }
+}

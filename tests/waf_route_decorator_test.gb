@@ -1,9 +1,10 @@
 /**
  * @title The @Waf route decorator
  * @summary @Waf narrows the WAF for the route the router would serve;
- * controller and handler options combine; the section and useWaf read it,
+ * a handler's options replace the controller's; the section and useWaf read it,
  * the factory opts in with routes: app; bad options name the route.
  */
+import http;
 import test;
 import io;
 import gebweb;
@@ -75,6 +76,7 @@ class Pages {
     }
 }
 
+@Public
 @ApiResource("/notes", {"operations": ["GET_ONE"]})
 class Note {
     string id;
@@ -100,6 +102,26 @@ class NoteRepo implements repository.Repository<Note> {
     }
 
     func delete(string id): void {}
+}
+
+@Controller("/")
+class RootImports {
+    @Post("/import")
+    @Waf({"skip": ["xss"]})
+    func importData(): string {
+        return "imported";
+    }
+
+    @Post("/notes")
+    func notes(): string {
+        return "noted";
+    }
+
+    @Get("/")
+    @Waf({"skip": ["xss"]})
+    func home(): string {
+        return "home";
+    }
 }
 
 class BadRule {
@@ -146,14 +168,16 @@ class WafRouteDecoratorTest extends test.Test {
     }
 
     @test
-    func controllerAndHandlerOptionsCombine(): void {
+    func aHandlerWafReplacesTheControllers(): void {
         let client = gebweb.TestClient(this.quiet(gebweb.app([Docs], {"docs": false})));
 
         let skipped = client.get("/docs/intro?" + XSS).status;
-        let logged = client.get("/docs/intro?" + SQLI).status;
+        let notLogged = client.get("/docs/intro?" + SQLI).status;
+        let classOnly = client.request("POST", "/docs/intro?" + SQLI, null, {}).status;
 
         this.assertEquals(200, skipped);
-        this.assertEquals(200, logged);
+        this.assertEquals(403, notLogged);
+        this.assertEquals(200, classOnly);
     }
 
     @test
@@ -178,6 +202,25 @@ class WafRouteDecoratorTest extends test.Test {
 
         this.assertEquals(403, staticXss);
         this.assertEquals(200, paramXss);
+    }
+
+    @test
+    func aRootControllerPrefixKeepsItsRoutePolicyWhenServed(): void {
+        let app = gebweb.app([RootImports], {"docs": false});
+        gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+            string payload = "<script>alert(1)</script>";
+
+            int imported = http.request(base + "/import").withMethod("POST").withBody(payload).send().status();
+            int noted = http.request(base + "/notes").withMethod("POST").withBody(payload).send().status();
+            int home = http.request(base + "/?" + XSS).send().status();
+
+            this.assertEquals([200, 403, 200], [imported, noted, home]);
+        } finally {
+            http.close(server);
+        }
     }
 
     @test

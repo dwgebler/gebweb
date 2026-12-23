@@ -62,10 +62,15 @@ export func renderPrometheus(MetricsConfig config): string {
         string key = k as string;
         if (key.startsWith("req|")) {
             let parts = key.split("|");
-            strbuilder.append(sb, "gebweb_http_requests_total{method=\"" + (parts[1] as string)
-                + "\",route=\"" + (parts[2] as string)
-                + "\",status=\"" + (parts[3] as string) + "\"} "
-                + (counters.get(key) as string) + "\n");
+            strbuilder.append(sb, "gebweb_http_requests_total{method=\""
+                + (parts[1] as string)
+                + "\",route=\""
+                + (parts[2] as string)
+                + "\",status=\""
+                + (parts[3] as string)
+                + "\"} "
+                + (counters.get(key) as string)
+                + "\n");
         }
     }
     strbuilder.append(sb, "# TYPE gebweb_http_request_duration_milliseconds summary\n");
@@ -74,14 +79,24 @@ export func renderPrometheus(MetricsConfig config): string {
         if (key.startsWith("dur_sum|")) {
             let parts = key.split("|");
             string labels = "{method=\"" + (parts[1] as string) + "\",route=\"" + (parts[2] as string) + "\"}";
-            strbuilder.append(sb, "gebweb_http_request_duration_milliseconds_sum" + labels + " " + (counters.get(key) as string) + "\n");
-            strbuilder.append(sb, "gebweb_http_request_duration_milliseconds_count" + labels + " " + ((counters.get("dur_count|" + (parts[1] as string) + "|" + (parts[2] as string)) ?? 0) as string) + "\n");
+            strbuilder.append(
+                sb,
+                "gebweb_http_request_duration_milliseconds_sum" + labels + " " + (counters.get(key) as string) + "\n"
+            );
+            strbuilder.append(
+                sb,
+                "gebweb_http_request_duration_milliseconds_count" + labels + " " + ((counters.get("dur_count|" + (parts[1] as string) + "|" + (parts[2] as string)) ?? 0) as string) + "\n"
+            );
         }
     }
     strbuilder.append(sb, "# TYPE gebweb_http_requests_in_flight gauge\n");
-    strbuilder.append(sb, "gebweb_http_requests_in_flight " + ((counters.get("inflight") ?? 0) as string) + "\n");
+    strbuilder.append(
+        sb,
+        "gebweb_http_requests_in_flight " + ((counters.get("inflight") ?? 0) as string) + "\n"
+    );
     renderClientMetrics(sb, counters);
     renderWafMetrics(sb, counters);
+    renderRejectionMetrics(sb, counters);
     string out = strbuilder.build(sb);
     strbuilder.dispose(sb);
     return out;
@@ -89,17 +104,55 @@ export func renderPrometheus(MetricsConfig config): string {
 
 /* WAF matches by rule, target and action; omitted until the WAF records one. */
 func renderWafMetrics(any sb, store.Store counters): void {
-    list<string> keys = sortedKeys(counters).filter(func(any k): bool { return (k as string).startsWith("waf|"); });
+    list<string> keys = sortedKeys(counters).filter(
+        func(any k): bool { return (k as string).startsWith("waf|"); }
+    );
     if (keys.isEmpty()) {
         return;
     }
     strbuilder.append(sb, "# TYPE gebweb_waf_matches_total counter\n");
     for (k in keys) {
         let parts = (k as string).split("|");
-        strbuilder.append(sb, "gebweb_waf_matches_total{rule=\"" + labelValue(parts[1] as string)
-            + "\",target=\"" + labelValue(parts[2] as string)
-            + "\",action=\"" + labelValue(parts[3] as string) + "\"} "
-            + (counters.get(k as string) as string) + "\n");
+        strbuilder.append(sb, "gebweb_waf_matches_total{rule=\""
+            + labelValue(parts[1] as string)
+            + "\",target=\""
+            + labelValue(parts[2] as string)
+            + "\",action=\""
+            + labelValue(parts[3] as string)
+            + "\"} "
+            + (counters.get(k as string) as string)
+            + "\n");
+    }
+}
+
+/* Apps choose their own codes, so labels past this many pairs are counted as "other". */
+const MAX_REJECTION_LABELS = 200;
+
+/** Counts one refused request by source and code. */
+export func countRejection(MetricsConfig config, string source, string code): void {
+    let counters = config.counters;
+    string key = "rej|" + source.replace("|", "_") + "|" + code.replace("|", "_");
+    if (counters.get(key) == null && counters.incr("rejlabels") > MAX_REJECTION_LABELS) {
+        key = "rej|other|other";
+    }
+    counters.incr(key);
+}
+
+/* Omitted until a request is refused. */
+func renderRejectionMetrics(any sb, store.Store counters): void {
+    list<string> keys = sortedKeys(counters).filter(
+        func(any k): bool { return (k as string).startsWith("rej|"); }
+    );
+    if (keys.isEmpty()) {
+        return;
+    }
+    strbuilder.append(sb, "# TYPE gebweb_rejections_total counter\n");
+    for (k in keys) {
+        let parts = (k as string).split("|");
+        strbuilder.append(
+            sb,
+            "gebweb_rejections_total{source=\"" + labelValue(parts[1] as string) + "\",code=\"" + labelValue(parts[2] as string) + "\"} " + (counters.get(k as string) as string) + "\n"
+        );
     }
 }
 
@@ -124,17 +177,25 @@ func renderClientMetrics(any sb, store.Store counters): void {
         string key = k as string;
         if (key.startsWith("hc_req|")) {
             let parts = key.split("|");
-            strbuilder.append(sb, "gebweb_http_client_requests_total{client=\"" + (parts[1] as string)
-                + "\",method=\"" + (parts[2] as string)
-                + "\",outcome=\"" + (parts[3] as string) + "\"} "
-                + (counters.get(key) as string) + "\n");
+            strbuilder.append(sb, "gebweb_http_client_requests_total{client=\""
+                + (parts[1] as string)
+                + "\",method=\""
+                + (parts[2] as string)
+                + "\",outcome=\""
+                + (parts[3] as string)
+                + "\"} "
+                + (counters.get(key) as string)
+                + "\n");
         }
     }
     strbuilder.append(sb, "# TYPE gebweb_http_client_retries_total counter\n");
     for (k in keys) {
         string key = k as string;
         if (key.startsWith("hc_retry|")) {
-            strbuilder.append(sb, "gebweb_http_client_retries_total{client=\"" + key.substring(9, key.length()) + "\"} " + (counters.get(key) as string) + "\n");
+            strbuilder.append(
+                sb,
+                "gebweb_http_client_retries_total{client=\"" + key.substring(9, key.length()) + "\"} " + (counters.get(key) as string) + "\n"
+            );
         }
     }
     strbuilder.append(sb, "# TYPE gebweb_http_client_request_duration_milliseconds summary\n");
@@ -143,8 +204,14 @@ func renderClientMetrics(any sb, store.Store counters): void {
         if (key.startsWith("hc_dur_sum|")) {
             string client = key.substring(11, key.length());
             string labels = "{client=\"" + client + "\"}";
-            strbuilder.append(sb, "gebweb_http_client_request_duration_milliseconds_sum" + labels + " " + (counters.get(key) as string) + "\n");
-            strbuilder.append(sb, "gebweb_http_client_request_duration_milliseconds_count" + labels + " " + ((counters.get("hc_dur_count|" + client) ?? 0) as string) + "\n");
+            strbuilder.append(
+                sb,
+                "gebweb_http_client_request_duration_milliseconds_sum" + labels + " " + (counters.get(key) as string) + "\n"
+            );
+            strbuilder.append(
+                sb,
+                "gebweb_http_client_request_duration_milliseconds_count" + labels + " " + ((counters.get("hc_dur_count|" + client) ?? 0) as string) + "\n"
+            );
         }
     }
 }

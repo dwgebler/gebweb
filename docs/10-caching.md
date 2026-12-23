@@ -59,8 +59,8 @@ Output:
 ```
 
 The second request was answered from the cache without running the handler.
-The cache key includes the method, path and query string, so a different query
-is a different entry. When [i18n](30-i18n.md) negotiates a locale, its tag also
+The cache key includes the method, the request host, the path and the query
+string, so a different query or host is a different entry. When [i18n](30-i18n.md) negotiates a locale, its tag also
 partitions entries, including when locale prefixes are stripped before routing.
 A cache hit skips binding, validation and the handler; on a route that requires
 a user, authentication still runs first.
@@ -104,15 +104,20 @@ cached by one instance is served by all of them.
 
 ### What is cached
 
+- Only responses to GET and HEAD. A POST, PUT, PATCH, DELETE or any other
+  method always runs the handler, also on a route or class with `@Cache`.
 - Only 2xx responses. An error is answered normally and not stored.
-- Not streams, Server-Sent Events or WebSockets.
+- Not streams (`gebweb.stream`), Server-Sent Events (`@Sse`, or a
+  `text/event-stream` response) or WebSockets.
+- Not a response that sets a cookie.
+- Not a response that renders flash messages or rehydrated form input and
+  errors, or that contains the request's CSRF token or CSP nonce in its body
+  or headers. The route runs again for the next request instead, so one
+  visitor's token or messages never reach another.
 - `@Cache(ttl: 60, vary: ["Accept-Language"])` adds the listed request headers
   to the key, so each language gets its own entry. List every header that
   changes the response.
 - `@Cache` on a controller class applies to all its routes.
-
-Never cache pages that contain a CSRF token, flash messages or a CSP nonce:
-the cached copy would hand one visitor's token to the next.
 
 ## Authenticated routes
 

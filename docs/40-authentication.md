@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.53.2 or later with Gebweb 1.18.0.
+Use Geblang 1.54.0 or later with Gebweb 1.19.0.
 
 Authentication has several steps: verify a credential, identify the account,
 check that it is still active, then enforce access rules. A JWT handles only
@@ -35,8 +35,9 @@ security: {}
 ```
 
 Set `AUTH_USERNAME`, `AUTH_PASSWORD_HASH` (from `crypt.passwordHash`) and a
-random `JWT_SECRET` of at least 32 bytes, for example from
-`secrets.randomBase64(48)`. Never place the password, hash or signing key in
+random `JWT_SECRET` of at least 32 characters with at least 8 different
+characters, for example from `secrets.randomBase64(48)`; a weaker secret fails
+startup. Never place the password, hash or signing key in
 committed source or a public configuration file; a missing variable fails
 startup, naming it. The application uses one configured account to keep the
 entire flow visible. A real application supplies a user repository instead.
@@ -353,7 +354,9 @@ For browser-rendered applications, server-side sessions are often simpler than
 JWTs. Set HttpOnly, Secure and appropriate SameSite cookie attributes, rotate
 session identifiers at login with `session.regenerate` (Gebweb also rotates a
 plain save that changes the signed-in user), invalidate server-side
-sessions at logout with `store.clear`, and
+sessions at logout with `store.clear` (the encrypted cookie store only expires
+the cookie in that browser; use a short `ttl` or a server-side store when a
+session must be revocable), and
 validate CSRF tokens on state-changing requests. See [CSRF](23-csrf.md) and
 the [event-booking tutorial](38-tutorial-event-booking.md).
 
@@ -423,6 +426,16 @@ auth:
 | `jwt` | `jwtAuthenticator(key, resolver, opts)`; `alg` becomes `allowedAlgs: [alg]`, and `allowedAlgs`, `issuer`, `audience`, `requireExp`, `maxAgeSeconds`, `requiredClaims`, `leewaySeconds` pass through | `JwtUserResolver`: `fromClaims(dict<string, any> claims): ?any` |
 | `session` | `sessionAuthenticator(store, loader)` over the store of the `session` section or `useSession` | `SessionUserLoader`: `load(dict<string, any> session): ?any` |
 | `challenge`, `defaultScheme`, `loginPath` | the `useAuth` options | - |
+| `rateLimit` | the limit on `@AuthRateLimit` routes | - |
+
+Put `@AuthRateLimit` on an app's own sign-in, token and registration routes.
+Outside the `dev` and `test` environments each client address may then make 10
+requests a minute to each such route; the next one gets 429 with `Retry-After`.
+`rateLimit: {limit: 5, window: 60}` changes the numbers, `rateLimit: false`
+turns the limit off and `rateLimit: true` turns the default on in `dev` and
+`test` too. The [account flows](40a-account-flows.md#routes) use the same
+limit and can set it with their own `rateLimit` option instead; setting it in
+both places fails.
 
 The chain runs the listed `authenticators` first, then `apiKey`, `jwt` and
 `session`. `user` and at least one authenticator are required. Each class is
@@ -465,6 +478,7 @@ and [concurrency](35-concurrency.md).
 | `auth` section | Configure identity resolution and injection for the app. |
 | `gebweb.useAuth(app, UserType, authenticators)` | The same in code. |
 | `@Auth` / `@RequiresRole("admin")` | Require authentication / a trusted role. |
+| `@AuthRateLimit` | Limit each client on a sign-in, token or registration route; see [Configuration](#configuration). |
 | `gebweb.authenticate(app, request)` | Resolve an optional identity through the request's cached decision. |
 
 See [authentication and roles](08-auth.md), [security](27-security.md),

@@ -18,7 +18,10 @@ import bytes;
 import encoding;
 import gebweb.errors as errors;
 import gebweb.htmx as htmxmod;
+import gebweb.rejection as rejectionmod;
 import gebweb.types as types;
+import re;
+import web;
 
 export class Request {
     dict<string, any> data;
@@ -211,10 +214,11 @@ export class Request {
             return null;
         }
         try {
-            return (v as string).toInt();
-        } catch (Error e) {
-            throw errors.BadRequestError("query parameter '${name}' expects int, got '${v}'");
-        }
+            if (types.plainNumberText(v as string, true)) {
+                return (v as string).toInt();
+            }
+        } catch (Error e) {}
+        throw errors.BadRequestError("query parameter '${name}' expects int, got '${v}'");
     }
 
     func queryBool(string name): ?bool {
@@ -254,9 +258,19 @@ export class Request {
             return b as string;
         }
         if (b instanceof bytes) {
-            return bytes.toString(b as bytes);
+            /* A served body is a string holding the bytes as received, UTF-8 or not. */
+            return bytes.rawString(b as bytes);
         }
         return json.stringify(b);
+    }
+
+    /** The body's raw bytes. */
+    func bytes(): bytes {
+        let b = this.data["body"] ?? "";
+        if (b instanceof bytes) {
+            return b as bytes;
+        }
+        return this.text() as bytes;
     }
 
     func json(): any {
@@ -266,7 +280,7 @@ export class Request {
         }
         string text = this.text();
         requireParsableBodySize(this.data, text);
-        return json.parse(text);
+        return parseBodyJson(this.data, text);
     }
 
     /* Matched path parameter by name, or null. */
@@ -309,6 +323,11 @@ export class Request {
         return result == null ? null : result.user;
     }
 
+    /** Why the request was refused, or null when nothing refused it. */
+    func rejection(): ?rejectionmod.Rejection {
+        return rejectionmod.current(this);
+    }
+
     func csrfToken(): ?string {
         return this.data.contains("_csrfToken") ? this.data["_csrfToken"] as string : null;
     }
@@ -342,8 +361,219 @@ export class Request {
     }
 }
 
+/** The value budget a request body's JSON gets when the dispatcher has not set one, matching http.listen. */
+export const DEFAULT_MAX_BODY_VALUES = 1000000;
 
-/** Decodes a percent-encoded URL component as UTF-8; a malformed escape is kept literally. */
+/** json.parse options holding a request body to its maxBodyValues budget; 0 is unlimited. */
+export func bodyJsonOptions(any request): dict<string, any> {
+    int limit = (request["_maxBodyValues"] ?? DEFAULT_MAX_BODY_VALUES) as int;
+    return limit > 0 ? {"maxValues": limit} : {};
+}
+
+/** Parses a request body's JSON within its maxBodyValues budget; malformed or over-limit JSON is a 400. */
+export func parseBodyJson(any request, string text): any {
+    try {
+        return json.parse(text, bodyJsonOptions(request));
+    } catch (Error e) {
+        throw errors.BadRequestError("invalid JSON body: " + e.message);
+    }
+}
+
+/** The request's multipart fields and files, parsed once and shared by the WAF and the binder; a malformed body is a 400. */
+export func parsedMultipart(dict<string, any> request): dict<string, any> {
+    if (request.contains("__multipart")) {
+        return request["__multipart"] as dict<string, any>;
+    }
+    bool decoded = checkPartEncodings(request);
+    try {
+        let parsed = web.parseMultipart(request) as dict<string, any>;
+        parsed["decoded"] = decoded;
+        request["__multipart"] = parsed;
+        return parsed;
+    } catch (Error e) {
+        throw errors.BadRequestError("invalid multipart body: " + e.message);
+    }
+}
+
+/* The engine's parser decodes quoted-printable parts out of the WAF's sight, so part encodings are checked first; true when one is decoded. */
+func checkPartEncodings(dict<string, any> request): bool {
+    let raw = request["body"];
+    string body = raw instanceof bytes ? bytes.rawString(raw as bytes) : (raw instanceof string ? raw as string : "");
+    if (!body.matchesRegex("(?i)content-transfer-encoding")) {
+        return false;
+    }
+    ?string boundary = multipartBoundary(multipartContentType(request));
+    if (boundary == null) {
+        throw errors.BadRequestError("invalid multipart body: unsupported boundary parameter");
+    }
+    bool allowQp = request["_quotedPrintableParts"] == true;
+    bool decoded = false;
+    for (encoding in partEncodings(body, boundary as string)) {
+        string e = (encoding as string).trim().lower();
+        if (["7bit", "8bit", "binary"].contains(e)) {
+            continue;
+        }
+        if (!allowQp || e != "quoted-printable") {
+            throw errors.BadRequestError("invalid multipart body: unsupported Content-Transfer-Encoding");
+        }
+        decoded = true;
+    }
+    return decoded;
+}
+
+/* The first Content-Type header, as web.parseMultipart picks it. */
+func multipartContentType(dict<string, any> request): string {
+    for (name, value in (request["headers"] ?? {}) as dict<string, any>) {
+        if ((name as string).lower() == "content-type" && value instanceof string) {
+            return value as string;
+        }
+    }
+    return "";
+}
+
+/* The plain boundary parameter; null for an extended (RFC 2231) or missing one, which the check cannot follow. */
+func multipartBoundary(string contentType): ?string {
+    ?string found = null;
+    int semi = contentType.indexOf(";");
+    string rest = semi < 0 ? "" : contentType.substring(semi + 1);
+    while (!rest.trim().isEmpty()) {
+        rest = rest.trimStart();
+        int eq = rest.indexOf("=");
+        if (eq < 0) {
+            break;
+        }
+        string name = rest.substring(0, eq).trim().lower();
+        string value = "";
+        rest = rest.substring(eq + 1);
+        if (rest.startsWith("\"")) {
+            int i = 1;
+            while (i < rest.length() && rest.substring(i, i + 1) != "\"") {
+                if (rest.substring(i, i + 1) == "\\") {
+                    i = i + 1;
+                }
+                value = value + rest.substring(i, i + 1);
+                i = i + 1;
+            }
+            rest = i + 1 < rest.length() ? rest.substring(i + 1) : "";
+        } else {
+            int end = rest.indexOf(";");
+            value = (end < 0 ? rest : rest.substring(0, end)).trim();
+            rest = end < 0 ? "" : rest.substring(end);
+        }
+        if (name.startsWith("boundary*")) {
+            return null;
+        }
+        if (name == "boundary") {
+            found = value;
+        }
+        int next = rest.indexOf(";");
+        rest = next < 0 ? "" : rest.substring(next + 1);
+    }
+    return found == null || (found as string).isEmpty() ? null : found;
+}
+
+/* Every Content-Transfer-Encoding value in a part header; a part starts after a delimiter line, as Go's multipart reader finds it. */
+func partEncodings(string body, string boundary): list<string> {
+    list<string> out = [];
+    list<string> pieces = body.split("--" + boundary);
+    for (int i = 1; i < pieces.length(); i = i + 1) {
+        string before = pieces[i - 1];
+        string piece = pieces[i];
+        bool lineStart = before.endsWith("\n") || (i == 1 && before.isEmpty());
+        int lineEnd = piece.indexOf("\n");
+        if (!lineStart || lineEnd < 0 || !piece.substring(0, lineEnd).matchesRegex("^(--)?[ \\t]*\\r?$")) {
+            continue;
+        }
+        bool continues = false;
+        for (raw in piece.substring(lineEnd + 1).split("\n")) {
+            string line = (raw as string).endsWith("\r") ? (raw as string).substring(0, (raw as string).length() - 1) : raw as string;
+            if (line.isEmpty()) {
+                break;
+            }
+            if ((line.startsWith(" ") || line.startsWith("\t")) && continues) {
+                out[out.length() - 1] = out[out.length() - 1] + " " + line.trim();
+                continue;
+            }
+            int colon = line.indexOf(":");
+            continues = colon > 0 && line.substring(0, colon).trim().lower() == "content-transfer-encoding";
+            if (continues) {
+                out.push(line.substring(colon + 1));
+            }
+        }
+    }
+    return out;
+}
+
+/** A multipart body cut at its delimiter lines; `name` is set only on a plain `form-data; name="..."` part, whose value is `content`. Null without a usable boundary. */
+export func multipartSegments(dict<string, any> request): ?list<dict<string, string>> {
+    let raw = request["body"];
+    string body = raw instanceof bytes ? bytes.rawString(raw as bytes) : (raw instanceof string ? raw as string : "");
+    ?string boundary = multipartBoundary(multipartContentType(request));
+    if (boundary == null) {
+        return null;
+    }
+    string delim = "--" + (boundary as string);
+    list<string> pieces = body.split(delim);
+    list<dict<string, string>> out = [{"text": pieces[0], "name": "", "content": ""}];
+    for (int i = 1; i < pieces.length(); i = i + 1) {
+        string piece = pieces[i];
+        int lineEnd = piece.indexOf("\n");
+        string first = lineEnd < 0 ? piece : piece.substring(0, lineEnd);
+        bool lineStart = pieces[i - 1].endsWith("\n") || (i == 1 && pieces[0].isEmpty());
+        if (!lineStart || !first.matchesRegex("^(--)?[ \\t]*\\r?$") || (lineEnd < 0 && !first.startsWith("--"))) {
+            out[out.length() - 1]["text"] = out[out.length() - 1]["text"] + delim + piece;
+            continue;
+        }
+        out.push({"text": delim + piece, "name": "", "content": ""});
+    }
+    for (segment in out) {
+        plainFieldPart(segment, delim);
+    }
+    return out;
+}
+
+/* Only an unambiguous header block names the part, so a name both this split and the engine's parser agree on. */
+func plainFieldPart(dict<string, string> segment, string delim): void {
+    string text = segment["text"];
+    if (!text.startsWith(delim) || text.substring(delim.length()).startsWith("--")) {
+        return;
+    }
+    list<string> lines = text.substring(text.indexOf("\n") + 1).split("\n");
+    string name = "";
+    int dispositions = 0;
+    int i = 0;
+    while (true) {
+        if (i >= lines.length() - 1) {
+            return;
+        }
+        string line = lines[i];
+        i = i + 1;
+        line = line.endsWith("\r") ? line.substring(0, line.length() - 1) : line;
+        if (line.isEmpty()) {
+            break;
+        }
+        if (line.startsWith(" ") || line.startsWith("\t")) {
+            return;
+        }
+        if (line.lower().startsWith("content-disposition:")) {
+            dispositions = dispositions + 1;
+            let m = re.match(
+                "^[ \\t]*form-data[ \\t]*;[ \\t]*name=(\"([^\"\\\\]*)\"|([A-Za-z0-9_.-]+))[ \\t]*$",
+                line.substring(20)
+            );
+            list<any> groups = m == null ? ["", "", "", ""] : (m as dict<string, any>)["groups"] as list<any>;
+            name = ((groups[2] ?? "") as string) + ((groups[3] ?? "") as string);
+        }
+    }
+    if (dispositions != 1 || name.isEmpty()) {
+        return;
+    }
+    string content = lines.slice(i).join("\n");
+    content = content.endsWith("\r\n") ? content.substring(0, content.length() - 2) : (content.endsWith("\n") ? content.substring(0, content.length() - 1) : content);
+    segment["name"] = name;
+    segment["content"] = content;
+}
+
 /** Rejects a JSON or form body larger than the app's maxJsonBytes with 413. */
 export func requireParsableBodySize(dict<string, any> request, string body): void {
     int limit = (request["_maxJsonBytes"] ?? 0) as int;
@@ -353,6 +583,7 @@ export func requireParsableBodySize(dict<string, any> request, string body): voi
     }
 }
 
+/** Decodes a percent-encoded URL component as UTF-8; a malformed escape is kept literally. */
 export func urlDecode(string s): string {
     return validUtf8(encoding.urlDecode(escapeStrayPercents(s)));
 }

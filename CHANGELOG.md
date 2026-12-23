@@ -1,5 +1,276 @@
 # Gebweb changelog
 
+## 1.19.0
+
+Requires Geblang 1.54.0 or later.
+
+### Added
+
+- Per-route security policies: `routes` in the `security` section maps path
+  prefixes, and `@Security({...})` on a controller or handler takes the
+  section's keys. Each merges over the app-wide settings, `false` (`null` in
+  code) turns a header off, a decorated route wins over every prefix, a
+  handler over its controller, and the longest prefix wins
+  ([Per-route policies](docs/27-security.md#per-route-policies)).
+- In the dev environment an unhandled error answers a request that prefers
+  HTML with an HTML page showing the exception class, message, request and
+  stack trace, with no inline script or style; other requests keep the
+  Problem Details body
+  ([Unexpected errors](docs/04-responses.md#unexpected-errors)).
+
+- A request profiler replaces the profiler bar. Each request's profile
+  records the request, response, route, session, timeline, exceptions,
+  performance figures, database statements (with repeated and identical
+  query groups), outgoing HTTP calls, rendered templates, log entries,
+  events, jobs and messages, `@Cache` lookups, mail, security decisions and
+  the configuration, with secrets masked and every list capped. Static
+  asset and public file responses are not profiled
+  ([Profiler](docs/36-profiler-bar.md), [Panels](docs/36-profiler-bar.md#panels)).
+- The last `keep` profiles (default 50) are kept in memory and served at
+  `/_profiler` (history with filters), `/_profiler/TOKEN` (one profile) and
+  `/_profiler/TOKEN.json`, to loopback clients by default and to `allowIps`
+  addresses or `token` holders. In development a profile's own link opens
+  that profile from any address, so the bar works from a browser outside
+  WSL, a Docker container or another device; outside development the bar
+  is shown only to clients that can open the pages
+  ([Who can open the pages](docs/36-profiler-bar.md#who-can-open-the-pages)).
+- Every profiled response carries `X-Debug-Token`, and `X-Debug-Token-Link`
+  wherever the bar is shown; the bar's AJAX segment lists the profiles of the page's later
+  `fetch`, `XMLHttpRequest` and HTMX requests
+  ([Debug headers](docs/36-profiler-bar.md#debug-headers)).
+- The bar's DB, HTTP, Views, Logs, Cache, Mail and Events popups list their
+  first 10 entries and link to the full panel
+  ([The bar](docs/36-profiler-bar.md#the-bar)).
+- `request.rejection()` says why a request was refused: a `gebweb.Rejection`
+  with a stable `source` and `code`, recorded by CSRF protection, the WAF,
+  the abuse guard, rate limits, body limits, authentication gates, signed
+  URLs, admission control and thrown 401 and 403 errors.
+  `gebweb.reject(request, source, code, status, detail)` records one for an
+  app's own guard. Responses are unchanged. Refusals are counted in the
+  `gebweb_rejections_total` metric and shown in the profiler
+  ([Finding out why a request was refused](docs/09-middleware.md#finding-out-why-a-request-was-refused)).
+- `TestResponse.profile()` returns a test response's stored profile
+  ([Using it in tests](docs/36-profiler-bar.md#using-it-in-tests)).
+
+### Fixed
+
+- `@Body` on a `gebweb.Request`, `gebweb.Locale`, `gebweb.Translator`,
+  `gebweb.Tenant` or `dict<string, gebweb.UploadedFile>` parameter stops the
+  app at startup with an error naming the parameter, instead of failing or
+  binding the body on each request; drop `@Body` to receive the framework
+  value
+  ([Types a body cannot bind](docs/03-parameter-binding.md#types-a-body-cannot-bind)).
+- `gebweb.serveHandler` emits `app.start` and starts the in-process job
+  worker, as `gebweb.listen` does; a failing startup or `app.start` listener
+  now stops `geblang serve` with status 1 instead of serving requests
+  ([Serving with `geblang serve`](docs/37-deployment.md#serving-with-geblang-serve)).
+- `gebweb build` keeps character references to `{`, `}`, `%` and `#` (such
+  as `&#123;`) as written when it minifies templates, so escaped view syntax
+  is shown as text instead of failing to render with a 500
+  ([gebweb build](docs/15-cli.md#gebweb-build)).
+- `gebweb build` keeps `<html>`, `<head>`, `<body>` and every end tag when it
+  minifies templates, so built pages keep `</body>` and the profiler bar
+  appears in a built binary run with `--dev`
+  ([Asset pipeline](docs/26-assets.md)).
+- The development 500 response keeps the request's CSP nonce instead of
+  sending the policy with its nonce source removed.
+- Template errors name the template that failed, and the line for syntax
+  errors, such as `views: page.html line 12: unexpected token ...`
+  ([Views and templates](docs/04a-views.md)).
+
+- The profiler bar works on a route with its own `@Security` policy and no
+  nonce, and under a custom `csp` without a nonce source: it loads its
+  stylesheet and script from `/_profiler/_assets/` instead of inline tags
+  ([Content Security Policy](docs/36-profiler-bar.md#content-security-policy)).
+
+### Changed
+
+- Breaking: the `profilerBar` section is now `profiler`, and
+  `gebweb.useProfilerBar` is now `gebweb.useProfiler`; the section takes
+  `enabled`, `bar`, `keep`, `allowIps`, `token` and `mask`. A profiler turned
+  on with `enabled: true` stops the app at startup when `GEBWEB_ENV` is
+  prod, production, unset or blank, and the bar now needs a CSP that allows
+  `'self'` or the nonce for scripts and styles
+  ([Upgrading from the profiler bar](docs/36-profiler-bar.md#upgrading-from-the-profiler-bar)).
+
+- Security headers are added by the engine after all middleware, so
+  responses are faster with default and custom settings alike; the header
+  values sent are unchanged. A response now keeps its own shape: its keys
+  and header names are no longer sorted, headers differing only in letter
+  case are no longer merged into the last one, a one-element `Set-Cookie`
+  list stays a list, and a response without a body no longer gains an empty
+  one. The `security` section's `priority` now only sets where the CSP nonce
+  becomes visible to before-middleware.
+
+## 1.18.1
+
+Requires Geblang 1.53.3 or later.
+
+### Security
+
+- `@Cache` stores only GET and HEAD responses, never streams, SSE or
+  WebSockets, nor pages with flash messages, form state, the CSRF token or
+  the CSP nonce; the key now includes the host, so existing cache entries are
+  not reused after upgrading ([What is cached](docs/10-caching.md#what-is-cached)).
+
+- The plain-HTTP redirect beside a self-signed listener answers 400 to a
+  malformed Host and is never cached
+  ([HTTPS modes](docs/37-deployment.md#https-modes)).
+
+- Account-flow lockout covers IPv6 /64 networks, wrong current passwords and
+  every second-factor code ([Lockout](docs/40a-account-flows.md#lockout)).
+
+- Health checks hide probe messages outside `dev` and `test`
+  ([Response shape](docs/32-health-checks.md#response-shape)); `gebweb
+  config` masks more secrets ([gebweb config](docs/15-cli.md#gebweb-config)).
+
+- `gebweb generate client` escapes spec text, percent-encodes path and query
+  values and refuses paths not starting with `/`; regenerate clients
+  ([generate client](docs/15-cli.md#gebweb-generate-client-spec-name)).
+
+- A handler returning a dict it received answers with it as JSON, even when
+  it looks like a response dict
+  ([Response dicts](docs/04-responses.md#hand-built-response-dicts)).
+
+### Added
+
+- `gebweb.serveHandler`, `gebweb.serveOptions` and `gebweb.stopServing` run
+  an app under `geblang serve`, and `gebweb new --type serve` generates one;
+  both need Geblang 1.54.0 or later
+  ([Serving with `geblang serve`](docs/37-deployment.md#serving-with-geblang-serve)).
+
+### Changed
+
+- Breaking: every `@ApiResource` needs a gate or the new `@Public`;
+  controller subclasses inherit gates, `@RateLimit`, `@AuthRateLimit`,
+  `@MaxBody`, `@Waf`, `@Cors` and `@ValidSignature`; the nearest class with `@Public` or a gate
+  decides; `@ApiResource` class decorators apply to its generated routes
+  ([Gating routes](docs/08-auth.md#gating-routes),
+  [Per-route overrides](docs/09-middleware.md#per-route-overrides)).
+
+- Breaking: WAF `maxScanBytes` defaults to 256 KiB, and a JSON or urlencoded
+  body over it, or any body over it sent to a route whose `@Body` binds it
+  (a multipart form too, unless the route also takes uploaded files), now
+  gets 403 in every `mode` instead of passing unscanned; other bodies, such
+  as file uploads, still only log. To accept large JSON on one
+  route, put `@Waf({"actions": {"scanLimit": "log"}})` on its handler or
+  controller; a scope with the same `actions` covers a path, and a larger
+  `maxScanBytes` scans more of every body at a CPU cost in proportion
+  ([Large bodies](docs/27a-waf.md#large-bodies)). A handler's `@Waf`
+  replaces its controller's, and JSON bodies are scanned within
+  `maxBodyValues` and the new `maxScanValues`, with escapes decoded; encoded
+  `/`, `\`, `.` and `..` path segments get 400 before the WAF, and the abuse
+  guard counts `cross-site` probes
+  ([Signatures and decoding](docs/27a-waf.md#signatures-and-decoding)). A
+  multipart part with a `Content-Transfer-Encoding` other than `7bit`, `8bit`
+  or `binary` gets 400; `gebweb.useQuotedPrintableParts(app)` accepts
+  `quoted-printable` parts and scans their decoded values
+  ([Handling files safely](docs/12-file-uploads.md#handling-files-safely)).
+
+- Breaking: every app sends the security headers, a baseline
+  Content-Security-Policy and, over HTTPS outside `dev`, HSTS
+  ([Defaults](docs/27-security.md#defaults)); inline scripts need
+  `nonce="{{ cspNonce }}"`, scripts or styles from other hosts need a `csp`
+  policy in the `security` section, read when the app is set up, and
+  `csp: false` turns the policy off;
+  CORS requires and validates
+  `origin` ([CORS](docs/09-middleware.md#cors)), and a new `api` or `agent`
+  project's `cors` section is off until `CORS_ENABLED=true` and then takes
+  its origin from `CORS_ORIGIN`, so it sends no CORS headers until you set
+  both ([Project types](docs/15-cli.md#project-types)).
+
+- Breaking: CSRF, OIDC, account-flow, signed-URL, JWT HS and webhook secrets
+  need 32 characters with 8 different ones (for example
+  `openssl rand -hex 32`) ([Secret strength](docs/27-security-overview.md#secret-strength)), JWT
+  verification rejects unknown options
+  ([JWT](docs/08-auth.md#verifying-tokens)), and OIDC requires
+  `publicBaseUrl` outside `dev` and `test`
+  ([OIDC](docs/33-oidc.md#starting-the-flow)).
+
+- Breaking: account-flow `POST` routes use `@AuthRateLimit`, and password
+  reset runs in the background, so tests call `flows.drain()`
+  ([Routes](docs/40a-account-flows.md#routes)); outside `dev` and `test`, the
+  metrics endpoint of a `metrics` or `ops` section is not mounted without
+  `token` or `allowIps`, and startup logs a warning
+  ([Who may read metrics](docs/32-health-checks.md#who-may-read-metrics)).
+
+- Breaking: in a class that uses `@Groups`, untagged fields are in no view;
+  tag a field with `@Groups` to keep it in a response
+  ([Tagging fields](docs/07-serialization-groups.md#tagging-fields)).
+
+- Breaking: request bodies hold at most `maxBodyValues` JSON values (default
+  1000000); the `server` section takes `maxConnections` and `maxStreams`
+  ([Request body limits](docs/27-security.md#request-body-limits)). An
+  `@Body` type no request body can bind, such as `dict<int, string>`, `bytes`
+  or an enum, stops the app at startup instead of answering 400
+  ([Explicit binding decorators](docs/03-parameter-binding.md#explicit-binding-decorators)),
+  and so does a `dict` parameter that is not named `request`, not `@Body`
+  and not the only parameter, instead of failing every request
+  ([How a parameter's source is chosen](docs/03-parameter-binding.md#how-a-parameters-source-is-chosen));
+  an empty query, header or form value gives a parameter or form field with
+  a default that default, where a `string` got `""` and other types a 400
+  (`?page=` with `int page = 1` gives `1`), as does a `list` query value
+  whose occurrences are all empty; a declared default comes before `null`
+  (`?int page = 1` gives `1`), for an `@PathParam` too; and `int`, `float` and
+  `decimal` values must be plain decimal text, so `0x1f`, `1_000`, `inf` and
+  `NaN` get 400 ([Conversion rules](docs/03-parameter-binding.md#conversion-rules)).
+
+- Breaking: local storage refuses names a Windows host misreads, memory
+  storage validates every name
+  ([Names and path safety](docs/21-storage.md#names-and-path-safety)), and
+  webhooks refuse private receivers outside `dev` and `test`
+  ([Webhooks](docs/34-webhooks.md#configuration)).
+
+- Breaking: `gebweb build` refuses `resources:` entries that would embed a
+  secrets key ([gebweb build](docs/15-cli.md#gebweb-build)), and a dev
+  server listens on `127.0.0.1`; pass `--host 0.0.0.0` to reach it from
+  another machine or a container
+  ([Development mode](docs/37-deployment.md#development-mode)).
+
+- Scaffolds: generated resources carry `@Public`, `gebweb new` metrics get
+  `allowIps`, and the `standard` profile's WAF blocks outside `dev` and
+  `test` ([Project types](docs/15-cli.md#project-types)).
+
+### Fixed
+
+- Listener and JWT options work with Geblang 1.53.3's option checks
+  ([Options](docs/37-deployment.md#options-and-precedence)), and a config
+  section with `enabled: false` is no longer resolved at startup, so its
+  other keys can name environment variables that are not set
+  ([Feature sections](docs/29-services-yaml.md#feature-sections)).
+
+- `@Body` binds nested lists, sets, dicts and classes and names the failing
+  element, an explicit `@Body` binds the body even when named like a path
+  segment or typed as the signed-in user class, a class with `__deserialize` receives the keys the request sent
+  (without fields outside the active write groups), and malformed JSON
+  bodies get 400, not 500
+  ([Request bodies](docs/03-parameter-binding.md#request-bodies));
+  `request.text()` reads a TestClient bytes body that is not UTF-8 as a
+  served one does, and the new `request.bytes()` returns the raw body
+  ([Reading the body](docs/03-parameter-binding.md#reading-the-body)).
+
+- CORS answers only real preflights
+  ([CORS](docs/09-middleware.md#cors)); the `etag` section leaves a
+  response that already has an ETag alone, and `gebweb.etag(opts)` takes
+  the section's options and behaves the same way
+  ([ETags](docs/09-middleware.md#etags)); the `dev` 500 page has the security
+  headers; `gebweb secrets edit` keeps its temporary file private and
+  `secrets init` creates a missing `.gitignore`
+  ([gebweb secrets](docs/15-cli.md#gebweb-secrets-initsetgetlistrmedit)).
+
+- Templates and assets in subdirectories load on Windows, `@ApiResource`
+  routes report to `/metrics`, a controller, `@ApiVersion` or
+  `@ApiResource` path ending in `/` joins its routes with one slash
+  (`@Controller("/api/")` with `@Get("/x")` serves `/api/x`)
+  ([Controller prefix](docs/02-routing.md#controller-prefix)), and the
+  generated realtime room test no longer fails under load.
+
+### Documentation
+
+- New [Security overview](docs/27-security-overview.md) chapter: default
+  protections, the options that change them, what is left to the
+  application, and a production checklist.
+
 ## 1.18.0
 
 Requires Geblang 1.53.2 or later.

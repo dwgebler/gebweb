@@ -371,12 +371,12 @@ func TestRunNewSecurityProfiles(t *testing.T) {
 		noApp       []string
 		corsExample bool
 	}{
-		{[]string{"--type", "app"}, []string{"abuseGuard: {}\n", "waf:\n  mode: log", "rateLimit:\n  perSecond: 20\n  burst: 40\n"}, []string{"blocklist", "cors:"},
+		{[]string{"--type", "app"}, []string{"abuseGuard: {}\n", "waf:\n  mode: block", "rateLimit:\n  perSecond: 20\n  burst: 40\n"}, []string{"blocklist", "cors:"},
 			[]string{"return gebweb.app([], opts);", "import proj.web.audit_middleware;"}, []string{"rateLimit", "cors"}, false},
-		{[]string{"--type", "api"}, []string{"cors:\n  origin: \"%env(CORS_ORIGIN:-*)%\"\n", "abuseGuard: {}\n", "waf:\n  mode: log", "rateLimit:\n  perSecond: 20\n  burst: 40\n"}, nil,
+		{[]string{"--type", "api"}, []string{"cors:\n  enabled: \"%env(bool:CORS_ENABLED:-false)%\"\n  origin: \"%env(CORS_ORIGIN)%\"\n", "abuseGuard: {}\n", "waf:\n  mode: block", "rateLimit:\n  perSecond: 20\n  burst: 40\n"}, []string{"# cors:"},
 			[]string{"return gebweb.app([], opts);"}, []string{"rateLimit", "cors", "import sys;"}, true},
 		{[]string{"--type", "api", "--security", "strict"},
-			[]string{"cors:\n", "abuseGuard:\n  threshold: 2\n  blocklist: true\n", "rateLimit:\n  perSecond: 10\n  burst: 20\n", "waf:\n  mode: block\n  ban:\n    threshold: 5\n    windowSeconds: 600\n    banSeconds: 900\n  blocklist: true\n"}, nil,
+			[]string{"\ncors:\n  enabled: \"%env(bool:CORS_ENABLED:-false)%\"\n", "abuseGuard:\n  threshold: 2\n  blocklist: true\n", "rateLimit:\n  perSecond: 10\n  burst: 20\n", "waf:\n  mode: block\n  ban:\n    threshold: 5\n    windowSeconds: 600\n    banSeconds: 900\n  blocklist: true\n"}, []string{"# cors:"},
 			[]string{"return gebweb.app([], opts);"}, []string{"rateLimit"}, true},
 		{[]string{"--type", "api", "--security", "minimal"}, []string{"security: {}\n"}, []string{"abuseGuard", "waf:", "rateLimit", "cors:"},
 			[]string{"return gebweb.app([], opts);", "import proj.web.audit_middleware;"}, []string{"rateLimit", "cors", "import sys;"}, false},
@@ -412,8 +412,11 @@ func TestRunNewSecurityProfiles(t *testing.T) {
 				t.Errorf("%v: app.gb has %q:\n%s", c.args, unwanted, app)
 			}
 		}
-		if got := strings.Contains(readFile(t, "proj/.env.example"), "CORS_ORIGIN"); got != c.corsExample {
-			t.Errorf("%v: .env.example CORS_ORIGIN present = %v", c.args, got)
+		envExample := readFile(t, "proj/.env.example")
+		for _, line := range []string{"# CORS_ENABLED=true\n", "# CORS_ORIGIN="} {
+			if got := strings.Contains(envExample, line); got != c.corsExample {
+				t.Errorf("%v: .env.example %q present = %v", c.args, line, got)
+			}
 		}
 		if !strings.Contains(readFile(t, "proj/src/web/audit_middleware.gb"), `@Middleware({"name": "audit"})`) {
 			t.Errorf("%v: missing the example @Middleware class", c.args)

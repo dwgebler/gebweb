@@ -1,0 +1,343 @@
+/**
+ * @title Per-route security policies
+ * @summary `security.routes` prefixes and `@Security({...})` on a controller
+ * class or method merge over the app-wide security settings: the longest
+ * prefix wins, a decorated route wins over every prefix, a method over its
+ * class, and null or false turns a header off for that route.
+ */
+import io;
+import json;
+import sys;
+import test;
+import http;
+import gebweb;
+import security_routes_donor as donor;
+
+@Controller("/")
+class SitePages extends gebweb.Controller {
+    @Get("home")
+    func home(): string {
+        return "home";
+    }
+
+    @Get("admin/users")
+    func users(): string {
+        return "users";
+    }
+
+    @Get("admin/users/audit")
+    func audit(): string {
+        return "audit";
+    }
+
+    @Get("admin/report")
+    @Security({"csp": {"scriptSrc": ["'self'", "'nonce'"]}})
+    func report(gebweb.Request request): http.Response {
+        return this.view(request, "nonce.html", {});
+    }
+
+    @Get("page")
+    func page(gebweb.Request request): http.Response {
+        return this.view(request, "nonce.html", {});
+    }
+
+    @Post("echo")
+    func echo(@Body dict<string, any> body): any {
+        return body.copy();
+    }
+
+    @Post("admin/echo")
+    func adminEcho(@Body dict<string, any> body): any {
+        return body.copy();
+    }
+
+    @Get("admin/rich")
+    func rich(): http.Response {
+        return http.response("r", 200).withHeader("X-Frame-Options", "ALLOW-FROM https://a.test");
+    }
+}
+
+@Security({"frameOptions": "SAMEORIGIN", "contentTypeOptions": false})
+@Controller("/partner")
+class PartnerPages extends gebweb.Controller {
+    @Get("/feed")
+    func feed(): string {
+        return "feed";
+    }
+
+    @Get("/strict")
+    @Security({"frameOptions": "DENY"})
+    func strict(): string {
+        return "strict";
+    }
+}
+
+@Controller("/embed")
+class EmbedPages extends donor.EmbedBase {}
+
+class SecurityRoutesTest extends test.Test {
+    ?string savedEnv = null;
+    string dir = "";
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+        this.dir = io.tempDir("gebweb-security-routes-*");
+        io.writeText(this.dir + "/nonce.html", "{{ cspNonce }}");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func app(dict<string, any> security): gebweb.GebwebApp {
+        let app = gebweb.app([SitePages, PartnerPages, EmbedPages], {"docs": false});
+        gebweb.useViews(app, this.dir);
+        gebweb.useSecurity(app, security);
+        return app;
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([SitePages, PartnerPages, EmbedPages], {"docs": false});
+        gebweb.useViews(app, this.dir);
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func get(gebweb.GebwebApp app, string path, string scheme = "http"): dict<string, any> {
+        let dispatch = gebweb.dispatcher(app);
+        return dispatch({
+            "method": "GET",
+            "path": path,
+            "rawPath": path,
+            "query": "",
+            "headers": {},
+            "body": "",
+            "scheme": scheme,
+            "clientIp": "127.0.0.1",
+            "remoteAddr": "127.0.0.1:0",
+        }) as dict<string, any>;
+    }
+
+    func post(gebweb.GebwebApp app, string path, dict<string, any> echoed): dict<string, any> {
+        let dispatch = gebweb.dispatcher(app);
+        return dispatch({
+            "method": "POST",
+            "path": path,
+            "rawPath": path,
+            "query": "",
+            "headers": {"Content-Type": "application/json"},
+            "body": json.stringify(echoed),
+            "clientIp": "127.0.0.1",
+            "remoteAddr": "127.0.0.1:0",
+        }) as dict<string, any>;
+    }
+
+    func header(dict<string, any> response, string name): any {
+        return (response["headers"] as dict<string, any>).get(name);
+    }
+
+    func security(gebweb.GebwebApp app, string path, string scheme = "http"): list<any> {
+        let r = this.get(app, path, scheme);
+        return [
+            this.header(r, "X-Frame-Options"),
+            this.header(r, "Referrer-Policy"),
+            this.header(r, "X-Content-Type-Options"),
+            this.header(r, "Content-Security-Policy"),
+            this.header(r, "Strict-Transport-Security"),
+        ];
+    }
+
+    @test
+    func theLongestConfiguredPrefixMergesOverTheSection(): void {
+        let app = this.configured(
+            "security:\n  csp: false\n  referrerPolicy: same-origin\n  routes:\n    /admin:\n      frameOptions: SAMEORIGIN\n    /admin/users:\n      referrerPolicy: no-referrer\n      hsts:\n        maxAge: 60\n"
+        );
+
+        let home = this.security(app, "/home");
+        let admin = this.security(app, "/admin/report-missing");
+        let users = this.security(app, "/admin/users/audit");
+
+        this.assertEquals(["DENY", "same-origin", "nosniff", null, null], home);
+        this.assertEquals(["SAMEORIGIN", "same-origin", "nosniff", null, null], admin);
+        this.assertEquals(["DENY", "no-referrer", "nosniff", null, "max-age=60"], users);
+    }
+
+    @test
+    func falseOrNullTurnsAHeaderOffForAPrefix(): void {
+        let fromYaml = this.configured("security:\n  routes:\n    /admin:\n      csp: false\n      frameOptions: false\n");
+        let fromCode = this.app({"routes": {"/admin": {"csp": null, "frameOptions": null, "contentTypeOptions": null}}});
+
+        let yamlAdmin = this.security(fromYaml, "/admin/users");
+        let codeAdmin = this.security(fromCode, "/admin/users");
+        let codeHome = this.security(fromCode, "/home");
+
+        this.assertEquals([null, "strict-origin-when-cross-origin", "nosniff", null, null], yamlAdmin);
+        this.assertEquals([null, "strict-origin-when-cross-origin", null, null, null], codeAdmin);
+        this.assertEquals("DENY", codeHome[0]);
+        this.assertTrue((codeHome[3] as string).contains("'nonce-"));
+    }
+
+    @test
+    func aPrefixMatchesWholeSegmentsOnly(): void {
+        let app = this.app({"routes": {"/adm": {"frameOptions": "SAMEORIGIN"}, "/partner/": {"referrerPolicy": "no-referrer"}}});
+
+        this.assertEquals("DENY", this.security(app, "/admin/users")[0]);
+        this.assertEquals("strict-origin-when-cross-origin", this.security(app, "/partnerx")[1]);
+    }
+
+    @test
+    func classAndMethodDecoratorsMergeOverTheAppPolicy(): void {
+        let app = this.app({"csp": false});
+
+        let feed = this.security(app, "/partner/feed");
+        let strict = this.security(app, "/partner/strict");
+
+        this.assertEquals(["SAMEORIGIN", "strict-origin-when-cross-origin", null, null, null], feed);
+        this.assertEquals(["DENY", "strict-origin-when-cross-origin", null, null, null], strict);
+    }
+
+    @test
+    func aDecoratedRouteWinsOverEveryPrefix(): void {
+        let app = this.app({"csp": false, "routes": {"/partner": {"frameOptions": null, "referrerPolicy": "same-origin"}, "/partner/feed": {"referrerPolicy": "unsafe-url"}}});
+
+        let feed = this.security(app, "/partner/feed");
+
+        this.assertEquals(["SAMEORIGIN", "strict-origin-when-cross-origin", null, null, null], feed);
+    }
+
+    @test
+    func decoratorsAreInheritedFromAControllerInAnotherModule(): void {
+        let app = this.app({"csp": false});
+
+        let widget = this.security(app, "/embed/widget");
+        let framed = this.security(app, "/embed/framed");
+
+        this.assertEquals(["SAMEORIGIN", "no-referrer", "nosniff", null, null], widget);
+        this.assertEquals([null, "no-referrer", "nosniff", null, null], framed);
+    }
+
+    @test
+    func aDecoratedNonceReachesTheViewOnlyOnItsRoute(): void {
+        let app = this.app({"csp": {"defaultSrc": ["'self'"]}});
+
+        let report = this.get(app, "/admin/report");
+        let again = this.get(app, "/admin/report");
+        let page = this.get(app, "/page");
+
+        string nonce = report["body"] as string;
+        this.assertTrue(nonce.length() > 0);
+        this.assertEquals("script-src 'self' 'nonce-${nonce}'", this.header(report, "Content-Security-Policy"));
+        this.assertTrue(nonce != again["body"]);
+        this.assertEquals("", page["body"]);
+        this.assertEquals("default-src 'self'", this.header(page, "Content-Security-Policy"));
+    }
+
+    @test
+    func httpsOnlyHstsFollowsTheMatchedEntry(): void {
+        let app = this.app({"csp": false, "hsts": false, "routes": {"/admin": {"hsts": true}, "/admin/users/audit": {"hsts": {"maxAge": 5}}}});
+
+        this.assertEquals(null, this.security(app, "/admin/users")[4]);
+        this.assertEquals("max-age=31536000", this.security(app, "/admin/users", "https")[4]);
+        this.assertEquals("max-age=5", this.security(app, "/admin/users/audit")[4]);
+        this.assertEquals(null, this.security(app, "/home", "https")[4]);
+    }
+
+    @test
+    func aPlainDictGivesWayOnlyToHeadersTheMatchedEntrySends(): void {
+        let app = this.app({"csp": false, "routes": {"/admin": {"frameOptions": null}}});
+        dict<string, any> echoed = {
+            "status": 200,
+            "headers": {"X-Frame-Options": "ALLOWALL", "Referrer-Policy": "unsafe-url", "Strict-Transport-Security": "max-age=0"},
+            "body": "x",
+        };
+
+        let site = this.post(app, "/echo", echoed);
+        let admin = this.post(app, "/admin/echo", echoed);
+
+        this.assertEquals({"X-Frame-Options": "DENY", "Referrer-Policy": "strict-origin-when-cross-origin", "X-Content-Type-Options": "nosniff"}, site["headers"]);
+        this.assertEquals({"X-Frame-Options": "ALLOWALL", "Referrer-Policy": "strict-origin-when-cross-origin", "X-Content-Type-Options": "nosniff"}, admin["headers"]);
+    }
+
+    @test
+    func aRichResponseKeepsItsOwnHeader(): void {
+        let app = this.app({"routes": {"/admin": {"frameOptions": "SAMEORIGIN"}}});
+
+        this.assertEquals("ALLOW-FROM https://a.test", this.security(app, "/admin/rich")[0]);
+    }
+
+    @test
+    func invalidEntriesAreRejected(): void {
+        list<string> messages = [];
+        for (opts in [
+            {"routes": {"admin": {}}},
+            {"routes": {"/admin": {"frameOption": "DENY"}}},
+            {"routes": {"/admin": {"csp": "none"}}},
+            {"routes": {"/admin": "x"}},
+        ]) {
+            try {
+                this.app(opts as dict<string, any>);
+                messages.push("accepted");
+            } catch (ValueError e) {
+                messages.push(e.message);
+            }
+        }
+
+        this.assertEquals([
+            "useSecurity: routes key admin must be a path prefix starting with /",
+            "useSecurity: routes[/admin]: unknown key frameOption (known: csp, cspReportOnly, hsts, frameOptions, referrerPolicy, contentTypeOptions)",
+            "useSecurity: routes[/admin]: csp must be bool, dict or null",
+            "useSecurity: routes[/admin] must be a mapping of security keys",
+        ], messages);
+    }
+
+    @test
+    func invalidConfigEntriesFailAtLoad(): void {
+        string message = "";
+        try {
+            this.configured("security:\n  routes:\n    /admin:\n      hsts: sometimes\n");
+        } catch (ValueError e) {
+            message = e.message;
+        }
+
+        this.assertContains(message, "routes[/admin]: hsts must be bool, dict or null");
+    }
+
+    @test
+    func assetsThroughMiddlewareGetTheirPrefixEntry(): void {
+        let app = gebweb.app([SitePages], {"docs": false});
+        gebweb.useStaticAssets(app, "tests/fixtures/assets", {"fingerprint": false});
+        gebweb.useSecurity(app, {"routes": {"/assets": {"frameOptions": "SAMEORIGIN", "csp": {"styleSrc": ["'nonce'"]}}}});
+
+        let asset = gebweb.TestClient(app).get("/assets/app.css");
+
+        this.assertEquals(200, asset.status);
+        this.assertEquals("SAMEORIGIN", asset.headers["X-Frame-Options"]);
+        this.assertTrue((asset.headers["Content-Security-Policy"] as string).startsWith("style-src 'nonce-"));
+        this.assertTrue((asset.headers["Content-Security-Policy"] as string).length() > 20);
+    }
+
+    @test
+    func aServedInstanceControllerSendsItsDecoratedPolicy(): void {
+        let app = gebweb.app([PartnerPages()], {"docs": false});
+        gebweb.useSecurity(app, {"csp": false, "routes": {"/partner": {"referrerPolicy": "no-referrer"}}});
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let feed = http.get(base + "/partner/feed");
+            let missing = http.get(base + "/partner/none");
+
+            this.assertEquals([200, "SAMEORIGIN", "strict-origin-when-cross-origin"], [feed.status(), feed.header("X-Frame-Options"), feed.header("Referrer-Policy")]);
+            this.assertEquals([404, "DENY", "no-referrer"], [missing.status(), missing.header("X-Frame-Options"), missing.header("Referrer-Policy")]);
+        } finally {
+            http.close(server);
+        }
+    }
+}

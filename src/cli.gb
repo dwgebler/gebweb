@@ -34,6 +34,7 @@ import async;
 import io;
 import sys;
 import http;
+import net;
 import gebweb.app as appmod;
 import gebweb.config as configmod;
 
@@ -53,7 +54,9 @@ func envFlag(string name): bool {
 func optString(dict<string, any> opts, string key, string fallback): string {
     if (opts.contains(key)) {
         let v = opts[key];
-        if (v instanceof int) { return (v as int) as string; }
+        if (v instanceof int) {
+            return (v as int) as string;
+        }
         return v as string;
     }
     return fallback;
@@ -95,6 +98,7 @@ export func resolveConfig(list<string> args, dict<string, any> opts): dict<strin
         }
     }
     string proxies = envOr("GEBWEB_TRUSTED_PROXIES", "");
+    bool hostGiven = !envOr("GEBWEB_HOST", "").isEmpty() || opts.contains("host");
     int i = 0;
     while (i < args.length()) {
         string arg = args[i];
@@ -104,9 +108,15 @@ export func resolveConfig(list<string> args, dict<string, any> opts): dict<strin
             inline = arg.slice(eq + 1, arg.length());
             arg = arg.slice(0, eq);
         }
-        bool wantsValue = arg == "--port" || arg == "--tls-port" || arg == "--host"
-            || arg == "--domain" || arg == "--acme-email" || arg == "--acme-cache"
-            || arg == "--http" || arg == "--cert-out" || arg == "--trusted-proxies";
+        bool wantsValue = arg == "--port"
+            || arg == "--tls-port"
+            || arg == "--host"
+            || arg == "--domain"
+            || arg == "--acme-email"
+            || arg == "--acme-cache"
+            || arg == "--http"
+            || arg == "--cert-out"
+            || arg == "--trusted-proxies";
         string value = "";
         if (inline != null) {
             if (!wantsValue) {
@@ -125,21 +135,41 @@ export func resolveConfig(list<string> args, dict<string, any> opts): dict<strin
         } else {
             i += 1;
         }
-        if (arg == "--port")            { cfg["httpPort"] = value; }
-        else if (arg == "--tls-port")   { cfg["tlsPort"] = value; }
-        else if (arg == "--host")       { cfg["host"] = value; }
-        else if (arg == "--domain")     { cfg["domain"] = value; }
-        else if (arg == "--acme-email") { cfg["acmeEmail"] = value; }
-        else if (arg == "--acme-cache") { cfg["acmeCache"] = value; }
-        else if (arg == "--http")       { cfg["httpMode"] = value; }
-        else if (arg == "--cert-out")   { cfg["certOut"] = value; }
-        else if (arg == "--trusted-proxies") { proxies = value; }
-        else if (arg == "--self-signed") { cfg["selfSigned"] = true; }
-        else if (arg == "--no-tls")      { cfg["noTls"] = true; }
-        else if (arg == "--help" || arg == "-h") { cfg["help"] = true; }
-        else if (arg == "--version")     { cfg["version"] = true; }
-        else if (arg == "--dev")         { cfg["dev"] = true; }
-        else { problems.push("unknown option " + arg); }
+        if (arg == "--port") {
+            cfg["httpPort"] = value;
+        } else if (arg == "--tls-port") {
+            cfg["tlsPort"] = value;
+        } else if (arg == "--host") {
+            cfg["host"] = value;
+            hostGiven = true;
+        } else if (arg == "--domain") {
+            cfg["domain"] = value;
+        } else if (arg == "--acme-email") {
+            cfg["acmeEmail"] = value;
+        } else if (arg == "--acme-cache") {
+            cfg["acmeCache"] = value;
+        } else if (arg == "--http") {
+            cfg["httpMode"] = value;
+        } else if (arg == "--cert-out") {
+            cfg["certOut"] = value;
+        } else if (arg == "--trusted-proxies") {
+            proxies = value;
+        } else if (arg == "--self-signed") {
+            cfg["selfSigned"] = true;
+        } else if (arg == "--no-tls") {
+            cfg["noTls"] = true;
+        } else if (arg == "--help" || arg == "-h") {
+            cfg["help"] = true;
+        } else if (arg == "--version") {
+            cfg["version"] = true;
+        } else if (arg == "--dev") {
+            cfg["dev"] = true;
+        } else {
+            problems.push("unknown option " + arg);
+        }
+    }
+    if ((cfg["dev"] as bool) && !hostGiven) {
+        cfg["host"] = "127.0.0.1";
     }
     string mode = cfg["httpMode"] as string;
     if (mode != "" && mode != "off" && mode != "redirect" && mode != "serve") {
@@ -167,18 +197,88 @@ func listenOpts(dict<string, any> cfg, dict<string, any> extra = {}): dict<strin
     for (k, v in extra) {
         out[k as string] = v;
     }
-    return out;
+    return appmod.engineListenOpts(out);
+}
+
+/** True for a Host header that is a DNS name, IPv4 address or bracketed IPv6 address, with an optional port 1-65535. */
+export func validHostHeader(string host): bool {
+    string name = host;
+    string port = "";
+    if (host.startsWith("[")) {
+        int closing = host.indexOf("]");
+        if (closing < 0 || !net.isIpv6(host.substring(1, closing))) {
+            return false;
+        }
+        string rest = host.substring(closing + 1);
+        if (!rest.isEmpty() && !rest.startsWith(":")) {
+            return false;
+        }
+        return rest.isEmpty() || validPort(rest.substring(1));
+    }
+    int colon = host.indexOf(":");
+    if (colon >= 0) {
+        name = host.substring(0, colon);
+        port = host.substring(colon + 1);
+        if (!validPort(port)) {
+            return false;
+        }
+    }
+    return net.isIpv4(name) || validDnsName(name);
+}
+
+func validPort(string port): bool {
+    if (port.isEmpty() || port.length() > 5) {
+        return false;
+    }
+    for (c in port.chars()) {
+        if (!"0123456789".contains(c as string)) {
+            return false;
+        }
+    }
+    int value = port as int;
+    return value >= 1 && value <= 65535;
+}
+
+func validDnsName(string name): bool {
+    if (name.isEmpty() || name.length() > 253) {
+        return false;
+    }
+    string allowed = "abcdefghijklmnopqrstuvwxyz0123456789-";
+    for (label in name.split(".")) {
+        string l = (label as string).lower();
+        if (l.isEmpty() || l.length() > 63 || l.startsWith("-") || l.endsWith("-")) {
+            return false;
+        }
+        for (c in l.chars()) {
+            if (!allowed.contains(c as string)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /**
  * The 301 response a plain-HTTP sidecar listener answers when TLS is
  * active. `domain` pins the target host (autocert); otherwise the
- * request's own Host header is reused with the TLS port.
+ * request's own Host header is reused with the TLS port and the
+ * response is marked `Cache-Control: no-store`. A Host header that is
+ * not a valid host or host:port gets 400.
  */
 export func redirectResponse(dict<string, any> request, string domain, string tlsPort): dict<string, any> {
     string host = domain;
     if (host == "") {
         host = (request["host"] ?? "localhost") as string;
+        if (!validHostHeader(host)) {
+            return {
+                "status": 400,
+                "headers": {
+                    "Content-Type": "text/plain; charset=utf-8",
+                    "Cache-Control": "no-store",
+                },
+                "body": "invalid Host header\n",
+            };
+        }
         if (host.startsWith("[")) {
             int closing = host.indexOf("]");
             if (closing >= 0) {
@@ -200,7 +300,11 @@ export func redirectResponse(dict<string, any> request, string domain, string tl
     if (!query.isEmpty()) {
         target = target + "?" + query;
     }
-    return {"status": 301, "headers": {"Location": target}, "body": ""};
+    dict<string, any> headers = {"Location": target};
+    if (domain == "") {
+        headers["Cache-Control"] = "no-store";
+    }
+    return {"status": 301, "headers": headers, "body": ""};
 }
 
 /**
@@ -235,25 +339,27 @@ func startHttpSidecar(appmod.GebwebApp app, dict<string, any> cfg, string mode, 
 }
 
 export func helpText(string appName): string {
-    return appName + " server options (flags > env > defaults):\n" +
-        "  --port N          plain-HTTP port           (GEBWEB_PORT, or GEBWEB_HTTP_PORT)\n" +
-        "  --tls-port N      TLS port                  (GEBWEB_TLS_PORT)\n" +
-        "  --host ADDR       bind address              (GEBWEB_HOST)\n" +
-        "  --domain HOST     LetsEncrypt autocert host (GEBWEB_DOMAIN)\n" +
-        "  --self-signed     local HTTPS with a generated certificate\n" +
-        "  --no-tls          force plain HTTP even when TLS is configured\n" +
-        "  --acme-email A    ACME contact address      (GEBWEB_ACME_EMAIL)\n" +
-        "  --acme-cache DIR  certificate cache dir     (GEBWEB_ACME_CACHE)\n" +
-        "  --http MODE       plain-HTTP port when TLS is active:\n" +
-        "                    off | redirect | serve    (GEBWEB_HTTP)\n" +
-        "  --cert-out FILE   write the server certificate PEM to FILE\n" +
-        "                    (self-signed: add it to your trust store)\n" +
-        "  --trusted-proxies LIST  comma-separated proxy IPs/CIDRs whose\n" +
-        "                    X-Forwarded-* headers are trusted (GEBWEB_TRUSTED_PROXIES)\n" +
-        "  --dev             development mode          (GEBWEB_ENV=dev)\n" +
-        "  --version         show the application, runtime and package versions\n" +
-        "  --help            show these options\n" +
-        "\nBuilt binaries also answer --geblang-version and --geblang-notices as the first argument.\n";
+    return appName
+        + " server options (flags > env > defaults):\n"
+        + "  --port N          plain-HTTP port           (GEBWEB_PORT, or GEBWEB_HTTP_PORT)\n"
+        + "  --tls-port N      TLS port                  (GEBWEB_TLS_PORT)\n"
+        + "  --host ADDR       bind address              (GEBWEB_HOST)\n"
+        + "  --domain HOST     LetsEncrypt autocert host (GEBWEB_DOMAIN)\n"
+        + "  --self-signed     local HTTPS with a generated certificate\n"
+        + "  --no-tls          force plain HTTP even when TLS is configured\n"
+        + "  --acme-email A    ACME contact address      (GEBWEB_ACME_EMAIL)\n"
+        + "  --acme-cache DIR  certificate cache dir     (GEBWEB_ACME_CACHE)\n"
+        + "  --http MODE       plain-HTTP port when TLS is active:\n"
+        + "                    off | redirect | serve    (GEBWEB_HTTP)\n"
+        + "  --cert-out FILE   write the server certificate PEM to FILE\n"
+        + "                    (self-signed: add it to your trust store)\n"
+        + "  --trusted-proxies LIST  comma-separated proxy IPs/CIDRs whose\n"
+        + "                    X-Forwarded-* headers are trusted (GEBWEB_TRUSTED_PROXIES)\n"
+        + "  --dev             development mode          (GEBWEB_ENV=dev)\n"
+        + "                    binds 127.0.0.1 unless a host is given\n"
+        + "  --version         show the application, runtime and package versions\n"
+        + "  --help            show these options\n"
+        + "\nBuilt binaries also answer --geblang-version and --geblang-notices as the first argument.\n";
 }
 
 /* Same layout as a built binary's --geblang-version. */
@@ -309,7 +415,9 @@ func displayHost(string host): string {
 func installShutdownSignals(appmod.GebwebApp app): void {
     let stop = func(string name): void {
         if (!app.opsStore.compareAndSet("signalShutdown", null, true)) {
-            appmod.logAt(app, "warn", "received " + name + " again, exiting immediately", {"signal": name});
+            appmod.logAt(app, "warn", "received " + name + " again, exiting immediately", {
+                "signal": name,
+            });
             sys.exit(130);
         }
         /* Handlers run one at a time, so return at once and let a second signal force the exit. */
@@ -340,6 +448,7 @@ export func serve(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     let cfg = checkArgs(sys.args(), opts);
 
     appmod.setAppName(app, appName);
+    appmod.noteListenAutoOptions(app, cfg["server"] as dict<string, any>);
     dict<string, any> server = appmod.serverSection(app);
     for (k, v in cfg["server"] as dict<string, any>) {
         server[k as string] = v;
@@ -380,17 +489,37 @@ func serveConfigured(appmod.GebwebApp app, dict<string, any> cfg): void {
         if ((cfg["acmeCache"] as string) != "") {
             tls["autoCertCacheDir"] = cfg["acmeCache"];
         }
-        string sidecar = startHttpSidecar(app, cfg, httpMode == "" ? "redirect" : httpMode, host, httpPort, tlsPort, domain);
+        string sidecar = startHttpSidecar(
+            app,
+            cfg,
+            httpMode == "" ? "redirect" : httpMode,
+            host,
+            httpPort,
+            tlsPort,
+            domain
+        );
         string extra = sidecar == "" ? "" : "; " + sidecar;
-        http.ServerHandle handle = appmod.listen(app, host + ":" + tlsPort, listenOpts(cfg, {"tls": tls}));
-        appmod.logAt(app, "info", "serving https://" + domain + ":" + tlsPort + " (LetsEncrypt" + extra + ")" + bannerTail);
+        http.ServerHandle handle = appmod.listen(
+            app,
+            host + ":" + tlsPort,
+            listenOpts(cfg, {"tls": tls})
+        );
+        appmod.logAt(
+            app,
+            "info",
+            "serving https://" + domain + ":" + tlsPort + " (LetsEncrypt" + extra + ")" + bannerTail
+        );
         waitUntilStopped(app, handle);
         return;
     }
     if (selfSigned) {
         string sidecar = startHttpSidecar(app, cfg, httpMode, host, httpPort, tlsPort, "");
         string extra = sidecar == "" ? "" : "; " + sidecar;
-        http.ServerHandle handle = appmod.listen(app, host + ":" + tlsPort, listenOpts(cfg, {"tls": {"selfSigned": true}}));
+        http.ServerHandle handle = appmod.listen(
+            app,
+            host + ":" + tlsPort,
+            listenOpts(cfg, {"tls": {"selfSigned": true}})
+        );
         string certOut = cfg["certOut"] as string;
         if (!certOut.isEmpty()) {
             if (writeCertFile(handle, certOut)) {
@@ -399,7 +528,11 @@ func serveConfigured(appmod.GebwebApp app, dict<string, any> cfg): void {
                 appmod.logAt(app, "warn", "no certificate available to export", {});
             }
         }
-        appmod.logAt(app, "info", "serving https://" + shown + ":" + tlsPort + " (self-signed certificate" + extra + ")" + bannerTail);
+        appmod.logAt(
+            app,
+            "info",
+            "serving https://" + shown + ":" + tlsPort + " (self-signed certificate" + extra + ")" + bannerTail
+        );
         waitUntilStopped(app, handle);
         return;
     }

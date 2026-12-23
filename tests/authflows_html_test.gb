@@ -15,7 +15,11 @@ import authflows_donor as donor;
 let HTML = {"Accept": "text/html,application/xhtml+xml"};
 
 func formHeaders(string cookie): dict<string, any> {
-    return {"Accept": "text/html", "Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie};
+    return {
+        "Accept": "text/html",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Cookie": cookie,
+    };
 }
 
 func hiddenCsrf(string html): string {
@@ -43,9 +47,19 @@ class AuthFlowsHtmlTest extends test.Test {
         string token = hiddenCsrf(form.text());
         this.assertTrue(token.length() > 20);
         string cookie = donor.cookieHeader(donor.setCookies(form));
-        let forged = h.client.request("POST", "/auth/login", "email=ada%40example.test&password=correct+horse", formHeaders(cookie));
+        let forged = h.client.request(
+            "POST",
+            "/auth/login",
+            "email=ada%40example.test&password=correct+horse",
+            formHeaders(cookie)
+        );
         this.assertEquals(403, forged.status);
-        let r = h.client.request("POST", "/auth/login", "email=ada%40example.test&password=correct+horse&_csrf=" + token, formHeaders(cookie));
+        let r = h.client.request(
+            "POST",
+            "/auth/login",
+            "email=ada%40example.test&password=correct+horse&_csrf=" + token,
+            formHeaders(cookie)
+        );
         this.assertEquals(303, r.status);
         this.assertEquals("/dashboard", r.headers["Location"]);
         let cookies = donor.setCookies(r);
@@ -57,7 +71,12 @@ class AuthFlowsHtmlTest extends test.Test {
     @test
     func failedHtmlLoginReRendersTheFormEscaped(): void {
         let h = donor.Harness();
-        let r = h.client.request("POST", "/auth/login", "email=%3Cb%3E%40example.test&password=x", formHeaders(""));
+        let r = h.client.request(
+            "POST",
+            "/auth/login",
+            "email=%3Cb%3E%40example.test&password=x",
+            formHeaders("")
+        );
         this.assertEquals(401, r.status);
         this.assertTrue(r.text().contains("Invalid email or password."));
         this.assertTrue(r.text().contains("value=\"&lt;b&gt;@example.test\""));
@@ -69,17 +88,32 @@ class AuthFlowsHtmlTest extends test.Test {
         let h = donor.Harness();
         h.addAccount("ada@example.test", "correct horse");
         this.assertEquals(200, h.client.request("GET", "/auth/password/forgot", null, HTML).status);
-        let sent = h.client.request("POST", "/auth/password/forgot", "email=ada%40example.test", formHeaders(""));
+        let sent = h.client.request(
+            "POST",
+            "/auth/password/forgot",
+            "email=ada%40example.test",
+            formHeaders("")
+        );
         this.assertEquals(202, sent.status);
         this.assertTrue(sent.text().contains("If an account uses that address"));
         string link = donor.linkIn(h.sent()[0]["body"] as string);
         let form = h.client.request("GET", link, null, HTML);
         this.assertTrue(form.text().contains("action=\"/auth/password/reset\""));
         string token = link.substring(link.indexOf("token=") + 6, link.indexOf("&expires="));
-        let weak = h.client.request("POST", "/auth/password/reset", "token=" + token + "&password=x", formHeaders(""));
+        let weak = h.client.request(
+            "POST",
+            "/auth/password/reset",
+            "token=" + token + "&password=x",
+            formHeaders("")
+        );
         this.assertEquals(422, weak.status);
         this.assertTrue(weak.text().contains("at least 8 characters"));
-        let done = h.client.request("POST", "/auth/password/reset", "token=" + token + "&password=a+brand+new+secret", formHeaders(""));
+        let done = h.client.request(
+            "POST",
+            "/auth/password/reset",
+            "token=" + token + "&password=a+brand+new+secret",
+            formHeaders("")
+        );
         this.assertEquals(200, done.status);
         this.assertTrue(done.text().contains("href=\"/auth/login\""));
         h.close();
@@ -107,14 +141,20 @@ class AuthFlowsHtmlTest extends test.Test {
 
     @test
     func mailTemplatesReplaceTheBuiltInBodies(): void {
-        let h = donor.Harness({"verifyMailTemplate": "verify_mail.html", "verifySubject": "Welcome", "mailFrom": "noreply@example.test"});
+        let h = donor.Harness({
+            "verifyMailTemplate": "verify_mail.html",
+            "verifySubject": "Welcome",
+            "mailFrom": "noreply@example.test",
+        });
         gebweb.useViews(h.app, "tests/fixtures/authflows");
         let account = h.addAccount("ada@example.test", "correct horse");
         h.flows.sendVerification(account);
         let mail = h.sent()[0];
         this.assertEquals("Welcome", mail["subject"]);
         this.assertEquals("noreply@example.test", mail["from"]);
-        this.assertTrue((mail["body"] as string).startsWith("<p>Hello ada@example.test, verify here:"));
+        this.assertTrue(
+            (mail["body"] as string).startsWith("<p>Hello ada@example.test, verify here:")
+        );
         this.assertTrue((mail["body"] as string).contains("(24h)"));
         this.assertEquals(200, h.client.get(donor.linkIn(mail["body"] as string)).status);
         h.close();
@@ -125,13 +165,19 @@ class AuthFlowsHtmlTest extends test.Test {
         let dir = io.tempDir("gebweb-authflows-");
         defer io.remove(dir);
         let p = path.join(dir, "services.yaml");
-        io.writeText(p, "parameters:\n  min_password: 12\nauth_flows:\n  passwordMinLength: \"%min_password%\"\n  lockoutMaxFailures: 2\n");
+        io.writeText(
+            p,
+            "parameters:\n  min_password: 12\nauth_flows:\n  passwordMinLength: \"%min_password%\"\n  lockoutMaxFailures: 2\n"
+        );
         let h = donor.Harness({}, {}, false, p);
         this.assertEquals(null, h.flows.passwordProblem("eleven char"));
         h.addAccount("ada@example.test", "correct horse");
         h.client.post("/auth/login", {"email": "ada@example.test", "password": "x"});
         h.client.post("/auth/login", {"email": "ada@example.test", "password": "x"});
-        this.assertEquals(200, h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"}).status);
+        this.assertEquals(
+            200,
+            h.client.post("/auth/login", {"email": "ada@example.test", "password": "correct horse"}).status
+        );
         this.assertEquals("code", h.app.featureOwners["auth_flows"]);
         h.close();
     }
@@ -139,30 +185,61 @@ class AuthFlowsHtmlTest extends test.Test {
     @test
     func requiresVerifiedNeedsTheFlowsConfigured(): void {
         let app = gebweb.app([VerifiedOnlyController()]);
-        gebweb.useAuthenticator(app, donor.Account, func(gebweb.Request r): ?any { return donor.Account(); });
+        gebweb.useAuthenticator(
+            app,
+            donor.Account,
+            func(gebweb.Request r): ?any { return donor.Account(); }
+        );
         let client = gebweb.TestClient(app);
-        this.assertThrows(func(): void { client.get("/members"); });
+        this.assertThrows(func(): void {
+            client.get("/members");
+        });
     }
 
     @test
     func misconfigurationFailsLoudly(): void {
         let conn = db.connect("sqlite", ":memory:");
         let provider = donor.AccountProvider(donor.AccountRepository(conn));
-        this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([]), provider, {"connection": conn}); });
-        this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([]), provider, {"connection": conn, "secret": "short"}); });
+        this.assertThrows(func(): void {
+            gebweb.authFlows(gebweb.app([]), provider, {"connection": conn});
+        });
+        this.assertThrows(func(): void {
+            gebweb.authFlows(gebweb.app([]), provider, {"connection": conn, "secret": "short"});
+        });
         this.assertThrows(func(): void {
             let bare = gebweb.app([]);
-            gebweb.authFlows(bare, provider, {"secret": "auth-flow-secret-for-tests-0123456789abcdef"});
+            gebweb.authFlows(bare, provider, {
+                "secret": "auth-flow-secret-for-tests-0123456789abcdef",
+            });
             gebweb.TestClient(bare);
         }, "gebweb.authFlows: no default database connection");
-        this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([]), provider, {"connection": conn, "secret": "auth-flow-secret-for-tests-0123456789abcdef", "lockout": 3}); });
-        this.assertThrows(func(): void { gebweb.authFlows(gebweb.app([])); });
-        this.assertThrows(func(): void { gebweb.useAuthFlows(gebweb.app([])); });
+        this.assertThrows(func(): void {
+            gebweb.authFlows(gebweb.app([]), provider, {
+                "connection": conn,
+                "secret": "auth-flow-secret-for-tests-0123456789abcdef",
+                "lockout": 3,
+            });
+        });
+        this.assertThrows(func(): void {
+            gebweb.authFlows(gebweb.app([]));
+        });
+        this.assertThrows(func(): void {
+            gebweb.useAuthFlows(gebweb.app([]));
+        });
         let app = gebweb.app([]);
-        gebweb.authFlows(app, provider, {"connection": conn, "secret": "auth-flow-secret-for-tests-0123456789abcdef"});
-        this.assertThrows(func(): void { gebweb.useAuthFlows(app, {"prefix": "/account"}); });
-        this.assertThrows(func(): void { gebweb.useAuthFlows(app, {"views": {"signup": "x.html"}}); });
-        this.assertThrows(func(): void { gebweb.authFlows(app, provider, {"connection": conn}); });
+        gebweb.authFlows(app, provider, {
+            "connection": conn,
+            "secret": "auth-flow-secret-for-tests-0123456789abcdef",
+        });
+        this.assertThrows(func(): void {
+            gebweb.useAuthFlows(app, {"prefix": "/account"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useAuthFlows(app, {"views": {"signup": "x.html"}});
+        });
+        this.assertThrows(func(): void {
+            gebweb.authFlows(app, provider, {"connection": conn});
+        });
         this.assertEquals(gebweb.authFlows(app).passwordMinLength, 8);
         conn.close();
     }

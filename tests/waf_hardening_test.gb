@@ -51,8 +51,12 @@ class WafHardeningTest extends test.Test {
     func client(dict<string, any> opts): any {
         let lines = this.lines;
         let hits = this.hits;
-        opts["logger"] = func(string line): void { lines.set("last", line); };
-        opts["onBlock"] = func(any request, dict<string, any> hit): void { hits.set("rule", hit["rule"]); };
+        opts["logger"] = func(string line): void {
+            lines.set("last", line);
+        };
+        opts["onBlock"] = func(any request, dict<string, any> hit): void {
+            hits.set("rule", hit["rule"]);
+        };
         let app = gebweb.app([HardenEchoController()]);
         gebweb.before(app, gebweb.waf(opts));
         return gebweb.TestClient(app);
@@ -60,11 +64,21 @@ class WafHardeningTest extends test.Test {
 
     @test
     func wafRejectsUnknownAndMistypedOptions(): void {
-        let unknown = rejection(func(): void { gebweb.waf({"mod": "log"}); });
-        let monitor = rejection(func(): void { gebweb.waf({"mode": "monitor"}); });
-        let textInt = rejection(func(): void { gebweb.waf({"maxBodyBytes": "10"}); });
-        let boolInt = rejection(func(): void { gebweb.waf({"maxBodyBytes": true}); });
-        let rulesText = rejection(func(): void { gebweb.waf({"rules": "sqli"}); });
+        let unknown = rejection(func(): void {
+            gebweb.waf({"mod": "log"});
+        });
+        let monitor = rejection(func(): void {
+            gebweb.waf({"mode": "monitor"});
+        });
+        let textInt = rejection(func(): void {
+            gebweb.waf({"maxBodyBytes": "10"});
+        });
+        let boolInt = rejection(func(): void {
+            gebweb.waf({"maxBodyBytes": true});
+        });
+        let rulesText = rejection(func(): void {
+            gebweb.waf({"rules": "sqli"});
+        });
 
         this.assertTrue(unknown.contains("unknown option \"mod\""));
         this.assertTrue(monitor.contains("mode must be \"block\", \"log\" or \"count\""));
@@ -75,10 +89,18 @@ class WafHardeningTest extends test.Test {
 
     @test
     func wafRejectsIncompleteOrOutOfRangeBans(): void {
-        let missing = rejection(func(): void { gebweb.waf({"ban": {"threshold": 1}}); });
-        let zero = rejection(func(): void { gebweb.waf({"ban": {"threshold": 0, "banSeconds": 60}}); });
-        let huge = rejection(func(): void { gebweb.waf({"ban": {"threshold": 1, "banSeconds": 99999999999999999999}}); });
-        let extra = rejection(func(): void { gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60, "forever": true}}); });
+        let missing = rejection(func(): void {
+            gebweb.waf({"ban": {"threshold": 1}});
+        });
+        let zero = rejection(func(): void {
+            gebweb.waf({"ban": {"threshold": 0, "banSeconds": 60}});
+        });
+        let huge = rejection(func(): void {
+            gebweb.waf({"ban": {"threshold": 1, "banSeconds": 99999999999999999999}});
+        });
+        let extra = rejection(func(): void {
+            gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60, "forever": true}});
+        });
 
         this.assertEquals("waf: ban needs banSeconds", missing);
         this.assertTrue(zero.startsWith("waf: ban: threshold must be between 1 and"));
@@ -88,17 +110,28 @@ class WafHardeningTest extends test.Test {
 
     @test
     func wafRejectsMalformedIpEntries(): void {
-        let badCidr = rejection(func(): void { gebweb.waf({"denyIps": ["10.0.0.0/33"]}); });
-        let badIp = rejection(func(): void { gebweb.waf({"allowIps": ["nonsense"]}); });
+        let badCidr = rejection(func(): void {
+            gebweb.waf({"denyIps": ["10.0.0.0/33"]});
+        });
+        let badIp = rejection(func(): void {
+            gebweb.waf({"allowIps": ["nonsense"]});
+        });
 
-        this.assertEquals("waf: denyIps entry \"10.0.0.0/33\" is not an IP address or CIDR", badCidr);
+        this.assertEquals(
+            "waf: denyIps entry \"10.0.0.0/33\" is not an IP address or CIDR",
+            badCidr
+        );
         this.assertEquals("waf: allowIps entry \"nonsense\" is not an IP address or CIDR", badIp);
     }
 
     @test
     func validatorsMatchTheFactories(): void {
-        let wafError = rejection(func(): void { waf.validateWafOptions({"mode": "monitor"}); });
-        let fine = rejection(func(): void { waf.validateWafOptions({"mode": "log", "rules": ["sqli"]}); });
+        let wafError = rejection(func(): void {
+            waf.validateWafOptions({"mode": "monitor"});
+        });
+        let fine = rejection(func(): void {
+            waf.validateWafOptions({"mode": "log", "rules": ["sqli"]});
+        });
 
         this.assertTrue(wafError.contains("mode must be"));
         this.assertEquals("accepted", fine);
@@ -106,21 +139,35 @@ class WafHardeningTest extends test.Test {
 
     @test
     func abuseGuardRejectsUnknownAndMistypedOptions(): void {
-        let typo = rejection(func(): void { gebweb.abuseGuard({"treshold": 1}); });
-        let zeroBan = rejection(func(): void { gebweb.abuseGuard({"banSeconds": 0}); });
-        let badPaths = rejection(func(): void { gebweb.abuseGuard({"badPaths": "/x"}); });
-        let badAllow = rejection(func(): void { gebweb.abuseGuard({"allowIps": ["trusted"]}); });
+        let typo = rejection(func(): void {
+            gebweb.abuseGuard({"treshold": 1});
+        });
+        let zeroBan = rejection(func(): void {
+            gebweb.abuseGuard({"banSeconds": 0});
+        });
+        let badPaths = rejection(func(): void {
+            gebweb.abuseGuard({"badPaths": "/x"});
+        });
+        let badAllow = rejection(func(): void {
+            gebweb.abuseGuard({"allowIps": ["trusted"]});
+        });
 
         this.assertTrue(typo.contains("unknown option \"treshold\""));
         this.assertTrue(zeroBan.startsWith("abuseGuard: banSeconds must be between 1 and"));
         this.assertEquals("abuseGuard: badPaths must be a list of strings", badPaths);
-        this.assertEquals("abuseGuard: allowIps entry \"trusted\" is not an IP address or CIDR", badAllow);
+        this.assertEquals(
+            "abuseGuard: allowIps entry \"trusted\" is not an IP address or CIDR",
+            badAllow
+        );
     }
 
     @test
     func abuseGuardAllowIpsMatchesCidrRanges(): void {
         let app = gebweb.app([HardenEchoController()]);
-        gebweb.before(app, gebweb.abuseGuard({"threshold": 1, "keyFn": clientIdKey, "allowIps": ["10.0.0.0/8"]}));
+        gebweb.before(
+            app,
+            gebweb.abuseGuard({"threshold": 1, "keyFn": clientIdKey, "allowIps": ["10.0.0.0/8"]})
+        );
         let c = gebweb.TestClient(app);
 
         c.request("GET", "/wp-admin", null, {"X-Client-Id": "10.1.2.3"});
@@ -164,9 +211,13 @@ class WafHardeningTest extends test.Test {
     func jsonStringEscapesDoNotHidePayloads(): void {
         let c = this.client({});
 
-        let escaped = c.request("POST", "/ok", "{\"a\": \"\\u003cscript>\"}", {"Content-Type": "application/json"});
+        let escaped = c.request("POST", "/ok", "{\"a\": \"\\u003cscript>\"}", {
+            "Content-Type": "application/json",
+        });
         let untyped = c.request("POST", "/ok", "{\"f\": \"\\/etc\\/passwd\"}", {});
-        let clean = c.request("POST", "/ok", "{\"note\": \"line\\nbreak\"}", {"Content-Type": "application/json"});
+        let clean = c.request("POST", "/ok", "{\"note\": \"line\\nbreak\"}", {
+            "Content-Type": "application/json",
+        });
 
         this.assertEquals(403, escaped.status);
         this.assertEquals(403, untyped.status);

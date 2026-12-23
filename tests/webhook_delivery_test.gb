@@ -5,14 +5,18 @@ import gebweb.webhooks as webhooks;
 import http;
 import json;
 import store;
+import sys;
 import test;
 
 class WebhookDeliveryTest extends test.Test {
     ?http.ServerHandle server = null;
     string url;
     store.Store state;
+    ?string savedEnv = null;
 
     func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "test");
         this.state = store.Store();
         this.state.set("status", 202);
         let state = this.state;
@@ -25,12 +29,21 @@ class WebhookDeliveryTest extends test.Test {
 
     func tearDown(): void {
         http.shutdown(this.server, 1000);
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
     }
 
     @test
     func signedDeliveryReturnsTheHttpResponseAndExactBodySignature(): void {
         let cfg = webhooks.newConfig();
-        let sub = webhooks.WebhookSubscription("user.created", this.url, "secret");
+        let sub = webhooks.WebhookSubscription(
+            "user.created",
+            this.url,
+            "test-only-hmac-secret-0123456789abcdef"
+        );
 
         http.Response response = webhooks.deliverNow(cfg, sub, "user.created", {"id": "u1"});
 
@@ -43,7 +56,11 @@ class WebhookDeliveryTest extends test.Test {
         this.assertEquals("user.created", json.parse(body)["event"]);
         this.assertEquals("u1", json.parse(body)["data"]["id"]);
         this.assertTrue(
-            webhooks.verifySignature(body, "secret", headers["X-Gebweb-Signature"] as string)
+            webhooks.verifySignature(
+                body,
+                "test-only-hmac-secret-0123456789abcdef",
+                headers["X-Gebweb-Signature"] as string
+            )
         );
         this.assertTrue((headers["X-Gebweb-Timestamp"] as string).length() > 0);
     }
@@ -55,7 +72,12 @@ class WebhookDeliveryTest extends test.Test {
             let app = gebweb.app([], {"docs": false});
             gebweb.useJobs(app, conn, {"maxAttempts": 1, "pollIntervalMs": 1});
             gebweb.useWebhooks(app);
-            gebweb.subscribeWebhook(app, "created", this.url, "secret");
+            gebweb.subscribeWebhook(
+                app,
+                "created",
+                this.url,
+                "test-only-hmac-secret-0123456789abcdef"
+            );
 
             this.assertEquals(1, gebweb.dispatchWebhook(app, "created", {"id": 7}));
             gebweb.runWorker(app, {"drainOnce": true});
@@ -104,13 +126,20 @@ class WebhookDeliveryTest extends test.Test {
             "timestampHeader": "X-Custom-Time",
             "signer": func(string body, string secret): string { return secret + ":" + body; },
         });
-        let sub = webhooks.WebhookSubscription("created", this.url, "key");
+        let sub = webhooks.WebhookSubscription(
+            "created",
+            this.url,
+            "test-only-hmac-secret-0123456789abcdef"
+        );
 
         webhooks.deliverNow(cfg, sub, "created", {});
 
         let request = this.state.get("request") as dict<string, any>;
         let headers = request["headers"] as dict<string, any>;
-        this.assertEquals("key:" + (request["body"] as string), headers["X-Custom-Signature"]);
+        this.assertEquals(
+            "test-only-hmac-secret-0123456789abcdef:" + (request["body"] as string),
+            headers["X-Custom-Signature"]
+        );
         this.assertTrue(headers.contains("X-Custom-Time"));
         this.assertFalse(headers.contains("X-Gebweb-Signature"));
     }

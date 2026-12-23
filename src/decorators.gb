@@ -22,7 +22,10 @@ export func instanceMethodNames(any target): list<string> {
     while (cls != null) {
         for (name in reflect.methods(cls)) {
             string key = (name as string).lower();
-            if (!seen.contains(key)) { seen[key] = true; names.push(name as string); }
+            if (!seen.contains(key)) {
+                seen[key] = true;
+                names.push(name as string);
+            }
         }
         cls = reflect.parentClass(cls);
     }
@@ -49,6 +52,19 @@ export func decoratorsOf(any target): list<dict<string, any>> {
         let decorator = decoratorValue as dict<string, any>;
         decorator["name"] = bareDecoratorName(decorator["name"] as string);
         out.push(decorator);
+    }
+    return out;
+}
+
+/** The decorators of class `cls` and of every class it extends. */
+export func inheritedDecoratorsOf(any cls): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    any current = cls;
+    while (current != null) {
+        for (decorator in decoratorsOf(current)) {
+            out.push(decorator);
+        }
+        current = reflect.parentClass(current);
     }
     return out;
 }
@@ -115,6 +131,15 @@ export func routePath(dict<string, any> decorator): string {
         return positionalOrNamedString(decorator, 1, "path", "");
     }
     return positionalOrNamedString(decorator, 0, "path", "");
+}
+
+/** Joins route path parts, collapsing the `//` a prefix ending in `/` leaves, which the router would keep as an empty segment. */
+export func joinRoutePath(list<string> parts): string {
+    string path = parts.join("");
+    while (path.contains("//")) {
+        path = path.replace("//", "/");
+    }
+    return path;
 }
 
 /** Returns the controller-level path prefix from `@Controller("/api")`, or "". */
@@ -246,9 +271,33 @@ export func policySource(any controllerClass, any method, string decoratorName):
     return hasDecorator(controllerClass, decoratorName) ? controllerClass : null;
 }
 
-/** Returns the `@Cors({...})` options for a route, method preferred over controller, or `null`. */
-export func corsOptionsFor(any controllerClass, any method): ?dict<string, any> {
-    return decoratorDict(method, "Cors") ?? decoratorDict(controllerClass, "Cors");
+/** The nearest of `cls` and the classes it extends that carries the decorator, or `null`. */
+export func nearestClassWith(any cls, string decoratorName): any {
+    any current = cls;
+    while (current != null) {
+        if (hasDecorator(current, decoratorName)) {
+            return current;
+        }
+        current = reflect.parentClass(current);
+    }
+    return null;
+}
+
+/** As `policySource`, but a controller without the decorator takes it from the nearest class it extends. */
+export func inheritedPolicySource(any controllerClass, any method, string decoratorName): any {
+    if (hasDecorator(method, decoratorName)) {
+        return method;
+    }
+    return controllerClass == null ? null : nearestClassWith(controllerClass, decoratorName);
+}
+
+/** Returns the `@Cors({...})` options for a route, method preferred over the controller class (or, with `inherit`, the nearest class it extends that has one); `{}` for a bare `@Cors`, `null` without one. */
+export func corsOptionsFor(any controllerClass, any method, bool inherit = true): ?dict<string, any> {
+    let source = inherit ? inheritedPolicySource(controllerClass, method, "Cors") : policySource(controllerClass, method, "Cors");
+    if (source == null) {
+        return null;
+    }
+    return decoratorDict(source, "Cors") ?? {};
 }
 
 /** True when a method carries the given decorator. */

@@ -1,0 +1,168 @@
+/**
+ * @title Untagged fields in grouped classes
+ * @summary When a class tags any field with @Groups, its untagged fields are
+ * left out of every group view: serialize, handler @Groups, nested values,
+ * @ApiResource responses, filters and the OpenAPI read schema. Classes with
+ * no @Groups keep every field.
+ */
+import json;
+import test;
+import gebweb;
+import gebweb.repository as repository;
+import gebweb.serialization as serialization;
+
+class Plain {
+    string a = "a";
+    string b = "b";
+}
+
+class Grouped {
+    @Groups("read")
+    string id = "g1";
+    string secret = "hunter2";
+    Plain plain = Plain();
+    @Groups("read")
+    ?Grouped child = null;
+}
+
+@Public
+@ApiResource("/vaults", {"operations": ["LIST", "READ"]})
+class Vault {
+    @Groups("read")
+    string id = "";
+    @Groups("read")
+    string name = "";
+    string secretHash = "";
+
+    static func repositoryClass(): any {
+        return VaultRepo;
+    }
+}
+
+class VaultRepo implements repository.Repository<Vault> {
+    func find(string id): ?Vault {
+        return id == "v1" ? this.vault() : null;
+    }
+
+    func list(repository.Page page): list<Vault> {
+        return [this.vault()];
+    }
+
+    func save(Vault entity): Vault {
+        return entity;
+    }
+
+    func delete(string id): void {}
+
+    func vault(): Vault {
+        let v = Vault();
+        v.id = "v1";
+        v.name = "main";
+        v.secretHash = "HASH";
+        return v;
+    }
+}
+
+@Controller("/grouped")
+class GroupedController {
+    @Get("")
+    @Groups("read")
+    func show(): Grouped {
+        return Grouped();
+    }
+}
+
+@Controller("/plain")
+class PlainController {
+    @Get("")
+    func show(): Grouped {
+        return Grouped();
+    }
+
+    @Get("/plain")
+    func plain(): Plain {
+        return Plain();
+    }
+}
+
+class SerializationUntaggedTest extends test.Test {
+    @test
+    func untaggedFieldIsHiddenInAGroupView(): void {
+        let out = serialization.serialize(Grouped(), ["read"]);
+
+        this.assertEquals(["child", "id"], out.keys().sorted());
+    }
+
+    @test
+    func noActiveGroupsKeepsEveryField(): void {
+        let out = serialization.serialize(Grouped(), []);
+
+        this.assertTrue(out.contains("secret"));
+    }
+
+    @test
+    func classWithoutGroupsKeepsEveryFieldInAGroupView(): void {
+        let out = serialization.serialize(Plain(), ["read"]);
+
+        this.assertEquals(["a", "b"], out.keys().sorted());
+    }
+
+    @test
+    func nestedValuesFollowTheirOwnClass(): void {
+        let outer = Grouped();
+        outer.child = Grouped();
+
+        let out = serialization.normalize([outer], ["read"]) as list<any>;
+
+        let first = out[0] as dict<string, any>;
+        this.assertEquals(["child", "id"], first.keys().sorted());
+        this.assertEquals(["child", "id"], (first["child"] as dict<string, any>).keys().sorted());
+        let plainOut = serialization.normalize(Plain(), ["read"]) as dict<string, any>;
+        this.assertEquals(["a", "b"], plainOut.keys().sorted());
+    }
+
+    @test
+    func handlerGroupsHideUntaggedFields(): void {
+        let client = gebweb.TestClient(gebweb.app([GroupedController], {"docs": false}));
+
+        let body = client.get("/grouped").json() as dict<string, any>;
+
+        this.assertEquals(["child", "id"], body.keys().sorted());
+    }
+
+    @test
+    func resourceResponsesFiltersAndSchemaHideUntaggedFields(): void {
+        let app = gebweb.app([Vault], {"docs": true});
+        let client = gebweb.TestClient(app);
+
+        let one = client.get("/vaults/v1").json() as dict<string, any>;
+        let filtered = client.get("/vaults?filter=secretHash:HASH");
+        let spec = json.parse(client.get("/openapi.json").text()) as dict<string, any>;
+
+        this.assertEquals(["id", "name"], one.keys().sorted());
+        this.assertEquals(400, filtered.status);
+        let read = (((spec["paths"] as dict<string, any>)["/vaults/{id}"] as dict<string, any>)["get"] as dict<string, any>)["responses"]["200"]["content"]["application/json"]["schema"]["$ref"] as string;
+        let schema = (spec["components"] as dict<string, any>)["schemas"][read.split("/").last()] as dict<string, any>;
+        this.assertEquals(
+            ["id", "name"],
+            (schema["properties"] as dict<string, any>).keys().sorted()
+        );
+    }
+
+    @test
+    func fullClassSchemaOfAGroupedClassHidesUntaggedFields(): void {
+        let app = gebweb.app([PlainController], {"docs": true});
+
+        let spec = json.parse(gebweb.TestClient(app).get("/openapi.json").text()) as dict<string, any>;
+
+        let schemas = (spec["components"] as dict<string, any>)["schemas"] as dict<string, any>;
+        let grouped = schemas["Grouped"] as dict<string, any>;
+        let plain = schemas["Plain"] as dict<string, any>;
+        this.assertEquals(
+            ["child", "id"],
+            (grouped["properties"] as dict<string, any>).keys().sorted()
+        );
+        this.assertEquals(["id"], (grouped["required"] as list<any>).sorted());
+        this.assertEquals(["a", "b"], (plain["properties"] as dict<string, any>).keys().sorted());
+    }
+}

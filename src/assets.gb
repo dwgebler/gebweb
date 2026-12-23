@@ -73,17 +73,18 @@ func buildManifest(AssetConfig cfg): void {
     if (!io.exists(cfg.sourceDir)) {
         return;
     }
-    let prefix = cfg.sourceDir + "/";
     for (entry in io.walkDir(cfg.sourceDir)) {
         let e = entry as dict<string, any>;
         if (e["isDir"] as bool) {
             continue;
         }
-        let full = e["path"] as string;
-        if (!full.startsWith(prefix)) {
+        string logical = path.rel(cfg.sourceDir, e["path"] as string);
+        if (sys.platform() == "windows") {
+            logical = logical.replace("\\", "/");
+        }
+        if (logical == ".." || logical.startsWith("../")) {
             continue;
         }
-        string logical = full.substring(prefix.length());
         if (!hasDotSegment(logical)) {
             fingerprintOne(cfg, logical);
         }
@@ -138,9 +139,11 @@ export func serveAsset(AssetConfig cfg, dict<string, any> request): dict<string,
     if (cfg.precompressed) {
         headers["Vary"] = "Accept-Encoding";
         let packed = containedPath(cfg, packedCandidate);
-        if (!packed.isEmpty() && !hasDotSegment(packed.substring(cfg.realRoot.length()))
-                && (io.stat(packed)["isFile"] as bool) && freshSidecar(sourceFile, packed)
-                && acceptsGzip(request)) {
+        if (!packed.isEmpty()
+            && !hasDotSegment(packed.substring(cfg.realRoot.length()))
+            && (io.stat(packed)["isFile"] as bool)
+            && freshSidecar(sourceFile, packed)
+            && acceptsGzip(request)) {
             headers["Content-Encoding"] = "gzip";
             return http.serveFile(packed, {"headers": headers});
         }
@@ -151,7 +154,9 @@ export func serveAsset(AssetConfig cfg, dict<string, any> request): dict<string,
 /* Bundle extraction times describe extraction order, not source freshness. */
 func freshSidecar(string source, string packed): bool {
     let bundled = sys.bundleDir();
-    if (!bundled.isEmpty() && source.startsWith(bundled + "/")) { return true; }
+    if (!bundled.isEmpty() && source.startsWith(bundled + "/")) {
+        return true;
+    }
     return (io.stat(packed)["modUnixNano"] as int) >= (io.stat(source)["modUnixNano"] as int);
 }
 
@@ -159,7 +164,9 @@ func freshSidecar(string source, string packed): bool {
 func acceptsGzip(dict<string, any> request): bool {
     string accept = "";
     for (name, value in (request["headers"] ?? {}) as dict<string, any>) {
-        if (name.lower() == "accept-encoding") { accept = "${value}"; }
+        if (name.lower() == "accept-encoding") {
+            accept = "${value}";
+        }
     }
     decimal wildcard = 0;
     ?decimal gzip = null;
@@ -171,19 +178,23 @@ func acceptsGzip(dict<string, any> request): bool {
             let pair = parameter.trim().split("=");
             if (pair.length() == 2 && pair[0].trim() == "q") {
                 quality = pair[1].trim().toDecimalOrNull() ?? 0;
-                if (quality < 0 || quality > 1) { quality = 0; }
+                if (quality < 0 || quality > 1) {
+                    quality = 0;
+                }
             }
         }
-        if (coding == "gzip") { gzip = quality; }
-        if (coding == "*") { wildcard = quality; }
+        if (coding == "gzip") {
+            gzip = quality;
+        }
+        if (coding == "*") {
+            wildcard = quality;
+        }
     }
     return (gzip ?? wildcard) > 0;
 }
 
 export func makeAssetHandler(AssetConfig cfg): callable {
-    return func(dict<string, any> request): dict<string, any> {
-        return serveAsset(cfg, request);
-    };
+    return func(dict<string, any> request): dict<string, any> { return serveAsset(cfg, request); };
 }
 
 func fingerprintOne(AssetConfig cfg, string logical): string {
@@ -196,8 +207,9 @@ func fingerprintOne(AssetConfig cfg, string logical): string {
     let digest = crypt.sha256(content);
     let shortHash = digest.substring(0, 8);
     /* foo/bar.css -> foo/bar-<hash>.css */
-    let basename = path.base(logical);
-    let dirname = path.dir(logical);
+    int slash = logical.lastIndexOf("/");
+    string basename = logical.substring(slash + 1);
+    string dirname = slash < 0 ? "" : logical.substring(0, slash);
     let dot = basename.lastIndexOf(".");
     string fingerprintedBasename = "";
     if (dot >= 0) {
@@ -244,10 +256,20 @@ func containedPath(AssetConfig cfg, string target): string {
         return "";
     }
     let realTarget = resolveReal(target);
-    if (!realTarget.isEmpty() && (realTarget == cfg.realRoot || realTarget.startsWith(cfg.realRoot + "/"))) {
+    if (!realTarget.isEmpty() && withinRoot(cfg.realRoot, realTarget)) {
         return realTarget;
     }
     return "";
+}
+
+/* path.rel handles both separators, so the check also holds for Windows paths. */
+func withinRoot(string root, string target): bool {
+    try {
+        string rel = path.rel(root, target);
+        return rel != ".." && !rel.startsWith("../") && !rel.startsWith("..\\");
+    } catch (Error e) {
+        return false;
+    }
 }
 
 func notFound(): dict<string, any> {
@@ -256,19 +278,47 @@ func notFound(): dict<string, any> {
 
 func guessMimeType(string path): string {
     let lower = path.lower();
-    if (lower.endsWith(".css")) { return "text/css"; }
-    if (lower.endsWith(".js")) { return "application/javascript"; }
-    if (lower.endsWith(".png")) { return "image/png"; }
-    if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) { return "image/jpeg"; }
-    if (lower.endsWith(".gif")) { return "image/gif"; }
-    if (lower.endsWith(".svg")) { return "image/svg+xml"; }
-    if (lower.endsWith(".webp")) { return "image/webp"; }
-    if (lower.endsWith(".ico")) { return "image/x-icon"; }
-    if (lower.endsWith(".woff")) { return "font/woff"; }
-    if (lower.endsWith(".woff2")) { return "font/woff2"; }
-    if (lower.endsWith(".ttf")) { return "font/ttf"; }
-    if (lower.endsWith(".txt")) { return "text/plain"; }
-    if (lower.endsWith(".html")) { return "text/html"; }
-    if (lower.endsWith(".json")) { return "application/json"; }
+    if (lower.endsWith(".css")) {
+        return "text/css";
+    }
+    if (lower.endsWith(".js")) {
+        return "application/javascript";
+    }
+    if (lower.endsWith(".png")) {
+        return "image/png";
+    }
+    if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+        return "image/jpeg";
+    }
+    if (lower.endsWith(".gif")) {
+        return "image/gif";
+    }
+    if (lower.endsWith(".svg")) {
+        return "image/svg+xml";
+    }
+    if (lower.endsWith(".webp")) {
+        return "image/webp";
+    }
+    if (lower.endsWith(".ico")) {
+        return "image/x-icon";
+    }
+    if (lower.endsWith(".woff")) {
+        return "font/woff";
+    }
+    if (lower.endsWith(".woff2")) {
+        return "font/woff2";
+    }
+    if (lower.endsWith(".ttf")) {
+        return "font/ttf";
+    }
+    if (lower.endsWith(".txt")) {
+        return "text/plain";
+    }
+    if (lower.endsWith(".html")) {
+        return "text/html";
+    }
+    if (lower.endsWith(".json")) {
+        return "application/json";
+    }
     return "application/octet-stream";
 }

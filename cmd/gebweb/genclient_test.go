@@ -82,7 +82,7 @@ func TestGenerateClientOneMethodPerOperation(t *testing.T) {
 
 func TestGenerateClientPathSubstitution(t *testing.T) {
 	out := generateFromFixture(t, "Petstore")
-	if !strings.Contains(out, `string path = "/pets/" + (petId as string)`) {
+	if !strings.Contains(out, `string path = "/pets/" + gebweb_segment__(petId as string)`) {
 		t.Errorf("expected path interpolation for {petId} in:\n%s", out)
 	}
 }

@@ -21,7 +21,9 @@ class WhoamiController extends gebweb.Controller {
     @Get("/cert")
     func cert(gebweb.Request req): gebweb.Response {
         let c = req.clientCert();
-        if (c == null) { return this.json({"subject": "none"}); }
+        if (c == null) {
+            return this.json({"subject": "none"});
+        }
         return this.json({"subject": c["subject"]});
     }
 }
@@ -46,17 +48,30 @@ class GebwebServeRequestTest extends test.Test {
     @test
     func mutualTlsClientCert(): void {
         let caKey = crypt.generateEcKey("P-256");
-        let caBundle = crypt.generateSelfSignedCert({"subject": {"commonName": "TestCA"}, "key": caKey});
+        let caBundle = crypt.generateSelfSignedCert({
+            "subject": {"commonName": "TestCA"},
+            "key": caKey,
+        });
         let clientKey = crypt.generateEcKey("P-256");
         let csr = crypt.generateCsr({"key": clientKey, "subject": {"commonName": "svc-a"}});
-        let clientCert = crypt.signCertificate({"csr": csr, "caCert": caBundle["cert"], "caKey": caKey});
+        let clientCert = crypt.signCertificate({
+            "csr": csr,
+            "caCert": caBundle["cert"],
+            "caKey": caKey,
+        });
 
         let app = gebweb.app([WhoamiController()]);
         let server = gebweb.listen(app, "127.0.0.1:0", {
-            "tls": {"selfSigned": true, "clientCa": caBundle["cert"] as string, "clientAuth": "require"}
+            "tls": {
+                "selfSigned": true,
+                "clientCa": caBundle["cert"] as string,
+                "clientAuth": "require",
+            },
         });
         let url = "https://" + http.serverAddr(server) + "/cert";
-        let resp = http.newClient({"tls": {"verify": false, "clientCert": clientCert, "clientKey": clientKey}}).get(url);
+        let resp = http.newClient({"tls": {"verify": false, "clientCert": clientCert, "clientKey": clientKey}}).get(
+            url
+        );
         http.close(server);
         this.assertEquals("CN=svc-a", resp.json()["subject"] as string);
     }

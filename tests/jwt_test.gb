@@ -11,10 +11,53 @@ import gebweb.jwt as jwt;
 
 class JwtRoundTripTest extends test.Test {
     @test
+    func gebwebPolicyOptionsVerifyAlongsideEngineOptions(): void {
+        string key = "test-only-hmac-secret-0123456789abcdef";
+        let token = jwt.issue(
+            key,
+            {"sub": "ada", "iss": "app", "aud": "api", "role": "admin"},
+            300,
+            {"alg": "HS384", "kid": "k1"}
+        );
+        dict<string, any> policy = {
+            "allowedAlgs": ["HS384"],
+            "leewaySeconds": 5,
+            "issuer": "app",
+            "audience": "api",
+            "requireExp": true,
+            "requiredClaims": ["sub", "role"],
+            "maxAgeSeconds": 60,
+        };
+        dict<string, any> otherIssuer = policy.copy();
+        otherIssuer["issuer"] = "other";
+        dict<string, any> otherAudience = policy.copy();
+        otherAudience["audience"] = "other";
+        dict<string, any> moreClaims = policy.copy();
+        moreClaims["requiredClaims"] = ["sub", "email"];
+        dict<string, any> tooOld = policy.copy();
+        tooOld["maxAgeSeconds"] = 0;
+        tooOld["leewaySeconds"] = 0;
+
+        let claims = jwt.verify(key, token, policy);
+        let header = (crypt.jwtDecode(token) as dict<string, any>)["header"] as dict<string, any>;
+
+        this.assertEquals("admin", (claims as dict<string, any>)["role"]);
+        this.assertEquals(["HS384", "k1"], [header["alg"], header["kid"]]);
+        this.assertNull(jwt.verify(key, token, otherIssuer));
+        this.assertNull(jwt.verify(key, token, otherAudience));
+        this.assertNull(jwt.verify(key, token, moreClaims));
+        this.assertNull(jwt.verify(key, token, tooOld));
+    }
+
+    @test
     func issueAndVerify(): void {
-        let token = jwt.issue("secret", {"sub": "user-42", "role": "admin"}, 3600);
+        let token = jwt.issue(
+            "test-only-hmac-secret-0123456789abcdef",
+            {"sub": "user-42", "role": "admin"},
+            3600
+        );
         this.assertTrue(token.length() > 0);
-        let claims = jwt.verify("secret", token);
+        let claims = jwt.verify("test-only-hmac-secret-0123456789abcdef", token);
         this.assertTrue(claims != null);
         let c = claims as dict<string, any>;
         this.assertEquals("user-42", c["sub"]);
@@ -23,62 +66,70 @@ class JwtRoundTripTest extends test.Test {
 
     @test
     func iatAlwaysSet(): void {
-        let token = jwt.issue("secret", {"sub": "x"}, 0);
-        let claims = jwt.verify("secret", token, {"requireExp": false}) as dict<string, any>;
+        let token = jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 0);
+        let claims = jwt.verify("test-only-hmac-secret-0123456789abcdef", token, {"requireExp": false}) as dict<string, any>;
         this.assertTrue(claims.contains("iat"));
         this.assertTrue((claims["iat"] as int) > 0);
     }
 
     @test
     func expSetWhenTtlGreaterThanZero(): void {
-        let token = jwt.issue("secret", {"sub": "x"}, 60);
-        let claims = jwt.verify("secret", token) as dict<string, any>;
+        let token = jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 60);
+        let claims = jwt.verify("test-only-hmac-secret-0123456789abcdef", token) as dict<string, any>;
         this.assertTrue(claims.contains("exp"));
         this.assertTrue((claims["exp"] as int) > (claims["iat"] as int));
     }
 
     @test
     func expOmittedWhenTtlIsZero(): void {
-        let token = jwt.issue("secret", {"sub": "x"}, 0);
-        let claims = jwt.verify("secret", token, {"requireExp": false}) as dict<string, any>;
+        let token = jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 0);
+        let claims = jwt.verify("test-only-hmac-secret-0123456789abcdef", token, {"requireExp": false}) as dict<string, any>;
         this.assertTrue(!claims.contains("exp"));
     }
 
     @test
     func signatureMismatchReturnsNull(): void {
-        let token = jwt.issue("secret", {"sub": "x"}, 60);
-        this.assertTrue(jwt.verify("OTHER_SECRET", token) == null);
+        let token = jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 60);
+        this.assertTrue(jwt.verify("test-only-other-secret-0123456789abcdef", token) == null);
     }
 
     @test
     func malformedTokenReturnsNull(): void {
-        this.assertTrue(jwt.verify("secret", "not.a.jwt") == null);
-        this.assertTrue(jwt.verify("secret", "broken") == null);
-        this.assertTrue(jwt.verify("secret", "") == null);
+        this.assertTrue(jwt.verify("test-only-hmac-secret-0123456789abcdef", "not.a.jwt") == null);
+        this.assertTrue(jwt.verify("test-only-hmac-secret-0123456789abcdef", "broken") == null);
+        this.assertTrue(jwt.verify("test-only-hmac-secret-0123456789abcdef", "") == null);
     }
 
     @test
     func expiredTokenRejected(): void {
-        let token = jwt.issue("secret", {"sub": "x"}, 1);
+        let token = jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 1);
         /* Verify against a future timestamp - exp must be in the past. */
-        let claims = jwt.verifyAt("secret", token, 9999999999);
+        let claims = jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 9999999999);
         this.assertTrue(claims == null);
     }
 
     @test
     func nbfRespected(): void {
-        let token = jwt.issue("secret", {"sub": "x", "nbf": 9999999999}, 0);
+        let token = jwt.issue(
+            "test-only-hmac-secret-0123456789abcdef",
+            {"sub": "x", "nbf": 9999999999},
+            0
+        );
         /* nbf is far in the future - verifying "now" rejects it. */
-        let claims = jwt.verifyAt("secret", token, 1000000, {"requireExp": false});
+        let claims = jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 1000000, {
+            "requireExp": false,
+        });
         this.assertTrue(claims == null);
         /* Verifying AFTER nbf succeeds. */
-        let later = jwt.verifyAt("secret", token, 99999999999, {"requireExp": false});
+        let later = jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 99999999999, {
+            "requireExp": false,
+        });
         this.assertTrue(later != null);
     }
 
     @test
     func decodeWithoutSignatureCheck(): void {
-        let token = jwt.issue("secret", {"sub": "user-7"}, 60);
+        let token = jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "user-7"}, 60);
         let decoded = jwt.decode(token);
         this.assertTrue(decoded != null);
         let d = decoded as dict<string, any>;
@@ -97,12 +148,16 @@ class JwtRoundTripTest extends test.Test {
 
     @test
     func claimsCanCarryNestedValues(): void {
-        let token = jwt.issue("secret", {
-            "sub": "u",
-            "scopes": ["read", "write"],
-            "meta": {"team": "platform"}
-        }, 60);
-        let claims = jwt.verify("secret", token) as dict<string, any>;
+        let token = jwt.issue(
+            "test-only-hmac-secret-0123456789abcdef",
+            {
+                "sub": "u",
+                "scopes": ["read", "write"],
+                "meta": {"team": "platform"},
+            },
+            60
+        );
+        let claims = jwt.verify("test-only-hmac-secret-0123456789abcdef", token) as dict<string, any>;
         let scopes = claims["scopes"] as list<any>;
         this.assertEquals(2, scopes.length());
         let meta = claims["meta"] as dict<string, any>;
@@ -111,23 +166,146 @@ class JwtRoundTripTest extends test.Test {
 
     @test
     func tokensWithoutExpAreRejectedByDefault(): void {
-        let issued = jwt.issue("secret", {"sub": "x"}, 0);
-        this.assertNull(jwt.verify("secret", issued));
-        this.assertNull(jwt.verify("secret", crypt.jwtSign({"sub": "x"}, "secret")));
-        this.assertNull(jwt.verifyAt("secret", crypt.jwtSign({"sub": "x", "iat": 1}, "secret"), 100));
-        this.assertNotNull(jwt.verify("secret", issued, {"requireExp": false}));
-        this.assertNotNull(jwt.verify("secret", jwt.issue("secret", {"sub": "x"}, 60), {"requireExp": true}));
+        let issued = jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 0);
+        this.assertNull(jwt.verify("test-only-hmac-secret-0123456789abcdef", issued));
+        this.assertNull(
+            jwt.verify(
+                "test-only-hmac-secret-0123456789abcdef",
+                crypt.jwtSign({"sub": "x"}, "test-only-hmac-secret-0123456789abcdef")
+            )
+        );
+        this.assertNull(
+            jwt.verifyAt(
+                "test-only-hmac-secret-0123456789abcdef",
+                crypt.jwtSign({"sub": "x", "iat": 1}, "test-only-hmac-secret-0123456789abcdef"),
+                100
+            )
+        );
+        this.assertNotNull(
+            jwt.verify("test-only-hmac-secret-0123456789abcdef", issued, {"requireExp": false})
+        );
+        this.assertNotNull(
+            jwt.verify(
+                "test-only-hmac-secret-0123456789abcdef",
+                jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 60),
+                {"requireExp": true}
+            )
+        );
     }
 
     @test
     func requireExpMustBeABool(): void {
-        let token = jwt.issue("secret", {"sub": "x"}, 60);
-        this.assertThrows(func(): void { jwt.verify("secret", token, {"requireExp": "no"}); });
+        let token = jwt.issue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 60);
+        this.assertThrows(func(): void {
+            jwt.verify("test-only-hmac-secret-0123456789abcdef", token, {"requireExp": "no"});
+        });
+    }
+
+    @test
+    func unknownVerifyOptionsAreRejected(): void {
+        string key = "test-only-hmac-secret-0123456789abcdef";
+        let token = jwt.issue(key, {"sub": "x", "aud": "api"}, 60);
+        list<string> messages = [];
+
+        for (name in ["audiance", "issuers", "leeway", "requireEXP", "algs", "now"]) {
+            try {
+                jwt.verify(key, token, {name: "api"});
+                messages.push("accepted " + name);
+            } catch (ValueError error) {
+                messages.push(error.message);
+            }
+        }
+        string facade = "";
+        try {
+            gebweb.jwtVerify(key, token, {"allowedAlgs": ["HS256"], "audiance": "api"});
+        } catch (ValueError error) {
+            facade = error.message;
+        }
+
+        this.assertEquals(
+            [
+                'jwt.verify: unknown option "audiance"',
+                'jwt.verify: unknown option "issuers"',
+                'jwt.verify: unknown option "leeway"',
+                'jwt.verify: unknown option "requireEXP"',
+                'jwt.verify: unknown option "algs"',
+                'jwt.verify: unknown option "now"',
+            ],
+            messages
+        );
+        this.assertEquals('jwt.verify: unknown option "audiance"', facade);
+    }
+
+    @test
+    func everyAcceptedVerifyOptionPassesValidation(): void {
+        dict<string, any> opts = {
+            "allowedAlgs": ["HS256"],
+            "leewaySeconds": 0,
+            "issuer": "app",
+            "audience": "api",
+            "requireExp": false,
+            "requiredClaims": ["sub"],
+            "maxAgeSeconds": 60,
+        };
+
+        jwt.validateOptions(opts);
+        let claims = jwt.verify(
+            "test-only-hmac-secret-0123456789abcdef",
+            jwt.issue(
+                "test-only-hmac-secret-0123456789abcdef",
+                {"sub": "x", "iss": "app", "aud": "api"},
+                60
+            ),
+            opts
+        );
+
+        this.assertEquals("x", (claims as dict<string, any>)["sub"]);
+    }
+
+    @test
+    func jwtAuthenticatorRejectsUnknownOptionsAtConstruction(): void {
+        string key = "test-only-hmac-secret-0123456789abcdef";
+        string message = "";
+
+        try {
+            gebweb.jwtAuthenticator(key, func(dict<string, any> claims): ?any { return claims; }, {
+                "allowedAlgs": ["HS256"],
+                "audiance": "api",
+            });
+        } catch (ValueError error) {
+            message = error.message;
+        }
+        let accepted = gebweb.jwtAuthenticator(
+            key,
+            func(dict<string, any> claims): ?any { return claims; },
+            {
+                "allowedAlgs": ["HS256"],
+                "leewaySeconds": 5,
+                "issuer": "app",
+                "audience": "api",
+                "requireExp": true,
+                "requiredClaims": ["sub"],
+                "maxAgeSeconds": 60,
+            }
+        );
+
+        this.assertEquals('jwt.verify: unknown option "audiance"', message);
+        this.assertEquals("jwt", accepted.name());
     }
 
     @test
     func facadeVerifyRequiresExpToo(): void {
-        this.assertNull(gebweb.jwtVerify("secret", gebweb.jwtIssue("secret", {"sub": "x"}, 0)));
-        this.assertNotNull(gebweb.jwtVerify("secret", gebweb.jwtIssue("secret", {"sub": "x"}, 60)));
+        this.assertNull(
+            gebweb.jwtVerify(
+                "test-only-hmac-secret-0123456789abcdef",
+                gebweb.jwtIssue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 0)
+            )
+        );
+        this.assertNotNull(
+            gebweb.jwtVerify(
+                "test-only-hmac-secret-0123456789abcdef",
+                gebweb.jwtIssue("test-only-hmac-secret-0123456789abcdef", {"sub": "x"}, 60)
+            )
+        );
     }
 }

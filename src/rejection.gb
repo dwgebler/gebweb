@@ -1,0 +1,57 @@
+module gebweb.rejection;
+
+/**
+ * Why a request was refused. The record lives in a holder placed on the
+ * request before dispatch, which the shallow copies made by the router and
+ * the asset path share.
+ */
+
+import gebweb.profiling as profilingmod;
+
+/** The reason a request was refused. `source` and `code` are stable identifiers; `detail` is for logs and is never sent to the client. */
+export class Rejection {
+    string source;
+    string code;
+    int status;
+    string detail;
+
+    func Rejection(string source, string code, int status, string detail = "") {
+        this.source = source;
+        this.code = code;
+        this.status = status;
+        this.detail = detail;
+    }
+}
+
+/** Gives the request an empty holder, dropping any earlier record. */
+export func begin(dict<string, any> request): void {
+    request["_rejection"] = {};
+}
+
+/** Records why `request` is being refused; the last call wins. */
+export func reject(any request, string source, string code, int status, string detail = ""): void {
+    if (!request.contains("_rejection")) {
+        request["_rejection"] = {};
+    }
+    (request["_rejection"] as dict<string, any>)["current"] = Rejection(
+        source,
+        code,
+        status,
+        detail
+    );
+    profilingmod.noteRejection(request, source, code, status);
+}
+
+export func current(any request): ?Rejection {
+    if (!request.contains("_rejection")) {
+        return null;
+    }
+    return (request["_rejection"] as dict<string, any>).get("current") as ?Rejection;
+}
+
+/** Records a thrown 401 or 403 that nothing has explained yet. */
+export func rejectThrown(any request, int status, string detail): void {
+    if ((status == 401 || status == 403) && current(request) == null) {
+        reject(request, "handler", status == 401 ? "unauthenticated" : "forbidden", status, detail);
+    }
+}

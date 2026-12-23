@@ -110,8 +110,12 @@ GET     /status                       StatusController.show
   in-flight requests and runs shutdown hooks.
 - `gebweb.serve(app, addr, opts)` blocks without flags or signals;
   `gebweb.listen(app, addr, opts)` serves in the background and returns a
-  handle for `http.wait` / `http.shutdown`; `gebweb.dispatcher(app)` returns
-  the in-process handler; `gebweb.routes(app)` the route table.
+  handle for `http.wait` / `http.shutdown`; `gebweb.dispatcher(app, n?)` returns
+  the in-process handler (pass your own `http.listen` `maxBodyValues` as `n`);
+  `gebweb.routes(app)` the route table.
+- Under `geblang serve` (Geblang 1.54.0+) the entry has no `main`: it
+  exports `handle = gebweb.serveHandler(app)`, `serverOptions()` and
+  `shutdown()` (`gebweb.serveOptions` / `gebweb.stopServing`).
 - A worker entry point returns `gebweb.workerCli(app, args)` instead; see
   [features.md](features.md#background-work).
 
@@ -130,7 +134,7 @@ sections:
 | Values and wiring | `imports`, `parameters`, `services`, `bindings` |
 | Connections | `database` (default + `connections`), `redis` |
 | Backends | `secrets`, `logger`, `cache`, `idempotency`, `storage`, `mailer`, `messaging`, `llm`, `httpClients` |
-| Features (each equals a `use*` call) | `session`, `features`, `locks`, `broadcast`, `jobs`, `scheduler`, `events`, `transactions`, `security`, `requestContext`, `admissionControl`, `maxBodyBytes`, `etag`, `serverTiming`, `i18n`, `health`, `metrics`, `ops`, `views`, `staticAssets`, `csrf`, `profilerBar`, `jwks`, `signedUrls`, `webhooks` |
+| Features (each equals a `use*` call) | `session`, `features`, `locks`, `broadcast`, `jobs`, `scheduler`, `events`, `transactions`, `security`, `requestContext`, `admissionControl`, `maxBodyBytes`, `etag`, `serverTiming`, `i18n`, `health`, `metrics`, `ops`, `views`, `staticAssets`, `csrf`, `profiler`, `jwks`, `signedUrls`, `webhooks` |
 | Hooks (name an imported class DI builds) | `auth`, `permissions`, `tenant`, `oidc`, `auth_flows`, `docsAuth`, `mcp`, ... |
 
 - An unknown section fails at load, naming the file. Put your own keys under
@@ -232,14 +236,32 @@ Manual: [dependency-injection](https://geblang.com/gebweb/docs/dependency-inject
   `@Delete`, `@Options(path)`, `@Route(method, path)` or
   `@Route(["GET", "POST"], path)` on methods. `@Get` also answers HEAD.
 - A routed path answers OPTIONS with 204 and `Allow` unless an `@Options`
-  route or CORS preflight answers it; `server.autoOptions: false` or
-  `gebweb.useAutoOptions(app, false)` restores 405.
+  route or CORS preflight answers it. `autoOptions: false` restores 405; the
+  sources, in precedence order: the options of `gebweb.listen` /
+  `gebweb.serve` (or `gebweb.cli`'s `server` options), then
+  `gebweb.useAutoOptions(app, false)`, then the `server` section. They are
+  read once when the app starts, so only the first listener's options count.
+  A non-bool value raises `ValueError`.
 - Paths join as written: `@Post("")` is the prefix itself, `@Post("/")` adds
   a trailing slash. Path parameters are `{name}`.
 - A controller need not extend `gebweb.Controller`, but the response and
   error helpers come from it.
-- Routes declared on a parent controller class are inherited. Class
-  decorators are not.
+- Routes declared on a parent controller class are inherited, and so are
+  its auth gates and `@Public` (next bullet), and `@RateLimit`,
+  `@AuthRateLimit`, `@MaxBody`, `@Waf`, `@Cors` and `@ValidSignature` from
+  the nearest class that carries each; a subclass's own instance replaces the
+  parent's, and a handler's replaces the class one. Other class decorators
+  are not inherited. An `@ApiResource` takes those policies only from its own
+  class.
+- Class gates (`@Auth`, `@RequiresRole`, `@RequiresPermission`, `@Can`,
+  `@RequiresVerified`) guard a subclass's own and inherited routes. The
+  nearest class in the chain with `@Public` or a gate of its own decides:
+  `@Public` there opens the class routes (a handler's own gate still
+  applies). Otherwise the nearest class declaring `@RequiresRole`,
+  `@RequiresPermission` or `@Can` supplies that gate, replacing those further
+  up, and `@Auth` / `@RequiresVerified` apply from any level. `@Public` and a
+  gate on the same handler, or on the nearest deciding class, stop the app.
+  `@ApiResource` classes are decided the same way.
 - `@ApiVersion("v2")` prefixes `/v2`; `@Deprecated` / `@Deprecated(sunset)`
   adds `Deprecation` / `Sunset` headers.
 - Module-qualified forms (`@gebweb.Get`) avoid clashes with other modules'
@@ -256,7 +278,13 @@ Each handler parameter is filled by the first rule that matches:
 3. A parameter typed as the authenticated user class.
 4. `dict<string, gebweb.UploadedFile>`: the uploaded files.
 5. One of your classes, or a `list` of one: the body (JSON or form-encoded).
-   At most one per handler.
+   At most one per handler. `@Body` also binds lists, sets and
+   `dict<string, T>` of scalars, `any` or classes, checked element by
+   element; a mismatch is a 400 naming the element, such as
+   `request body must be list<Tag>: [1].name is not a string`. Details use
+   input names, never class or enum names. An `@Body` type no body can bind
+   (`dict<int, ...>`, `bytes`, an enum, or a type holding one) stops
+   `gebweb.app` at startup; read raw bytes from a `gebweb.Request` instead.
 6. `gebweb.Request`, or `dict<string, any>` / `any` for the raw request dict; `@Body dict<string, any>` (or `@Body any`) is the parsed JSON body instead.
 7. Anything else: the query parameter of the same name; `list<T>` collects
    repeated keys; a default value makes it optional.

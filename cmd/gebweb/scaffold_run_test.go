@@ -43,7 +43,7 @@ func scaffoldToolchain(t *testing.T) (string, string) {
 
 func clearScaffoldEnv(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"DATABASE_URL", "DB_DRIVER", "GEBWEB_ENV", "CSRF_SECRET", "GEBWEB_PORT"} {
+	for _, key := range []string{"DATABASE_URL", "DB_DRIVER", "GEBWEB_ENV", "CSRF_SECRET", "GEBWEB_PORT", "CORS_ENABLED", "CORS_ORIGIN"} {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {
 			t.Fatal(err)

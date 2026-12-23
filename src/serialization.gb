@@ -11,7 +11,18 @@ let planLock = syncmod.Mutex();
 dict<any, dict<string, any>> plans = {};
 dict<any, bool> plainClasses = {};
 dict<any, bool> writableClasses = {};
-let plainTypeNames = ["bool", "bytes", "decimal", "dict", "float", "int", "list", "null", "set", "string"];
+let plainTypeNames = [
+    "bool",
+    "bytes",
+    "decimal",
+    "dict",
+    "float",
+    "int",
+    "list",
+    "null",
+    "set",
+    "string",
+];
 
 func groupNames(list<any> args): list<string> {
     list<string> out = [];
@@ -69,15 +80,21 @@ export func handlerGroups(any target): list<string> {
     return declaredGroups(target, "Groups") ?? [];
 }
 
-export func fieldVisible(dict<string, any> field, list<string> active): bool {
+/** With active groups, an untagged field is visible only when `cls` tags none of its fields. */
+export func fieldVisible(dict<string, any> field, list<string> active, any cls = null): bool {
     if (active.isEmpty()) {
         return true;
     }
     let groups = fieldGroups(field);
     if (groups == null) {
-        return true;
+        return cls == null || !(plan(cls)["grouped"] as bool);
     }
     return overlaps(groups as list<string>, active);
+}
+
+/** True for a field without `@Groups` in a class that tags any of its fields. */
+export func untaggedInGroupedClass(dict<string, any> field, any cls): bool {
+    return fieldGroups(field) == null && (plan(cls)["grouped"] as bool);
 }
 
 export func fieldWritable(dict<string, any> field, ?list<string> active): bool {
@@ -166,6 +183,7 @@ func plan(any cls): dict<string, any> {
     list<dict<string, any>> out = [];
     list<string> wires = [];
     dict<string, string> names = {};
+    bool grouped = false;
     for (entry in reflect.fields(cls, inherited: true)) {
         let field = entry as dict<string, any>;
         string wire = fieldName(field, cls);
@@ -175,8 +193,14 @@ func plan(any cls): dict<string, any> {
         names[wire] = field["name"] as string;
         out.push(field);
         wires.push(wire);
+        grouped = grouped || fieldGroups(field) != null;
     }
-    dict<string, any> built = {"fields": out, "wires": wires};
+    dict<string, any> built = {
+        "fields": out,
+        "wires": wires,
+        "grouped": grouped,
+        "custom": reflect.staticMethod(cls, "__deserialize") != null,
+    };
     planLock.lock();
     try {
         plans[cls] = built;
@@ -188,6 +212,11 @@ func plan(any cls): dict<string, any> {
 
 export func fields(any cls): list<dict<string, any>> {
     return plan(cls)["fields"] as list<dict<string, any>>;
+}
+
+/** True when the class builds itself from the input with a static `__deserialize`. */
+export func hasDeserializer(any cls): bool {
+    return plan(cls)["custom"] as bool;
 }
 
 /* A plain class serializes natively to the same JSON, so normalization can skip it. */
@@ -265,7 +294,7 @@ export func serialize(any instance, list<string> active): dict<string, any> {
     dict<string, any> out = {};
     let cls = reflect.class(instance);
     for (field in fields(cls)) {
-        if (fieldVisible(field, active)) {
+        if (fieldVisible(field, active, cls)) {
             out[fieldName(field, cls)] = normalize(
                 reflect.getField(instance, field["name"] as string),
                 active
@@ -355,7 +384,7 @@ export func normalize(any value, list<string> groups = [], int depth = 0): any {
     for (int i = 0; i < fieldList.length(); i += 1) {
         let field = fieldList[i];
         string name = field["name"] as string;
-        if (name.startsWith("_") || !fieldVisible(field, groups)) {
+        if (name.startsWith("_") || !fieldVisible(field, groups, cls)) {
             continue;
         }
         out[wires[i]] = normalize(reflect.getField(value, name), groups, depth + 1);
@@ -367,7 +396,21 @@ func childClass(dict<string, any> field): any {
     return field["class"] ?? field["elementClass"] ?? field["valueClass"];
 }
 
-let builtinTypeNames = ["any", "bool", "bytes", "callable", "decimal", "dict", "float", "int", "list", "null", "set", "string", "void"];
+let builtinTypeNames = [
+    "any",
+    "bool",
+    "bytes",
+    "callable",
+    "decimal",
+    "dict",
+    "float",
+    "int",
+    "list",
+    "null",
+    "set",
+    "string",
+    "void",
+];
 
 /* Reflection resolves a class only one container level deep, so deeper class names cannot be filtered. */
 func unfilterableType(string declared): bool {
@@ -411,14 +454,20 @@ func checkWritableFrom(any cls, list<any> visited): void {
     for (field in fields(cls)) {
         let child = childClass(field);
         if (child == null && unfilterableType(field["type"] as string)) {
-            throw ValueError("write groups cannot filter " + reflect.className(cls) + "." + (field["name"] as string)
-                + " of type " + (field["type"] as string) + "; hold nested values in a class field");
+            throw ValueError("write groups cannot filter "
+                + reflect.className(cls)
+                + "."
+                + (field["name"] as string)
+                + " of type "
+                + (field["type"] as string)
+                + "; hold nested values in a class field");
         }
         checkWritableFrom(child, visited);
     }
 }
 
-export func inputData(any source, any cls, ?list<string> groups = null, int depth = 0): any {
+/** Maps input keys to field names; with `hooks`, a `__deserialize` class gets its input unchanged, as `json.parseAs` gives it. */
+export func inputData(any source, any cls, ?list<string> groups = null, int depth = 0, bool hooks = false): any {
     if (depth > 64) {
         throw ValueError("input nesting exceeds 64 levels");
     }
@@ -428,12 +477,15 @@ export func inputData(any source, any cls, ?list<string> groups = null, int dept
     if (source instanceof list) {
         list<any> out = [];
         for (item in source as list<any>) {
-            out.push(inputData(item, cls, groups, depth + 1));
+            out.push(inputData(item, cls, groups, depth + 1, hooks));
         }
         return out;
     }
     if (!(source instanceof dict)) {
         return source;
+    }
+    if (hooks && hasDeserializer(cls)) {
+        return groups == null ? source : writableInput(source, cls, groups as list<string>, depth);
     }
     let data = source as dict<string, any>;
     dict<string, any> out = {};
@@ -447,11 +499,71 @@ export func inputData(any source, any cls, ?list<string> groups = null, int dept
             if (field["valueClass"] != null && child instanceof dict) {
                 dict<string, any> mapped = {};
                 for (key, item in child as dict<string, any>) {
-                    mapped[key] = inputData(item, field["valueClass"], groups, depth + 1);
+                    mapped[key] = inputData(item, field["valueClass"], groups, depth + 1, hooks);
                 }
                 out[field["name"] as string] = mapped;
             } else {
-                out[field["name"] as string] = inputData(child, field["class"] ?? field["elementClass"], groups, depth + 1);
+                out[field["name"] as string] = inputData(
+                    child,
+                    field["class"] ?? field["elementClass"],
+                    groups,
+                    depth + 1,
+                    hooks
+                );
+            }
+        }
+    }
+    return out;
+}
+
+/** The input as sent, keys and names unchanged, without the declared fields `groups` cannot write, at any depth. */
+export func writableInput(any source, any cls, list<string> groups, int depth = 0): any {
+    if (depth > 64) {
+        throw ValueError("input nesting exceeds 64 levels");
+    }
+    if (source == null || cls == null) {
+        return source;
+    }
+    if (source instanceof list) {
+        list<any> items = [];
+        for (item in source as list<any>) {
+            items.push(writableInput(item, cls, groups, depth + 1));
+        }
+        return items;
+    }
+    if (!(source instanceof dict)) {
+        return source;
+    }
+    let out = (source as dict<string, any>).copy();
+    let wires = plan(cls)["wires"] as list<string>;
+    for (field in fields(cls)) {
+        string wire = fieldName(field, cls);
+        list<string> keys = [wire];
+        string name = field["name"] as string;
+        /* A hook may read a field under its own name, unless that name is another field's wire name. */
+        if (name != wire && !wires.contains(name)) {
+            keys.push(name);
+        }
+        bool writable = fieldWritable(field, groups);
+        for (key in keys) {
+            if (!out.contains(key)) {
+                continue;
+            }
+            if (!writable) {
+                out.delete(key);
+            } else if (field["valueClass"] != null && out[key] instanceof dict) {
+                dict<string, any> mapped = {};
+                for (entry, item in out[key] as dict<string, any>) {
+                    mapped[entry] = writableInput(item, field["valueClass"], groups, depth + 1);
+                }
+                out[key] = mapped;
+            } else {
+                out[key] = writableInput(
+                    out[key],
+                    field["class"] ?? field["elementClass"],
+                    groups,
+                    depth + 1
+                );
             }
         }
     }
@@ -506,7 +618,11 @@ func mergedFieldValue(any current, any incoming, dict<string, any> field, ?list<
             if (item == null) {
                 merged.delete(key);
             } else if (item instanceof dict && merged.contains(key) && merged[key] != null) {
-                merged[key] = mergeInto(clone.deep(merged[key]), item as dict<string, any>, nestedGroups);
+                merged[key] = mergeInto(
+                    clone.deep(merged[key]),
+                    item as dict<string, any>,
+                    nestedGroups
+                );
             } else {
                 merged[key] = json.parseAs(json.stringify(item), field["valueClass"]);
             }
@@ -520,7 +636,11 @@ func mergeInto(any target, dict<string, any> canonical, ?list<string> groups): a
     for (field in fields(reflect.class(target))) {
         string name = field["name"] as string;
         if (canonical.contains(name) && fieldWritable(field, groups)) {
-            reflect.setField(target, name, mergedFieldValue(reflect.getField(target, name), canonical[name], field, groups));
+            reflect.setField(
+                target,
+                name,
+                mergedFieldValue(reflect.getField(target, name), canonical[name], field, groups)
+            );
         }
     }
     return target;
@@ -537,7 +657,12 @@ export func applyInput(any instance, dict<string, any> source, list<string> acti
         for (field in fields(cls)) {
             string name = field["name"] as string;
             if ((strict ? fieldWritable(field, active) : fieldVisible(field, active)) && canonical.contains(name)) {
-                let value = mergedFieldValue(reflect.getField(checked, name), canonical[name], field, nestedGroups);
+                let value = mergedFieldValue(
+                    reflect.getField(checked, name),
+                    canonical[name],
+                    field,
+                    nestedGroups
+                );
                 reflect.setField(checked, name, value);
                 updates[name] = value;
             }
@@ -582,17 +707,94 @@ export func wirePath(any cls, string path): string {
     return out.join(".");
 }
 
-export func inputError(any cls, string message, int depth = 0): string {
-    if (cls == null || depth > 16) {
-        return message;
+/** Rewrites an engine type or deserialize message to wire names, leaving out every class and enum name. */
+export func inputError(any cls, string message): string {
+    list<string> wires = [];
+    for (current in reachableClasses(cls)) {
+        for (field in fields(current)) {
+            string name = field["name"] as string;
+            string wire = fieldName(field, current);
+            /* A placeholder per field keeps one rename from feeding the next. */
+            string mark = "\u{0}" + wires.length().toString() + "\u{0}";
+            wires.push(wire);
+            for (owner in [current, field["declaringClass"] ?? current]) {
+                string className = reflect.className(owner);
+                if (wire != name) {
+                    message = message.replace(
+                        "deserialize " + className + ": field \"" + name + "\"",
+                        "deserialize " + className + ": field \"" + mark + "\""
+                    );
+                }
+                message = message.replaceRegex("\\b" + className + "\\." + name + "\\b", mark);
+            }
+        }
     }
-    for (field in fields(cls)) {
-        string name = field["name"] as string;
-        string wire = fieldName(field, cls);
-        message = message.replace("." + name, "." + wire);
-        message = inputError(childClass(field), message, depth + 1);
+    message = withoutDeclaredTypes(
+        message.replaceRegex("deserialize [A-Za-z_][A-Za-z0-9_.]*: ", "").replaceRegex(
+            "(^|: )[A-Za-z_][A-Za-z0-9_.]* (expects an? |has no case for )",
+            '${1}${2}'
+        )
+    );
+    for (i, wire in wires.enumerate()) {
+        message = message.replace("\u{0}" + i.toString() + "\u{0}", wire);
     }
     return message;
+}
+
+let BUILTIN_TYPE_WORDS = [
+    "string",
+    "int",
+    "float",
+    "decimal",
+    "bool",
+    "bytes",
+    "any",
+    "list",
+    "set",
+    "dict",
+    "null",
+];
+
+func withoutDeclaredTypes(string message): string {
+    list<string> pieces = message.split("cannot assign ");
+    for (let int i = 1; i < pieces.length(); i++) {
+        string piece = pieces[i];
+        int to = piece.indexOf(" to ");
+        int field = to < 0 ? -1 : piece.substring(to, piece.length()).indexOf(" field ");
+        if (field < 0) {
+            continue;
+        }
+        string declared = piece.substring(to + 4, to + field);
+        bool named = declared.splitRegex("[^A-Za-z0-9_.]+").any(
+            func(string word): bool {
+                return !word.isEmpty() && !BUILTIN_TYPE_WORDS.contains(word);
+            }
+        );
+        if (named) {
+            pieces[i] = piece.substring(0, to + 4) + piece.substring(to + field + 1, piece.length());
+        }
+    }
+    return pieces.join("cannot assign ");
+}
+
+func reachableClasses(any root): list<any> {
+    list<any> out = [];
+    list<any> pending = [root];
+    int next = 0;
+    while (next < pending.length()) {
+        let cls = pending[next];
+        next += 1;
+        if (cls == null || out.contains(cls) || reflect.isBuiltin(cls)) {
+            continue;
+        }
+        out.push(cls);
+        for (field in fields(cls)) {
+            pending.push(field["class"]);
+            pending.push(field["elementClass"]);
+            pending.push(field["valueClass"]);
+        }
+    }
+    return out;
 }
 
 export func checkClasses(list<any> roots): void {

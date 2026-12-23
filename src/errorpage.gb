@@ -1,0 +1,79 @@
+module gebweb.errorpage;
+
+/**
+ * @title gebweb.errorpage
+ * @summary The development 500 page: server-rendered HTML with no inline script or style, so any CSP allows it.
+ */
+import gebweb.profilerbar as barmod;
+
+func esc(string s): string {
+    return barmod.escapeHtml(s);
+}
+
+func frameText(dict<string, any> frame, string key): string {
+    let value = frame[key] ?? null;
+    return value == null ? "" : value as string;
+}
+
+func framesHave(list<dict<string, any>> frames, string key): bool {
+    for (f in frames) {
+        if (!frameText(f, key).isEmpty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func traceTable(list<dict<string, any>> frames): string {
+    if (frames.isEmpty()) {
+        return "<p>No stack trace recorded.</p>";
+    }
+    bool modules = framesHave(frames, "module");
+    bool files = framesHave(frames, "file");
+    string out = "<table class=\"gebweb-trace\"><tr><th>#</th><th>Function</th>";
+    if (modules) {
+        out = out + "<th>Module</th>";
+    }
+    if (files) {
+        out = out + "<th>File</th>";
+    }
+    out = out + "<th>Line</th></tr>";
+    for (i in zrange(0, frames.length())) {
+        let frame = frames[i];
+        out = out + "<tr><td>" + (i as string) + "</td><td>" + esc(frameText(frame, "function")) + "</td>";
+        if (modules) {
+            out = out + "<td>" + esc(frameText(frame, "module")) + "</td>";
+        }
+        if (files) {
+            out = out + "<td>" + esc(frameText(frame, "file")) + "</td>";
+        }
+        out = out + "<td>" + esc("${frame["line"] ?? ""}") + "</td></tr>";
+    }
+    return out + "</table>";
+}
+
+/** The page body; `stylesheet` is a same-origin CSS path or empty, `token` the profile token or empty. */
+export func render(string className, string message, string method, string path, list<dict<string, any>> frames, string token, string stylesheet): string {
+    string head = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>500 "
+        + esc(className)
+        + "</title>";
+    if (!stylesheet.isEmpty()) {
+        head = head + "<link rel=\"stylesheet\" href=\"" + esc(stylesheet) + "\">";
+    }
+    string header = "<header><strong>500 Internal Server Error</strong>";
+    if (!token.isEmpty()) {
+        header = header + "<a href=\"/_profiler/" + esc(token) + "\">Profile " + esc(token) + "</a>";
+    }
+    return head
+        + "</head><body class=\"gpp\">"
+        + header
+        + "</header><main><h1>"
+        + esc(className)
+        + "</h1><pre class=\"gebweb-message\">"
+        + esc(message)
+        + "</pre><table><tr><th>Request</th><td>"
+        + esc(method + " " + path)
+        + "</td></tr></table><h2>Stack trace</h2>"
+        + traceTable(frames)
+        + "</main></body></html>";
+}

@@ -288,9 +288,11 @@ class RoomTest extends test.Test {
     @test
     func aNewWidgetIsAnnounced(): void {
         let inbox = Inbox();
-        this.hub.join(inbox);
+        let sub = this.hub.join(inbox);
 
         let status = this.create("Lamp");
+        /* broadcast only queues; leave returns once the queued messages are delivered. */
+        this.hub.leave(sub);
 
         this.assertEquals(201, status);
         this.assertEquals(

@@ -1,0 +1,173 @@
+/**
+ * @title @Cache never replays one visitor's state to another
+ * @summary A cached route does not store a response that holds the
+ * request's CSRF token, CSP nonce or flash messages, and the cache key
+ * includes the request host.
+ */
+import test;
+import io;
+import bytes;
+import gebweb;
+import gebweb.cache as cache;
+import web.cache as cachemod;
+import web.session as session;
+
+class StatefulPages extends gebweb.Controller {
+    int calls;
+
+    func StatefulPages() {
+        parent();
+        this.calls = 0;
+    }
+
+    @Get("/token")
+    @Cache(ttl: 60)
+    func token(gebweb.Request request): string {
+        this.calls += 1;
+        return "token=" + (request.csrfToken() ?? "");
+    }
+
+    @Get("/nonce")
+    @Cache(ttl: 60)
+    func nonce(gebweb.Request request): string {
+        this.calls += 1;
+        return "<script nonce=\"" + (request.cspNonce() ?? "") + "\"></script>";
+    }
+
+    @Post("/save")
+    func save(gebweb.Request request): dict<string, any> {
+        return this.redirectWithFlash(request, "/notices", "success", "Saved for ada");
+    }
+
+    @Get("/notices")
+    @Cache(ttl: 60)
+    func notices(gebweb.Request request): gebweb.Response {
+        this.calls += 1;
+        return this.view(request, "flash.html", {});
+    }
+
+    @Get("/plain")
+    @Cache(ttl: 60)
+    func plain(): string {
+        this.calls += 1;
+        return "plain " + (this.calls as string);
+    }
+}
+
+func cookieOf(any header): string {
+    string value = (header instanceof list ? (header as list<any>)[0] : header) as string;
+    return value.split(";")[0];
+}
+
+class CacheVisitorStateTest extends test.Test {
+    string directory;
+    StatefulPages pages;
+    gebweb.GebwebApp app;
+
+    func setUp(): void {
+        this.directory = io.tempDir("cache-visitor-state-");
+        this.pages = StatefulPages();
+        this.app = gebweb.app([this.pages], {"docs": false});
+        gebweb.useViews(this.app, "tests/fixtures/views");
+        gebweb.useSession(this.app, session.fileSessionStore(this.directory, 3600));
+        gebweb.useCacheStore(this.app, cachemod.memoryCacheStore(300));
+    }
+
+    func tearDown(): void {
+        for (name in io.listDir(this.directory)) {
+            io.remove(this.directory + "/" + (name as string));
+        }
+        io.remove(this.directory);
+    }
+
+    @test
+    func responseHoldingTheCsrfTokenIsNotCached(): void {
+        gebweb.useCsrf(this.app, {"secret": "cache-visitor-state-secret-0123456789"});
+        let client = gebweb.TestClient(this.app);
+        let first = client.get("/token");
+        string cookie = cookieOf(first.headers["Set-Cookie"]);
+        let visitorA = client.request("GET", "/token", null, {"Cookie": cookie});
+
+        let visitorB = client.get("/token");
+
+        this.assertEquals(first.text(), visitorA.text());
+        this.assertTrue(visitorB.text() != visitorA.text());
+        this.assertEquals(3, this.pages.calls);
+    }
+
+    @test
+    func responseHoldingTheCspNonceIsNotCached(): void {
+        gebweb.useSecurity(this.app, {"csp": {"scriptSrc": ["'nonce'"]}});
+        let client = gebweb.TestClient(this.app);
+
+        let first = client.get("/nonce");
+        let second = client.get("/nonce");
+
+        this.assertTrue(first.text() != second.text());
+        this.assertEquals(2, this.pages.calls);
+    }
+
+    @test
+    func responseHoldingFlashMessagesIsNotCached(): void {
+        let client = gebweb.TestClient(this.app);
+        let saved = client.post("/save", null);
+        let visitorA = client.request("GET", "/notices", null, {
+            "Cookie": cookieOf(saved.headers["Set-Cookie"]),
+        });
+
+        let visitorB = client.get("/notices");
+
+        this.assertTrue(visitorA.text().contains("Saved for ada"));
+        this.assertFalse(visitorB.text().contains("Saved for ada"));
+    }
+
+    @test
+    func responsesWithoutVisitorStateAreStillCached(): void {
+        gebweb.useCsrf(this.app, {"secret": "cache-visitor-state-secret-0123456789"});
+        gebweb.useSecurity(this.app, {"csp": {"scriptSrc": ["'nonce'"]}});
+        let client = gebweb.TestClient(this.app);
+
+        let first = client.get("/plain");
+        let second = client.get("/plain");
+
+        this.assertEquals(first.text(), second.text());
+        this.assertEquals(1, this.pages.calls);
+    }
+
+    @test
+    func eachHostGetsItsOwnEntry(): void {
+        let siteA = gebweb.TestClient(this.app, {"baseUrl": "http://a.example/"});
+        let siteB = gebweb.TestClient(this.app, {"baseUrl": "http://b.example/"});
+
+        let a = siteA.get("/plain");
+        let b = siteB.get("/plain");
+        let again = siteA.get("/plain");
+
+        this.assertEquals("plain 1", a.json());
+        this.assertEquals("plain 2", b.json());
+        this.assertEquals("plain 1", again.json());
+    }
+
+    @test
+    func cacheKeyIncludesTheHost(): void {
+        let key = cache.cacheKey(
+            {"method": "GET", "host": "Shop.Example", "path": "/plain", "headers": {}},
+            []
+        );
+
+        this.assertEquals("GET shop.example/plain", key);
+    }
+
+    @test
+    func binaryBodiesAreSearchedWithoutDecoding(): void {
+        dict<string, any> request = {"_csrfToken": "tok-123"};
+        bytes image = bytes.fromHex("fffe00c3");
+        bytes tagged = bytes.fromHex("fffe746f6b2d313233");
+
+        bool plain = cache.carriesVisitorState(request, {"body": image});
+        bool holding = cache.carriesVisitorState(request, {"body": tagged});
+
+        this.assertFalse(plain);
+        this.assertTrue(holding);
+    }
+}

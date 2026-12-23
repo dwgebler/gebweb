@@ -1,0 +1,101 @@
+/**
+ * @title The etag section leaves a handler's own ETag alone
+ * @summary A response that already carries an ETag, under any header-name
+ * case, keeps it and its status; responses without one are still tagged.
+ */
+import test;
+import io;
+import http;
+import gebweb;
+
+class OwnTagController extends gebweb.Controller {
+    @Get("/own")
+    func own(): gebweb.Response {
+        return this.text("hello").withHeader("ETag", "\"v1\"");
+    }
+
+    @Get("/lower")
+    func lower(): dict<string, any> {
+        return {"status": 200, "headers": {"etag": "\"v2\""}, "body": "hello"};
+    }
+
+    @Get("/plain")
+    func plain(): string {
+        return "hello";
+    }
+}
+
+func etagOf(dict<string, any> headers): string {
+    for (key, value in headers) {
+        if ((key as string).lower() == "etag") {
+            return "${value}";
+        }
+    }
+    return "";
+}
+
+class EtagOwnTagTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-etag-own-");
+    }
+
+    func sectionApp(): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(file, "etag: {}\n");
+        let app = gebweb.app([OwnTagController], {"docs": false});
+        gebweb.loadConfig(app, file);
+        return app;
+    }
+
+    @test
+    func sectionKeepsTheHandlersETag(): void {
+        let client = gebweb.TestClient(this.sectionApp());
+
+        let own = client.get("/own");
+        let lower = client.get("/lower");
+        let plain = client.get("/plain");
+
+        this.assertEquals("\"v1\"", etagOf(own.headers));
+        this.assertEquals("\"v2\"", etagOf(lower.headers));
+        this.assertTrue(etagOf(plain.headers).startsWith("W/\""));
+    }
+
+    @test
+    func sectionDoesNotAnswer304ForTheHandlersETag(): void {
+        let client = gebweb.TestClient(this.sectionApp());
+        string computed = etagOf(client.get("/plain").headers);
+
+        let r = client.request("GET", "/own", null, {"If-None-Match": computed});
+
+        this.assertEquals(200, r.status);
+        this.assertEquals("\"v1\"", etagOf(r.headers));
+    }
+
+    @test
+    func useEtagKeepsTheHandlersETag(): void {
+        let app = gebweb.app([OwnTagController], {"docs": false});
+        gebweb.useEtag(app);
+
+        let r = gebweb.TestClient(app).get("/own");
+
+        this.assertEquals("\"v1\"", etagOf(r.headers));
+    }
+
+    @test
+    func servedSectionKeepsTheHandlersETag(): void {
+        let server = gebweb.listen(this.sectionApp(), "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let own = http.request(base + "/own").send();
+            let plain = http.request(base + "/plain").send();
+
+            this.assertEquals("\"v1\"", own.header("ETag"));
+            this.assertTrue((plain.header("ETag") ?? "").startsWith("W/\""));
+        } finally {
+            http.close(server);
+        }
+    }
+}

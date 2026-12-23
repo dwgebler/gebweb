@@ -708,7 +708,7 @@ class HttpClientAppTest extends test.Test {
     func appClientsLogAndRecordMetrics(): void {
         let app = gebweb.app([], {"docs": false});
         gebweb.useLogger(app, log.custom(QuietSink()));
-        gebweb.useMetrics(app);
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
         let client = gebweb.registerHttpClient(app, "orders", {
             "baseUrl": this.up.base,
             "retry": fastRetry(),
@@ -745,7 +745,7 @@ class HttpClientAppTest extends test.Test {
     @test
     func metricsOmitClientSectionsUntilUsed(): void {
         let app = gebweb.app([], {"docs": false});
-        gebweb.useMetrics(app);
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
         gebweb.registerHttpClient(app, "idle", {"baseUrl": this.up.base});
         this.assertFalse(
             gebweb.TestClient(app).get("/metrics").text().contains("gebweb_http_client")
@@ -818,8 +818,9 @@ class OutboundCallSitesTest extends test.Test {
         let provider = oidc.github("cid", "secret");
         this.assertNull(provider.client.logSink);
         gebweb.useOidc(app, {
+            "publicBaseUrl": "https://app.example.test",
             "providers": [provider],
-            "stateSecret": "s",
+            "stateSecret": "test-only-oidc-state-secret-0123456789",
             "userResolver": func(dict<string, any> claims, gebweb.OidcProvider p): dict<string, any> {
                 return claims;
             },
@@ -837,7 +838,11 @@ class OutboundCallSitesTest extends test.Test {
         let cfg = app.webhookConfig as webhooks.WebhookConfig;
         this.assertTrue(cfg.client == gebweb.httpClient(app, "hooks"));
         this.up.script("/hook", [{"status": 503}, {"status": 503}]);
-        let sub = webhooks.WebhookSubscription("created", this.up.base + "/hook", "k");
+        let sub = webhooks.WebhookSubscription(
+            "created",
+            this.up.base + "/hook",
+            "test-only-hmac-secret-0123456789abcdef"
+        );
         this.assertThrows(func(): void {
             webhooks.deliverNow(cfg, sub, "created", {"id": 1});
         });

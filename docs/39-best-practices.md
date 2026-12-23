@@ -738,9 +738,13 @@ lists such unset references. A typed marker such as
 not convert; section keys are checked when the file loads. Rules a marker cannot express, such as a
 minimum secret length, belong in the entry point.
 
-Avoid trusting a value because it is present: `secret: "%env(CSRF_SECRET)%"`
-starts the app with `CSRF_SECRET=x`. Prefer checking every value at startup
-and refusing to start with a message that names the problem:
+Avoid trusting a value because it is present. Gebweb refuses a CSRF
+`secret`, OIDC `stateSecret`, account-flows `secret` or signed-URL key
+shorter than 32 characters or with fewer than 8 different characters, but
+most settings have no such rule: an API key
+read with `%env(API_KEY)%` starts the app with `API_KEY=x`. Prefer checking
+every value at startup and refusing to start with a message that names the
+problem:
 
 <!-- doctest:fragment context=entrypoint -->
 ```gb

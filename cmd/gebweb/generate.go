@@ -395,6 +395,7 @@ import gebweb.repository as repository;
 import store;
 
 @ApiResource("/__ROUTE__")
+@Public
 export class __NAME__ {
     @Groups("read")
     string id;

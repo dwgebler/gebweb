@@ -41,7 +41,6 @@ export interface ResponseMiddleware {
 }
 
 import compress as compressmod;
-import crypt;
 import http;
 import json;
 import log;
@@ -51,9 +50,10 @@ import secrets;
 import store;
 import time;
 import gebweb.bans as bansmod;
+import gebweb.etag as etagmod;
 import gebweb.htmx as htmxmod;
+import gebweb.rejection as rejection;
 import gebweb.request as reqmod;
-import gebweb.response as respmod;
 import gebweb.waf as wafmod;
 
 let CORS_OPTIONS = ["credentials", "headers", "maxAge", "methods", "origin"];
@@ -109,18 +109,24 @@ export class CorsPolicy {
 }
 
 /**
- * Validates CORS options: `origin` ("*" by default, one origin, or a list of
+ * Validates CORS options: `origin` (required: `"*"`, one origin, or a list of
  * origins echoed back when they match), `methods`, `headers`, `credentials`
  * and `maxAge`.
  */
 export func corsPolicy(dict<string, any> opts, string label = "cors"): CorsPolicy {
     wafmod.rejectUnknownOptions(label, opts, CORS_OPTIONS);
-    list<string> origins = ["*"];
+    list<string> origins = [];
     bool echo = false;
     let origin = opts.get("origin");
+    if (origin == null) {
+        throw ValueError("${label}: origin is required; list the allowed origins, or set \"*\" to allow any");
+    }
     if (origin instanceof string) {
         if ((origin as string).isEmpty()) {
             throw ValueError("${label}: origin must not be empty");
+        }
+        if (origin != "*") {
+            checkListedOrigin(label, origin as string);
         }
         origins = [origin as string];
     } else if (origin instanceof list) {
@@ -132,7 +138,7 @@ export func corsPolicy(dict<string, any> opts, string label = "cors"): CorsPolic
             checkListedOrigin(label, o);
         }
         echo = true;
-    } else if (origin != null) {
+    } else {
         throw ValueError("${label}: origin must be a string or a list of strings");
     }
     let credentials = opts.get("credentials") ?? false;
@@ -147,8 +153,18 @@ export func corsPolicy(dict<string, any> opts, string label = "cors"): CorsPolic
         maxAge = wafmod.optionInt(label, opts, "maxAge", 0, 0, 86400);
     }
     dict<string, any> base = {
-        "Access-Control-Allow-Methods": corsList(label, opts, "methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS"),
-        "Access-Control-Allow-Headers": corsList(label, opts, "headers", "Content-Type,Authorization"),
+        "Access-Control-Allow-Methods": corsList(
+            label,
+            opts,
+            "methods",
+            "GET,POST,PUT,PATCH,DELETE,OPTIONS"
+        ),
+        "Access-Control-Allow-Headers": corsList(
+            label,
+            opts,
+            "headers",
+            "Content-Type,Authorization"
+        ),
     };
     if (credentials == true) {
         base["Access-Control-Allow-Credentials"] = "true";
@@ -157,21 +173,31 @@ export func corsPolicy(dict<string, any> opts, string label = "cors"): CorsPolic
 }
 
 func requestOrigin(any request): ?string {
+    return requestHeader(request, "Origin");
+}
+
+func requestHeader(any request, string name): ?string {
     if (!(request instanceof dict)) {
-        return request.header("Origin");
+        return request.header(name);
     }
     let headers = ((request as dict<string, any>)["headers"] ?? {}) as dict<string, any>;
     for (k, v in headers) {
-        if ((k as string).lower() == "origin") {
+        if ((k as string).lower() == name.lower()) {
             return v as string;
         }
     }
     return null;
 }
 
+/** An OPTIONS request carrying both `Origin` and `Access-Control-Request-Method`. */
+export func isPreflightRequest(any request): bool {
+    string method = request instanceof dict ? ((request as dict<string, any>)["method"] ?? "") as string : request.method() as string;
+    return method == "OPTIONS" && requestOrigin(request) != null && requestHeader(request, "Access-Control-Request-Method") != null;
+}
+
 func checkListedOrigin(string label, string origin): void {
     let parts = origin.split("://");
-    bool valid = parts.length() == 2 && (parts[0] == "http" || parts[0] == "https") && !(parts[1] as string).isEmpty() && !(parts[1] as string).contains("/");
+    bool valid = parts.length() == 2 && (parts[0] == "http" || parts[0] == "https") && !(parts[1] as string).isEmpty() && !(parts[1] as string).contains("/") && !(parts[1] as string).contains("*");
     if (!valid) {
         throw ValueError("${label}: origin \"${origin}\" must be scheme://host[:port] with no path, as browsers send it");
     }
@@ -192,7 +218,7 @@ func corsList(string label, dict<string, any> opts, string key, string fallback)
 export func cors(dict<string, any> opts): callable {
     let policy = corsPolicy(opts);
     return func(any request, any response): any {
-        bool answering = isPreflight(request.method() as string, request.header("Access-Control-Request-Method"));
+        bool answering = isPreflightRequest(request);
         return policy.apply(request, answering ? http.response("", 204) : response, answering);
     };
 }
@@ -200,15 +226,11 @@ export func cors(dict<string, any> opts): callable {
 /** Answers a preflight with 204 in the request phase, before later middleware can refuse it. */
 export func corsPreflight(CorsPolicy policy): callable {
     return func(any request): ?http.Response {
-        if (!isPreflight(request.method() as string, request.header("Access-Control-Request-Method"))) {
+        if (!isPreflightRequest(request)) {
             return null;
         }
         return policy.apply(request, http.response("", 204), true) as http.Response;
     };
-}
-
-func isPreflight(string method, ?string requestedMethod): bool {
-    return method == "OPTIONS" && requestedMethod != null;
 }
 
 /**
@@ -353,10 +375,19 @@ export class RequestLogMiddleware {
         log.info(this.logger, "http request", {
             "method": request.method(),
             "path": request.path(),
-            "status": response.status()
+            "status": response.status(),
         });
         return response;
     }
+}
+
+/**
+ * Conditional-GET middleware, the same as the `etag` section: takes its
+ * `minBytes`, `maxBytes` and `weak` options. Register response-phase:
+ * `gebweb.use(app, gebweb.etag())`.
+ */
+export func etag(dict<string, any> opts = {}): callable {
+    return etagmod.etagMiddleware(etagmod.newConfig(opts));
 }
 
 /**
@@ -375,46 +406,17 @@ export class RequestLogMiddleware {
  *    image/, audio/, video/, application/zip,
  *    application/gzip, application/octet-stream.
  */
-/**
- * Conditional-GET middleware: tags 200 GET/HEAD responses with a weak
- * ETag (content hash) and answers If-None-Match revalidations with an
- * empty 304, cutting repeat-view bandwidth. Register response-phase:
- * `gebweb.use(app, gebweb.etag())`.
- */
-export func etag(dict<string, any> opts = {}): callable {
-    return func(any request, any response): any {
-        string method = (request.method() ?? "GET") as string;
-        if (method != "GET" && method != "HEAD") {
-            return response;
-        }
-        if ((response.status() as int) != 200) {
-            return response;
-        }
-        if (response.header("ETag") != null) {
-            return response;
-        }
-        # A streamed file response has no in-memory body; let writeHTTPServeFile derive the size+mtime ETag rather than stamping the empty-body hash.
-        if (respmod.isServeFileMarker(response.body())) {
-            return response;
-        }
-        bytes raw = response.bytes() as bytes;
-        string tag = "W/\"" + crypt.sha256(raw).slice(0, 32) + "\"";
-        string ifNoneMatch = (request.header("If-None-Match") ?? "") as string;
-        if (ifNoneMatch == tag) {
-            return response.withStatus(304).withBody("").withHeader("ETag", tag);
-        }
-        return response.withHeader("ETag", tag);
-    };
-}
-
 export func compress(dict<string, any> opts): callable {
     int minBytes = 1024;
     if (opts.contains("minBytes")) {
         minBytes = opts["minBytes"] as int;
     }
     list<string> skipPrefixes = [
-        "image/", "audio/", "video/",
-        "application/zip", "application/gzip",
+        "image/",
+        "audio/",
+        "video/",
+        "application/zip",
+        "application/gzip",
         "application/octet-stream",
     ];
     if (opts.contains("skipContentTypes")) {
@@ -441,7 +443,9 @@ export func compress(dict<string, any> opts): callable {
             return response;
         }
         let gzipped = compressmod.gzip(raw);
-        return htmxmod.vary(response.withBody(gzipped).withHeader("Content-Encoding", "gzip"), ["Accept-Encoding"]);
+        return htmxmod.vary(response.withBody(gzipped).withHeader("Content-Encoding", "gzip"), [
+            "Accept-Encoding",
+        ]);
     };
 }
 
@@ -484,9 +488,7 @@ export func rateLimitWithClock(dict<string, any> opts, callable clock): callable
     int perSecond = wafmod.optionInt("rateLimit", opts, "perSecond", 10, 0, wafmod.MAX_COUNT);
     int burst = wafmod.optionInt("rateLimit", opts, "burst", perSecond * 2, 1, wafmod.MAX_COUNT);
     string message = wafmod.optionString("rateLimit", opts, "message", "rate limit exceeded");
-    callable keyFn = func(any request): string {
-        return rateLimitClientKey(request.clientIp());
-    };
+    callable keyFn = func(any request): string { return rateLimitClientKey(request.clientIp()); };
     if (opts.contains("keyFn")) {
         keyFn = wafmod.optionCallable("rateLimit", opts, "keyFn") as callable;
     }
@@ -510,9 +512,7 @@ export func rateLimitWithClock(dict<string, any> opts, callable clock): callable
             sweepStaleBuckets(buckets, now, staleAfterMs);
         }
         dict<string, any> result = buckets.update(key, func(any old): any {
-            dict<string, any> b = (old == null)
-                ? {"tokens": burst, "lastRefill": now}
-                : (old as dict<string, any>);
+            dict<string, any> b = (old == null) ? {"tokens": burst, "lastRefill": now} : (old as dict<string, any>);
             int last = b["lastRefill"] as int;
             int tokens = b["tokens"] as int;
             int elapsedMs = now - last;
@@ -531,12 +531,16 @@ export func rateLimitWithClock(dict<string, any> opts, callable clock): callable
             return {"tokens": tokens, "lastRefill": last, "allowed": allowed};
         }) as dict<string, any>;
         if (!(result["allowed"] as bool)) {
-            return http.jsonResponse({
-                "type": "https://gebweb.dev/errors/rate-limit",
-                "title": "Too Many Requests",
-                "status": 429,
-                "detail": message,
-            }, 429)
+            rejection.reject(request, "rateLimit", "exceeded", 429);
+            return http.jsonResponse(
+                {
+                    "type": "https://gebweb.dev/errors/rate-limit",
+                    "title": "Too Many Requests",
+                    "status": 429,
+                    "detail": message,
+                },
+                429
+            )
                 .withHeader("Content-Type", "application/problem+json")
                 .withHeader("Retry-After", "1");
         }
@@ -553,8 +557,10 @@ export func rateLimitWithClock(dict<string, any> opts, callable clock): callable
 export func wrapRouteMaxBody(callable adapter, int maxBytes): callable {
     return func(dict<string, any> request): dict<string, any> {
         let rawBody = request["body"] ?? "";
-        if (rawBody instanceof string && (rawBody as string).length() * 4 > maxBytes
-                && ((rawBody as string) as bytes).length() > maxBytes) {
+        if (rawBody instanceof string
+            && (rawBody as string).length() * 4 > maxBytes
+            && ((rawBody as string) as bytes).length() > maxBytes) {
+            rejection.reject(request, "maxBody", "too_large", 413);
             return {
                 "status": 413,
                 "headers": {"Content-Type": "application/problem+json"},
@@ -615,15 +621,29 @@ export func sweepStaleBuckets(store.Store buckets, int now, int staleAfterMs): v
  *
  * Unknown options, wrong types and malformed allowIps entries raise ValueError.
  *
- * Requests a browser marks as cross-site (`Sec-Fetch-Site: cross-site`) or as a
- * subresource load (`Sec-Fetch-Dest` image, script, style, font, audio, video,
- * track or embed) never count as probes, so a third-party page embedding a
- * probe URL cannot get its visitors banned. A banned client is still refused.
+ * Requests a browser marks as a subresource load (`Sec-Fetch-Mode` no-cors
+ * with `Sec-Fetch-Dest` image, script, style, font, audio, video, track or
+ * embed) never count as probes, so
+ * a third-party page embedding a probe URL cannot get its visitors banned. A
+ * banned client is still refused.
  *
  * The client IP honours the server's trustedProxies setting, same as rateLimit,
  * so a direct client cannot spoof it.
  */
-let ABUSE_GUARD_OPTIONS = ["allowIps", "badPaths", "banSeconds", "bans", "blocklist", "keyFn", "logger", "match", "message", "onBan", "threshold", "windowSeconds"];
+let ABUSE_GUARD_OPTIONS = [
+    "allowIps",
+    "badPaths",
+    "banSeconds",
+    "bans",
+    "blocklist",
+    "keyFn",
+    "logger",
+    "match",
+    "message",
+    "onBan",
+    "threshold",
+    "windowSeconds",
+];
 
 /** Raises ValueError when opts would be rejected by abuseGuard(opts); the YAML section uses it at load. */
 export func validateAbuseGuardOptions(dict<string, any> opts): void {
@@ -639,7 +659,14 @@ export func abuseGuardWithClock(dict<string, any> opts, callable clock): callabl
     wafmod.rejectUnknownOptions("abuseGuard", opts, ABUSE_GUARD_OPTIONS);
     int banSeconds = wafmod.optionInt("abuseGuard", opts, "banSeconds", 3600, 1, wafmod.MAX_SECONDS);
     int threshold = wafmod.optionInt("abuseGuard", opts, "threshold", 3, 1, wafmod.MAX_COUNT);
-    int windowSeconds = wafmod.optionInt("abuseGuard", opts, "windowSeconds", 600, 1, wafmod.MAX_SECONDS);
+    int windowSeconds = wafmod.optionInt(
+        "abuseGuard",
+        opts,
+        "windowSeconds",
+        600,
+        1,
+        wafmod.MAX_SECONDS
+    );
     string message = wafmod.optionString("abuseGuard", opts, "message", "forbidden");
     string matchMode = wafmod.optionString("abuseGuard", opts, "match", "segment");
     if (matchMode != "segment" && matchMode != "substring") {
@@ -651,10 +678,14 @@ export func abuseGuardWithClock(dict<string, any> opts, callable clock): callabl
     ?net.IpSet blocklist = wafmod.optionBlocklist("abuseGuard", opts);
     callable keyFn = func(any req): string { return req.clientIp(); };
     bool customKey = opts.contains("keyFn");
-    if (customKey) { keyFn = wafmod.optionCallable("abuseGuard", opts, "keyFn") as callable; }
+    if (customKey) {
+        keyFn = wafmod.optionCallable("abuseGuard", opts, "keyFn") as callable;
+    }
 
     list<string> badPaths = defaultAbusePaths();
-    for (p in wafmod.optionStrings("abuseGuard", opts, "badPaths")) { badPaths.push((p as string).lower()); }
+    for (p in wafmod.optionStrings("abuseGuard", opts, "badPaths")) {
+        badPaths.push((p as string).lower());
+    }
     let allow = net.ipSet();
     let allowKeys = {};
     for (entry in wafmod.optionStrings("abuseGuard", opts, "allowIps")) {
@@ -675,20 +706,38 @@ export func abuseGuardWithClock(dict<string, any> opts, callable clock): callabl
 
     return func(any request): ?http.Response {
         string id = keyFn(request);
-        if (id.isEmpty() || allow.contains(id) || allowKeys.contains(id)) { return null; }
+        if (id.isEmpty() || allow.contains(id) || allowKeys.contains(id)) {
+            return null;
+        }
         string key = customKey ? id : wafmod.networkKey(id);
         if (registry.isBanned(key)) {
+            rejection.reject(request, "abuseGuard", "banned", 403);
             return abuseForbidden(message);
         }
 
-        if (!isProbe(request, badPaths, bySegment) || isEmbeddedOrCrossSite(request)) { return null; }
+        if (!isProbe(request, badPaths, bySegment) || isSubresourceLoad(request)) {
+            return null;
+        }
 
-        let started = registry.offend(key, "abuseGuard", "probe", threshold, windowSeconds, banSeconds);
+        let started = registry.offend(
+            key,
+            "abuseGuard",
+            "probe",
+            threshold,
+            windowSeconds,
+            banSeconds
+        );
         if (started != null) {
             if (logger != null) {
-                wafmod.guardLog(logger, "[abuseGuard] ban ip=" + wafmod.logValue(key) + " path=" + wafmod.logValue(request.path()) + " probes=${(started as dict<string, any>)["hits"]} seconds=${banSeconds}");
+                wafmod.guardLog(
+                    logger,
+                    "[abuseGuard] ban ip=" + wafmod.logValue(key) + " path=" + wafmod.logValue(request.path()) + " probes=${(started as dict<string, any>)["hits"]} seconds=${banSeconds}"
+                );
             }
-            if (onBan != null) { (onBan as callable)(key); }
+            if (onBan != null) {
+                (onBan as callable)(key);
+            }
+            rejection.reject(request, "abuseGuard", "ban_started", 403);
             return abuseForbidden(message);
         }
         return null;
@@ -735,20 +784,42 @@ func probeAt(string path, string pattern): bool {
 /** Built-in credential-file and exploit-probe path substrings (lowercase). */
 func defaultAbusePaths(): list<string> {
     return [
-        ".aws/credentials", ".git-credentials", ".s3cfg", ".netrc", ".boto",
-        ".npmrc", ".dockercfg", ".pgpass", "id_rsa", "/.ssh/", "/.git/",
-        "/.svn/", "/.env", "wp-config.php", "/wp-admin", "/wp-login",
-        "/phpmyadmin", "/pma/", "/server-status", "/actuator/", "/cgi-bin/",
-        "/etc/passwd", "/proc/self", "/manager/html", "../", "..%2f", "%2e%2e",
+        ".aws/credentials",
+        ".git-credentials",
+        ".s3cfg",
+        ".netrc",
+        ".boto",
+        ".npmrc",
+        ".dockercfg",
+        ".pgpass",
+        "id_rsa",
+        "/.ssh/",
+        "/.git/",
+        "/.svn/",
+        "/.env",
+        "wp-config.php",
+        "/wp-admin",
+        "/wp-login",
+        "/phpmyadmin",
+        "/pma/",
+        "/server-status",
+        "/actuator/",
+        "/cgi-bin/",
+        "/etc/passwd",
+        "/proc/self",
+        "/manager/html",
+        "../",
+        "..%2f",
+        "%2e%2e",
     ];
 }
 
 let subresourceDests = ["image", "script", "style", "font", "audio", "video", "track", "embed"];
 
-func isEmbeddedOrCrossSite(any request): bool {
-    string site = ((request.header("Sec-Fetch-Site") ?? "") as string).trim().lower();
+func isSubresourceLoad(any request): bool {
     string dest = ((request.header("Sec-Fetch-Dest") ?? "") as string).trim().lower();
-    return site == "cross-site" || subresourceDests.contains(dest);
+    string mode = ((request.header("Sec-Fetch-Mode") ?? "") as string).trim().lower();
+    return mode == "no-cors" && subresourceDests.contains(dest);
 }
 
 func abuseForbidden(string message): http.Response {
@@ -804,50 +875,92 @@ export func wrapRouteRateLimitWithClock(callable adapter, int perSecond, int bur
     let sweepCounter = store.Store();
     return func(dict<string, any> request): dict<string, any> {
         /* The engine-resolved client IP honours X-Forwarded-For only from trustedProxies, so a direct client cannot rotate it. */
-        string key = wafmod.networkKey((request["clientIp"] ?? (request["remoteAddr"] ?? "")) as string);
+        string key = wafmod.networkKey(
+            (request["clientIp"] ?? (request["remoteAddr"] ?? "")) as string
+        );
         int now = clock() as int;
         if (staleAfterMs > 0 && sweepCounter.incr("n") % sweepEvery == 0) {
             sweepStaleBuckets(buckets, now, staleAfterMs);
         }
-        /* Refill + consume atomically so concurrent requests to one route
-         * cannot both spend the last token. */
-        dict<string, any> result = buckets.update(key, func(any old): any {
-            dict<string, any> b = (old == null)
-                ? {"tokens": effectiveBurst, "lastRefill": now}
-                : (old as dict<string, any>);
-            int last = b["lastRefill"] as int;
-            int tokens = b["tokens"] as int;
-            int elapsedMs = now - last;
-            int refilled = (elapsedMs * perSecond) // 1000;
-            if (refilled > 0) {
-                tokens = tokens + refilled;
-                if (tokens > effectiveBurst) {
-                    tokens = effectiveBurst;
-                }
-                last = now;
-            }
-            bool allowed = tokens > 0;
-            if (allowed) {
-                tokens = tokens - 1;
-            }
-            return {"tokens": tokens, "lastRefill": last, "allowed": allowed};
-        }) as dict<string, any>;
-        if (!(result["allowed"] as bool)) {
-            return {
-                "status": 429,
-                "headers": {
-                    "Content-Type": "application/problem+json",
-                    "Retry-After": "1",
-                },
-                "body": json.stringify({
-                    "type": "https://gebweb.dev/errors/rate-limit",
-                    "title": "Too Many Requests",
-                    "status": 429,
-                    "detail": "rate limit exceeded for this route",
-                }),
-            };
+        if (!takeToken(buckets, key, effectiveBurst, perSecond, 1000, now)) {
+            rejection.reject(request, "rateLimit", "exceeded", 429);
+            return routeLimitResponse(1);
         }
         return adapter(request) as dict<string, any>;
+    };
+}
+
+/**
+ * Wraps a route adapter with a per-client limit of `limit` requests per
+ * `window` seconds; `policy()` returns `{"limit", "window"}`, or `null` to let
+ * every request through.
+ */
+export func wrapRoutePolicyLimit(callable adapter, callable policy): callable {
+    return wrapRoutePolicyLimitWithClock(adapter, policy, monotonicClock);
+}
+
+export func wrapRoutePolicyLimitWithClock(callable adapter, callable policy, callable clock): callable {
+    let buckets = store.Store();
+    let sweepCounter = store.Store();
+    return func(dict<string, any> request): dict<string, any> {
+        let current = policy();
+        if (current == null) {
+            return adapter(request) as dict<string, any>;
+        }
+        let settings = current as dict<string, any>;
+        int limit = settings["limit"] as int;
+        int windowMs = (settings["window"] as int) * 1000;
+        string key = wafmod.networkKey(
+            (request["clientIp"] ?? (request["remoteAddr"] ?? "")) as string
+        );
+        int now = clock() as int;
+        if (sweepCounter.incr("n") % 1024 == 0) {
+            sweepStaleBuckets(buckets, now, windowMs + 2000);
+        }
+        if (!takeToken(buckets, key, limit, limit, windowMs, now)) {
+            rejection.reject(request, "rateLimit", "exceeded", 429);
+            return routeLimitResponse((windowMs + limit * 1000 - 1) // (limit * 1000));
+        }
+        return adapter(request) as dict<string, any>;
+    };
+}
+
+/* Refill and consume in one update so concurrent requests cannot both spend the last token. */
+func takeToken(store.Store buckets, string key, int capacity, int refill, int periodMs, int now): bool {
+    dict<string, any> result = buckets.update(key, func(any old): any {
+        dict<string, any> b = (old == null) ? {"tokens": capacity, "lastRefill": now} : (old as dict<string, any>);
+        int last = b["lastRefill"] as int;
+        int tokens = b["tokens"] as int;
+        int refilled = ((now - last) * refill) // periodMs;
+        if (refilled > 0) {
+            tokens = tokens + refilled;
+            if (tokens > capacity) {
+                tokens = capacity;
+            }
+            last = now;
+        }
+        bool allowed = tokens > 0;
+        if (allowed) {
+            tokens = tokens - 1;
+        }
+        return {"tokens": tokens, "lastRefill": last, "allowed": allowed};
+    }) as dict<string, any>;
+    return result["allowed"] as bool;
+}
+
+func routeLimitResponse(int retryAfter): dict<string, any> {
+    return {
+        "status": 429,
+        "headers": {
+            "Content-Type": "application/problem+json",
+            "Retry-After": (retryAfter < 1 ? 1 : retryAfter) as string,
+        },
+        "body": json.stringify({
+            "type": "https://gebweb.dev/errors/rate-limit",
+            "title": "Too Many Requests",
+            "status": 429,
+            "detail": "rate limit exceeded for this route",
+        }),
     };
 }
 
@@ -855,14 +968,14 @@ export func wrapRouteRateLimitWithClock(callable adapter, int perSecond, int bur
  * Wraps a route adapter with route-scoped CORS. Used by the
  * framework when a handler carries `@Cors({...})`. Adds the
  * standard Access-Control headers to the response and short-
- * circuits preflight OPTIONS requests with 204.
+ * circuits CORS preflight requests with 204.
  *
  * The options dict matches the app-level `cors()` middleware.
  */
 export func wrapRouteCors(callable adapter, dict<string, any> opts): callable {
     let policy = corsPolicy(opts, "@Cors");
     return func(dict<string, any> request): dict<string, any> {
-        if ((request["method"] as string) == "OPTIONS") {
+        if (isPreflightRequest(request)) {
             return corsPreflightResponse(policy, request);
         }
         return policy.apply(request, adapter(request), false) as dict<string, any>;

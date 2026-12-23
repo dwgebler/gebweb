@@ -1,0 +1,153 @@
+/**
+ * @title Auth flows: password reset work runs after the response
+ * @summary A forgot-password request answers before the token and mail work
+ * for a known address finishes, so its timing does not reveal the account;
+ * the mail is still delivered, and shutdown delivers it before the app's own
+ * shutdown hooks run. Beyond maxPendingResets running resets, a request gets
+ * the same answer but its reset is dropped with a warning.
+ */
+import async;
+import async.channel as ch;
+import async.sync as sync;
+import log;
+import test;
+import time;
+import gebweb;
+import authflows_donor as donor;
+
+/** Holds each delivery until the gate opens or a few seconds pass. */
+class GatedMailer implements gebweb.MailerContract {
+    list<dict<string, any>> sent;
+    sync.Mutex lock;
+    ch.Channel<bool> gate;
+
+    func GatedMailer() {
+        this.sent = [];
+        this.lock = sync.Mutex();
+        this.gate = ch.Channel<bool>(1);
+    }
+
+    func open(): void {
+        this.gate.send(true);
+    }
+
+    func deliver(string to, string subject, string htmlBody, string fromOverride): void {
+        let gate = this.gate;
+        try {
+            await async.timeout(async.run(func(): any { return gate.recv(); }), 3000);
+        } catch (TimeoutError e) {}
+        this.lock.lock();
+        defer this.lock.unlock();
+        this.sent.push({"to": to, "subject": subject, "body": htmlBody});
+    }
+}
+
+class LineSink implements log.LogInterface {
+    list<string> lines;
+    sync.Mutex lock;
+
+    func LineSink() {
+        this.lines = [];
+        this.lock = sync.Mutex();
+    }
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        this.lock.lock();
+        defer this.lock.unlock();
+        this.lines.push(level + " " + message);
+    }
+}
+
+class AuthFlowsResetBackgroundTest extends test.Test {
+    @test
+    func forgotPasswordAnswersBeforeTheResetMailIsSent(): void {
+        let mailer = GatedMailer();
+        let h = donor.Harness({}, {}, false, "", mailer);
+        h.addAccount("ada@example.test", "correct horse");
+
+        let response = h.client.post("/auth/password/forgot", {"email": "ada@example.test"});
+        int sentBeforeGateOpened = mailer.sent.length();
+        mailer.open();
+        let sent = h.sent();
+
+        this.assertEquals(202, response.status);
+        this.assertEquals(0, sentBeforeGateOpened);
+        this.assertEquals(1, sent.length());
+        this.assertEquals("ada@example.test", sent[0]["to"]);
+        h.close();
+    }
+
+    @test
+    func resetFailuresAreLoggedNotRaised(): void {
+        let h = donor.Harness();
+        let sink = LineSink();
+        gebweb.useLogger(h.app, log.custom(sink));
+        h.addAccount("ada@example.test", "correct horse");
+        h.conn.exec("DROP TABLE gebweb_auth_tokens");
+
+        let response = h.client.post("/auth/password/forgot", {"email": "ada@example.test"});
+        let sent = h.sent();
+
+        this.assertEquals(202, response.status);
+        this.assertEquals(0, sent.length());
+        this.assertTrue(sink.lines.contains("error password reset request failed"));
+        h.close();
+    }
+
+    @test
+    func shutdownDeliversPendingResetsBeforeTheAppsOwnHooks(): void {
+        let mailer = GatedMailer();
+        let h = donor.Harness({}, {}, false, "", mailer);
+        h.addAccount("ada@example.test", "correct horse");
+        list<int> sentWhenHookRan = [];
+        gebweb.onShutdown(h.app, "mailer", func(): void {
+            sentWhenHookRan.push(mailer.sent.length());
+        });
+        h.client.post("/auth/password/forgot", {"email": "ada@example.test"});
+        async.run(func(): void {
+            time.sleep(300);
+            mailer.open();
+        });
+
+        bool clean = gebweb.shutdown(h.app, {"timeoutMs": 5000});
+
+        this.assertTrue(clean);
+        this.assertEquals([1], sentWhenHookRan);
+        h.close();
+    }
+
+    @test
+    func resetsBeyondTheCapAreDroppedWithAWarning(): void {
+        let mailer = GatedMailer();
+        let h = donor.Harness({"maxPendingResets": 2}, {}, false, "", mailer);
+        let sink = LineSink();
+        gebweb.useLogger(h.app, log.custom(sink));
+        for (name in ["ada", "bob", "cy"]) {
+            h.addAccount("${name}@example.test", "correct horse");
+        }
+
+        list<int> statuses = [];
+        for (name in ["ada", "bob", "cy"]) {
+            statuses.push(
+                h.client.post("/auth/password/forgot", {"email": "${name}@example.test"}).status
+            );
+        }
+        mailer.open();
+        let sent = h.sent();
+
+        this.assertEquals([202, 202, 202], statuses);
+        this.assertEquals(2, sent.length());
+        this.assertEquals(
+            1,
+            sink.lines.filter(func(string l): bool { return l == "warn password reset dropped: too many pending"; }).length()
+        );
+        h.close();
+    }
+
+    @test
+    func maxPendingResetsMustBePositive(): void {
+        this.assertThrows(func(): void {
+            donor.Harness({"maxPendingResets": 0});
+        }, "maxPendingResets must be an integer of at least 1");
+    }
+}

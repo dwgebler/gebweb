@@ -1,0 +1,371 @@
+/**
+ * @title @ApiResource needs an auth decision
+ * @summary Outside dev and test, a resource with no auth gate and no @Public
+ * fails app construction; dev and test log a warning. @Public on a controller
+ * method opens that route in a gated controller, and a controller class's own
+ * @Public drops the gates it inherits.
+ */
+import http;
+import json;
+import log;
+import sys;
+import test;
+import gebweb;
+import gebweb.repository as repository;
+import fixtures.gated_entity as gated;
+
+class Lines {
+    list<string> all = [];
+}
+
+class LineSink implements log.LogInterface {
+    Lines lines;
+
+    func LineSink(Lines lines) {
+        this.lines = lines;
+    }
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        this.lines.all.push(level + " " + message);
+    }
+}
+
+class Note {
+    @Groups("read", "write")
+    string id;
+    @Groups("read", "write")
+    string body;
+}
+
+class NoteRepo implements repository.Repository<Note> {
+    dict<string, Note> store = {};
+
+    func find(string id): ?Note {
+        return this.store.contains(id) ? this.store[id] : null;
+    }
+
+    func list(repository.Page page): list<Note> {
+        list<Note> out = [];
+        for (k in this.store.keys()) {
+            out.push(this.store[k]);
+        }
+        return out;
+    }
+
+    func save(Note entity): Note {
+        this.store[entity.id] = entity;
+        return entity;
+    }
+
+    func delete(string id): void {
+        this.store.delete(id);
+    }
+}
+
+@ApiResource("/undecided")
+class UndecidedNote extends Note {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+@Public
+@ApiResource("/public-notes")
+class PublicNote extends Note {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+@Auth
+@ApiResource("/private-notes")
+class PrivateNote extends Note {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+@Public
+@Auth
+@ApiResource("/confused-notes")
+class ConfusedNote extends Note {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+@Controller("/members")
+@RequiresRole("member")
+class Members {
+    @Get("/dashboard")
+    func dashboard(): string {
+        return "dashboard";
+    }
+
+    @Public
+    @Get("/about")
+    func about(): string {
+        return "about";
+    }
+}
+
+@Controller("/mixed")
+class Mixed {
+    @Public
+    @Auth
+    @Get("/x")
+    func x(): string {
+        return "x";
+    }
+}
+
+@Public
+@Auth
+@Controller("/both")
+class PublicAndGated {
+    @Get("/x")
+    func x(): string {
+        return "x";
+    }
+}
+
+@Auth
+class GatedParent {}
+
+@Public
+@Controller("/child")
+class PublicChild extends GatedParent {
+    @Get("/x")
+    func x(): string {
+        return "x";
+    }
+
+    @Get("/y")
+    @Auth
+    func y(): string {
+        return "y";
+    }
+}
+
+@Public
+@Controller("/remote-child")
+class PublicRemoteChild extends gated.AdminEntry {
+    @Get("/x")
+    func x(): string {
+        return "x";
+    }
+}
+
+@Public
+@Controller("/open")
+class PublicOnly {
+    @Get("/x")
+    func x(): string {
+        return "x";
+    }
+}
+
+class Member {
+    string id = "m";
+}
+
+func memberAuthenticator(any request): ?any {
+    let headers = (request["headers"] ?? {}) as dict<string, any>;
+    return headers.contains("X-Member") ? Member() : null;
+}
+
+func buildError(list<any> classes): string {
+    try {
+        gebweb.app(classes, {"docs": false});
+    } catch (Error e) {
+        return e.message;
+    }
+    return "";
+}
+
+class ResourceAuthDecisionTest extends test.Test {
+    ?string saved = null;
+
+    func setUp(): void {
+        this.saved = sys.getenv("GEBWEB_ENV") as ?string;
+    }
+
+    func tearDown(): void {
+        if (this.saved == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.saved as string);
+        }
+    }
+
+    @test
+    func undecidedResourceFailsConstructionInProd(): void {
+        sys.setenv("GEBWEB_ENV", "");
+
+        string message = buildError([UndecidedNote]);
+
+        this.assertTrue(
+            message.contains("@ApiResource UndecidedNote at /undecided has no auth decision")
+        );
+        this.assertTrue(message.contains("@Public"));
+    }
+
+    @test
+    func undecidedResourceFailsInEveryOtherEnvironment(): void {
+        sys.setenv("GEBWEB_ENV", "staging");
+
+        string message = buildError([UndecidedNote]);
+
+        this.assertTrue(message.contains("UndecidedNote at /undecided"));
+    }
+
+    @test
+    func devAndTestWarnAtStartupInstead(): void {
+        for (env in ["dev", "test"]) {
+            sys.setenv("GEBWEB_ENV", env);
+            let app = gebweb.app([UndecidedNote], {"docs": false});
+            gebweb.register(app, NoteRepo, func(): NoteRepo { return NoteRepo(); });
+            let lines = Lines();
+            gebweb.useLogger(app, log.custom(LineSink(lines)));
+
+            int status = gebweb.TestClient(app).get("/undecided").status;
+
+            this.assertEquals(200, status);
+            bool warned = false;
+            for (line in lines.all) {
+                if (line.startsWith("warn @ApiResource UndecidedNote at /undecided has no auth decision")) {
+                    warned = true;
+                }
+            }
+            this.assertTrue(warned);
+        }
+    }
+
+    @test
+    func publicResourceIsServedToAnyone(): void {
+        sys.setenv("GEBWEB_ENV", "");
+        let app = gebweb.app([PublicNote], {"docs": false});
+        gebweb.register(app, NoteRepo, func(): NoteRepo { return NoteRepo(); });
+        let client = gebweb.TestClient(app);
+
+        let created = client.post("/public-notes", {"id": "n1", "body": "hi"});
+        let listed = client.get("/public-notes");
+
+        this.assertEquals(201, created.status);
+        this.assertEquals(200, listed.status);
+    }
+
+    @test
+    func gatedResourceNeedsNoPublic(): void {
+        sys.setenv("GEBWEB_ENV", "");
+        let app = gebweb.app([PrivateNote], {"docs": false});
+        gebweb.register(app, NoteRepo, func(): NoteRepo { return NoteRepo(); });
+        gebweb.useAuthenticator(app, Member, memberAuthenticator);
+
+        int status = gebweb.TestClient(app).get("/private-notes").status;
+
+        this.assertEquals(401, status);
+    }
+
+    @test
+    func publicWithAGateIsRejected(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+
+        string resourceError = buildError([ConfusedNote]);
+        string methodError = buildError([Mixed]);
+
+        this.assertTrue(
+            resourceError.contains(
+                "ConfusedNote at /confused-notes has both @Public and an auth gate"
+            )
+        );
+        this.assertTrue(methodError.contains("Mixed.x has both @Public and an auth gate"));
+    }
+
+    @test
+    func publicWithAGateOnAControllerClassIsRejected(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+
+        string own = buildError([PublicAndGated]);
+        string alone = buildError([PublicOnly]);
+
+        this.assertContains(own, "PublicAndGated has both @Public and an auth gate; keep one");
+        this.assertEquals("", alone);
+    }
+
+    @test
+    func anOwnPublicOnAControllerClassDropsInheritedGates(): void {
+        sys.setenv("GEBWEB_ENV", "");
+        let app = gebweb.app([PublicChild, PublicRemoteChild], {"docs": true});
+        gebweb.useAuthenticator(app, Member, memberAuthenticator);
+        let client = gebweb.TestClient(app);
+
+        let statuses = [
+            client.get("/child/x").status,
+            client.get("/child/y").status,
+            client.get("/remote-child/x").status,
+        ];
+        let paths = (json.parse(client.get("/openapi.json").text()) as dict<string, any>)["paths"] as dict<string, any>;
+        let secured = [
+            ((paths["/child/x"] as dict<string, any>)["get"] as dict<string, any>).contains(
+                "security"
+            ),
+            ((paths["/child/y"] as dict<string, any>)["get"] as dict<string, any>).contains(
+                "security"
+            ),
+            ((paths["/remote-child/x"] as dict<string, any>)["get"] as dict<string, any>).contains(
+                "security"
+            ),
+        ];
+
+        this.assertEquals([200, 401, 200], statuses);
+        this.assertEquals([false, true, false], secured);
+    }
+
+    @test
+    func aServedOwnPublicControllerSkipsInheritedGates(): void {
+        sys.setenv("GEBWEB_ENV", "");
+        let app = gebweb.app([PublicChild, PublicRemoteChild], {"docs": false});
+        gebweb.useAuthenticator(app, Member, memberAuthenticator);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let statuses = [
+                http.get(base + "/child/x").status(),
+                http.get(base + "/child/y").status(),
+                http.get(base + "/remote-child/x").status(),
+            ];
+
+            this.assertEquals([200, 401, 200], statuses);
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func publicMethodOpensOneRouteOfAGatedController(): void {
+        sys.setenv("GEBWEB_ENV", "");
+        let app = gebweb.app([Members], {"docs": true});
+        gebweb.useAuthenticator(app, Member, memberAuthenticator);
+        let client = gebweb.TestClient(app);
+
+        let about = client.get("/members/about");
+        let dashboard = client.get("/members/dashboard");
+        let spec = json.parse(client.get("/openapi.json").text()) as dict<string, any>;
+
+        this.assertEquals(200, about.status);
+        this.assertEquals(401, dashboard.status);
+        let paths = spec["paths"] as dict<string, any>;
+        this.assertFalse(
+            ((paths["/members/about"] as dict<string, any>)["get"] as dict<string, any>).contains(
+                "security"
+            )
+        );
+        this.assertTrue(
+            ((paths["/members/dashboard"] as dict<string, any>)["get"] as dict<string, any>).contains(
+                "security"
+            )
+        );
+    }
+}

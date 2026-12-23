@@ -26,10 +26,11 @@ import async.sync as sync;
 import gebweb.decorators as gwdec;
 import gebweb.authz as authz;
 import reflect;
-import web;
 import http;
+import gebweb.rejection as rejection;
 import gebweb.request as reqmod;
 import gebweb.auth as authmod;
+import gebweb.authentication as authentication;
 import gebweb.cache as cachemod;
 import gebweb.errors as errors;
 import gebweb.htmx as htmxmod;
@@ -41,6 +42,7 @@ import gebweb.i18n as i18nmod;
 import gebweb.validation as validation;
 import gebweb.negotiation as negmod;
 import gebweb.serialization as ser;
+import gebweb.profiling as profilingmod;
 
 /**
  * Translates `/users/{id}/posts/{slug}` to `/users/:id/posts/:slug`
@@ -107,7 +109,33 @@ export func handlerParameters(any handler): list<dict<string, any>> {
     for (p in reflect.parameters(handler)) {
         let param = p as dict<string, any>;
         param["enum"] = scalarEnum(handler, param["type"] as string);
+        param["typeClasses"] = typeClasses(handler, param["type"] as string);
         out = out.push(param);
+    }
+    return out;
+}
+
+/* The classes named in a type, resolved where it is declared and keyed as written. */
+func typeClasses(any scope, string declaredType): dict<string, any> {
+    dict<string, any> out = {};
+    string spaced = declaredType;
+    for (delimiter in ["<", ">", ",", "?", "[", "]"]) {
+        spaced = spaced.replace(delimiter, " ");
+    }
+    for (token in spaced.split(" ")) {
+        string name = (token as string).trim();
+        if (name.isEmpty() || types.isPrimitiveType(name) || ["list", "set", "dict", "any"].contains(name)) {
+            continue;
+        }
+        any cls = null;
+        try {
+            cls = reflect.resolveClass(scope, name);
+        } catch (Error e) {
+            cls = null;
+        }
+        if (cls != null) {
+            out[name] = cls;
+        }
     }
     return out;
 }
@@ -127,7 +155,7 @@ func enumParameter(any enumType, string raw, string label): any {
     any found = null;
     if (backing == "int") {
         try {
-            found = enumType.tryFrom(raw.toInt());
+            found = types.plainNumberText(raw, true) ? enumType.tryFrom(raw.toInt()) : null;
         } catch (Error e) {
             found = null;
         }
@@ -139,7 +167,9 @@ func enumParameter(any enumType, string raw, string label): any {
     if (found == null) {
         list<string> allowed = [];
         for (variant in reflect.enumCases(enumType)) {
-            allowed.push("${(variant as dict<string, any>)["value"] ?? (variant as dict<string, any>)["name"]}");
+            allowed.push(
+                "${(variant as dict<string, any>)["value"] ?? (variant as dict<string, any>)["name"]}"
+            );
         }
         throw errors.BadRequestError("${label} expects one of ${allowed.join(", ")}, got '${raw}'");
     }
@@ -295,6 +325,30 @@ export func bodyParameterIndex(list<dict<string, any>> params, list<string> path
     return found;
 }
 
+/** True when the handler binds a request body: it JSON-parses it, or binds a form's fields; with `multipart`, a route taking an uploads map does not count. */
+export func bindsBody(any handler, list<string> pathParamNames, string userClassName, bool multipart = false): bool {
+    let params = handlerParameters(handler);
+    if (isRawHandler(params)) {
+        return false;
+    }
+    try {
+        if (bodyParameterIndex(params, pathParamNames, userClassName) < 0) {
+            return false;
+        }
+    } catch (RuntimeError ambiguous) {
+        return false;
+    }
+    if (multipart) {
+        for (p in params) {
+            /* Files legitimately make an upload route's body large. */
+            if (injectedKind(p, userClassName) == "uploads") {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /**
  * Converts a path, query, header or form value to the declared type. `label`
  * names the value in the 400 response, e.g. "path parameter 'id'".
@@ -315,20 +369,20 @@ export func coerceParameter(string raw, string declaredType, string label, any e
         }
         return parsed as bool;
     }
+    if (base != "int" && base != "float" && base != "decimal") {
+        return raw;
+    }
+    if (!types.plainNumberText(raw, base == "int")) {
+        throw invalidParameter(label, base, raw);
+    }
     try {
         if (base == "int") {
             return raw.toInt();
         }
-        if (base == "float") {
-            return raw.toFloat();
-        }
-        if (base == "decimal") {
-            return raw as decimal;
-        }
+        return base == "float" ? raw.toFloat() : raw as decimal;
     } catch (Error e) {
         throw invalidParameter(label, base, raw);
     }
-    return raw;
 }
 
 func invalidParameter(string label, string base, string raw): errors.BadRequestError {
@@ -389,34 +443,476 @@ func bindBody(dict<string, any> request, string declaredType, dict<string, any> 
         return formFieldsToBody(fields, declaredType, param, request);
     }
     string body = readJsonBody(request);
-    string base = types.baseTypeName(declaredType);
-    if (base.startsWith("list<") || base.startsWith("set<")) {
-        string inner = base.substring(5, base.length() - 1).trim();
-        try {
-            let parsed = json.parse(body);
-            if (!(parsed instanceof list)) {
-                throw errors.BadRequestError("request body must be a JSON array");
-            }
-            let cls = parameterClass(param, "elementClass", inner);
-            list<any> out = [];
-            for (item in parsed as list<any>) {
-                out = out.push(parseBodyValue(request, item, cls, "[${out.length()}]."));
-            }
-            return out;
-        } catch (errors.HttpException httpErr) {
-            throw httpErr;
-        } catch (Error e) {
-            throw errors.BadRequestError("invalid JSON body: " + e.message);
-        }
-    }
     try {
-        let cls = parameterClass(param, "class", base);
-        return parseBodyValue(request, json.parse(body), cls);
+        return shapeValue(
+            request,
+            reqmod.parseBodyJson(request, body),
+            declaredType,
+            declaredType,
+            "",
+            param,
+            "class",
+            (param["typeClasses"] ?? {}) as dict<string, any>
+        );
     } catch (errors.HttpException httpErr) {
         throw httpErr;
     } catch (Error e) {
         throw errors.BadRequestError("invalid JSON body: " + e.message);
     }
+}
+
+/* A rejected element is located no deeper than this many classes. */
+const ELEMENT_DIAGNOSIS_DEPTH = 8;
+
+/* Plain decimal notation, which json.parseAs reads into a decimal field. */
+const DECIMAL_TEXT = "^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$";
+
+/* Built-in containers and scalars are checked here, since json.parseAs only takes a class; classes still go through it. */
+func shapeValue(dict<string, any> request, any value, string shape, string expected, string at, ?dict<string, any> param, string classKey, dict<string, any> classes, int depth = 0): any {
+    if (shape.startsWith("?")) {
+        return value == null ? null : shapeValue(request, value, shape.substring(1, shape.length()), expected, at, param, classKey, classes, depth);
+    }
+    if (shape == "any") {
+        return value;
+    }
+    if (value == null) {
+        throw shapeError(expected, at, "is null");
+    }
+    if (shape == "string" || shape == "bool" || shape == "int") {
+        bool matches = shape == "string" ? value instanceof string : (shape == "bool" ? value instanceof bool : value instanceof int);
+        if (!matches) {
+            throw shapeError(expected, at, "is not " + (shape == "int" ? "an integer" : "a " + (shape == "bool" ? "boolean" : "string")));
+        }
+        return value;
+    }
+    if (shape == "float" || shape == "decimal") {
+        if (!(value instanceof int || value instanceof decimal)) {
+            throw shapeError(expected, at, "is not a number");
+        }
+        return shape == "float" ? value as float : value as decimal;
+    }
+    if (shape.startsWith("list<") || shape.startsWith("set<")) {
+        if (!(value instanceof list)) {
+            throw shapeError(expected, at, "is not a JSON array");
+        }
+        string inner = shape.substring(shape.indexOf("<") + 1, shape.length() - 1).trim();
+        list<any> out = [];
+        for (item in value as list<any>) {
+            out.push(
+                shapeValue(
+                    request,
+                    item,
+                    inner,
+                    expected,
+                    at + "[${out.length()}]",
+                    param,
+                    "elementClass",
+                    classes,
+                    depth
+                )
+            );
+        }
+        if (shape.startsWith("list<")) {
+            return out;
+        }
+        set<any> members = {};
+        for (item in out) {
+            members.add(item);
+        }
+        return members;
+    }
+    if (shape.startsWith("dict<")) {
+        string args = shape.substring(5, shape.length() - 1);
+        int comma = args.indexOf(",");
+        if (comma < 0 || args.substring(0, comma).trim() != "string") {
+            throw shapeError(expected, "", "cannot be bound from JSON");
+        }
+        if (!(value instanceof dict)) {
+            throw shapeError(expected, at, "is not a JSON object");
+        }
+        string valueType = args.substring(comma + 1, args.length()).trim();
+        dict<string, any> out = {};
+        for (key, item in value as dict<string, any>) {
+            out[key as string] = shapeValue(
+                request,
+                item,
+                valueType,
+                expected,
+                memberPath(at, key as string),
+                null,
+                "",
+                classes,
+                depth
+            );
+        }
+        return out;
+    }
+    any cls = classes.contains(shape) ? classes[shape] : null;
+    if (cls == null && param != null && param.contains(classKey)) {
+        cls = param[classKey];
+    }
+    if (cls == null) {
+        throw shapeError(expected, "", "cannot be bound from JSON");
+    }
+    if (at.isEmpty()) {
+        return parseBodyValue(request, value, cls);
+    }
+    if (!(value instanceof dict)) {
+        throw shapeError(expected, at, "is not a JSON object");
+    }
+    try {
+        return parseBodyValue(request, value, cls, at + ".");
+    } catch (errors.HttpException httpErr) {
+        throw httpErr;
+    } catch (Error e) {
+        if (depth >= ELEMENT_DIAGNOSIS_DEPTH) {
+            throw shapeError(expected, at, "is invalid: " + e.message);
+        }
+        throw fieldShapeError(request, value as dict<string, any>, cls, expected, at, e.message, depth + 1);
+    }
+}
+
+/* Reports the first field the class rejects at that field's path; `message` is the detail when no single field is to blame. */
+func fieldShapeError(dict<string, any> request, dict<string, any> value, any cls, string expected, string at, string message, int depth): errors.BadRequestError {
+    dict<any, any> plans = {};
+    if (customDeserializer(cls, plans)) {
+        return shapeError(expected, at, "is invalid: " + message);
+    }
+    return locateFields(request, value, cls, expected, at, depth, plans) ?? probeFields(request, value, cls, expected, at, depth, plans) ?? shapeError(expected, at, "is invalid: " + message);
+}
+
+/* A constructor or `__deserialize` can reject values the walk accepts, so its elements are parsed to find the deepest one that fails. */
+func probeFields(dict<string, any> request, dict<string, any> value, any cls, string expected, string at, int depth, dict<any, any> plans): ?errors.BadRequestError {
+    if (customDeserializer(cls, plans)) {
+        return null;
+    }
+    let groups = (request["_writeGroups"] ?? ser.writeGroups(null, null, cls)) as ?list<string>;
+    for (entry in diagnosisPlan(cls, groups, plans)) {
+        string wire = entry["wire"] as string;
+        let classes = entry["classes"] as dict<string, any>;
+        if (classes.isEmpty() || !value.contains(wire)) {
+            continue;
+        }
+        let found = probeShape(
+            request,
+            value[wire],
+            entry["type"] as string,
+            expected,
+            at + "." + wire,
+            classes,
+            depth,
+            plans
+        );
+        if (found != null) {
+            return found;
+        }
+    }
+    return null;
+}
+
+func probeShape(dict<string, any> request, any value, string shape, string expected, string at, dict<string, any> classes, int depth, dict<any, any> plans): ?errors.BadRequestError {
+    if (shape.startsWith("?")) {
+        return probeShape(
+            request,
+            value,
+            shape.substring(1, shape.length()),
+            expected,
+            at,
+            classes,
+            depth,
+            plans
+        );
+    }
+    if ((shape.startsWith("list<") || shape.startsWith("set<")) && value instanceof list) {
+        string inner = shape.substring(shape.indexOf("<") + 1, shape.length() - 1).trim();
+        for (i, item in (value as list<any>).enumerate()) {
+            let found = probeShape(
+                request,
+                item,
+                inner,
+                expected,
+                at + "[${i}]",
+                classes,
+                depth,
+                plans
+            );
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+    if (shape.startsWith("dict<") && value instanceof dict) {
+        string args = shape.substring(5, shape.length() - 1);
+        string valueType = args.substring(args.indexOf(",") + 1, args.length()).trim();
+        for (key, item in value as dict<string, any>) {
+            let found = probeShape(
+                request,
+                item,
+                valueType,
+                expected,
+                memberPath(at, key as string),
+                classes,
+                depth,
+                plans
+            );
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+    if (!classes.contains(shape) || !(value instanceof dict)) {
+        return null;
+    }
+    any cls = classes[shape];
+    let groups = (request["_writeGroups"] ?? ser.writeGroups(null, null, cls)) as ?list<string>;
+    if (!reachesOpaque(cls, groups, plans)) {
+        return null;
+    }
+    string message = classMessage(request, value as dict<string, any>, cls, at);
+    if (message.isEmpty()) {
+        return null;
+    }
+    ?errors.BadRequestError deeper = depth >= ELEMENT_DIAGNOSIS_DEPTH ? null : probeFields(request, value as dict<string, any>, cls, expected, at, depth + 1, plans);
+    return deeper ?? shapeError(expected, at, "is invalid: " + message);
+}
+
+func classTraits(any cls, dict<any, any> plans): dict<any, any> {
+    if (!plans.contains("traits")) {
+        plans["traits"] = {};
+    }
+    let cache = plans["traits"] as dict<any, any>;
+    if (!cache.contains(cls)) {
+        cache[cls] = {"custom": reflect.staticMethod(cls, "__deserialize") != null};
+    }
+    return cache[cls] as dict<any, any>;
+}
+
+func customDeserializer(any cls, dict<any, any> plans): bool {
+    return classTraits(cls, plans)["custom"] as bool;
+}
+
+func reachesOpaque(any cls, ?list<string> groups, dict<any, any> plans): bool {
+    let traits = classTraits(cls, plans);
+    if (traits.contains("reaches")) {
+        return traits["reaches"] as bool;
+    }
+    list<any> pending = [cls];
+    bool found = false;
+    for (let int next = 0; !found && next < pending.length(); next++) {
+        let current = pending[next];
+        found = customDeserializer(current, plans) || !reflect.constructors(current).isEmpty();
+        for (entry in diagnosisPlan(current, groups, plans)) {
+            for (name, held in entry["classes"] as dict<string, any>) {
+                if (!pending.contains(held)) {
+                    pending.push(held);
+                }
+            }
+        }
+    }
+    traits["reaches"] = found;
+    return found;
+}
+
+/* Walks the parsed value with parseAs's conversion rules, so a rejected body is not re-parsed per level. */
+func locateFields(dict<string, any> request, dict<string, any> value, any cls, string expected, string at, int depth, dict<any, any> plans): ?errors.BadRequestError {
+    let groups = (request["_writeGroups"] ?? ser.writeGroups(null, null, cls)) as ?list<string>;
+    for (entry in diagnosisPlan(cls, groups, plans)) {
+        string wire = entry["wire"] as string;
+        if (!value.contains(wire)) {
+            continue;
+        }
+        string path = at + "." + wire;
+        if (entry["shapeable"] as bool) {
+            let located = locateShape(
+                request,
+                value[wire],
+                entry["type"] as string,
+                expected,
+                path,
+                entry["classes"] as dict<string, any>,
+                depth,
+                plans
+            );
+            if (located != null) {
+                return located;
+            }
+        } else if (!fieldParses(value[wire], wire, cls, groups)) {
+            return shapeError(
+                expected,
+                path,
+                "is invalid: " + classMessage(request, value, cls, at)
+            );
+        }
+    }
+    return null;
+}
+
+func diagnosisPlan(any cls, ?list<string> groups, dict<any, any> plans): list<dict<string, any>> {
+    if (plans.contains(cls)) {
+        return plans[cls] as list<dict<string, any>>;
+    }
+    list<dict<string, any>> out = [];
+    for (field in ser.fields(cls)) {
+        if (!ser.fieldWritable(field, groups)) {
+            continue;
+        }
+        string declared = field["type"] as string;
+        let classes = typeClasses(field["declaringClass"] ?? cls, declared);
+        out.push({
+            "wire": ser.fieldName(field, cls),
+            "type": declared,
+            "classes": classes,
+            "shapeable": shapeable(declared, classes),
+        });
+    }
+    plans[cls] = out;
+    return out;
+}
+
+/* The check side of shapeValue, accepting what json.parseAs converts: `3.0` for an int, decimal text for a decimal. */
+func locateShape(dict<string, any> request, any value, string shape, string expected, string at, dict<string, any> classes, int depth, dict<any, any> plans): ?errors.BadRequestError {
+    if (shape.startsWith("?")) {
+        return value == null ? null : locateShape(request, value, shape.substring(1, shape.length()), expected, at, classes, depth, plans);
+    }
+    if (shape == "any") {
+        return null;
+    }
+    if (value == null) {
+        return shapeError(expected, at, "is null");
+    }
+    if (shape == "string") {
+        return value instanceof string ? null : shapeError(expected, at, "is not a string");
+    }
+    if (shape == "bool") {
+        return value instanceof bool ? null : shapeError(expected, at, "is not a boolean");
+    }
+    if (shape == "int") {
+        bool whole = value instanceof int || (value instanceof decimal && (value as decimal).truncate() == value as decimal);
+        return whole ? null : shapeError(expected, at, "is not an integer");
+    }
+    if (shape == "float" || shape == "decimal") {
+        bool number = value instanceof int || value instanceof decimal || value instanceof float;
+        bool text = shape == "decimal" && value instanceof string && (value as string).matchesRegex(DECIMAL_TEXT);
+        return number || text ? null : shapeError(expected, at, "is not a number");
+    }
+    if (shape.startsWith("list<") || shape.startsWith("set<")) {
+        if (!(value instanceof list)) {
+            return shapeError(expected, at, "is not a JSON array");
+        }
+        string inner = shape.substring(shape.indexOf("<") + 1, shape.length() - 1).trim();
+        for (i, item in (value as list<any>).enumerate()) {
+            let located = locateShape(
+                request,
+                item,
+                inner,
+                expected,
+                at + "[${i}]",
+                classes,
+                depth,
+                plans
+            );
+            if (located != null) {
+                return located;
+            }
+        }
+        return null;
+    }
+    if (shape.startsWith("dict<")) {
+        string args = shape.substring(5, shape.length() - 1);
+        int comma = args.indexOf(",");
+        if (comma < 0 || args.substring(0, comma).trim() != "string") {
+            return shapeError(expected, "", "cannot be bound from JSON");
+        }
+        if (!(value instanceof dict)) {
+            return shapeError(expected, at, "is not a JSON object");
+        }
+        string valueType = args.substring(comma + 1, args.length()).trim();
+        for (key, item in value as dict<string, any>) {
+            let located = locateShape(
+                request,
+                item,
+                valueType,
+                expected,
+                memberPath(at, key as string),
+                classes,
+                depth,
+                plans
+            );
+            if (located != null) {
+                return located;
+            }
+        }
+        return null;
+    }
+    if (!classes.contains(shape)) {
+        return shapeError(expected, "", "cannot be bound from JSON");
+    }
+    if (!(value instanceof dict)) {
+        return shapeError(expected, at, "is not a JSON object");
+    }
+    any cls = classes[shape];
+    if (depth >= ELEMENT_DIAGNOSIS_DEPTH || customDeserializer(cls, plans)) {
+        string message = classMessage(request, value as dict<string, any>, cls, at);
+        return message.isEmpty() ? null : shapeError(expected, at, "is invalid: " + message);
+    }
+    return locateFields(request, value as dict<string, any>, cls, expected, at, depth + 1, plans);
+}
+
+/* The class's own parse error for this element; empty when it parses. */
+func classMessage(dict<string, any> request, dict<string, any> value, any cls, string at): string {
+    try {
+        parseBodyValue(request, value, cls, at + ".");
+        return "";
+    } catch (errors.HttpException httpErr) {
+        throw httpErr;
+    } catch (Error e) {
+        return e.message;
+    }
+}
+
+func fieldParses(any item, string wire, any cls, ?list<string> groups): bool {
+    try {
+        json.parseAs(json.stringify(ser.inputData({wire: item}, cls, groups, hooks: true)), cls, {
+            "allowMissingFields": true,
+        });
+        return true;
+    } catch (Error e) {
+        return false;
+    }
+}
+
+/* True when shapeValue checks every part of the type, so its error names the right path. */
+func shapeable(string declaredType, dict<string, any> classes): bool {
+    string spaced = declaredType;
+    for (delimiter in ["<", ">", ",", "?"]) {
+        spaced = spaced.replace(delimiter, " ");
+    }
+    list<string> tokens = spaced.split(" ").map(func(string t): string { return t.trim(); }).filter(
+        func(string t): bool { return !t.isEmpty(); }
+    );
+    string previous = "";
+    for (token in tokens) {
+        if (previous == "dict" && token != "string") {
+            return false;
+        }
+        if (!["string", "bool", "int", "float", "decimal", "any", "list", "set", "dict"].contains(token) && !classes.contains(token)) {
+            return false;
+        }
+        previous = token;
+    }
+    return previous != "dict";
+}
+
+/* A dict member's path; at the top of the body it is the key alone. */
+func memberPath(string at, string key): string {
+    return at.isEmpty() ? key : at + "." + key;
+}
+
+func shapeError(string expected, string at, string problem): errors.BadRequestError {
+    string subject = at.isEmpty() ? "the body" : at;
+    return errors.BadRequestError("request body must be ${expected}: ${subject} ${problem}");
 }
 
 /* An `@Body` dict or any receives the parsed JSON, or the submitted form fields. */
@@ -430,12 +926,7 @@ func untypedBody(dict<string, any> request, bool needObject): any {
         return parsedMultipart(request)["fields"];
     }
     string text = readJsonBody(request);
-    any parsed = null;
-    try {
-        parsed = json.parse(text);
-    } catch (Error e) {
-        throw errors.BadRequestError("invalid JSON body: " + e.message);
-    }
+    any parsed = reqmod.parseBodyJson(request, text);
     if (needObject && !(parsed instanceof dict)) {
         throw errors.BadRequestError("request body must be a JSON object");
     }
@@ -458,7 +949,12 @@ func parseBodyValue(dict<string, any> request, any value, any cls, string prefix
         requireWritable(cls);
     }
     try {
-        return parseDto(request, json.stringify(ser.inputData(value, cls, groups)), cls, prefix);
+        return parseDto(
+            request,
+            json.stringify(ser.inputData(value, cls, groups, hooks: true)),
+            cls,
+            prefix
+        );
     } catch (Error error) {
         throw ValueError(ser.inputError(cls, error.message));
     }
@@ -490,12 +986,29 @@ func formFieldsToBody(dict<string, any> form, string declaredType, dict<string, 
     if (selected != null) {
         requireWritable(cls);
     }
+    /* A class's own __deserialize reads the submitted fields, as strings. */
+    dict<string, any> values = form;
+    if (!ser.hasDeserializer(cls)) {
+        values = coercedFormFields(form, cls, selected);
+    } else if (selected != null) {
+        values = ser.writableInput(form, cls, selected as list<string>) as dict<string, any>;
+    }
+    try {
+        return parseDto(request, json.stringify(values), cls, "");
+    } catch (errors.HttpException httpErr) {
+        throw httpErr;
+    } catch (Error e) {
+        throw errors.BadRequestError("invalid form body: " + ser.inputError(cls, e.message));
+    }
+}
+
+func coercedFormFields(dict<string, any> form, any cls, ?list<string> selected): dict<string, any> {
     let canonical = ser.inputData(form, cls, selected) as dict<string, any>;
     dict<string, any> coerced = {};
     for (field in reflect.fields(cls, inherited: true)) {
         let f = field as dict<string, any>;
         string fname = f["name"] as string;
-        if (canonical.hasKey(fname)) {
+        if (canonical.hasKey(fname) && !(canonical[fname] == "" && (f["hasDefault"] as bool))) {
             string wire = ser.fieldName(f, cls);
             let enumType = scalarEnum(f["declaringClass"] ?? cls, f["type"] as string);
             coerced[fname] = coerceParameter(
@@ -505,13 +1018,7 @@ func formFieldsToBody(dict<string, any> form, string declaredType, dict<string, 
             );
         }
     }
-    try {
-        return parseDto(request, json.stringify(coerced), cls, "");
-    } catch (errors.HttpException httpErr) {
-        throw httpErr;
-    } catch (Error e) {
-        throw errors.BadRequestError("invalid form body: " + e.message);
-    }
+    return coerced;
 }
 
 func parseFormBody(dict<string, any> request, any raw): dict<string, string> {
@@ -557,16 +1064,7 @@ func bindUploads(dict<string, any> request): dict<string, uploadsmod.UploadedFil
 
 /* Parsed once per request so a form DTO and the file map share the result. */
 func parsedMultipart(dict<string, any> request): dict<string, any> {
-    if (request.contains("__multipart")) {
-        return request["__multipart"] as dict<string, any>;
-    }
-    try {
-        let parsed = web.parseMultipart(request) as dict<string, any>;
-        request["__multipart"] = parsed;
-        return parsed;
-    } catch (Error e) {
-        throw errors.BadRequestError("invalid multipart body: " + e.message);
-    }
+    return reqmod.parsedMultipart(request);
 }
 
 /**
@@ -695,7 +1193,8 @@ func requestQueryParams(dict<string, any> request): dict<string, string> {
 
 /* Binds a `list<scalar>` query parameter from every occurrence of its key, e.g. `?tag=a&tag=b`. */
 func bindQueryList(dict<string, any> request, dict<string, any> step, string key, string elementType): any {
-    list<any> values = [];
+    list<string> raws = [];
+    bool allEmpty = true;
     for (pair in requestRawQuery(request).split("&")) {
         let eq = pair.indexOf("=");
         string name = reqmod.urlDecode(eq < 0 ? pair : pair.substring(0, eq));
@@ -703,23 +1202,38 @@ func bindQueryList(dict<string, any> request, dict<string, any> step, string key
             continue;
         }
         string raw = eq < 0 ? "" : reqmod.urlDecode(pair.substring(eq + 1, pair.length()));
-        values.push(coerceParameter(raw, elementType, "query parameter '${key}'"));
+        raws.push(raw);
+        allEmpty = allEmpty && raw.isEmpty();
     }
-    if (values.isEmpty() && ((step["nullable"] as bool) || (step["hasDefault"] as bool))) {
+    /* Only empty occurrences count as absent when there is a default, as for a single value. */
+    bool absent = raws.isEmpty() || (allEmpty && (step["hasDefault"] as bool));
+    if (absent && ((step["nullable"] as bool) || (step["hasDefault"] as bool))) {
         return missingArgument(step, "query parameter '${key}'");
+    }
+    list<any> values = [];
+    for (raw in raws) {
+        values.push(coerceParameter(raw, elementType, "query parameter '${key}'"));
     }
     return values;
 }
 
-/* Missing value for a step: null when nullable, the declared default when there is one, else a 400. */
+/* Missing value for a step: the declared default when there is one, null when nullable, else a 400. */
 func missingArgument(dict<string, any> step, string what): any {
-    if (step["nullable"] as bool) {
-        return null;
-    }
     if (step["hasDefault"] as bool) {
         return OmittedDefault();
     }
+    if (step["nullable"] as bool) {
+        return null;
+    }
     throw errors.BadRequestError("missing required " + what);
+}
+
+/* An empty value counts as absent when the parameter declares a default. */
+func textArgument(dict<string, any> step, string raw, string label): any {
+    if (raw.isEmpty() && (step["hasDefault"] as bool)) {
+        return missingArgument(step, label);
+    }
+    return coerceParameter(raw, step["type"] as string, label, stepEnum(step));
 }
 
 /** Binds one request's arguments by walking a bindingPlan. */
@@ -749,10 +1263,8 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
                 args.push(
                     raw instanceof string ? coerceParameter(raw as string, t, "path parameter '${key}'", stepEnum(step)) : raw
                 );
-            } else if (step["nullable"] as bool) {
-                args.push(null);
             } else {
-                throw errors.BadRequestError("missing required path parameter '" + key + "'");
+                args.push(missingArgument(step, "path parameter '" + key + "'"));
             }
             continue;
         }
@@ -768,7 +1280,7 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
             }
             let queryParams = queryCache as dict<string, string>;
             args.push(
-                queryParams.contains(key) ? coerceParameter(queryParams[key], t, "query parameter '${key}'", stepEnum(step)) : missingArgument(step, "query parameter '" + key + "'")
+                queryParams.contains(key) ? textArgument(step, queryParams[key], "query parameter '${key}'") : missingArgument(step, "query parameter '" + key + "'")
             );
             continue;
         }
@@ -777,7 +1289,7 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
             let hv = lookupHeader(request, key);
             if (hv != null) {
                 args.push(
-                    hv instanceof string ? coerceParameter(hv as string, t, "header '${key}'", stepEnum(step)) : hv
+                    hv instanceof string ? textArgument(step, hv as string, "header '${key}'") : hv
                 );
             } else {
                 args.push(missingArgument(step, "header '" + key + "'"));
@@ -785,6 +1297,10 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
             continue;
         }
 
+        if (kind == "body") {
+            args.push(bindBody(request, t, step["param"] as dict<string, any>));
+            continue;
+        }
         if ((step["inPath"] as bool) && pathParams.contains(name)) {
             let raw = pathParams[name];
             args.push(
@@ -827,7 +1343,7 @@ export func bindWithPlan(dict<string, any> plan, dict<string, any> request, any 
         }
         let queryParams = queryCache as dict<string, string>;
         if (queryParams.contains(name)) {
-            args.push(coerceParameter(queryParams[name], t, "query parameter '${name}'", stepEnum(step)));
+            args.push(textArgument(step, queryParams[name], "query parameter '${name}'"));
             continue;
         }
         args.push(missingArgument(step, "parameter '" + name + "'"));
@@ -881,7 +1397,50 @@ func isResponseDict(dict<string, any> d): bool {
     return true;
 }
 
-func toResponse(any result): dict<string, any> {
+/* A dict the request bound into the handler, or one reachable from it, is client data even when it is shaped like a response. */
+func isBoundArgument(any result, list<any> args): bool {
+    if (!(result instanceof dict) || !isResponseDict(result as dict<string, any>)) {
+        return false;
+    }
+    for (arg in args) {
+        if (reflect.reaches(arg, result)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+let securityHeaderNames = [
+    "x-content-type-options",
+    "x-frame-options",
+    "strict-transport-security",
+    "content-security-policy",
+    "content-security-policy-report-only",
+    "referrer-policy",
+];
+
+/* Security headers in a plain dict may come from client or upstream data, so the security config overrides them. */
+func noteDataHeaders(dict<string, any> d): dict<string, any> {
+    if (!(d["headers"] instanceof dict)) {
+        return d;
+    }
+    dict<string, any> noted = {};
+    for (name, value in d["headers"] as dict<string, any>) {
+        string lower = (name as string).lower();
+        if (securityHeaderNames.contains(lower)) {
+            noted[lower] = value;
+        }
+    }
+    if (noted.isEmpty()) {
+        return d;
+    }
+    let out = d.copy();
+    out["__dataHeaders"] = noted;
+    return out;
+}
+
+/* `raw` and `args` are the handler's result before group filtering and its bound arguments. */
+func toResponse(any result, any raw, list<any> args): dict<string, any> {
     if (result == null) {
         return {"status": 204, "headers": {}, "body": ""};
     }
@@ -892,8 +1451,8 @@ func toResponse(any result): dict<string, any> {
     }
     if (result instanceof dict) {
         dict<string, any> d = result as dict<string, any>;
-        if (isResponseDict(d)) {
-            return d;
+        if (isResponseDict(d) && !isBoundArgument(raw, args)) {
+            return noteDataHeaders(d);
         }
         return {
             "status": 200,
@@ -943,7 +1502,8 @@ export func makeRouteAdapter(any handler, list<string> pathParamNames, validatio
         nullCache,
         nullIdem,
         defaultFormRehydration,
-        defaultCanEnforcer
+        defaultCanEnforcer,
+        keepDataHeaders
     );
 }
 
@@ -955,6 +1515,10 @@ func defaultFormRehydration(dict<string, any> request, errors.UnprocessableEntit
 
 /* No-op @Can enforcer used by the back-compat wrappers, which carry no app. */
 func defaultCanEnforcer(any user, string action, string typeName): void {}
+
+func keepDataHeaders(dict<string, any> request, dict<string, any> response): dict<string, any> {
+    return response;
+}
 
 /**
  * As makeRouteAdapter but also threads the controller-class value
@@ -977,7 +1541,8 @@ export func makeRouteAdapterWithAuth(any handler, ?any controllerClass, list<str
         nullCache,
         nullIdem,
         defaultFormRehydration,
-        defaultCanEnforcer
+        defaultCanEnforcer,
+        keepDataHeaders
     );
 }
 
@@ -1063,6 +1628,24 @@ func metaPlan(dict<string, any> meta, list<string> pathParamNames, string userCl
 }
 
 /* The one auth gate for controller adapters and generated resource routes. */
+/* An authenticator may refuse by throwing, which counts as the route's authentication failing. */
+func authenticateRoute(authmod.AuthConfig cfg, dict<string, any> request): authentication.AuthResult {
+    try {
+        return authmod.authenticate(cfg, reqmod.Request(request));
+    } catch (errors.HttpException refused) {
+        if (refused.status == 401 || refused.status == 403) {
+            rejection.reject(request, "auth", "unauthenticated", refused.status);
+        }
+        throw refused;
+    }
+}
+
+func permissionNames(list<any> groups): string {
+    return groups.map(func(any group): string { return (group as list<string>).join(", "); }).join(
+        ", "
+    );
+}
+
 func resolveRouteUser(?authmod.AuthConfig auth, bool needsUser, list<any> neededRoles, list<any> neededPermissions, list<dict<string, string>> canChecks, callable canEnforcer, dict<string, any> request): any {
     if (!needsUser) {
         return null;
@@ -1071,35 +1654,79 @@ func resolveRouteUser(?authmod.AuthConfig auth, bool needsUser, list<any> needed
         throw errors.InternalServerError("route requires authentication but no authenticator is configured");
     }
     let cfg = auth as authmod.AuthConfig;
-    any user = authmod.authenticate(cfg, reqmod.Request(request)).user;
+    let result = authenticateRoute(cfg, request);
+    any user = result.user;
     if (user == null) {
+        rejection.reject(request, "auth", "unauthenticated", 401, result.status);
         throw errors.UnauthorizedError("authentication required");
     }
+    bool profiled = request.contains("_profile");
     if (neededRoles.length() > 0) {
         let roles = (cfg.roleExtractor)(user) as list<string>;
-        if (!authmod.anyRoleMatches(roles, neededRoles)) {
+        bool granted = authmod.anyRoleMatches(roles, neededRoles);
+        if (profiled) {
+            profilingmod.noteDecision(request, "role", "any of", neededRoles.join(", "), granted);
+        }
+        if (!granted) {
+            rejection.reject(request, "auth", "role", 403, "any of: " + neededRoles.join(", "));
             throw errors.ForbiddenError("missing required role");
         }
     }
     if (neededPermissions.length() > 0) {
         let perms = (cfg.permissionExtractor)(user) as list<string>;
-        if (!authmod.allPermissionsHeld(perms, neededPermissions)) {
+        bool granted = authmod.allPermissionsHeld(perms, neededPermissions);
+        if (profiled) {
+            profilingmod.noteDecision(
+                request,
+                "permission",
+                "all of",
+                permissionNames(neededPermissions),
+                granted
+            );
+        }
+        if (!granted) {
+            rejection.reject(
+                request,
+                "auth",
+                "permission",
+                403,
+                "all of: " + permissionNames(neededPermissions)
+            );
             throw errors.ForbiddenError("missing required permission");
         }
     }
     /* canEnforcer throws 403 when a policy denies. */
     for (c in canChecks) {
-        canEnforcer(user, c["action"], c["type"]);
+        try {
+            canEnforcer(user, c["action"], c["type"]);
+        } catch (errors.HttpException denied) {
+            if (profiled) {
+                profilingmod.noteDecision(request, "can", c["action"], c["type"], false);
+            }
+            if (denied.status < 500) {
+                rejection.reject(
+                    request,
+                    "auth",
+                    "policy",
+                    denied.status,
+                    c["action"] + " " + c["type"]
+                );
+            }
+            throw denied;
+        }
+        if (profiled) {
+            profilingmod.noteDecision(request, "can", c["action"], c["type"], true);
+        }
     }
     return user;
 }
 
-/* Gates `adapter` with the auth decorators on `target`, a class with no per-method handler. */
+/* Gates `adapter` with the auth decorators on `target` and the classes it extends, a class with no per-method handler. */
 export func wrapRouteAuth(callable adapter, any target, callable authLookup, callable canEnforcer): callable {
-    let neededRoles = authmod.requiredRoles(null, target) as list<any>;
-    let neededPermissions = authmod.requiredPermissions(null, target) as list<any>;
-    let canChecks = authz.canChecksFor(null, target);
-    if (!authmod.requiresAuth(null, target) && canChecks.length() == 0) {
+    let neededRoles = authmod.requiredRoles(target, null) as list<any>;
+    let neededPermissions = authmod.requiredPermissions(target, null) as list<any>;
+    let canChecks = authz.canChecksFor(target, null);
+    if (!authmod.requiresAuth(target, null) && canChecks.length() == 0) {
         return adapter;
     }
     return func(dict<string, any> request): dict<string, any> {
@@ -1114,32 +1741,164 @@ export func wrapRouteAuth(callable adapter, any target, callable authLookup, cal
                 request
             );
         } catch (errors.HttpException e) {
+            profilingmod.noteHandled(request, e);
             return authmod.failureResponse(authLookup() as ?authmod.AuthConfig, request, e);
         }
         return adapter(request) as dict<string, any>;
     };
 }
 
+/* @Cache for a route without a typed handler; `needsUser` keys entries per user from the request's `_user`. */
+export func wrapRouteCache(callable adapter, dict<string, any> decorator, callable cacheLookup, callable authLookup, bool needsUser): callable {
+    list<string> vary = cachemod.varyFromDecorator(decorator);
+    int ttl = cachemod.ttlFromDecorator(decorator);
+    list<string> tags = cachemod.tagsFromDecorator(decorator);
+    return func(dict<string, any> request): dict<string, any> {
+        let cache = cacheLookup() as ?cachemod.CacheConfig;
+        if (cache == null || !cachemod.cacheableMethod(request)) {
+            return adapter(request) as dict<string, any>;
+        }
+        string key = cachemod.cacheKey(request, vary);
+        if (needsUser) {
+            string scope = authmod.userScope(
+                authLookup() as authmod.AuthConfig,
+                request["_user"] ?? null
+            );
+            if (scope.isEmpty()) {
+                return adapter(request) as dict<string, any>;
+            }
+            key = key + " " + scope;
+        }
+        let config = cache as cachemod.CacheConfig;
+        let tagGens = cachemod.captureTagGenerations(config, cachemod.resolveTags(tags, request));
+        let cached = cachemod.openEnvelope(config.store.get(key), config);
+        if (request.contains("_profile")) {
+            profilingmod.noteCache(request, cached != null ? "hit" : "miss", key);
+        }
+        if (cached != null) {
+            return cached as dict<string, any>;
+        }
+        let response = adapter(request) as dict<string, any>;
+        bool stored = cachemod.storeResponse(config, key, ttl, tags, tagGens, request, response);
+        if (request.contains("_profile")) {
+            profilingmod.noteCache(request, stored ? "store" : "skip", key, {
+                "ttl": ttl,
+                "status": (response["status"] ?? 200) as int,
+            });
+        }
+        return response;
+    };
+}
+
 /* Write groups must be able to filter every class the body can construct. */
 func checkWritableBody(any handler, ?any controllerClass, list<dict<string, any>> params, list<string> pathParamNames): void {
-    if (isRawHandler(params)) {
+    let found = boundBodyParameter(params, pathParamNames, "");
+    if (found == null) {
         return;
     }
-    int bodyIdx = -1;
-    try {
-        bodyIdx = bodyParameterIndex(params, pathParamNames, "");
-    } catch (RuntimeError ambiguous) {
-        /* The auth user parameter is only known later; binding re-checks the real body. */
-        return;
+    let param = found as dict<string, any>;
+    if (!namedType(param["type"] as string)) {
+        refuseUnbindableBody(handler, controllerClass, param);
     }
-    if (bodyIdx < 0) {
-        return;
-    }
-    let param = params[bodyIdx];
     let cls = param["class"] ?? param["elementClass"] ?? param["valueClass"];
     if (cls != null && !reflect.isBuiltin(cls) && ser.writeGroups(handler, controllerClass, cls) != null) {
         ser.checkWritable(cls);
     }
+}
+
+/** Refuses a named @Body type no request body can bind; run once the auth user class is final, since that parameter is injected instead. */
+export func checkNamedBodyType(any handler, ?any controllerClass, list<string> pathParamNames, string userClassName): void {
+    let found = boundBodyParameter(handlerParameters(handler), pathParamNames, userClassName);
+    if (found != null && namedType((found as dict<string, any>)["type"] as string)) {
+        refuseUnbindableBody(handler, controllerClass, found as dict<string, any>);
+    }
+}
+
+/* The parameter bindWithPlan fills from the body, or null. */
+func boundBodyParameter(list<dict<string, any>> params, list<string> pathParamNames, string userClassName): ?dict<string, any> {
+    if (isRawHandler(params)) {
+        return null;
+    }
+    int bodyIdx = -1;
+    try {
+        bodyIdx = bodyParameterIndex(params, pathParamNames, userClassName);
+    } catch (RuntimeError ambiguous) {
+        /* Binding raises the ambiguity on each request. */
+        return null;
+    }
+    if (bodyIdx < 0) {
+        return null;
+    }
+    return params[bodyIdx];
+}
+
+/* A dict parameter bound from path, query or header text would fail on every request. */
+func refuseTextBoundDicts(any handler, ?any controllerClass, list<dict<string, any>> params): void {
+    if (isRawHandler(params)) {
+        return;
+    }
+    for (p in params) {
+        string declared = p["type"] as string;
+        string base = types.baseTypeName(declared);
+        if (base == "any" || !types.isRawRequestType(declared) || isBaseType(base, "Request")) {
+            continue;
+        }
+        let action = routingDecoratorAction(p);
+        if (action == null ? p["name"] == "request" : ((action as dict<string, any>)["kind"] as string) == "body") {
+            continue;
+        }
+        string owner = controllerClass == null ? "" : reflect.className(controllerClass) + ".";
+        throw ValueError("parameter '${p["name"]}' of ${owner}${reflect.functionName(handler) ?? "handler"} has type ${declared}, which cannot be read from the path, query or a header; name it 'request' for the raw request dictionary, declare it as gebweb.Request, or mark it @Body for the request body");
+    }
+}
+
+/* Only a named type can be the auth user class. */
+func namedType(string declared): bool {
+    string base = types.baseTypeName(declared);
+    return !base.contains("<") && !types.isPrimitiveType(base) && !types.isContainerType(base);
+}
+
+func refuseUnbindableBody(any handler, ?any controllerClass, dict<string, any> param): void {
+    string declared = param["type"] as string;
+    string where = "@Body parameter '${param["name"]}' of ${controllerClass == null ? "" : reflect.className(controllerClass) + "."}${reflect.functionName(handler) ?? "handler"} has type ${declared}";
+    string injected = injectedKind(param, "");
+    if (injected == "request") {
+        throw ValueError("${where}, which is the request object, not its body; drop @Body to receive the request object");
+    }
+    if (injected == "uploads") {
+        throw ValueError("${where}, which is the uploaded files, not the body; drop @Body to receive the uploaded files");
+    }
+    if (injected.startsWith("_")) {
+        string value = injected.substring(1, injected.length());
+        throw ValueError("${where}, which is the request's ${value}, not its body; drop @Body to receive the ${value}");
+    }
+    if (!types.isRawRequestType(declared) && !bindableShape(declared, param, "class", (param["typeClasses"] ?? {}) as dict<string, any>)) {
+        throw ValueError("${where}, which a request body cannot bind");
+    }
+}
+
+/* The types shapeValue can fill from JSON: scalars, any, lists, sets, string-keyed dicts and the classes it resolves. */
+func bindableShape(string shape, ?dict<string, any> param, string classKey, dict<string, any> classes): bool {
+    if (shape.startsWith("?")) {
+        return bindableShape(shape.substring(1, shape.length()), param, classKey, classes);
+    }
+    if (["any", "string", "bool", "int", "float", "decimal"].contains(shape)) {
+        return true;
+    }
+    if (shape.startsWith("list<") || shape.startsWith("set<")) {
+        return bindableShape(
+            shape.substring(shape.indexOf("<") + 1, shape.length() - 1).trim(),
+            param,
+            "elementClass",
+            classes
+        );
+    }
+    if (shape.startsWith("dict<")) {
+        string args = shape.substring(5, shape.length() - 1);
+        int comma = args.indexOf(",");
+        return comma >= 0 && args.substring(0, comma).trim() == "string" && bindableShape(args.substring(comma + 1, args.length()).trim(), null, "", classes);
+    }
+    return classes.contains(shape) || (param != null && param.contains(classKey) && param[classKey] != null);
 }
 
 /**
@@ -1150,14 +1909,20 @@ func checkWritableBody(any handler, ?any controllerClass, list<dict<string, any>
  * controller class) carries `@Cache`, and writes the response back
  * on a miss.
  */
-export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string> pathParamNames, validation.AssertionRegistry assertions, callable authLookup, callable cacheLookup, callable idempotencyLookup, callable formRehydration, callable canEnforcer): callable {
+export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string> pathParamNames, validation.AssertionRegistry assertions, callable authLookup, callable cacheLookup, callable idempotencyLookup, callable formRehydration, callable canEnforcer, callable dataHeaders): callable {
     let meta = routeMeta(handler, controllerClass);
     bool hasCache = meta["hasCacheDecorator"] as bool;
     bool hasIdem = meta["hasIdemDecorator"] as bool;
     bool hasProduces = meta["hasProducesDecorator"] as bool;
     list<string> routeGroups = ser.outputGroups(handler);
     let inputGroups = ser.writeGroups(handler, controllerClass);
-    checkWritableBody(handler, controllerClass, meta["params"] as list<dict<string, any>>, pathParamNames);
+    checkWritableBody(
+        handler,
+        controllerClass,
+        meta["params"] as list<dict<string, any>>,
+        pathParamNames
+    );
+    refuseTextBoundDicts(handler, controllerClass, meta["params"] as list<dict<string, any>>);
     bool isWs = meta["isWebSocket"] as bool;
     bool isSse = meta["isSse"] as bool;
     bool needsAuth = meta["requiresAuth"] as bool;
@@ -1185,7 +1950,7 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
             int cacheTtl = 0;
             dict<string, any> capturedTagGens = {};
             /* An authenticated response is cached per user, and not at all when the user has no scope. */
-            bool cacheable = cache != null && hasCache;
+            bool cacheable = cache != null && hasCache && !isSse && !isWs && cachemod.cacheableMethod(request);
             string userScope = (cacheable && needsUser) ? authmod.userScope(auth as authmod.AuthConfig, user) : "";
             if (cacheable && (!needsUser || !userScope.isEmpty())) {
                 let store = (cache as cachemod.CacheConfig).store;
@@ -1211,6 +1976,9 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
                     store.get(cacheKey),
                     cache as cachemod.CacheConfig
                 );
+                if (request.contains("_profile")) {
+                    profilingmod.noteCache(request, cached != null ? "hit" : "miss", cacheKey);
+                }
                 if (cached != null) {
                     return cached as dict<string, any>;
                 }
@@ -1272,10 +2040,11 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
                             capturedRouteGroups
                         );
                     }
-                    return htmxmod.applyRequestVary(
-                        capturedRequest,
-                        toResponse(groupFiltered(iResult, capturedRouteGroups))
-                    );
+                    let iResponse = toResponse(groupFiltered(iResult, capturedRouteGroups), iResult, iArgs);
+                    if (iResponse.contains("__dataHeaders")) {
+                        iResponse = dataHeaders(capturedRequest, iResponse) as dict<string, any>;
+                    }
+                    return htmxmod.applyRequestVary(capturedRequest, iResponse);
                 };
                 string idemScope = "";
                 if (needsUser) {
@@ -1310,41 +2079,36 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
                     routeGroups
                 );
             } else {
-                response = toResponse(groupFiltered(result, routeGroups));
+                response = toResponse(groupFiltered(result, routeGroups), result, args);
+                if (response.contains("__dataHeaders")) {
+                    response = dataHeaders(request, response) as dict<string, any>;
+                }
             }
             response = htmxmod.applyRequestVary(request, response);
 
             /* Only cache 2xx responses; surfacing 4xx/5xx as a cache
              * hit hides legitimate errors from clients. */
             if (cache != null && hasCache && cacheKey != "") {
-                int status = response["status"] as int;
-                let respHeaders = (response["headers"] ?? {}) as dict<string, any>;
-                bool setsCookie = false;
-                for (hk in respHeaders.keys()) {
-                    if ((hk as string).lower() == "set-cookie") {
-                        setsCookie = true;
-                    }
-                }
-                /* Never cache a cookie-setting response: replaying it would share that state across clients. */
-                if (status >= 200 && status < 300 && !setsCookie) {
-                    let store = (cache as cachemod.CacheConfig).store;
-                    store.set(cacheKey, cachemod.envelope(response, cacheTtl, capturedTagGens));
-                    let tags = (meta["cacheTags"] ?? []) as list<any>;
-                    if (tags.length() > 0) {
-                        list<string> tagStrings = [];
-                        for (t in tags) {
-                            tagStrings = tagStrings.push(t as string);
-                        }
-                        cachemod.indexTags(
-                            cache as cachemod.CacheConfig,
-                            cachemod.resolveTags(tagStrings, request),
-                            cacheKey
-                        );
-                    }
+                bool stored = cachemod.storeResponse(
+                    cache as cachemod.CacheConfig,
+                    cacheKey,
+                    cacheTtl,
+                    (meta["cacheTags"] ?? []) as list<any>,
+                    capturedTagGens,
+                    request,
+                    response
+                );
+                if (request.contains("_profile")) {
+                    profilingmod.noteCache(request, stored ? "store" : "skip", cacheKey, {
+                        "ttl": cacheTtl,
+                        "status": (response["status"] ?? 200) as int,
+                    });
                 }
             }
             return response;
         } catch (errors.HttpException e) {
+            profilingmod.noteHandled(request, e);
+            rejection.rejectThrown(request, e.status, e.detail);
             if (e instanceof errors.UnprocessableEntityError) {
                 let rehydrated = formRehydration(request, e as errors.UnprocessableEntityError);
                 if (rehydrated != null) {
@@ -1401,9 +2165,7 @@ func validateBodyArgAt(validation.AssertionRegistry assertions, list<any> args, 
 
 func throwIfInvalid(validation.AssertionRegistry assertions, any value, dict<string, any> request, list<validation.ValidationError> missing = [], string prefix = ""): void {
     let failures = missing.copy();
-    for (failure in validation.validate(assertions, value, {
-        "groups": request["_inputGroups"] ?? null,
-    })) {
+    for (failure in validation.validate(assertions, value, {"groups": request["_inputGroups"] ?? null})) {
         if (!missingPathCovers(missing, prefix + failure.field)) {
             failures.push(failure);
         }

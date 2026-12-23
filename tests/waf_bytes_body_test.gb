@@ -1,0 +1,67 @@
+/**
+ * @title WAF bytes bodies
+ * @summary A `bytes` request body, as `TestClient` or an in-process dispatch
+ * sends it, is signature-scanned like the same body received by a served app.
+ */
+import bytes;
+import http;
+import test;
+import gebweb;
+
+@Controller("/")
+class BytesBodyController {
+    @Post("echo")
+    func echo(): string {
+        return "ok";
+    }
+}
+
+/* Each body with its Content-Type; the JSON one hides its payload behind string escapes. */
+func bodies(): list<list<string>> {
+    return [
+        ["text/plain", "<script>alert(1)</script>"],
+        ["application/x-www-form-urlencoded", "q=%3Cscript%3Ealert(1)%3C%2Fscript%3E"],
+        ["application/json", "{\"q\": \"\\u003cscript\\u003ealert(1)\\u003c/script\\u003e\"}"],
+        ["text/plain", "hello"],
+    ];
+}
+
+class WafBytesBodyTest extends test.Test {
+    func app(): gebweb.GebwebApp {
+        let app = gebweb.app([BytesBodyController], {"docs": false});
+        gebweb.before(app, gebweb.waf({"logger": func(string line): void {}}));
+        return app;
+    }
+
+    @test
+    func bytesBodiesAreScannedInProcess(): void {
+        let client = gebweb.TestClient(this.app());
+        list<int> statuses = [];
+
+        for (entry in bodies()) {
+            statuses.push(
+                client.request("POST", "/echo", bytes.fromString(entry[1]), {"Content-Type": entry[0]}).status
+            );
+        }
+
+        this.assertEquals([403, 403, 403, 200], statuses);
+    }
+
+    @test
+    func aServedAppGivesTheSameAnswers(): void {
+        let server = gebweb.listen(this.app(), "127.0.0.1:0");
+        list<int> statuses = [];
+        try {
+            string url = "http://" + http.serverAddr(server) + "/echo";
+            for (entry in bodies()) {
+                statuses.push(
+                    http.request(url).withMethod("POST").withHeader("Content-Type", entry[0]).withBody(entry[1]).send().status()
+                );
+            }
+        } finally {
+            http.close(server);
+        }
+
+        this.assertEquals([403, 403, 403, 200], statuses);
+    }
+}

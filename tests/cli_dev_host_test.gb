@@ -1,0 +1,82 @@
+/**
+ * @title Development mode binds localhost
+ * @summary In dev, with no host from a flag, GEBWEB_HOST or opts, the server
+ * binds 127.0.0.1; a given host wins, and other environments keep binding
+ * all interfaces.
+ */
+import sys;
+import test;
+import gebweb.cli as cli;
+
+class CliDevHostTest extends test.Test {
+    ?string savedEnv = null;
+    ?string savedHost = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV") as ?string;
+        this.savedHost = sys.getenv("GEBWEB_HOST") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+        sys.setenv("GEBWEB_HOST", "");
+    }
+
+    func restore(string name, ?string value): void {
+        if (value == null) {
+            sys.unsetenv(name);
+        } else {
+            sys.setenv(name, value as string);
+        }
+    }
+
+    func tearDown(): void {
+        this.restore("GEBWEB_ENV", this.savedEnv);
+        this.restore("GEBWEB_HOST", this.savedHost);
+    }
+
+    @test
+    func devEnvironmentBindsLocalhost(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+
+        let cfg = cli.resolveConfig([], {});
+
+        this.assertEquals("127.0.0.1", cfg["host"]);
+    }
+
+    @test
+    func devFlagBindsLocalhost(): void {
+        let cfg = cli.resolveConfig(["--dev"], {});
+
+        this.assertEquals("127.0.0.1", cfg["host"]);
+    }
+
+    @test
+    func aGivenHostWinsInDev(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+
+        let flag = cli.resolveConfig(["--host", "0.0.0.0"], {})["host"];
+        let empty = cli.resolveConfig(["--host="], {})["host"];
+        let fromOpts = cli.resolveConfig([], {"host": "::"})["host"];
+        sys.setenv("GEBWEB_HOST", "192.0.2.4");
+        let fromEnv = cli.resolveConfig([], {})["host"];
+
+        this.assertEquals("0.0.0.0", flag);
+        this.assertEquals("", empty);
+        this.assertEquals("::", fromOpts);
+        this.assertEquals("192.0.2.4", fromEnv);
+    }
+
+    @test
+    func otherEnvironmentsKeepAllInterfaces(): void {
+        for (env in ["", "prod", "staging", "test"]) {
+            sys.setenv("GEBWEB_ENV", env);
+
+            let cfg = cli.resolveConfig([], {});
+
+            this.assertEquals("", cfg["host"]);
+        }
+    }
+
+    @test
+    func helpMentionsTheDevBinding(): void {
+        this.assertContains(cli.helpText("app"), "binds 127.0.0.1 unless a host is given");
+    }
+}

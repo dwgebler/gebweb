@@ -20,6 +20,17 @@ complete password-login application, see
 [Building authentication](40-authentication.md); for verification, password
 reset, remember-me and two-factor sign-in, see [Account flows](40a-account-flows.md).
 
+Protecting a route takes three steps:
+
+1. Configure at least one authenticator in the `auth` section, as in the
+   examples below. Without one, a protected route answers 500.
+2. Put a gate on the handler, or on the controller class for all of its
+   routes: `@Auth` for any signed-in caller, or `@RequiresRole`,
+   `@RequiresPermission` or `@Can` for a narrower rule ([Gating
+   routes](#gating-routes)).
+3. Declare a parameter of your user class to receive the caller. The
+   parameter alone does not protect the route; the gate does.
+
 ## Signed tokens (JWT)
 
 A JWT is a signed set of claims, such as the account id (`sub`), the issuer
@@ -138,6 +149,15 @@ explicitly; supported algorithms are HS256/384/512 (a random shared secret),
 RS256/384/512, ES256/384/512 and EdDSA (a private PEM). Unsigned `none` tokens
 are never accepted. `kid` labels the key for rotation.
 
+A string key that is not in PEM form is an HS shared secret when the
+algorithm is HS256/384/512, or when `jwtVerify` has no `allowedAlgs`. It must
+have at least 32 characters, with at least 8 different characters, or
+`jwtIssue`, `jwtVerify`, `jwtAuthenticator` and the `auth.jwt` section throw
+`ValueError`. This is the [CSRF secret rule](23-csrf.md). A `bytes` key used
+the same way must have at least 32 bytes, with at least 8 different byte
+values, or the same calls throw `ValueError`; a key of 32 zero bytes, as an
+unset buffer gives, is refused. Generate one with `secrets.randomBytes(32)`.
+
 Issue a token only after checking credentials and loading an active account,
 and use that account's id as `sub`. Never expose an endpoint that signs
 whatever subject or roles the caller asks for. A token is signed, not
@@ -158,6 +178,11 @@ same options:
 | `requireExp` | Reject a token without `exp`; default `true`. Set `false` only for tokens that are meant never to expire. |
 | `leewaySeconds` | Tolerance for clock skew on `exp` and `nbf`; default 0. |
 | `maxAgeSeconds` | Require `iat` and reject tokens older than this. |
+
+Any other key throws `ValueError` (`jwt.verify: unknown option "audiance"`),
+so a misspelt option cannot silently turn a check off. `jwtAuthenticator`
+checks its options when it is built, and the `auth.jwt` section rejects an
+unknown key when the configuration loads.
 
 A token without `exp` is rejected unless `requireExp` is `false`, and an `exp` in
 the past is always rejected. A token issued with a TTL of 0 has no `exp`, so it
@@ -191,13 +216,17 @@ jwks:
       kid: key-1
 ```
 
-The route mounts when the file loads, so `gebweb routes` lists it. `jwtVerify` and `jwtAuthenticator` also accept a JWKS dictionary instead of a
+The route mounts when the file loads, so `gebweb routes` lists it. The `path`
+option changes the URL. Never publish a private key.
+
+`jwtVerify` and `jwtAuthenticator` also accept a JWKS dictionary instead of a
 PEM and pick the key matching the token's `kid`. Neither fetches it for you:
 load the key set from your configured issuer, refresh it on a schedule, and
-never from a URL the token names. To rotate keys, publish the new and old
-public keys under different `kid`s, start signing with the new key, and keep
-the old public key until every token it signed has expired. Never publish a
-private key. The `path` option changes the URL.
+never from a URL the token names.
+
+To rotate keys, publish the new and old public keys under different `kid`s,
+start signing with the new key, and keep the old public key until every token
+it signed has expired.
 
 ## Authenticators
 
@@ -370,10 +399,24 @@ supported; prefer the section. `useApiKeyAuth` also accepts
 | `gebweb.authorize(app, request, "update", doc)` | Does the policy allow it on this object? | The user owns this document. |
 
 Gates go on a handler or on the controller class, where they apply to every
-route in it. Role, permission and `@Can` gates imply `@Auth`. A typed user
-parameter on its own does not protect a route. A protected route on an app
-with no authenticator answers 500, a configuration error, rather than letting
-the request in.
+route in it. A gate on the handler adds to the class gates.
+
+- Role, permission and `@Can` gates imply `@Auth`.
+- A typed user parameter on its own does not protect a route.
+- A protected route on an app with no authenticator answers 500, a
+  configuration error, rather than letting the request in.
+- `@Public` opens routes; see [Public routes](#public-routes).
+
+A subclass of a gated controller keeps the gates of every class it extends,
+in its own module or another, for its own routes and the routes it inherits:
+
+- `@Auth` and `@RequiresVerified` from any level apply.
+- For `@RequiresRole`, `@RequiresPermission` and `@Can`, the nearest class in
+  the chain that declares the decorator supplies it and replaces the classes
+  further up. A subclass `@RequiresRole("editor")` replaces a parent's
+  `@RequiresRole("admin")`, and a subclass
+  `@RequiresPermission("reports.export")` replaces a parent's
+  `@RequiresPermission("reports.read")`.
 
 For a protected route, Gebweb runs, in order: request middleware;
 authentication (failure: 401); role, permission and `@Can` gates (denial:
@@ -408,6 +451,46 @@ This route needs an authenticated user who has `editor` **or** `admin`, has
   role. Put an admin-only route in its own controller, or use a policy.
 - Every permission listed, on the class or the method, is required.
 - Every `@Can` must pass.
+
+### Public routes
+
+`@Public` on a handler opens that route in a gated controller: the class gates
+do not apply to it.
+
+`@Public` on a controller class opens every handler in it. In a class
+hierarchy, the nearest class in the chain, starting at the controller class
+and in its own module or another, that carries `@Public` or a gate of its own
+decides:
+
+- When it carries `@Public`, every handler is open. The class gates, its own
+  or inherited ones, do not apply; only a gate on a handler itself does.
+- When it carries a gate, the class gates apply as described in [Gating
+  routes](#gating-routes), and a `@Public` further up does not.
+
+A handler with both `@Public` and a gate of its own stops the app at startup.
+So does the deciding class when it carries both, the controller class
+included. The OpenAPI document marks the same routes as secured.
+
+<!-- doctest:fragment context=script -->
+```gb
+@Controller("/members")
+@Auth
+class MembersController {
+    @Get("/dashboard")
+    func dashboard(): string {
+        return "members only";
+    }
+
+    @Public
+    @Get("/about")
+    func about(): string {
+        return "anyone";
+    }
+}
+```
+
+On an `@ApiResource` class, `@Public` serves every generated route to anyone;
+see [Policies on `@ApiResource` routes](#policies-on-apiresource-routes).
 
 ### Roles and permissions
 
@@ -638,7 +721,25 @@ cache when ownership changes.
 
 ### Policies on `@ApiResource` routes
 
-Class-level gates on an `@ApiResource` entity protect all its generated routes.
+Class-level gates on an `@ApiResource` entity, `@RequiresVerified` included,
+protect all its generated routes, as do the gates of every class it extends,
+in its own module or another, with the same rules as for a controller
+subclass.
+
+Every resource must carry a gate or `@Public`, its own or an inherited one.
+When `GEBWEB_ENV` is not `dev` or `test`, a resource with neither stops
+`gebweb.app` with an error naming the class and its path; in `dev` and `test`
+startup logs a warning instead.
+
+As for controllers, the nearest class in the chain, starting at the resource
+class, that carries `@Public` or a gate decides:
+
+- `@Public`: the routes are open, and the gates of classes further up do not
+  apply.
+- A gate: the routes are gated as above.
+- Both on the deciding class, the resource class included: the app stops at
+  startup.
+
 In addition, generated routes call instance policies on a loaded entity:
 
 | Generated operation | Policy method |
@@ -662,20 +763,29 @@ class name; a policy for a base class does not cover subclasses.
 
 ## Browser sessions and CSRF
 
-A browser signs in once and is then identified by a session cookie. The login
-handler checks the password, starts a session under a new id with
-`session.regenerate(store, response, data, gebweb.sessionCookieOptions(app, request), request)`
-so a pre-login id cannot carry over, and sets an `HttpOnly` cookie with
-`Secure` and `SameSite` set for your deployment; logout calls
-`store.clear(response, request)`, which destroys the server-side session and
-expires the cookie. Other saves (flash messages, form state) keep the id. A
-login handler that only calls `store.save` is protected too: when a response
-keeps the session id but the identity keys (`user`, `id`, `userId`, `user_id`,
-`sub`, or the `identityKeys` given to `useSession`) changed, Gebweb moves the
-session to a new id; see
-[Session stores](24a-session-stores.md#rotation-when-the-signed-in-user-changes). Because browsers send cookies
-automatically, every state-changing request authenticated by a cookie needs
-[CSRF protection](23-csrf.md), even when the cookie holds a JWT.
+A browser signs in once and is then identified by a session cookie.
+
+- **Sign in.** The login handler checks the password, then starts a session
+  under a new id with
+  `session.regenerate(store, response, data, gebweb.sessionCookieOptions(app, request), request)`,
+  so a pre-login id cannot carry over. It sets an `HttpOnly` cookie with
+  `Secure` and `SameSite` set for your deployment. Other saves (flash
+  messages, form state) keep the id.
+- **A login that only saves.** A login handler that only calls `store.save`
+  is protected too: when a response keeps the session id but the identity
+  keys (`user`, `id`, `userId`, `user_id`, `sub`, or the `identityKeys` given
+  to `useSession`) changed, Gebweb moves the session to a new id; see
+  [Session stores](24a-session-stores.md#rotation-when-the-signed-in-user-changes).
+- **Sign out.** Logout calls `store.clear(response, request)`, which expires
+  the cookie and, with the database, Redis, file or memory store, deletes the
+  server-side session. The encrypted cookie store keeps no server-side
+  session, so a copy of the cookie taken earlier stays valid until its `ttl`
+  runs out; see
+  [Session stores](24a-session-stores.md#encrypted-cookie-store).
+- **CSRF.** Because browsers send cookies automatically, every
+  state-changing request authenticated by a cookie needs
+  [CSRF protection](23-csrf.md), even when the cookie holds a JWT.
+
 [Building authentication](40-authentication.md) walks through a complete
 login, and the [event-booking tutorial](38-tutorial-event-booking.md) shows
 sessions with forms.
@@ -718,4 +828,5 @@ scheme, protected operations carry `x-authentication-required: true`. See
 | `gebweb.registerPolicies(app, policies)` | Register policy instances explicitly. |
 | `gebweb.useSecurityScheme(app, name, definition, setAsDefault)` | Add an OpenAPI security scheme. |
 | `@Auth`, `@RequiresRole(...)`, `@RequiresPermission(...)`, `@Can(action, type)`, `@Policy(type)` | Gates and policy methods. |
+| `@Public` | Opens a handler in a gated controller, every handler of a controller class, or every route of an `@ApiResource`. |
 | `@RequiresVerified` | Implies `@Auth`; 403 for a user whose email address is unverified. Needs [account flows](40a-account-flows.md#email-verification). |

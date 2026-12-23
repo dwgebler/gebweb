@@ -1,0 +1,108 @@
+/**
+ * @title @Body paths, names and sets
+ * @summary A path into a dict body starts with the key, a single-class body
+ * and a class past the diagnosis depth name fields by their public input
+ * names only, a set of scalars drops duplicates and a set of classes keeps
+ * every element.
+ */
+import test;
+import gebweb;
+
+class Piece {
+    int n;
+}
+
+class Kit {
+    list<Piece> parts = [];
+}
+
+class Secretive {
+    @SerializedName("public_name")
+    string internalName;
+}
+
+class Deep {
+    string name;
+    ?Deep child = null;
+}
+
+@Controller("/")
+class PathsController {
+    @Post("kits")
+    func kits(@Body dict<string, Kit> kits): int {
+        return kits.length();
+    }
+
+    @Post("secret")
+    func secret(@Body Secretive body): string {
+        return body.internalName;
+    }
+
+    @Post("deep")
+    func deep(@Body list<Deep> nodes): int {
+        return nodes.length();
+    }
+
+    @Post("numbers")
+    func numbers(@Body set<int> numbers): int {
+        return numbers.length();
+    }
+
+    @Post("pieces")
+    func pieces(@Body set<Piece> pieces): int {
+        return pieces.length();
+    }
+}
+
+func deepBody(int depth): string {
+    string text = "{\"name\": 1}";
+    for (int i = 0; i < depth; i = i + 1) {
+        text = "{\"name\": \"n\", \"child\": " + text + "}";
+    }
+    return "[" + text + "]";
+}
+
+class BodyPathsAndSetsTest extends test.Test {
+    func send(string path, string body): any {
+        let client = gebweb.TestClient(gebweb.app([PathsController], {"docs": false}));
+        return client.request("POST", path, body, {"Content-Type": "application/json"});
+    }
+
+    func detail(string path, string body): string {
+        return (this.send(path, body).json()["detail"] ?? "") as string;
+    }
+
+    @test
+    func aDictPathStartsWithTheKey(): void {
+        string detail = this.detail("/kits", "{\"k\": {\"parts\": [{\"n\": \"x\"}]}}");
+
+        this.assertEquals(
+            "request body must be dict<string, Kit>: k.parts[0].n is not an integer",
+            detail
+        );
+    }
+
+    @test
+    func detailsNameFieldsByTheirInputNamesOnly(): void {
+        string single = this.detail("/secret", "{\"public_name\": 5}");
+        string deep = this.detail("/deep", deepBody(9));
+
+        this.assertEquals(
+            "invalid JSON body: cannot assign int to string field public_name",
+            single
+        );
+        this.assertEquals(
+            "request body must be list<Deep>: [0]" + ".child".repeat(8) + " is invalid: cannot assign int to string field name",
+            deep
+        );
+    }
+
+    @test
+    func aSetOfScalarsDropsDuplicatesAndASetOfClassesKeepsEveryElement(): void {
+        let numbers = this.send("/numbers", "[1, 2, 1]");
+        let pieces = this.send("/pieces", "[{\"n\": 1}, {\"n\": 1}]");
+
+        this.assertEquals("2", numbers.body);
+        this.assertEquals("2", pieces.body);
+    }
+}

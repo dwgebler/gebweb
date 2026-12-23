@@ -30,6 +30,7 @@ auth:
   session:
     loader: SessionAccounts
 oidc:
+  publicBaseUrl: https://app.example.test
   stateSecret: "%env(OIDC_STATE_SECRET)%"
   userResolver: AccountsFromClaims
   successRedirect: /account
@@ -47,7 +48,7 @@ supplies placeholders; a deployment sets real values instead:
 
 <!-- doctest:file .env -->
 ```text
-OIDC_STATE_SECRET=example-only-state-secret
+OIDC_STATE_SECRET=example-only-oidc-state-secret-0123456789
 GOOGLE_CLIENT_ID=example-client
 GOOGLE_CLIENT_SECRET=example-secret
 ```
@@ -183,12 +184,13 @@ the identity provider: by default `/auth/<provider.name>/callback` at your
 public origin.
 
 Set `publicBaseUrl` (for example `"https://app.example.test"`) to build the
-`redirect_uri` from that origin on every login and code exchange. Without it,
-login and code exchange use the engine-resolved request scheme/host, which is
-the client's `Host` header unless the request came through a proxy listed in
-`trustedProxies`; only then do forwarding headers set the origin. The `Host`
-header is therefore trusted only behind a trusted proxy that sets it, or when
-you validate allowed hosts at your edge/app, as above. See
+`redirect_uri` from that origin on every login and code exchange. It is
+required unless `GEBWEB_ENV` is `dev` or `test`: in any other environment,
+including the default `prod`, configuring OIDC without it raises `ValueError`.
+In dev and test, login and code exchange without it use the engine-resolved
+request scheme/host, which is the client's `Host` header unless the request
+came through a proxy listed in `trustedProxies`; only then do forwarding
+headers set the origin. See
 [Deployment](37-deployment.md#options-and-precedence).
 
 A successful callback saves the session with the framework's session cookie
@@ -206,10 +208,10 @@ actual public callback URI, session store and proxy setup.
 | `oidc` key | Default | Meaning |
 |------------------|---------|---------|
 | `providers` | Required | In the section, a mapping of provider names to settings (see [Configuration](#configuration)); in code, a list of provider values. Use distinct stable names. |
-| `stateSecret` | Required | Server-owned HMAC secret for state cookies. Load a strong nonempty value from secrets configuration. |
+| `stateSecret` | Required | Server-owned HMAC secret for state cookies: at least 32 characters, with at least 8 different characters, or `ValueError`. Load it from secrets configuration. |
 | `userResolver` | Required | In the section, a class implementing `gebweb.OidcUserResolver`; in code, also `func(dict<string, any> claims, gebweb.OidcProvider provider): ?dict<string, any>`. |
 | `callbackPathPrefix` | `"/auth"` | Prefix for mounted GET callback routes. |
-| `publicBaseUrl` | `""` | Absolute `http(s)://host[:port]` origin used for `redirect_uri` instead of the request Host; a trailing `/` is ignored. |
+| `publicBaseUrl` | Required outside dev and test | Absolute `http(s)://host[:port]` origin used for `redirect_uri`; a trailing `/` is ignored. In dev and test it may be omitted, and the request Host is used. |
 | `successRedirect` | `"/"` | Application-controlled post-login location. |
 | `failureRedirect` | `"/login"` | Application-controlled failure location; receives an `error` query parameter. |
 
@@ -235,6 +237,7 @@ and `providers` mapping provider names to their settings:
 
 ```yaml
 oidc:
+  publicBaseUrl: https://app.example.com
   stateSecret: "%env(OIDC_STATE_SECRET)%"
   userResolver: AccountsFromClaims
   successRedirect: /home

@@ -42,11 +42,15 @@ func startMockS3(): dict<string, any> {
             return {"status": 404, "headers": {}, "body": ""};
         }
         if (method == "HEAD") {
-            if (io.exists(dataFile)) { return {"status": 200, "headers": {}, "body": ""}; }
+            if (io.exists(dataFile)) {
+                return {"status": 200, "headers": {}, "body": ""};
+            }
             return {"status": 404, "headers": {}, "body": ""};
         }
         if (method == "DELETE") {
-            if (io.exists(dataFile)) { io.remove(dataFile); }
+            if (io.exists(dataFile)) {
+                io.remove(dataFile);
+            }
             return {"status": 204, "headers": {}, "body": ""};
         }
         return {"status": 405, "headers": {}, "body": ""};
@@ -62,7 +66,7 @@ func newS3(string endpoint): storage.S3Storage {
         "region": "us-east-1",
         "accessKey": "AKIAIOSFODNN7EXAMPLE",
         "secretKey": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-        "endpoint": endpoint
+        "endpoint": endpoint,
     });
 }
 
@@ -73,7 +77,9 @@ class S3StorageTest extends test.Test {
          * Key" - kSigning hex for the well-known sample inputs. */
         let key = storage.signingKey(
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
-            "20150830", "us-east-1", "iam"
+            "20150830",
+            "us-east-1",
+            "iam"
         );
         this.assertEquals(
             "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9",
@@ -96,7 +102,9 @@ class S3StorageTest extends test.Test {
         this.assertEquals("/test-bucket/key", lines[1]);
         this.assertEquals("", lines[2]);
         this.assertTrue(canonical.contains("host;x-amz-date"));
-        this.assertTrue(canonical.endsWith("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        this.assertTrue(
+            canonical.endsWith("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
     }
 
     @test
@@ -109,6 +117,22 @@ class S3StorageTest extends test.Test {
         this.assertNotNull(raw);
         this.assertEquals("binary-data-here", bytes.toString(raw as bytes));
         http.shutdown(mock["server"]);
+    }
+
+    @test
+    func windowsUnsafeKeysRoundTrip(): void {
+        let mock = startMockS3();
+        defer io.remove(mock["dir"] as string);
+        let s3 = newS3(mock["url"] as string);
+
+        s3.put("reports/2026-12-01T10:00:00.csv", "a,b");
+        let raw = s3.get("reports/2026-12-01T10:00:00.csv");
+        bool present = s3.exists("v1./CON");
+        s3.delete_("reports/2026-12-01T10:00:00.csv");
+        http.shutdown(mock["server"]);
+
+        this.assertEquals("a,b", bytes.toString(raw as bytes));
+        this.assertFalse(present);
     }
 
     @test
@@ -145,13 +169,18 @@ class S3StorageTest extends test.Test {
             "accessKey": "ASIATEMPORARY",
             "secretKey": "temporary-secret",
             "sessionToken": "session-token-value",
-            "endpoint": mock["url"] as string
+            "endpoint": mock["url"] as string,
         });
         s3.put("file.txt", "hello");
         http.shutdown(mock["server"]);
         let auth = io.readText(path.join(mock["dir"] as string, "lastAuth"));
-        this.assertTrue(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
-        this.assertEquals("session-token-value", io.readText(path.join(mock["dir"] as string, "lastToken")));
+        this.assertTrue(
+            auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+        );
+        this.assertEquals(
+            "session-token-value",
+            io.readText(path.join(mock["dir"] as string, "lastToken"))
+        );
     }
 
     @test
@@ -169,7 +198,10 @@ class S3StorageTest extends test.Test {
     @test
     func urlIncludesBucketAndKey(): void {
         let s3 = newS3("https://s3.example.com");
-        this.assertEquals("https://s3.example.com/test-bucket/avatars/123.jpg", s3.url("avatars/123.jpg"));
+        this.assertEquals(
+            "https://s3.example.com/test-bucket/avatars/123.jpg",
+            s3.url("avatars/123.jpg")
+        );
     }
 
     @test
@@ -182,8 +214,10 @@ class S3StorageTest extends test.Test {
     @test
     func defaultEndpointBuiltFromRegion(): void {
         let s3 = gebweb.s3Storage({
-            "bucket": "b", "region": "eu-west-1",
-            "accessKey": "k", "secretKey": "s"
+            "bucket": "b",
+            "region": "eu-west-1",
+            "accessKey": "k",
+            "secretKey": "s",
         });
         this.assertEquals("https://s3.eu-west-1.amazonaws.com", s3.endpoint);
     }
@@ -192,7 +226,11 @@ class S3StorageTest extends test.Test {
     func timeoutDefaultsToTenMinutesAndIsConfigurable(): void {
         this.assertEquals(600000, newS3("http://127.0.0.1:1").timeoutMs);
         let tuned = gebweb.s3Storage({
-            "bucket": "b", "region": "us-east-1", "accessKey": "a", "secretKey": "s", "timeoutMs": 1234
+            "bucket": "b",
+            "region": "us-east-1",
+            "accessKey": "a",
+            "secretKey": "s",
+            "timeoutMs": 1234,
         });
         this.assertEquals(1234, tuned.timeoutMs);
     }

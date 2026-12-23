@@ -22,7 +22,7 @@ module gebweb.storage;
  *
  * Names are forward-slash-separated paths relative to the
  * backend root. They must not start with `..` or contain `..`
- * segments - both backends reject those for safety.
+ * segments - the three built-in backends reject those in put and get.
  */
 
 import io;
@@ -34,6 +34,7 @@ import errors;
 import http;
 import path;
 import store;
+import url as urlmod;
 
 /** Backend interface. A concrete backend handles four operations
  *  plus a URL helper for serving content to clients. */
@@ -75,10 +76,12 @@ export class MemoryStorage implements StorageContract {
     }
 
     func exists(string name): bool {
+        validateName(name);
         return this.items.has(name);
     }
 
     func delete_(string name): void {
+        validateName(name);
         this.items.delete(name);
     }
 
@@ -124,6 +127,7 @@ export class LocalStorage implements StorageContract {
 
     func put(string name, any content): void {
         validateName(name);
+        validateLocalWriteName(name);
         let full = path.join(this.root, name);
         let dir = path.dir(full);
         io.mkdir(this.root, 493); /* 0o755 */
@@ -184,9 +188,9 @@ export class LocalStorage implements StorageContract {
 
     func url(string name): string {
         if (this.urlPrefix.isEmpty()) {
-            return "file://" + path.join(this.root, name);
+            return "file://" + path.join(this.root, encodeName(name));
         }
-        return this.urlPrefix + "/" + name;
+        return this.urlPrefix + "/" + encodeName(name);
     }
 }
 
@@ -226,6 +230,68 @@ func validateName(string name): void {
             throw errors.new("RuntimeError", "storage: name segment '" + s + "' is not allowed: " + name);
         }
     }
+}
+
+/* Applied to every local write on every OS so a stored name stays portable to Windows hosts. */
+func validateLocalWriteName(string name): void {
+    for (ch in name.chars()) {
+        if (((ch as string).codePointAt(0) as int) < 32) {
+            throw errors.new("RuntimeError", "storage: name must not contain a control character: " + name);
+        }
+    }
+    if (name.contains(":")) {
+        throw errors.new("RuntimeError", "storage: name must not contain a colon: " + name);
+    }
+    for (ch in ["<", ">", "|", "?", "*", "\""]) {
+        if (name.contains(ch as string)) {
+            throw errors.new("RuntimeError", "storage: name must not contain '" + (ch as string) + "': " + name);
+        }
+    }
+    for (segment in name.split("/")) {
+        let s = segment as string;
+        if (s.endsWith(".") || s.endsWith(" ") || isReservedDeviceName(s)) {
+            throw errors.new("RuntimeError", "storage: name segment '" + s + "' is not allowed: " + name);
+        }
+    }
+}
+
+let RESERVED_DEVICE_NAMES = ["con", "prn", "aux", "nul", "conin$", "conout$"];
+let DEVICE_NUMBERS = [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "\u{B9}",
+    "\u{B2}",
+    "\u{B3}",
+];
+
+/* Windows opens a device for these names whatever the extension. */
+func isReservedDeviceName(string segment): bool {
+    string base = segment;
+    int dot = base.indexOf(".");
+    if (dot >= 0) {
+        base = base.substring(0, dot);
+    }
+    base = base.trim().lower();
+    if (RESERVED_DEVICE_NAMES.contains(base)) {
+        return true;
+    }
+    return base.length() == 4 && (base.startsWith("com") || base.startsWith("lpt")) && DEVICE_NUMBERS.contains(base.substring(3, 4));
+}
+
+func encodeName(string name): string {
+    list<string> parts = [];
+    for (segment in name.split("/")) {
+        parts.push(urlmod.encode(segment as string).replace("+", "%20"));
+    }
+    return parts.join("/");
 }
 
 func realPath(string p): string {
@@ -306,13 +372,19 @@ export class S3Storage implements StorageContract {
         validateName(name);
         let resp = this.request("GET", name, bytes.fromString(""));
         let status = resp["status"] as int;
-        if (status == 404) { return null; }
+        if (status == 404) {
+            return null;
+        }
         if (status >= 400) {
             throw errors.new("RuntimeError", "s3: GET " + name + " failed: " + (status as string));
         }
         let body = resp["body"];
-        if (body instanceof bytes) { return body as bytes; }
-        if (body instanceof string) { return bytes.fromString(body as string); }
+        if (body instanceof bytes) {
+            return body as bytes;
+        }
+        if (body instanceof string) {
+            return bytes.fromString(body as string);
+        }
         return null;
     }
 
@@ -350,7 +422,7 @@ export class S3Storage implements StorageContract {
         dict<string, string> signedHeaders = {
             "host": host,
             "x-amz-content-sha256": payloadHash,
-            "x-amz-date": amzDate
+            "x-amz-date": amzDate,
         };
         if (!this.sessionToken.isEmpty()) {
             signedHeaders["x-amz-security-token"] = this.sessionToken;
@@ -362,15 +434,22 @@ export class S3Storage implements StorageContract {
         let signature = bytes.toHex(crypt.hmacSha256Bytes(signingKeyBytes, stringToSign));
 
         let signedHeaderList = sortedKeys(signedHeaders);
-        let auth = "AWS4-HMAC-SHA256 Credential=" + this.accessKey + "/" + dateStamp +
-                   "/" + this.region + "/s3/aws4_request" +
-                   ", SignedHeaders=" + joinSlice(signedHeaderList, ";") +
-                   ", Signature=" + signature;
+        let auth = "AWS4-HMAC-SHA256 Credential="
+            + this.accessKey
+            + "/"
+            + dateStamp
+            + "/"
+            + this.region
+            + "/s3/aws4_request"
+            + ", SignedHeaders="
+            + joinSlice(signedHeaderList, ";")
+            + ", Signature="
+            + signature;
 
         dict<string, any> headers = {
             "Authorization": auth,
             "x-amz-content-sha256": payloadHash,
-            "x-amz-date": amzDate
+            "x-amz-date": amzDate,
         };
         if (!this.sessionToken.isEmpty()) {
             headers["x-amz-security-token"] = this.sessionToken;
@@ -383,7 +462,7 @@ export class S3Storage implements StorageContract {
             "headers": headers,
             "body": body,
             "timeoutMs": this.timeoutMs,
-            "maxResponseBytes": 0
+            "maxResponseBytes": 0,
         });
     }
 }
@@ -444,8 +523,17 @@ export func canonicalRequest(string method, string canonicalUri, string canonica
         canonicalHeaders = canonicalHeaders + (name as string) + ":" + headers[name as string] + "\n";
     }
     string signedHeaders = joinSlice(headerNames, ";");
-    return method + "\n" + canonicalUri + "\n" + canonicalQuery + "\n" +
-           canonicalHeaders + "\n" + signedHeaders + "\n" + payloadHash;
+    return method
+        + "\n"
+        + canonicalUri
+        + "\n"
+        + canonicalQuery
+        + "\n"
+        + canonicalHeaders
+        + "\n"
+        + signedHeaders
+        + "\n"
+        + payloadHash;
 }
 
 /** Build the string-to-sign blob, given a canonical request and
@@ -510,7 +598,9 @@ func sortedKeys(dict<string, string> d): list<string> {
 func joinSlice(list<string> parts, string sep): string {
     string out = "";
     for (let i = 0; i < parts.length(); i = i + 1) {
-        if (i > 0) { out = out + sep; }
+        if (i > 0) {
+            out = out + sep;
+        }
         out = out + parts[i];
     }
     return out;

@@ -625,10 +625,10 @@ and the legacy vault is not either. The `file` and `keyFile` of the `secrets`
 section, the `config/secrets.enc` and `config/secrets.key` defaults, and
 `config/secrets/<env>.key` resolve against the working directory only; supply
 them on the deploy host, or the key through `GEBWEB_SECRETS_KEY`.
-`gebweb build` leaves those files out of the binary and prints each one.
-`geblang build` embeds whatever `resources:` lists, so list `config/*.yaml`
-rather than `config` when the directory holds a key; `gebweb build` warns
-when a `resources:` entry would embed one.
+`gebweb build` leaves those files out of the binary and prints each one, and
+refuses to build when a `resources:` entry would include one. `geblang build`
+embeds whatever `resources:` lists, so with it list `config/*.yaml` rather
+than `config` when the directory holds a key.
 
 ## Secrets
 
@@ -804,7 +804,7 @@ gebweb secrets init --key-file private/vault.key --file config/vault.enc
 
 | Command / option | Behavior |
 |------------------|----------|
-| `init` | Generate a key (and an empty vault); refuse overwrites unless `--force`; add the key to `.gitignore`. |
+| `init` | Generate a key (and an empty vault); refuse overwrites unless `--force`; add the key to `.gitignore`, creating it when the project has none. |
 | `set name value` | Add or replace a value and re-encrypt. `--stdin` reads the value from standard input. |
 | `get name` | Print the plaintext value; avoid logs/history captures. |
 | `list` | Print sorted secret names. |
@@ -815,7 +815,8 @@ gebweb secrets init --key-file private/vault.key --file config/vault.enc
 | `--file PATH` | Alternate legacy vault file. |
 
 `init` creates key files with mode `0600`. `edit` uses a temporary plaintext
-file with mode `0600`, removed when the command finishes. A value given to
+file with mode `0600` in a private directory with mode `0700`, both removed
+when the command finishes, fails or is stopped with `SIGINT` or `SIGTERM`. A value given to
 `set` on the command line can enter shell history and process listings; use
 `--stdin` for real credentials. Keep keys out of source control and deployment
 bundles. Store the encrypted files separately from their keys and arrange
@@ -1014,9 +1015,9 @@ function's options:
 | `scheduler` | `useScheduler(app)` | see [Background jobs](18-background-jobs.md#configuration) |
 | `events` | `useEvents(app)` | none; see [Events](19-events.md#configuration) |
 | `transactions` | `useTransactions(app)` | see [Transactions](06c-transactions.md#configuration) |
-| `security` | `useSecurity(app)` | see [Security](27-security.md#configuration) |
+| `security` | `useSecurity(app)` | on without the section; see [Security](27-security.md#configuration) |
 | `requestContext` | `useRequestContext(app)` | none; see [Middleware](09-middleware.md#configuration) |
-| `server` | read by `gebweb.cli`, `serve` and `listen`; `autoOptions` by the dispatcher | `autoOptions` (see [Routing](02-routing.md#options)), `trustedProxies`, `maxConcurrent`, `queueSize`, `onOverload`, the read, write and WebSocket timeouts, `webSocketAllowedOrigins`; code options override per key; see [Deployment](37-deployment.md#options-and-precedence) |
+| `server` | read by `gebweb.cli`, `serve` and `listen`; `autoOptions` by the dispatcher | `autoOptions` (see [Routing](02-routing.md#options)), `trustedProxies`, `maxConcurrent`, `queueSize`, `onOverload`, `maxConnections`, `maxStreams`, `maxBodyValues`, the read, write and WebSocket timeouts, `webSocketAllowedOrigins`; code options override per key; see [Deployment](37-deployment.md#options-and-precedence) |
 | `cors` | `useCors(app)` | `origin` (string or list), `methods`, `headers`, `credentials`, `maxAge`; see [CORS](09-middleware.md#cors) |
 | `rateLimit` | `useRateLimit(app)` | `perSecond`, `burst`, `message`, `driver` (`memory` or `redis`), for redis `client`, `prefix`, `failOpen`, and `hooks`; see [Rate limiting](09-middleware.md#rate-limiting) |
 | `abuseGuard` | `useAbuseGuard(app)` | the `abuseGuard` options, `blocklist: true` and `hooks`; see [WAF](27a-waf.md#configuration) |
@@ -1028,12 +1029,12 @@ function's options:
 | `serverTiming` | `useServerTiming(app)` | none |
 | `i18n` | `useI18n(app)` | see [Internationalisation](30-i18n.md#configuration) |
 | `health` | `useHealth(app, [])` | `livenessPath`, `readinessPath`, `checks` (see [Hook sections](#hook-sections)); see [Health checks](32-health-checks.md#configuration) |
-| `metrics` | `useMetrics(app)` | `path` |
+| `metrics` | `useMetrics(app)` | `path`, `token`, `allowIps` |
 | `ops` | `useOps(app)` | the keys of `health` and `metrics` |
 | `views` | `useViews(app)` | `dir`, `reload`; see [Views](04a-views.md#configuration) |
 | `staticAssets` | `useStaticAssets(app, dir, opts)` | `dir` (required) and the options; see [Assets](26-assets.md#configuration) |
 | `csrf` | `useCsrf(app)` | see [CSRF](23-csrf.md#configuration) |
-| `profilerBar` | `useProfilerBar(app)` | `enabled: true` forces it on; see [Profiler bar](36-profiler-bar.md#configuration) |
+| `profiler` | `useProfiler(app)` | `bar`, `keep`, `allowIps`, `token`, `mask`; `enabled: true` turns it on outside dev and stops the app in prod; see [Profiler](36-profiler-bar.md#configuration) |
 | `jwks` | `useJwks(app, keys, opts)` | `keys` (required), `path` |
 | `signedUrls` | `useSignedUrls(app)` | `keys`, `publicBaseUrl`; see [Signed URLs](27b-signed-urls.md#configuration) |
 | `webhooks` | `useWebhooks(app)` | see [Webhooks](34-webhooks.md#configuration) |
@@ -1045,7 +1046,7 @@ dependency order: stores (`session`, `features`, `locks`, `bans`), then
 infrastructure (`jobs`, `scheduler`, `events`, `broadcast`, `transactions`),
 the request pipeline (`security`, `cors`, `abuseGuard`, `rateLimit`, `waf`, `requestContext`, `admissionControl`,
 `maxBodyBytes`, `etag`, `serverTiming`, `i18n`, `tenant`), views (`views`,
-`staticAssets`, `csrf`, `profilerBar`), auth (`auth_flows`, `auth`,
+`staticAssets`, `csrf`, `profiler`), auth (`auth_flows`, `auth`,
 `permissions`, `userScope`, `roleExtractor`, `securitySchemes`, `oidc`,
 `signedUrls`, `docsAuth`) and `webhooks`.
 Controllers are built last.
@@ -1065,7 +1066,8 @@ csrf:
 security:
   frameOptions: SAMEORIGIN
 requestContext: {}
-metrics: {}
+metrics:
+  allowIps: [127.0.0.1]
 ```
 
 <!-- doctest:run -->
@@ -1108,6 +1110,11 @@ true
   `enabled: false` leaves it off. The environment overlay can switch a section
   either way, and `enabled` takes markers such as
   `"%env(bool:FLAGS_ON:-false)%"`.
+- A section that `enabled` turns off is not resolved: `%env()%` and other
+  markers in its other keys are left alone, so they can name environment
+  variables that are not set. Key names and value types are still checked when
+  the file loads. Once the section is turned on, startup fails on the first
+  variable that is not set.
 - Keys are checked when the file loads: an unknown key or a value of the
   wrong type fails, naming the file, the section and the key.
 - Code wins, wholesale: a `use*` call given options or a backend (a store, a
@@ -1145,7 +1152,7 @@ is `0`, so it runs inside all of them:
 | | `maxBodyBytes` rejects large bodies; `staticAssets` serves files | |
 | 1100 | `requestContext` assigns the request id | `requestContext` adds `X-Request-Id` (last) |
 | 1000 | `serverTiming` starts timing | `serverTiming` adds `Server-Timing` |
-| 900 | `security` creates the CSP nonce | `security` adds the security headers |
+| 900 | `security` makes the CSP nonce visible | |
 | 850 | `cors` answers preflights | `cors` adds the CORS headers |
 | 800 | `abuseGuard` refuses banned clients and probes | |
 | 700 | `rateLimit` answers 429 when the bucket is empty | |
@@ -1154,8 +1161,11 @@ is `0`, so it runs inside all of them:
 | 400 | | `session` clears flash and form state |
 | 300 | `i18n` picks the locale | |
 | 200 | `tenant` resolves the tenant | |
-| 100 | `profilerBar` starts its timer | `profilerBar` injects the bar (first) |
 | 0 | application middleware | application middleware |
+
+The `security` headers are added after the whole response phase, whatever
+the priority. The `profiler` wraps the whole dispatch, outside every row, and
+times each middleware.
 
 The first two rows run in the dispatcher before any middleware. The response
 phase runs from priority 0 back up to 1100, so every section header lands on
@@ -1212,7 +1222,7 @@ extractor function. The sections and their equivalent calls:
 
 | Section | Same as | Other keys |
 |---------|---------|------------|
-| `auth` | `useAuth(app, user, authenticators)` | `challenge`, `defaultScheme`, `loginPath`; see [Authentication](40-authentication.md#configuration) |
+| `auth` | `useAuth(app, user, authenticators)` | `challenge`, `defaultScheme`, `loginPath`, `rateLimit`; see [Authentication](40-authentication.md#configuration) |
 | `permissions` | `usePermissions(app, extractor)` | |
 | `roleExtractor` | `useRoleExtractor(app, extractor)` | |
 | `userScope` | `useUserScope(app, extractor)` | |

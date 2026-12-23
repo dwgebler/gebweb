@@ -1,0 +1,192 @@
+/**
+ * @title Joining route prefixes
+ * @summary A controller prefix, `@ApiVersion` or `@ApiResource` path ending in
+ * `/` joins its routes with one slash, so `@Controller("/api/")` with
+ * `@Get("/x")` serves `/api/x`, and the route table, the OpenAPI paths, the
+ * metrics route label and route `@Waf` policies all use that path.
+ */
+import http;
+import json;
+import test;
+import gebweb;
+import gebweb.metrics as metricsmod;
+import gebweb.repository as repository;
+
+@Controller("/api/")
+class SlashPrefixController {
+    @Get("/x")
+    func x(): string {
+        return "x";
+    }
+
+    @Post("/echo")
+    @Waf({"skip": ["xss"]})
+    func echo(): string {
+        return "echoed";
+    }
+}
+
+@Controller("/")
+class RootController {
+    @Get("/import")
+    func importPage(): string {
+        return "import";
+    }
+}
+
+@Controller("/shop/")
+@ApiVersion("v2/")
+class VersionedController {
+    @Get("/items")
+    func items(): string {
+        return "items";
+    }
+}
+
+@Public
+@ApiResource("/notes/")
+class JoinNote {
+    @Groups("read")
+    string id;
+    @Groups("read", "write")
+    string text;
+
+    static func repositoryClass(): any {
+        return JoinNoteRepo;
+    }
+}
+
+class JoinNoteRepo implements repository.Repository<JoinNote> {
+    func find(string id): ?JoinNote {
+        let note = JoinNote();
+        note.id = id;
+        note.text = "note ${id}";
+        return note;
+    }
+
+    func list(repository.Page page): list<JoinNote> {
+        return [];
+    }
+
+    func save(JoinNote entity): JoinNote {
+        return entity;
+    }
+
+    func delete(string id): void {}
+}
+
+func joinApp(bool docs = false): gebweb.GebwebApp {
+    return gebweb.app([SlashPrefixController, RootController, VersionedController, JoinNote], {
+        "docs": docs,
+    });
+}
+
+class RoutePrefixJoinTest extends test.Test {
+    @test
+    func aPrefixEndingInASlashServesSingleSlashPaths(): void {
+        let client = gebweb.TestClient(joinApp());
+
+        list<int> statuses = [
+            client.get("/api/x").status,
+            client.get("/import").status,
+            client.get("/v2/shop/items").status,
+            client.get("/notes/7").status,
+            client.get("/api//x").status,
+        ];
+
+        this.assertEquals([200, 200, 200, 200, 404], statuses);
+    }
+
+    @test
+    func aServedAppAnswersTheJoinedPaths(): void {
+        let server = gebweb.listen(joinApp(), "127.0.0.1:0");
+        list<int> statuses = [];
+        try {
+            string base = "http://" + http.serverAddr(server);
+            for (path in ["/api/x", "/import", "/v2/shop/items", "/notes/7"]) {
+                statuses.push(http.get(base + path).status());
+            }
+        } finally {
+            http.close(server);
+        }
+
+        this.assertEquals([200, 200, 200, 200], statuses);
+    }
+
+    @test
+    func theRouteTableListsSingleSlashPaths(): void {
+        let app = joinApp();
+        gebweb.TestClient(app);
+
+        list<string> paths = gebweb.routes(app).map(
+            func(dict<string, any> r): string { return r["path"] as string; }
+        );
+        string table = gebweb.formatRouteTable(gebweb.routes(app));
+
+        list<string> expected = ["/api/x", "/api/echo", "/import", "/v2/shop/items", "/notes/{id}"];
+
+        this.assertEquals(
+            expected,
+            expected.filter(func(string p): bool { return paths.contains(p); })
+        );
+        this.assertFalse(table.contains("//"));
+    }
+
+    @test
+    func openApiPathsUseSingleSlashes(): void {
+        let client = gebweb.TestClient(joinApp(true));
+
+        let spec = json.parse(client.get("/openapi.json").text()) as dict<string, any>;
+        list<string> paths = (spec["paths"] as dict<string, any>).keys();
+
+        list<string> expected = ["/api/x", "/import", "/v2/shop/items", "/notes/{id}"];
+
+        this.assertEquals(
+            expected,
+            expected.filter(func(string p): bool { return paths.contains(p); })
+        );
+        this.assertEquals([], paths.filter(func(string p): bool { return p.contains("//"); }));
+    }
+
+    @test
+    func theMetricsRouteLabelIsTheJoinedPath(): void {
+        let app = joinApp();
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
+        let client = gebweb.TestClient(app);
+
+        client.get("/api/x");
+        client.get("/import");
+        let text = metricsmod.renderPrometheus(app.metricsConfig as metricsmod.MetricsConfig);
+
+        this.assertTrue(
+            text.contains(
+                "gebweb_http_requests_total{method=\"GET\",route=\"/api/x\",status=\"200\"} 1"
+            )
+        );
+        this.assertTrue(
+            text.contains(
+                "gebweb_http_requests_total{method=\"GET\",route=\"/import\",status=\"200\"} 1"
+            )
+        );
+    }
+
+    @test
+    func aRouteWafPolicyAppliesUnderASlashEndingPrefix(): void {
+        let app = joinApp();
+        gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        list<int> statuses = [];
+        try {
+            string base = "http://" + http.serverAddr(server);
+            for (path in ["/api/echo", "/api/x"]) {
+                statuses.push(
+                    http.request(base + path).withMethod(path == "/api/x" ? "GET" : "POST").withHeader("Content-Type", "text/plain").withBody("<script>alert(1)</script>").send().status()
+                );
+            }
+        } finally {
+            http.close(server);
+        }
+
+        this.assertEquals([200, 403], statuses);
+    }
+}

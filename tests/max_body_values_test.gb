@@ -1,0 +1,477 @@
+/**
+ * @title maxBodyValues bounds the JSON the framework parses from a request body
+ * @summary The server option, from the server section or listener options,
+ * caps the values in a parsed request body on every body path, TestClient
+ * included; the default matches http.listen and 0 is unlimited.
+ *
+ * Tests tagged "integration" bind local ports.
+ */
+import test;
+import http;
+import io;
+import sys;
+import gebweb;
+import gebweb.forms as formsmod;
+import gebweb.repository as repository;
+import gebweb.testclient as testclient;
+import web.session as wsess;
+
+any formSessions;
+
+/* Three JSON values, then five. */
+const ONE_TAG = "[{\"n\":1}]";
+const TWO_TAGS = "[{\"n\":1},{\"n\":2}]";
+
+class Tag {
+    int n = 0;
+}
+
+class Item {
+    string name = "";
+    list<int> tags = [];
+}
+
+class Bodies {
+    @Post("/raw")
+    func raw(gebweb.Request request): dict<string, any> {
+        return {"v": request.json()};
+    }
+
+    @Post("/dict")
+    func asDict(@Body dict<string, any> body): dict<string, any> {
+        return {"v": body};
+    }
+
+    @Post("/any")
+    func asAny(@Body any body): dict<string, any> {
+        return {"count": (body as list<any>).length()};
+    }
+
+    @Post("/list")
+    func asList(@Body list<Tag> items): dict<string, any> {
+        return {"count": items.length()};
+    }
+
+    @Post("/item")
+    func asItem(@Body Item item): dict<string, any> {
+        return {"tags": item.tags};
+    }
+
+    @Post("/form")
+    func form(gebweb.Request request): dict<string, any> {
+        let response = {"status": 303, "headers": {"Location": "/form"}, "body": ""};
+        return formsmod.preserveInput(formSessions, response, request.toDict());
+    }
+
+    @Post("/reject")
+    func reject(): dict<string, any> {
+        throw gebweb.unprocessableEntity("invalid", [{"field": "a", "message": "bad"}]);
+    }
+}
+
+class Note {
+    @Groups(["read", "write"])
+    string id = "";
+
+    @Groups(["read", "write"])
+    list<int> tags = [];
+}
+
+class NoteRepo implements repository.Repository<Note> {
+    func find(string id): ?Note {
+        if (id != "n1") {
+            return null;
+        }
+        let note = Note();
+        note.id = id;
+        return note;
+    }
+
+    func list(repository.Page page): list<Note> {
+        return [];
+    }
+
+    func save(Note entity): Note {
+        return entity;
+    }
+
+    func delete(string id): void {}
+}
+
+@Public
+@ApiResource("/notes", {"writeGroups": ["write"], "readGroups": ["read"]})
+class StoredNote extends Note {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+class MaxBodyValuesTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-max-body-values-");
+        formSessions = wsess.fileSessionStore(this.dir, 3600);
+    }
+
+    func tearDown(): void {
+        sys.unsetenv("GW_MBV_LIMIT");
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Bodies, StoredNote], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "loaded";
+    }
+
+    func send(gebweb.TestClient client, string method, string path, string body): testclient.TestResponse {
+        return client.request(method, path, body, {"Content-Type": "application/json"});
+    }
+
+    /* The problem document @Body answers for a refused body. */
+    func assertBadBody(testclient.TestResponse response, string detail): void {
+        response.assertStatus(400);
+        this.assertEquals(
+            {"type": "about:blank", "title": "Bad Request", "status": 400, "detail": detail},
+            {
+                "type": response.json()["type"],
+                "title": response.json()["title"],
+                "status": response.json()["status"],
+                "detail": response.json()["detail"],
+            }
+        );
+    }
+
+    /* A session with stale old input; old input is only kept for visitors who have one. */
+    func sessionCookie(): string {
+        let saved = formSessions.save({}, {"visited": true, "_oldInput": {"stale": "x"}}, {}) as dict<string, any>;
+        return ((saved["headers"] as dict<string, any>)["Set-Cookie"] as string).split(";")[0];
+    }
+
+    /* A JSON list holding `count` zeros: count + 1 values. */
+    func zeros(int count): string {
+        return "[" + "0,".repeat(count - 1) + "0]";
+    }
+
+    func realStatus(string addr, string path, string body): int {
+        return http.request("http://${addr}${path}")
+            .withMethod("POST")
+            .withHeader("Content-Type", "application/json")
+            .withBody(body)
+            .send()
+            .status();
+    }
+
+    @test
+    func requestJsonAnswersABodyOverTheLimitWith400(): void {
+        let client = gebweb.TestClient(this.configured("server:\n  maxBodyValues: 3\n"));
+
+        let within = this.send(client, "POST", "/raw", "[1,2]");
+        let over = this.send(client, "POST", "/raw", "[1,2,3]");
+
+        within.assertStatus(200);
+        this.assertEquals([1, 2], within.json()["v"]);
+        this.assertBadBody(over, "invalid JSON body: json: document has more than 3 values");
+    }
+
+    @test
+    func everyBodyPathAnswersMalformedJsonWithTheSameProblem(): void {
+        let client = gebweb.TestClient(this.configured("server:\n  maxBodyValues: 100\n"));
+        list<list<string>> routes = [
+            ["POST", "/raw"],
+            ["POST", "/dict"],
+            ["POST", "/any"],
+            ["POST", "/list"],
+            ["POST", "/item"],
+            ["POST", "/form"],
+            ["POST", "/notes"],
+            ["PUT", "/notes/n1"],
+            ["PATCH", "/notes/n1"],
+        ];
+
+        list<testclient.TestResponse> responses = [];
+        for (route in routes) {
+            responses.push(this.send(client, route[0], route[1], "{\"a\":"));
+        }
+
+        for (response in responses) {
+            this.assertBadBody(response, "invalid JSON body: unexpected end of input");
+        }
+    }
+
+    @test
+    func bodyDictRefusesABodyOverTheLimitWith400(): void {
+        let client = gebweb.TestClient(this.configured("server:\n  maxBodyValues: 3\n"));
+
+        let within = this.send(client, "POST", "/dict", "{\"a\":[1]}");
+        let over = this.send(client, "POST", "/dict", "{\"a\":[1,2]}");
+
+        within.assertStatus(200);
+        over.assertStatus(400);
+        this.assertEquals(
+            "invalid JSON body: json: document has more than 3 values",
+            over.json()["detail"]
+        );
+    }
+
+    @test
+    func typedListBodyRefusesABodyOverTheLimitWith400(): void {
+        let client = gebweb.TestClient(this.configured("server:\n  maxBodyValues: 3\n"));
+
+        let within = this.send(client, "POST", "/list", ONE_TAG);
+        let over = this.send(client, "POST", "/list", TWO_TAGS);
+
+        within.assertStatus(200);
+        this.assertEquals(1, within.json()["count"]);
+        over.assertStatus(400);
+        this.assertContains(over.json()["detail"] as string, "more than 3 values");
+    }
+
+    @test
+    func typedDtoBodyRefusesABodyOverTheLimitWith400(): void {
+        let client = gebweb.TestClient(this.configured("server:\n  maxBodyValues: 5\n"));
+
+        let within = this.send(client, "POST", "/item", "{\"name\":\"a\",\"tags\":[1,2]}");
+        let over = this.send(client, "POST", "/item", "{\"name\":\"a\",\"tags\":[1,2,3]}");
+
+        within.assertStatus(200);
+        this.assertEquals([1, 2], within.json()["tags"]);
+        over.assertStatus(400);
+        this.assertContains(over.json()["detail"] as string, "more than 5 values");
+    }
+
+    @test
+    func apiResourceWritesRefuseABodyOverTheLimitWith400(): void {
+        let client = gebweb.TestClient(this.configured("server:\n  maxBodyValues: 5\n"));
+        string within = "{\"id\":\"n1\",\"tags\":[1,2]}";
+        string over = "{\"id\":\"n1\",\"tags\":[1,2,3]}";
+
+        let created = this.send(client, "POST", "/notes", within);
+        let updated = this.send(client, "PUT", "/notes/n1", within);
+        let patched = this.send(client, "PATCH", "/notes/n1", "{\"tags\":[1,2]}");
+        let overCreate = this.send(client, "POST", "/notes", over);
+        let overUpdate = this.send(client, "PUT", "/notes/n1", over);
+        let overPatch = this.send(client, "PATCH", "/notes/n1", over);
+
+        created.assertStatus(201);
+        this.assertEquals([1, 2], created.json()["tags"]);
+        this.assertEquals([1, 2], updated.json()["tags"]);
+        this.assertEquals([1, 2], patched.json()["tags"]);
+        string detail = "invalid JSON body: json: document has more than 5 values";
+        this.assertBadBody(overCreate, detail);
+        this.assertBadBody(overUpdate, detail);
+        this.assertBadBody(overPatch, detail);
+    }
+
+    @test
+    func preservedFormInputRefusesAJsonBodyOverTheLimit(): void {
+        let client = gebweb.TestClient(this.configured("server:\n  maxBodyValues: 3\n"));
+
+        let within = this.send(client, "POST", "/form", "{\"a\":\"b\",\"c\":\"d\"}");
+        let over = this.send(client, "POST", "/form", "{\"a\":\"b\",\"c\":\"d\",\"e\":\"f\"}");
+
+        within.assertStatus(303);
+        this.assertBadBody(over, "invalid JSON body: json: document has more than 3 values");
+    }
+
+    @test
+    func formRehydrationRedirectsWithoutOldInputForAnUnreadableJsonBody(): void {
+        let app = this.configured("server:\n  maxBodyValues: 3\n");
+        gebweb.useSession(app, formSessions);
+        let client = gebweb.TestClient(app);
+        list<string> bodies = ["{\"a\":\"b\"}", "{\"a\":[1,2]}", "{\"a\":"];
+
+        list<int> statuses = [];
+        list<dict<string, any>> oldInputs = [];
+        list<dict<string, list<string>>> errors = [];
+        for (body in bodies) {
+            string cookie = this.sessionCookie();
+            let response = client.request("POST", "/reject", body, {
+                "Content-Type": "application/json",
+                "Accept": "text/html",
+                "Cookie": cookie,
+            });
+            dict<string, any> session = {"headers": {"Cookie": cookie}};
+            statuses.push(response.status);
+            oldInputs.push(formsmod.currentOldInput(formSessions, session));
+            errors.push(formsmod.currentErrors(formSessions, session));
+        }
+
+        this.assertEquals([303, 303, 303], statuses);
+        this.assertEquals([{"a": "b"}, {}, {}], oldInputs);
+        this.assertEquals([{"a": ["bad"]}, {"a": ["bad"]}, {"a": ["bad"]}], errors);
+    }
+
+    @test
+    func theDefaultLimitIsOneMillionValues(): void {
+        let app = gebweb.app([Bodies], {"docs": false});
+        gebweb.useMaxBodyBytes(app, 8 * 1024 * 1024, 4 * 1024 * 1024);
+        let client = gebweb.TestClient(app);
+
+        let atLimit = this.send(client, "POST", "/any", this.zeros(999999));
+        let over = this.send(client, "POST", "/any", this.zeros(1000000));
+
+        atLimit.assertStatus(200);
+        this.assertEquals(999999, atLimit.json()["count"]);
+        over.assertStatus(400);
+        this.assertContains(over.json()["detail"] as string, "more than 1000000 values");
+    }
+
+    @test
+    func zeroLiftsTheLimit(): void {
+        let app = this.configured("server:\n  maxBodyValues: 0\n");
+        gebweb.useMaxBodyBytes(app, 8 * 1024 * 1024, 4 * 1024 * 1024);
+        let client = gebweb.TestClient(app);
+
+        let response = this.send(client, "POST", "/any", this.zeros(1000000));
+
+        response.assertStatus(200);
+        this.assertEquals(1000000, response.json()["count"]);
+    }
+
+    @test
+    func theSectionTakesAnEnvValue(): void {
+        sys.setenv("GW_MBV_LIMIT", "3");
+        let client = gebweb.TestClient(
+            this.configured("server:\n  maxBodyValues: \"%env(int:GW_MBV_LIMIT)%\"\n")
+        );
+
+        let within = this.send(client, "POST", "/list", ONE_TAG);
+        let over = this.send(client, "POST", "/list", TWO_TAGS);
+
+        within.assertStatus(200);
+        over.assertStatus(400);
+        this.assertContains(over.json()["detail"] as string, "more than 3 values");
+    }
+
+    @test
+    func invalidValuesFailAtLoad(): void {
+        let negative = this.loadError("server:\n  maxBodyValues: -1\n");
+        let text = this.loadError("server:\n  maxBodyValues: many\n");
+        let zero = this.loadError("server:\n  maxBodyValues: 0\n");
+
+        this.assertContains(
+            negative,
+            "the server section: maxBodyValues must be a non-negative int"
+        );
+        this.assertContains(text, "key 'maxBodyValues' in section server of ");
+        this.assertTrue(text.endsWith("must be int"));
+        this.assertEquals("loaded", zero);
+    }
+
+    @test
+    func listenRefusesAnInvalidCodeValue(): void {
+        let app = gebweb.app([Bodies], {"docs": false});
+        string message = "listened";
+
+        try {
+            gebweb.listen(app, "127.0.0.1:0", {"maxBodyValues": -1});
+        } catch (ValueError error) {
+            message = error.message;
+        }
+
+        this.assertEquals("gebweb listen: maxBodyValues must be a non-negative int", message);
+    }
+
+    func dispatchStatus(callable dispatch, string body): int {
+        let response = dispatch({
+            "method": "POST",
+            "path": "/dict",
+            "query": "",
+            "headers": {"Content-Type": "application/json"},
+            "body": body,
+        }) as dict<string, any>;
+        return response["status"] as int;
+    }
+
+    @test
+    func dispatcherTakesAnExplicitLimitOverTheSection(): void {
+        let app = this.configured("server:\n  maxBodyValues: 3\n");
+
+        let sectionDispatch = gebweb.dispatcher(app);
+        let explicitDispatch = gebweb.dispatcher(app, 5);
+        let unlimitedDispatch = gebweb.dispatcher(app, 0);
+
+        this.assertEquals(400, this.dispatchStatus(sectionDispatch, "{\"a\":[1,2]}"));
+        this.assertEquals(200, this.dispatchStatus(explicitDispatch, "{\"a\":[1,2]}"));
+        this.assertEquals(400, this.dispatchStatus(explicitDispatch, "{\"a\":[1,2,3,4]}"));
+        this.assertEquals(200, this.dispatchStatus(unlimitedDispatch, "{\"a\":[1,2,3,4]}"));
+    }
+
+    @test
+    func dispatcherRefusesANegativeLimit(): void {
+        let app = gebweb.app([Bodies], {"docs": false});
+        string message = "dispatched";
+
+        try {
+            gebweb.dispatcher(app, -1);
+        } catch (ValueError error) {
+            message = error.message;
+        }
+
+        this.assertEquals("gebweb dispatcher: maxBodyValues must be a non-negative int", message);
+    }
+
+    @tag("integration")
+    @test
+    func anOwnListenerPassesItsLimitToTheDispatcher(): void {
+        let app = this.configured("server:\n  maxBodyValues: 100\n");
+        let server = http.listen("127.0.0.1:0", gebweb.dispatcher(app, 3), {"maxBodyValues": 3});
+        string addr = http.serverAddr(server);
+
+        int within = this.realStatus(addr, "/dict", "{\"a\":[1]}");
+        int over = this.realStatus(addr, "/dict", "{\"a\":[1,2]}");
+        http.close(server);
+        gebweb.shutdown(app);
+
+        this.assertEquals([200, 400], [within, over]);
+    }
+
+    @tag("integration")
+    @test
+    func aServedAppAppliesTheSectionLimit(): void {
+        let app = this.configured("server:\n  maxBodyValues: 3\n");
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        string addr = http.serverAddr(server);
+
+        int within = this.realStatus(addr, "/list", ONE_TAG);
+        int over = this.realStatus(addr, "/list", TWO_TAGS);
+        int rawOver = this.realStatus(addr, "/raw", "[1,2,3]");
+        int rawMalformed = this.realStatus(addr, "/raw", "[1,");
+        int resourceOver = this.realStatus(addr, "/notes", "{\"id\":\"n2\",\"tags\":[1]}");
+        gebweb.shutdown(app);
+
+        this.assertEquals([200, 400, 400, 400, 400], [
+            within,
+            over,
+            rawOver,
+            rawMalformed,
+            resourceOver,
+        ]);
+    }
+
+    @tag("integration")
+    @test
+    func listenerOptionsOverrideTheSection(): void {
+        let app = this.configured("server:\n  maxBodyValues: 100\n");
+        let server = gebweb.listen(app, "127.0.0.1:0", {"maxBodyValues": 3});
+        string addr = http.serverAddr(server);
+
+        int within = this.realStatus(addr, "/dict", "{\"a\":[1]}");
+        int over = this.realStatus(addr, "/dict", "{\"a\":[1,2]}");
+        gebweb.shutdown(app);
+
+        this.assertEquals([200, 400], [within, over]);
+    }
+}

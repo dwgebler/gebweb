@@ -28,7 +28,11 @@ func startMockSes(int respStatus, string respBody): dict<string, any> {
         io.writeText(path.join(dir, "auth"), (headers["Authorization"] ?? "") as string);
         io.writeText(path.join(dir, "token"), (headers["X-Amz-Security-Token"] ?? "") as string);
         io.writeText(path.join(dir, "body"), req["body"] as string);
-        return {"status": respStatus, "headers": {"Content-Type": "application/json"}, "body": respBody};
+        return {
+            "status": respStatus,
+            "headers": {"Content-Type": "application/json"},
+            "body": respBody,
+        };
     });
     let port = (http.serverAddr(server).split(":")[1] as string) as int;
     sys.sleep(20);
@@ -41,7 +45,7 @@ func buildMailer(int port): mailmod.SesMailer {
         "accessKey": "AKIATEST",
         "secretKey": "SECRETTEST",
         "from":      "Acme <noreply@acme.test>",
-        "endpoint":  "http://127.0.0.1:" + (port as string)
+        "endpoint":  "http://127.0.0.1:" + (port as string),
     });
 }
 
@@ -62,7 +66,9 @@ class SesMailerTest extends test.Test {
         this.assertTrue(auth.contains("AWS4-HMAC-SHA256"));
         this.assertTrue(auth.contains("Credential=AKIATEST/"));
         this.assertTrue(auth.contains("/us-east-1/ses/aws4_request"));
-        this.assertTrue(auth.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date"));
+        this.assertTrue(
+            auth.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date")
+        );
         this.assertTrue(auth.contains("Signature="));
 
         let body = json.parse(io.readText(path.join(dir, "body"))) as dict<string, any>;
@@ -89,13 +95,20 @@ class SesMailerTest extends test.Test {
             "secretKey": "temporary-secret",
             "sessionToken": "session-token-value",
             "from": "noreply@acme.test",
-            "endpoint": "http://127.0.0.1:" + (mock["port"] as string)
+            "endpoint": "http://127.0.0.1:" + (mock["port"] as string),
         });
         m.deliver("ada@example.com", "Hi", "<p>x</p>", "");
         http.shutdown(mock["server"]);
         string auth = io.readText(path.join(mock["dir"] as string, "auth"));
-        this.assertTrue(auth.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
-        this.assertEquals("session-token-value", io.readText(path.join(mock["dir"] as string, "token")));
+        this.assertTrue(
+            auth.contains(
+                "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+            )
+        );
+        this.assertEquals(
+            "session-token-value",
+            io.readText(path.join(mock["dir"] as string, "token"))
+        );
     }
 
     @test
@@ -118,7 +131,7 @@ class SesMailerTest extends test.Test {
             "region":    "us-east-1",
             "accessKey": "AKIATEST",
             "secretKey": "SECRETTEST",
-            "endpoint":  "http://127.0.0.1:" + ((mock["port"] as int) as string)
+            "endpoint":  "http://127.0.0.1:" + ((mock["port"] as int) as string),
         });
         this.assertThrows(func(): void {
             m.deliver("ada@example.com", "Hi", "<p>x</p>", "");
@@ -151,7 +164,7 @@ class SesMailerTest extends test.Test {
             "region":    "eu-west-2",
             "accessKey": "AKIA",
             "secretKey": "SECRET",
-            "from":      "x@y.test"
+            "from":      "x@y.test",
         });
         this.assertEquals("https://email.eu-west-2.amazonaws.com", m.endpoint);
     }

@@ -34,8 +34,7 @@ class RedisInbox {
 }
 
 class RedisQuietSink implements log.LogInterface {
-    func handle(string level, string message, dict<string, any> fields): void {
-    }
+    func handle(string level, string message, dict<string, any> fields): void {}
 }
 
 /* A RedisPool a services.yaml entry can construct without arguments. */
@@ -56,8 +55,7 @@ func eventually(callable condition, int timeoutMs = 5000): bool {
     return true;
 }
 
-func silent(string level, string message, dict<string, any> fields): void {
-}
+func silent(string level, string message, dict<string, any> fields): void {}
 
 func redisAddr(): string {
     return sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
@@ -66,7 +64,10 @@ func redisAddr(): string {
 class RedisBackplaneLiveTest extends test.Test {
     @test
     func fansOutAcrossInstancesWithoutEchoes(): void {
-        if (redisAddr() == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (redisAddr() == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string channel = "gbtest:bp:" + secrets.randomHex(6);
         let bpA = gebweb.redisBackplane({"address": redisAddr(), "channel": channel});
         let bpB = gebweb.redisBackplane({"address": redisAddr(), "channel": channel});
@@ -79,9 +80,13 @@ class RedisBackplaneLiveTest extends test.Test {
 
         this.assertEquals(1, a.broadcast("from a"));
         this.assertEquals(1, b.broadcast("from b"));
-        this.assertTrue(eventually(func(): bool {
-            return onA.messages().length() == 2 && onB.messages().length() == 2;
-        }));
+        this.assertTrue(
+            eventually(
+                func(): bool {
+                    return onA.messages().length() == 2 && onB.messages().length() == 2;
+                }
+            )
+        );
         time.sleep(100);
         a.close();
         b.close();
@@ -93,7 +98,10 @@ class RedisBackplaneLiveTest extends test.Test {
 
     @test
     func hubChannelsStayApartOnOneRedisChannel(): void {
-        if (redisAddr() == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (redisAddr() == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string channel = "gbtest:bp:" + secrets.randomHex(6);
         let bpA = gebweb.redisBackplane({"address": redisAddr(), "channel": channel});
         let bpB = gebweb.redisBackplane({"address": redisAddr(), "channel": channel});
@@ -108,10 +116,14 @@ class RedisBackplaneLiveTest extends test.Test {
 
         roomA.broadcast("room only");
         lobbyA.broadcast("lobby only");
-        this.assertTrue(eventually(func(): bool {
-            return inLobby.messages().length() == 1 && inRoom.messages().length() == 1;
-        }));
-        for (h in [roomA, lobbyA, roomB, lobbyB]) { (h as gebweb.Hub).close(); }
+        this.assertTrue(
+            eventually(func(): bool {
+                return inLobby.messages().length() == 1 && inRoom.messages().length() == 1;
+            })
+        );
+        for (h in [roomA, lobbyA, roomB, lobbyB]) {
+            (h as gebweb.Hub).close();
+        }
         bpA.close();
         bpB.close();
         this.assertEquals(["lobby only"], inLobby.messages());
@@ -120,10 +132,22 @@ class RedisBackplaneLiveTest extends test.Test {
 
     @test
     func resubscribesAfterTheServerDropsTheConnection(): void {
-        if (redisAddr() == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (redisAddr() == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string channel = "gbtest:bp:" + secrets.randomHex(6);
-        let bpA = gebweb.redisBackplane({"address": redisAddr(), "channel": channel, "logSink": silent});
-        let bpB = gebweb.redisBackplane({"address": redisAddr(), "channel": channel, "restartDelayMs": 20, "logSink": silent});
+        let bpA = gebweb.redisBackplane({
+            "address": redisAddr(),
+            "channel": channel,
+            "logSink": silent,
+        });
+        let bpB = gebweb.redisBackplane({
+            "address": redisAddr(),
+            "channel": channel,
+            "restartDelayMs": 20,
+            "logSink": silent,
+        });
         let a = gebweb.newHub({"backplane": bpA, "instanceId": "a"});
         let b = gebweb.newHub({"backplane": bpB, "instanceId": "b"});
         let onB = RedisInbox();
@@ -147,18 +171,22 @@ class RedisBackplaneLiveTest extends test.Test {
 
     @test
     func servicesYamlPoolServiceConfiguresTheBackplane(): void {
-        if (redisAddr() == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (redisAddr() == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let dir = io.tempDir("gebweb-broadcast-redis-");
         defer io.remove(dir);
         let p = path.join(dir, "services.yaml");
-        io.writeText(p,
-            "services:\n" +
-            "  app.redis:\n" +
-            "    class: EnvRedisPool\n" +
-            "broadcast:\n" +
-            "  backplane: redis\n" +
-            "  redis: \"@app.redis\"\n" +
-            "  instanceId: web-1\n"
+        io.writeText(
+            p,
+            "services:\n"
+                + "  app.redis:\n"
+                + "    class: EnvRedisPool\n"
+                + "broadcast:\n"
+                + "  backplane: redis\n"
+                + "  redis: \"@app.redis\"\n"
+                + "  instanceId: web-1\n"
         );
         let app = gebweb.app([], {"docs": false});
         gebweb.loadConfig(app, p);
@@ -170,7 +198,10 @@ class RedisBackplaneLiveTest extends test.Test {
         this.assertTrue(bp.pool == gebweb.service(app, "app.redis"));
         this.assertEquals("gebweb.broadcast", bp.redisChannel);
 
-        let other = gebweb.newHub({"backplane": gebweb.redisBackplane({"address": redisAddr()}), "instanceId": "web-2"});
+        let other = gebweb.newHub({
+            "backplane": gebweb.redisBackplane({"address": redisAddr()}),
+            "instanceId": "web-2",
+        });
         let inbox = RedisInbox();
         hub.join(inbox);
         other.broadcast("cross");
@@ -195,7 +226,11 @@ class RedisBackplaneConfigTest extends test.Test {
 
         let app2 = gebweb.app([], {"docs": false});
         gebweb.useLogger(app2, log.custom(RedisQuietSink()));
-        gebweb.useBroadcast(app2, {"backplane": "redis", "redis": {"address": "127.0.0.1:2", "db": 3, "channel": "chat.bp"}, "restartDelayMs": 50});
+        gebweb.useBroadcast(app2, {
+            "backplane": "redis",
+            "redis": {"address": "127.0.0.1:2", "db": 3, "channel": "chat.bp"},
+            "restartDelayMs": 50,
+        });
         let bp2 = gebweb.broadcastHub(app2).backplane as gebweb.RedisBackplane;
         this.assertEquals("127.0.0.1:2", bp2.pool.address);
         this.assertEquals(3, bp2.pool.db);
@@ -207,18 +242,39 @@ class RedisBackplaneConfigTest extends test.Test {
 
     @test
     func invalidRedisConfigurationIsRejected(): void {
-        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "redis"}); });
-        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "redis", "redis": "@missing"}); });
-        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "redis", "redis": 5}); });
-        this.assertThrows(func(): void { gebweb.redisBackplane({}); });
-        this.assertThrows(func(): void { gebweb.redisBackplane({"address": "x:1", "chanel": "typo"}); });
-        this.assertThrows(func(): void { gebweb.redisBackplane({"pool": "not a pool"}); });
-        this.assertThrows(func(): void { gebweb.redisBackplane({"address": "x:1", "restartDelayMs": 0}); });
+        this.assertThrows(func(): void {
+            gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "redis"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useBroadcast(gebweb.app([], {"docs": false}), {
+                "backplane": "redis",
+                "redis": "@missing",
+            });
+        });
+        this.assertThrows(func(): void {
+            gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "redis", "redis": 5});
+        });
+        this.assertThrows(func(): void {
+            gebweb.redisBackplane({});
+        });
+        this.assertThrows(func(): void {
+            gebweb.redisBackplane({"address": "x:1", "chanel": "typo"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.redisBackplane({"pool": "not a pool"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.redisBackplane({"address": "x:1", "restartDelayMs": 0});
+        });
     }
 
     @test
     func unreachableRedisKeepsLocalDeliveryAndRetries(): void {
-        let bp = gebweb.redisBackplane({"address": "127.0.0.1:1", "restartDelayMs": 20, "logSink": silent});
+        let bp = gebweb.redisBackplane({
+            "address": "127.0.0.1:1",
+            "restartDelayMs": 20,
+            "logSink": silent,
+        });
         let hub = gebweb.newHub({"backplane": bp, "instanceId": "a", "logSink": silent});
         let inbox = RedisInbox();
         hub.join(inbox);
@@ -227,6 +283,8 @@ class RedisBackplaneConfigTest extends test.Test {
         hub.close();
         bp.close();
         this.assertEquals(["local"], inbox.messages());
-        this.assertThrows(func(): void { bp.publish("x", "y"); });
+        this.assertThrows(func(): void {
+            bp.publish("x", "y");
+        });
     }
 }

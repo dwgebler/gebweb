@@ -39,6 +39,11 @@ class Pages extends gebweb.Controller {
         return this.view(request, "home.html", {"title": this.title, "visits": row["n"]});
     }
 
+    @Get("escaped")
+    func escaped(gebweb.Request request): gebweb.Response {
+        return this.view(request, "escaped.html", {"title": this.title});
+    }
+
     @Get("secrets")
     func secrets(): dict<string, bool> {
         string bundle = sys.bundleDir();
@@ -58,6 +63,7 @@ func writeEmbedConfigProject(t *testing.T, dir, framework string, manifestResour
 	writeFile(t, dir, "geblang.yaml", "name: cfgapp\nversion: 1.0.0\nsource: src\ndependencies:\n  gebweb:\n    path: "+framework+"\n"+manifestResources)
 	writeFile(t, dir, "src/main.gb", embedConfigMain)
 	writeFile(t, dir, "templates/home.html", "<h1>{{ title }}</h1><p>visits {{ visits }}</p>\n")
+	writeFile(t, dir, "templates/escaped.html", "<h1>{{ title }}</h1>\n<p>Go writes <code>&#123;&#123;.name&#125;&#125;</code></p>\n")
 	writeFile(t, dir, "config/services.yaml", `parameters:
   title: Embedded base
 database:
@@ -185,7 +191,11 @@ func TestBuiltBinaryReadsEmbeddedConfigFromAnyDirectory(t *testing.T) {
 		}
 
 		empty := t.TempDir()
-		checkEmbeddedApp(t, startBuiltApp(t, built, empty), "Embedded prod", false)
+		base := startBuiltApp(t, built, empty)
+		checkEmbeddedApp(t, base, "Embedded prod", false)
+		if resp, body := getBody(t, base+"/escaped"); resp.StatusCode != 200 || !strings.Contains(body, "<h1>Embedded prod</h1>") || !strings.Contains(body, "<code>&#123;&#123;.name&#125;&#125;</code>") {
+			t.Fatalf("GET /escaped = %d %q, want the escaped braces kept by the minified template", resp.StatusCode, body)
+		}
 
 		overridden := t.TempDir()
 		writeFile(t, overridden, "config/services_prod.yaml", "parameters:\n  title: Working directory prod\n")

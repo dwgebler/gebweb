@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 
 	esbuild "github.com/evanw/esbuild/pkg/api"
@@ -189,7 +191,8 @@ func compileSass(src, outFile string, opts assetBuildOptions) error {
 
 // stageTemplates copies templates from srcDir to stagedDir, minifying .html
 // when doMinify is set. tdewolff's HTML minifier preserves template tags
-// (`{{ }}`, `{% %}`) as text.
+// (`{{ }}`, `{% %}`) as text; character references to the view delimiters
+// are kept byte-for-byte so the minifier cannot decode them into live tags.
 func stageTemplates(srcDir, stagedDir string, doMinify bool) error {
 	if err := os.RemoveAll(stagedDir); err != nil {
 		return err
@@ -197,7 +200,8 @@ func stageTemplates(srcDir, stagedDir string, doMinify bool) error {
 	var m *minify.M
 	if doMinify {
 		m = minify.New()
-		m.AddFunc("text/html", mhtml.Minify)
+		// Pages extend layouts and middleware edits </body>, so no tag may become implied.
+		m.Add("text/html", &mhtml.Minifier{KeepDocumentTags: true, KeepEndTags: true})
 	}
 	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -219,7 +223,7 @@ func stageTemplates(srcDir, stagedDir string, doMinify bool) error {
 			return err
 		}
 		if m != nil && strings.EqualFold(filepath.Ext(path), ".html") {
-			out, mErr := m.Bytes("text/html", data)
+			out, mErr := minifyTemplate(m, data)
 			if mErr != nil {
 				return fmt.Errorf("minify template %s: %w", path, mErr)
 			}
@@ -227,6 +231,90 @@ func stageTemplates(srcDir, stagedDir string, doMinify bool) error {
 		}
 		return os.WriteFile(dest, data, 0o644)
 	})
+}
+
+var (
+	charRefPattern     = regexp.MustCompile(`&#[0-9]+;?|&#[xX][0-9a-fA-F]+;?|&(?:lbrace|rbrace|lcub|rcub|percnt|num);`)
+	htmlCommentPattern = regexp.MustCompile(`(?s)<!--.*?(?:-->|\z)`)
+)
+
+// viewDelimiters are the characters of the `{{ }}`, `{% %}` and `{# #}` view tags.
+const viewDelimiters = "{}%#"
+
+func decodesToViewDelimiter(ref string) bool {
+	switch ref {
+	case "&lbrace;", "&rbrace;", "&lcub;", "&rcub;", "&percnt;", "&num;":
+		return true
+	}
+	digits := strings.TrimSuffix(ref[2:], ";")
+	base := 10
+	if digits[0] == 'x' || digits[0] == 'X' {
+		digits, base = digits[1:], 16
+	}
+	code, err := strconv.ParseUint(digits, base, 32)
+	return err == nil && code < 128 && strings.IndexByte(viewDelimiters, byte(code)) >= 0
+}
+
+// minifyTemplate minifies HTML with view-delimiter character references swapped
+// for placeholders, then restores the original reference text.
+func minifyTemplate(m *minify.M, data []byte) ([]byte, error) {
+	src := string(data)
+	prefix := ""
+	for n := 0; ; n++ {
+		prefix = "gebwebref" + strconv.Itoa(n) + "q"
+		if !strings.Contains(src, prefix) {
+			break
+		}
+	}
+	type protectedRef struct {
+		placeholder, ref string
+		inComment        bool
+	}
+	comments := htmlCommentPattern.FindAllStringIndex(src, -1)
+	var refs []protectedRef
+	var b strings.Builder
+	last := 0
+	for _, loc := range charRefPattern.FindAllStringIndex(src, -1) {
+		ref := src[loc[0]:loc[1]]
+		if !decodesToViewDelimiter(ref) {
+			continue
+		}
+		inComment := false
+		for _, c := range comments {
+			if loc[0] >= c[0] && loc[1] <= c[1] {
+				inComment = true
+				break
+			}
+		}
+		p := protectedRef{placeholder: prefix + strconv.Itoa(len(refs)) + "q", ref: ref, inComment: inComment}
+		refs = append(refs, p)
+		b.WriteString(src[last:loc[0]])
+		b.WriteString(p.placeholder)
+		last = loc[1]
+	}
+	if len(refs) == 0 {
+		return m.Bytes("text/html", data)
+	}
+	b.WriteString(src[last:])
+	out, err := m.Bytes("text/html", []byte(b.String()))
+	if err != nil {
+		return nil, err
+	}
+	result := string(out)
+	for _, p := range refs {
+		if !strings.Contains(result, p.placeholder) {
+			// Minification drops HTML comments, and their references with them.
+			if p.inComment {
+				continue
+			}
+			return nil, fmt.Errorf("escaped view delimiter %s was lost during minification", p.ref)
+		}
+		result = strings.ReplaceAll(result, p.placeholder, p.ref)
+	}
+	if strings.Contains(result, prefix) {
+		return nil, fmt.Errorf("escaped view delimiter placeholder %s was altered during minification", prefix)
+	}
+	return []byte(result), nil
 }
 
 func findSass() string {

@@ -1,0 +1,129 @@
+/**
+ * @title Serve-mode adapter lifecycle
+ * @summary serveHandler goes through the same serving transition as
+ * gebweb.listen: it emits `app.start` once, a throwing start listener stops
+ * the app, and a configured in-process job worker runs until stopServing.
+ */
+import test;
+import db;
+import io;
+import path;
+import time;
+import store;
+import gebweb;
+import gebweb.events as events;
+import gebweb.jobs as jobsmod;
+
+store.Store _served = store.Store();
+
+class ServedJobHandler {
+    @Job("served")
+    func run(jobsmod.Job job): void {
+        _served.incr("done");
+    }
+}
+
+class ServeModeLifecycleTest extends test.Test {
+    list<string> dirs = [];
+
+    func setup(): void {
+        _served.clear();
+    }
+
+    func teardown(): void {
+        for (dir in this.dirs) {
+            io.remove(dir);
+        }
+    }
+
+    func appWithWorker(): any {
+        let dir = io.tempDir("gebweb-serve-jobs-");
+        this.dirs.push(dir);
+        let conn = db.Connection({
+            "driver": "sqlite",
+            "dsn": path.join(dir, "jobs.sqlite"),
+            "txLock": "immediate",
+        });
+        let app = gebweb.app([]);
+        gebweb.useJobs(app, conn, {
+            "pollIntervalMs": 20,
+            "inProcessWorker": {"queues": ["default"]},
+        });
+        gebweb.registerJobHandlers(app, [ServedJobHandler()]);
+        return app;
+    }
+
+    func waitForJobs(int count): void {
+        int waited = 0;
+        while ((_served.get("done") ?? 0) as int < count && waited < 5000) {
+            time.sleep(20);
+            waited += 20;
+        }
+    }
+
+    @test
+    func serveHandlerEmitsAppStartOnce(): void {
+        let app = gebweb.app([]);
+        list<string> addresses = [];
+        gebweb.on(app, "app.start", func(events.Event event): void {
+            addresses.push(event.payload["address"] as string);
+        });
+
+        gebweb.serveHandler(app);
+        gebweb.serveHandler(app);
+        gebweb.stopServing(app);
+
+        this.assertEquals([""], addresses);
+    }
+
+    @test
+    func throwingStartListenerStopsTheApp(): void {
+        let app = gebweb.app([]);
+        list<string> closed = [];
+        gebweb.on(app, "app.start", func(events.Event event): void {
+            throw RuntimeError("start refused");
+        });
+        gebweb.onShutdown(app, "resource", func(): void {
+            closed.push("closed");
+        });
+
+        string thrown = "";
+        try {
+            gebweb.serveHandler(app);
+        } catch (Error e) {
+            thrown = e.message;
+        }
+
+        this.assertContains(thrown, "start refused");
+        this.assertEquals(["closed"], closed);
+        this.assertTrue(gebweb.isDraining(app));
+    }
+
+    @test
+    func inProcessWorkerRunsJobsUntilStopServing(): void {
+        let app = this.appWithWorker();
+        gebweb.enqueue(app, "served", {});
+        time.sleep(100);
+        this.assertEquals(null, _served.get("done"));
+
+        gebweb.serveHandler(app);
+        this.waitForJobs(1);
+        gebweb.stopServing(app);
+        gebweb.enqueue(app, "served", {});
+        time.sleep(200);
+
+        this.assertEquals(1, _served.get("done"));
+    }
+
+    @test
+    func listenRunsTheSameWorker(): void {
+        let app = this.appWithWorker();
+        gebweb.enqueue(app, "served", {});
+
+        gebweb.listen(app, "127.0.0.1:0");
+        this.waitForJobs(1);
+        gebweb.shutdown(app, {"timeoutMs": 2000});
+
+        this.assertEquals(1, _served.get("done"));
+    }
+}

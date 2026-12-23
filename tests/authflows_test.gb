@@ -5,6 +5,7 @@
  * and per-address lockout, single-use expiring reset links that end every
  * session, and signed verification links with `@RequiresVerified`.
  */
+import http;
 import test;
 import gebweb;
 import authflows_donor as donor;
@@ -25,7 +26,11 @@ class AuthFlowsTest extends test.Test {
     }
 
     func login(string email, string password, bool remember = false): any {
-        return this.harness().client.post("/auth/login", {"email": email, "password": password, "remember": remember});
+        return this.harness().client.post("/auth/login", {
+            "email": email,
+            "password": password,
+            "remember": remember,
+        });
     }
 
     func me(string cookie): int {
@@ -113,18 +118,26 @@ class AuthFlowsTest extends test.Test {
         let h = this.harness();
         h.addAccount("ada@example.test", "correct horse");
         for (i in zrange(20)) {
-            this.assertEquals("invalid", h.flows.attempt("user${i}@example.test", "wrong", "203.0.113.9").status);
+            this.assertEquals(
+                "invalid",
+                h.flows.attempt("user${i}@example.test", "wrong", "203.0.113.9").status
+            );
         }
         let blocked = h.flows.attempt("ada@example.test", "correct horse", "203.0.113.9");
         this.assertEquals("locked", blocked.status);
         this.assertEquals(900, blocked.retryAfter);
-        this.assertEquals("ok", h.flows.attempt("ada@example.test", "correct horse", "198.51.100.7").status);
+        this.assertEquals(
+            "ok",
+            h.flows.attempt("ada@example.test", "correct horse", "198.51.100.7").status
+        );
     }
 
     @test
     func logoutEndsTheSession(): void {
         this.harness().addAccount("ada@example.test", "correct horse");
-        let cookie = donor.cookieHeader(donor.setCookies(this.login("ada@example.test", "correct horse")));
+        let cookie = donor.cookieHeader(
+            donor.setCookies(this.login("ada@example.test", "correct horse"))
+        );
         let out = this.harness().client.request("POST", "/auth/logout", {}, {"Cookie": cookie});
         this.assertEquals(200, out.status);
         this.assertEquals("", donor.setCookies(out)["geb_remember"]);
@@ -167,11 +180,17 @@ class AuthFlowsTest extends test.Test {
         this.assertTrue(form.text().contains("name=\"token\""));
         this.assertEquals(403, h.client.get(link.replace("token=", "token=x")).status);
         string token = link.substring(link.indexOf("token=") + 6, link.indexOf("&expires="));
-        let done = h.client.post("/auth/password/reset", {"token": token, "password": "a brand new secret"});
+        let done = h.client.post("/auth/password/reset", {
+            "token": token,
+            "password": "a brand new secret",
+        });
         this.assertEquals(200, done.status);
         this.assertEquals(401, this.login("ada@example.test", "correct horse").status);
         this.assertEquals(200, this.login("ada@example.test", "a brand new secret").status);
-        this.assertEquals(400, h.client.post("/auth/password/reset", {"token": token, "password": "another secret 2"}).status);
+        this.assertEquals(
+            400,
+            h.client.post("/auth/password/reset", {"token": token, "password": "another secret 2"}).status
+        );
         this.assertEquals(400, h.client.get(link).status);
     }
 
@@ -179,8 +198,14 @@ class AuthFlowsTest extends test.Test {
     func resetRejectsWeakPasswordsWithoutSpendingTheToken(): void {
         this.harness().addAccount("ada@example.test", "correct horse");
         string token = this.requestReset();
-        this.assertEquals(422, this.harness().client.post("/auth/password/reset", {"token": token, "password": "short"}).status);
-        this.assertEquals(200, this.harness().client.post("/auth/password/reset", {"token": token, "password": "long enough now"}).status);
+        this.assertEquals(
+            422,
+            this.harness().client.post("/auth/password/reset", {"token": token, "password": "short"}).status
+        );
+        this.assertEquals(
+            200,
+            this.harness().client.post("/auth/password/reset", {"token": token, "password": "long enough now"}).status
+        );
     }
 
     @test
@@ -189,9 +214,15 @@ class AuthFlowsTest extends test.Test {
         h.addAccount("ada@example.test", "correct horse");
         string first = this.requestReset();
         string second = this.requestReset();
-        this.assertEquals(400, h.client.post("/auth/password/reset", {"token": first, "password": "a brand new secret"}).status);
+        this.assertEquals(
+            400,
+            h.client.post("/auth/password/reset", {"token": first, "password": "a brand new secret"}).status
+        );
         h.clock.advance(3600);
-        this.assertEquals(400, h.client.post("/auth/password/reset", {"token": second, "password": "a brand new secret"}).status);
+        this.assertEquals(
+            400,
+            h.client.post("/auth/password/reset", {"token": second, "password": "a brand new secret"}).status
+        );
     }
 
     @test
@@ -201,9 +232,15 @@ class AuthFlowsTest extends test.Test {
         string token = this.requestReset();
         string forged = token.substring(0, token.indexOf(".") + 1) + "00" + token.substring(token.indexOf(".") + 3);
         for (bad in [forged, "", "nodot", token + "x", "." + token]) {
-            this.assertEquals(400, h.client.post("/auth/password/reset", {"token": bad, "password": "a brand new secret"}).status);
+            this.assertEquals(
+                400,
+                h.client.post("/auth/password/reset", {"token": bad, "password": "a brand new secret"}).status
+            );
         }
-        this.assertEquals(200, h.client.post("/auth/password/reset", {"token": token, "password": "a brand new secret"}).status);
+        this.assertEquals(
+            200,
+            h.client.post("/auth/password/reset", {"token": token, "password": "a brand new secret"}).status
+        );
     }
 
     @test
@@ -217,7 +254,10 @@ class AuthFlowsTest extends test.Test {
         }
         this.assertEquals(429, this.login("ada@example.test", "correct horse").status);
         string token = this.requestReset();
-        this.assertEquals(200, h.client.post("/auth/password/reset", {"token": token, "password": "a brand new secret"}).status);
+        this.assertEquals(
+            200,
+            h.client.post("/auth/password/reset", {"token": token, "password": "a brand new secret"}).status
+        );
         this.assertEquals(401, this.me(donor.cookieHeader(signedIn)));
         this.assertEquals(401, this.me("geb_remember=" + signedIn["geb_remember"]));
         this.assertEquals(200, this.login("ada@example.test", "a brand new secret").status);
@@ -227,12 +267,29 @@ class AuthFlowsTest extends test.Test {
     func changePasswordKeepsThisSessionAndEndsOthers(): void {
         let h = this.harness();
         h.addAccount("ada@example.test", "correct horse");
-        string other = donor.cookieHeader(donor.setCookies(this.login("ada@example.test", "correct horse")));
-        string mine = donor.cookieHeader(donor.setCookies(this.login("ada@example.test", "correct horse")));
-        let wrong = h.client.request("POST", "/auth/password/change", {"current": "nope", "password": "a brand new secret"}, {"Cookie": mine});
+        string other = donor.cookieHeader(
+            donor.setCookies(this.login("ada@example.test", "correct horse"))
+        );
+        string mine = donor.cookieHeader(
+            donor.setCookies(this.login("ada@example.test", "correct horse"))
+        );
+        let wrong = h.client.request(
+            "POST",
+            "/auth/password/change",
+            {"current": "nope", "password": "a brand new secret"},
+            {"Cookie": mine}
+        );
         this.assertEquals(422, wrong.status);
-        this.assertEquals(401, h.client.post("/auth/password/change", {"current": "correct horse", "password": "a brand new secret"}).status);
-        let changed = h.client.request("POST", "/auth/password/change", {"current": "correct horse", "password": "a brand new secret"}, {"Cookie": mine});
+        this.assertEquals(
+            401,
+            h.client.post("/auth/password/change", {"current": "correct horse", "password": "a brand new secret"}).status
+        );
+        let changed = h.client.request(
+            "POST",
+            "/auth/password/change",
+            {"current": "correct horse", "password": "a brand new secret"},
+            {"Cookie": mine}
+        );
         this.assertEquals(200, changed.status);
         this.assertEquals(401, this.me(other));
         this.assertEquals(401, this.me(mine));
@@ -243,8 +300,13 @@ class AuthFlowsTest extends test.Test {
     func verificationLinkMarksTheAccountVerified(): void {
         let h = this.harness();
         let account = h.addAccount("ada@example.test", "correct horse");
-        string cookie = donor.cookieHeader(donor.setCookies(this.login("ada@example.test", "correct horse")));
-        this.assertEquals(403, h.client.request("GET", "/verified-only", null, {"Cookie": cookie}).status);
+        string cookie = donor.cookieHeader(
+            donor.setCookies(this.login("ada@example.test", "correct horse"))
+        );
+        this.assertEquals(
+            403,
+            h.client.request("GET", "/verified-only", null, {"Cookie": cookie}).status
+        );
         this.assertEquals(401, h.client.get("/verified-only").status);
         this.assertTrue(h.flows.sendVerification(account));
         string link = donor.linkIn(h.sent()[0]["body"] as string);
@@ -254,7 +316,10 @@ class AuthFlowsTest extends test.Test {
         this.assertEquals(200, r.status);
         this.assertEquals("verified", r.json()["status"]);
         this.assertTrue(h.reload(account).verified);
-        this.assertEquals(200, h.client.request("GET", "/verified-only", null, {"Cookie": cookie}).status);
+        this.assertEquals(
+            200,
+            h.client.request("GET", "/verified-only", null, {"Cookie": cookie}).status
+        );
         this.assertFalse(h.flows.sendVerification(h.reload(account)));
     }
 
@@ -275,7 +340,9 @@ class AuthFlowsTest extends test.Test {
         let h = this.harness();
         h.addAccount("ada@example.test", "correct horse");
         this.assertEquals(401, h.client.post("/auth/verify-email/resend", {}).status);
-        string cookie = donor.cookieHeader(donor.setCookies(this.login("ada@example.test", "correct horse")));
+        string cookie = donor.cookieHeader(
+            donor.setCookies(this.login("ada@example.test", "correct horse"))
+        );
         let r = h.client.request("POST", "/auth/verify-email/resend", {}, {"Cookie": cookie});
         this.assertEquals(202, r.status);
         this.assertEquals(1, h.sent().length());
@@ -288,5 +355,71 @@ class AuthFlowsTest extends test.Test {
         h.flows.conn.exec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES ('x', 3)");
         gebweb.migrateAuthFlows(h.conn);
         this.assertEquals(3, h.flows.sessionEpoch("x"));
+    }
+    @test
+    func accountPagesSendNoReferrerUnderTheSecurityHeaders(): void {
+        let h = this.harness();
+        h.addAccount("ada@example.test", "correct horse");
+        dict<string, any> html = {"Accept": "text/html"};
+
+        let form = h.client.get("/auth/login");
+        let failed = h.client.request(
+            "POST",
+            "/auth/login",
+            {"email": "ada@example.test", "password": "no"},
+            html
+        );
+        let forgot = h.client.request(
+            "POST",
+            "/auth/password/forgot",
+            {"email": "ada@example.test"},
+            html
+        );
+        for (i in zrange(5)) {
+            h.client.request(
+                "POST",
+                "/auth/login",
+                {"email": "ada@example.test", "password": "no"},
+                html
+            );
+        }
+        let locked = h.client.request(
+            "POST",
+            "/auth/login",
+            {"email": "ada@example.test", "password": "no"},
+            html
+        );
+
+        this.assertEquals([200, 401, 202, 429], [
+            form.status,
+            failed.status,
+            forgot.status,
+            locked.status,
+        ]);
+        for (r in [form, failed, forgot, locked]) {
+            this.assertEquals("no-referrer", r.header("Referrer-Policy"));
+            this.assertEquals("no-store", r.header("Cache-Control"));
+            this.assertEquals("DENY", r.header("X-Frame-Options"));
+        }
+        this.assertEquals("900", locked.header("Retry-After"));
+    }
+
+    @test
+    func aServedResetFormSendsNoReferrer(): void {
+        let h = this.harness();
+        h.addAccount("ada@example.test", "correct horse");
+        h.client.post("/auth/password/forgot", {"email": "ada@example.test"});
+        string link = donor.linkIn(h.sent()[0]["body"] as string);
+        let server = gebweb.listen(h.app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let form = http.request(base + link).withHeader("Accept", "text/html").send();
+
+            this.assertEquals(200, form.status());
+            this.assertEquals("no-referrer", form.header("Referrer-Policy"));
+        } finally {
+            http.close(server);
+        }
     }
 }

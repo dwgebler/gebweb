@@ -70,7 +70,7 @@ class EndpointSectionsTest extends test.Test {
     }
 
     func endpoints(string extra = ""): string {
-        return "health:\n" + extra + "metrics:\n" + extra + "jwks:\n" + extra + "  keys:\n    keys: []\n";
+        return "health:\n" + extra + "metrics:\n" + extra + "  allowIps: [127.0.0.1]\n" + "jwks:\n" + extra + "  keys:\n    keys: []\n";
     }
 
     @test
@@ -92,7 +92,10 @@ class EndpointSectionsTest extends test.Test {
         let spec = openapi.build(app.info, gebweb.routes(app), app.auth);
         let paths = spec["paths"] as dict<string, any>;
         let readiness = (paths["/readyz"] as dict<string, any>)["get"] as dict<string, any>;
-        this.assertEquals(["200", "503"], (readiness["responses"] as dict<string, any>).keys().sorted());
+        this.assertEquals(
+            ["200", "503"],
+            (readiness["responses"] as dict<string, any>).keys().sorted()
+        );
         this.assertTrue(paths.contains("/metrics"));
         this.assertTrue(paths.contains("/.well-known/jwks.json"));
         this.assertEquals(0, app.ownedResources.length());
@@ -100,9 +103,11 @@ class EndpointSectionsTest extends test.Test {
 
     @test
     func laterCallsReplaceSectionRoutesWithoutDuplicates(): void {
-        let app = this.configured("health:\n  livenessPath: /live\nmetrics: {}\njwks:\n  keys:\n    keys: []\n");
+        let app = this.configured(
+            "health:\n  livenessPath: /live\nmetrics: {}\njwks:\n  keys:\n    keys: []\n"
+        );
         gebweb.useHealth(app, [], {"livenessPath": "/alive"});
-        gebweb.useMetrics(app);
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
         gebweb.useJwks(app, {"keys": []}, {"path": "/keys.json"});
         this.assertEquals(0, pathCount(app, "/live"));
         this.assertEquals(1, pathCount(app, "/alive"));

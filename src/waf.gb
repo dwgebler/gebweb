@@ -19,6 +19,8 @@ import time;
 import url;
 import gebweb.bans as bansmod;
 import gebweb.metrics as metricsmod;
+import gebweb.rejection as rejection;
+import gebweb.request as reqmod;
 
 /** Whether ip is inside cidr (or equal to a bare address); a malformed ip or cidr never matches. */
 export func ipInCidr(string ip, string cidr): bool {
@@ -98,8 +100,14 @@ func wafCheckNames(): list<string> {
 }
 
 let PROTOCOL_FLAGS = [
-    "nullByte", "invalidEncoding", "pathTraversal", "encodedTraversal", "encodedSlash",
-    "pathNormalized", "controlChars", "methodOverride",
+    "nullByte",
+    "invalidEncoding",
+    "pathTraversal",
+    "encodedTraversal",
+    "encodedSlash",
+    "pathNormalized",
+    "controlChars",
+    "methodOverride",
 ];
 
 /** Settings for the protocol checks, resolved once from the `protocol` option. */
@@ -375,8 +383,15 @@ func runCustomChecks(WafRun run, any request, dict<string, callable> checks, lis
                     "value": snippet(value == null ? "" : "${value}"),
                 };
             } else {
-                wafEmit(logger, "[waf] check ${name} failed: unsupported result type ${typeof(result)}");
-                hit = {"rule": name, "target": "checkError", "value": "unsupported result type ${typeof(result)}"};
+                wafEmit(
+                    logger,
+                    "[waf] check ${name} failed: unsupported result type ${typeof(result)}"
+                );
+                hit = {
+                    "rule": name,
+                    "target": "checkError",
+                    "value": "unsupported result type ${typeof(result)}",
+                };
             }
         }
         if (hit != null && run.report(hit as dict<string, any>)) {
@@ -416,6 +431,9 @@ func bodyText(any request): string {
     let b = request["body"] ?? "";
     if (b instanceof string) {
         return b as string;
+    }
+    if (b instanceof bytes) {
+        return bytes.rawString(b as bytes);
     }
     if (b instanceof dict || b instanceof list) {
         return json.stringify(b);
@@ -484,7 +502,10 @@ func scanTarget(WafRun run, WafScanners scanners, string value, string target, l
 }
 
 func targetRules(WafRun run, string spec, list<string> whole): list<string> {
-    return minus(((run.plan["byTarget"] as dict<string, any>).get(spec) ?? []) as list<string>, whole);
+    return minus(
+        ((run.plan["byTarget"] as dict<string, any>).get(spec) ?? []) as list<string>,
+        whole
+    );
 }
 
 /* Signature targets: path, query, body, cookies, then headers. Exclusions that apply to this path exempt fields and headers. */
@@ -527,7 +548,10 @@ func scanForm(WafRun run, WafScanners scanners, string raw, string target, list<
             continue;
         }
         string name = decodeLayer(rawName.replace("+", " "));
-        list<string> rules = minus(unionRules(base, targetRules(run, target + ":" + name, whole)), fields.get(name) ?? []);
+        list<string> rules = minus(
+            unionRules(base, targetRules(run, target + ":" + name, whole)),
+            fields.get(name) ?? []
+        );
         if (!rules.isEmpty() && scanTarget(run, scanners, p.substring(eq + 1, p.length()), target, rules, true)) {
             return true;
         }
@@ -545,14 +569,80 @@ func scanBody(WafRun run, WafScanners scanners, any request, string body, list<s
     if (contentType.contains("application/x-www-form-urlencoded")) {
         return scanForm(run, scanners, body, "body", whole, fields);
     }
-    if ((!fields.isEmpty() || named) && contentType.contains("json")) {
-        return scanJsonBody(run, scanners, request, body, base, whole, fields);
+    if (contentType.contains("multipart/form-data")) {
+        return scanMultipart(run, scanners, request, body, base, whole, fields);
+    }
+    if ((!fields.isEmpty() || named) && looksJson(contentType, body)) {
+        return scanJsonBody(run, scanners, request, body, base, whole, fields, false);
     }
     if (!base.isEmpty() && scanTarget(run, scanners, body, "body", base, false)) {
         return true;
     }
     /* JSON string escapes (<, \/) hide a payload from the raw scan, but the parsed value reaches the handler. */
-    return body.contains("\\") && looksJson(contentType, body) && scanJsonBody(run, scanners, request, body, base, whole, fields);
+    return body.contains("\\") && looksJson(contentType, body) && scanJsonBody(run, scanners, request, body, base, whole, fields, true);
+}
+
+/* The raw text carries every part, files included; field values are scanned as the binder parses them for `body:NAME` rules and decoded parts. */
+func scanMultipart(WafRun run, WafScanners scanners, any request, string body, list<string> base, list<string> whole, dict<string, list<string>> fields): bool {
+    if (!base.isEmpty() && (fields.isEmpty() ? scanTarget(run, scanners, body, "body", base, false) : scanRawParts(run, scanners, request, body, base, fields))) {
+        return true;
+    }
+    list<string> named = minus(namedBodyRules(run, whole, fields), base);
+    bool mayDecode = request["_quotedPrintableParts"] == true && !base.isEmpty();
+    if (named.isEmpty() && !mayDecode) {
+        return false;
+    }
+    dict<string, any> parsed = {};
+    try {
+        parsed = reqmod.parsedMultipart(request.toDict());
+    } catch (Error e) {
+        /* The binder refuses a body it cannot parse; meanwhile its raw text gets every field rule. */
+        return !named.isEmpty() && scanTarget(run, scanners, body, "body", named, false);
+    }
+    list<string> decodedRules = parsed["decoded"] == true ? base : [];
+    for (name, value in parsed["fields"] as dict<string, any>) {
+        list<string> excluded = fields.get(name as string) ?? [];
+        list<string> rules = unionRules(
+            minus(targetRules(run, "body:" + (name as string), whole), unionRules(base, excluded)),
+            minus(decodedRules, excluded)
+        );
+        if (!rules.isEmpty() && scanTarget(run, scanners, value as string, "body", rules, false)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* An excluded field's raw part skips its excluded rules only when it holds exactly the value the app parses for that field. */
+func scanRawParts(WafRun run, WafScanners scanners, any request, string body, list<string> base, dict<string, list<string>> fields): bool {
+    let segments = reqmod.multipartSegments(request.toDict());
+    dict<string, any> values = {};
+    try {
+        values = reqmod.parsedMultipart(request.toDict())["fields"] as dict<string, any>;
+    } catch (Error e) {
+        segments = null;
+    }
+    if (segments == null) {
+        return scanTarget(run, scanners, body, "body", base, false);
+    }
+    for (segment in segments as list<dict<string, string>>) {
+        string name = segment["name"];
+        bool exempt = !name.isEmpty() && fields.contains(name) && values.get(name) == segment["content"];
+        list<string> rules = exempt ? minus(base, fields[name]) : base;
+        if (!rules.isEmpty() && scanTarget(run, scanners, segment["text"], "body", rules, false)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func isMultipart(string contentType): bool {
+    return contentType.lower().contains("multipart/form-data");
+}
+
+func declaresParsedBody(string contentType): bool {
+    string media = contentType.split(";")[0].trim().lower();
+    return media == "application/json" || media.endsWith("+json") || media == "application/x-www-form-urlencoded";
 }
 
 func looksJson(string contentType, string body): bool {
@@ -563,16 +653,64 @@ func looksJson(string contentType, string body): bool {
     return lead.startsWith("{") || lead.startsWith("[");
 }
 
-func scanJsonBody(WafRun run, WafScanners scanners, any request, string body, list<string> base, list<string> whole, dict<string, list<string>> fields): bool {
+func scanJsonBody(WafRun run, WafScanners scanners, any request, string body, list<string> base, list<string> whole, dict<string, list<string>> fields, bool baseScanned): bool {
     let parsed = request["body"];
-    if (parsed instanceof string) {
+    if (parsed instanceof string || parsed instanceof bytes) {
         try {
-            parsed = json.parse(parsed as string);
+            parsed = json.parse(body, scanJsonOptions(run, request));
         } catch (Error e) {
-            return !base.isEmpty() && scanTarget(run, scanners, body, "body", base, false);
+            /* Malformed, or over maxBodyValues or maxScanValues: scan the raw text and its unescaped text instead. */
+            list<string> named = namedBodyRules(run, whole, fields);
+            list<string> all = unionRules(base, named);
+            list<string> rules = baseScanned ? minus(named, base) : all;
+            if (!rules.isEmpty() && scanTarget(run, scanners, body, "body", rules, false)) {
+                return true;
+            }
+            return !all.isEmpty() && body.contains("\\") && scanTarget(run, scanners, unescapeJsonText(body), "body", all, false);
         }
     }
     return scanJsonValue(run, scanners, parsed, base, whole, "", fields);
+}
+
+/* Decodes every JSON string escape in one string parse, so the cost stays linear in the body; malformed escapes are kept as text. */
+func unescapeJsonText(string body): string {
+    string t = re.replace("[\\x00-\\x1f]", " ", body).replace("\\\\", "\u{1}");
+    t = re.replace("\\\\u([0-9A-Fa-f]{4})", "\u{2}$1", t).replace("\\u", "\u{1}u");
+    t = re.replace("\\\\([^\"/bfnrt]|$)", "\u{1}$1", t);
+    t = t.replace("\\\"", "\u{3}").replace("\"", "\\\"").replace("\u{3}", "\\\"");
+    t = t.replace("\u{2}", "\\u").replace("\u{1}", "\\\\");
+    try {
+        return json.parse("\"" + t + "\"") as string;
+    } catch (Error e) {
+        return body;
+    }
+}
+
+/* The decoded walk costs per value, so the WAF parses within its own budget as well as the request's. */
+func scanJsonOptions(WafRun run, any request): dict<string, any> {
+    let opts = reqmod.bodyJsonOptions(request);
+    int limit = (opts["maxValues"] ?? 0) as int;
+    if (run.maxScanValues > 0 && (limit == 0 || run.maxScanValues < limit)) {
+        return {"maxValues": run.maxScanValues};
+    }
+    return opts;
+}
+
+/* Every `body:NAME` rule, less the exclusions of the fields on its path. */
+func namedBodyRules(WafRun run, list<string> whole, dict<string, list<string>> fields): list<string> {
+    list<string> out = [];
+    for (spec in (run.plan["byTarget"] as dict<string, any>).keys()) {
+        string s = spec as string;
+        if (!s.startsWith("body:")) {
+            continue;
+        }
+        list<string> excluded = whole;
+        for (segment in s.substring(5, s.length()).split(".")) {
+            excluded = unionRules(excluded, fields.get(segment as string) ?? []);
+        }
+        out = unionRules(out, targetRules(run, s, excluded));
+    }
+    return out;
 }
 
 /* Keys are scanned with their parent's rules; `body:key` and `body:dotted.path` targets add rules for a subtree and an excluded field drops them. */
@@ -601,7 +739,10 @@ func scanJsonValue(WafRun run, WafScanners scanners, any value, list<string> rul
         list<string> childExcluded = unionRules(excluded, fields.get(key) ?? []);
         list<string> childRules = unionRules(rules, targetRules(run, "body:" + key, childExcluded));
         if (childPath != key) {
-            childRules = unionRules(childRules, targetRules(run, "body:" + childPath, childExcluded));
+            childRules = unionRules(
+                childRules,
+                targetRules(run, "body:" + childPath, childExcluded)
+            );
         }
         if (scanJsonValue(run, scanners, d[key], minus(childRules, childExcluded), childExcluded, childPath, fields)) {
             return true;
@@ -666,7 +807,10 @@ func scanHeaders(WafRun run, WafScanners scanners, dict<string, any> h, list<str
     }
     for (k in h.keys()) {
         string lower = (k as string).lower();
-        list<string> rules = unionRules(lower == "cookie" ? [] : base, targetRules(run, "header:" + lower, whole));
+        list<string> rules = unionRules(
+            lower == "cookie" ? [] : base,
+            targetRules(run, "header:" + lower, whole)
+        );
         rules = minus(rules, headerRules.get(lower) ?? []);
         if (rules.isEmpty()) {
             continue;
@@ -688,6 +832,7 @@ class WafPolicy {
     list<string> blockedHeaders;
     int maxBody;
     int maxScan;
+    int maxScanValues;
     WafProtocol protocol;
     WafScanners scanners;
     list<WafExclusion> exclusions;
@@ -709,6 +854,7 @@ class WafPolicy {
         this.blockedHeaders = blockedHeaders;
         this.maxBody = maxBody;
         this.maxScan = maxScan;
+        this.maxScanValues = 0;
         this.protocol = protocol;
         this.scanners = scanners;
         this.exclusions = exclusions;
@@ -752,16 +898,27 @@ class WafPolicy {
 
     /** The @Waf policy of the route the router would serve (static segments before parameters, then mount order), or -1. */
     func routeFor(string method, string path): int {
+        let best = this.served(method, path);
+        if (best == null || (best as WafRoute).link.isEmpty()) {
+            return -1;
+        }
+        return this.routeIds.get((best as WafRoute).link) ?? -1;
+    }
+
+    func served(string method, string path): ?WafRoute {
         ?WafRoute best = null;
         for (route in this.mounted) {
             if (route.serves(method, path) && (best == null || route.key < (best as WafRoute).key)) {
                 best = route;
             }
         }
-        if (best == null || (best as WafRoute).link.isEmpty()) {
-            return -1;
-        }
-        return this.routeIds.get((best as WafRoute).link) ?? -1;
+        return best;
+    }
+
+    /** Whether the route the router would serve binds the request body, or a multipart body's fields; false when the WAF was not given the app's routes. */
+    func bindsBody(string method, string path, bool multipart): bool {
+        let best = this.served(method, path);
+        return best != null && (best as WafRoute).bindsBody != null && ((best as WafRoute).bindsBody as callable)(multipart) == true;
     }
 }
 
@@ -772,21 +929,25 @@ class WafRoute {
     list<string> segments;
     string key;
     string link;
+    ?callable bindsBody;
 
-    func WafRoute(int id, string method, string pattern, string link = "") {
+    func WafRoute(int id, string method, string pattern, string link = "", ?callable bindsBody = null) {
         this.id = id;
         this.link = link;
+        this.bindsBody = bindsBody;
         string m = method.upper();
         this.methods = m == "GET" ? ["GET", "HEAD"] : [m];
-        this.segments = trimmedPath(pattern).split("/");
-        this.key = this.segments.map(func(string s): string { return isParamSegment(s) ? "1" : "0"; }).join("");
+        this.segments = routeSegments(pattern);
+        this.key = this.segments.map(func(string s): string { return isParamSegment(s) ? "1" : "0"; }).join(
+            ""
+        );
     }
 
     func serves(string method, string path): bool {
         if (!this.methods.contains(method)) {
             return false;
         }
-        let parts = trimmedPath(path).split("/");
+        let parts = routeSegments(path);
         if (parts.length() != this.segments.length()) {
             return false;
         }
@@ -804,8 +965,10 @@ func isParamSegment(string s): bool {
     return s.startsWith(":") || (s.startsWith("{") && s.endsWith("}"));
 }
 
-func trimmedPath(string path): string {
-    return path.length() > 1 && path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
+/* Split as the router splits, so `@Controller("/")` + `/import` matches `/import`. */
+func routeSegments(string path): list<string> {
+    string inner = path.trim("/");
+    return inner.isEmpty() ? [] : inner.split("/");
 }
 
 func requestHeaders(any request): dict<string, any> {
@@ -823,6 +986,7 @@ func wafEvaluate(any request, string ip, WafPolicy policy): WafRun {
     string method = ((request.method() ?? "GET") as string).upper();
     int route = policy.routes.isEmpty() ? -1 : policy.routeFor(method, path);
     let run = WafRun(policy.planFor(path, method, ip, route), policy.defaultAction);
+    run.maxScanValues = policy.maxScanValues;
     if (!ip.isEmpty() && run.on("denyIp") && policy.denyIps.contains(ip)) {
         if (run.report({"rule": "denyIp", "target": "ip", "value": ip})) {
             return run;
@@ -873,8 +1037,11 @@ func wafEvaluate(any request, string ip, WafPolicy policy): WafRun {
     if (policy.maxScan > 0 && body.length() * 4 > policy.maxScan) {
         int scanBytes = (body as bytes).length();
         if (scanBytes > policy.maxScan) {
+            /* An unscanned body the app would parse or bind reaches the handler unchecked, so it blocks in every mode unless configured. */
+            string ctype = (request.header("Content-Type") ?? "") as string;
+            bool parsedBody = declaresParsedBody(ctype) || policy.bindsBody(method, path, isMultipart(ctype));
             body = "";
-            if (run.on("scanLimit") && run.report({"rule": "scanLimit", "target": "body", "value": "${scanBytes}"})) {
+            if (run.on("scanLimit") && run.report({"rule": "scanLimit", "target": "body", "value": "${scanBytes}"}, parsedBody ? "block" : "log")) {
                 return run;
             }
         }
@@ -1107,6 +1274,7 @@ class WafRun {
     list<string> reported;
     list<dict<string, any>> reports;
     ?dict<string, any> blocked;
+    int maxScanValues;
 
     func WafRun(dict<string, any> plan, string defaultAction) {
         this.plan = plan;
@@ -1114,19 +1282,20 @@ class WafRun {
         this.reported = [];
         this.reports = [];
         this.blocked = null;
+        this.maxScanValues = 0;
     }
 
     func on(string rule): bool {
         return !this.reported.contains(rule) && !(this.plan["skip"] as list<string>).contains(rule);
     }
 
-    func report(dict<string, any> hit): bool {
+    func report(dict<string, any> hit, ?string fallback = null): bool {
         string rule = hit["rule"] as string;
         if (this.reported.contains(rule)) {
             return false;
         }
         this.reported.push(rule);
-        hit["action"] = ((this.plan["actions"] as dict<string, any>).get(rule) ?? this.defaultAction) as string;
+        hit["action"] = ((this.plan["actions"] as dict<string, any>).get(rule) ?? fallback ?? this.defaultAction) as string;
         if (hit["action"] == "block") {
             this.blocked = hit;
             return true;
@@ -1205,14 +1374,6 @@ func compileActions(string label, any raw, list<string> known): dict<string, str
         out[name] = v as string;
     }
     return out;
-}
-
-/* An oversized body is a resource limit rather than an attack, so it only logs unless configured. */
-func withScanLimitAction(dict<string, string> actions): dict<string, string> {
-    if (!actions.contains("scanLimit")) {
-        actions["scanLimit"] = "log";
-    }
-    return actions;
 }
 
 func ruleNames(string label, dict<string, any> entry, string key, list<string> known): list<string> {
@@ -1425,15 +1586,19 @@ func compileScopes(any raw, list<string> sets, list<string> checks, list<string>
         for (c in checks) {
             selectable.push(c as string);
         }
-        out.push(WafScope(
-            normalizedPaths("waf: scopes", optionStrings("waf: scopes", entry, "paths")),
-            optionStrings("waf: scopes", entry, "methods").map(func(string m): string { return m.upper(); }),
-            entry.contains("ips") ? optionIpSet("waf: scopes", entry, "ips") : null,
-            ruleNames("waf: scopes", entry, "skip", known),
-            entry.contains("rules") ? ruleNames("waf: scopes", entry, "rules", selectable) : null,
-            entry.contains("targets") ? compileTargets("waf: scopes targets", entry["targets"], sets) : {},
-            entry.contains("actions") ? compileActions("waf: scopes actions", entry["actions"], known) : {}
-        ));
+        out.push(
+            WafScope(
+                normalizedPaths("waf: scopes", optionStrings("waf: scopes", entry, "paths")),
+                optionStrings("waf: scopes", entry, "methods").map(
+                    func(string m): string { return m.upper(); }
+                ),
+                entry.contains("ips") ? optionIpSet("waf: scopes", entry, "ips") : null,
+                ruleNames("waf: scopes", entry, "skip", known),
+                entry.contains("rules") ? ruleNames("waf: scopes", entry, "rules", selectable) : null,
+                entry.contains("targets") ? compileTargets("waf: scopes targets", entry["targets"], sets) : {},
+                entry.contains("actions") ? compileActions("waf: scopes actions", entry["actions"], known) : {}
+            )
+        );
     }
     return out;
 }
@@ -1591,11 +1756,35 @@ func exclusionView(list<WafExclusion> exclusions, string path, int route): ?Excl
 export const int MAX_SECONDS = 315360000;
 export const int MAX_COUNT = 1000000;
 export const int MAX_BYTES = 1099511627776;
+export const int DEFAULT_MAX_SCAN_VALUES = 5000;
 
 let WAF_OPTIONS = [
-    "actions", "allowIps", "allowedMethods", "ban", "bans", "blockUserAgents", "blockedHeaders",
-    "blocklist", "customChecks", "denyIps", "exclusions", "keyFn", "logger", "maxBodyBytes",
-    "maxScanBytes", "message", "metrics", "mode", "onBlock", "protocol", "routes", "ruleSets", "rules", "scopes", "targets",
+    "actions",
+    "allowIps",
+    "allowedMethods",
+    "ban",
+    "bans",
+    "blockUserAgents",
+    "blockedHeaders",
+    "blocklist",
+    "customChecks",
+    "denyIps",
+    "exclusions",
+    "keyFn",
+    "logger",
+    "maxBodyBytes",
+    "maxScanBytes",
+    "maxScanValues",
+    "message",
+    "metrics",
+    "mode",
+    "onBlock",
+    "protocol",
+    "routes",
+    "ruleSets",
+    "rules",
+    "scopes",
+    "targets",
 ];
 
 /** Raises ValueError when opts would be rejected by waf(opts); `deferNames` accepts rule names that code may add before startup. */
@@ -1668,7 +1857,11 @@ func countMatch(any lookup, dict<string, any> hit): void {
     }
     let config = (lookup as callable)() as ?metricsmod.MetricsConfig;
     if (config != null) {
-        list<string> labels = [hit["rule"] as string, hit["target"] as string, hit["action"] as string];
+        list<string> labels = [
+            hit["rule"] as string,
+            hit["target"] as string,
+            hit["action"] as string,
+        ];
         (config as metricsmod.MetricsConfig).counters.incr(
             "waf|" + labels.map(func(string l): string { return l.replace("|", "_"); }).join("|")
         );
@@ -1725,16 +1918,30 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
         active,
         checkNames,
         opts.contains("targets") ? compileTargets("waf: targets", opts["targets"], setNames) : {},
-        withScanLimitAction(opts.contains("actions") ? compileActions("waf: actions", opts["actions"], known) : {})
+        opts.contains("actions") ? compileActions("waf: actions", opts["actions"], known) : {}
     );
     list<WafScope> scopes = opts.contains("scopes") ? compileScopes(opts["scopes"], setNames, declaredChecks, known) : [];
     let allowSet = optionIpSet("waf", opts, "allowIps");
     let denySet = optionIpSet("waf", opts, "denyIps");
-    list<string> blockUa = optionStrings("waf", opts, "blockUserAgents").map(func(string v): string { return v.lower(); });
-    list<string> allowedMethods = optionStrings("waf", opts, "allowedMethods").map(func(string v): string { return v.upper(); });
-    list<string> blockedHeaders = optionStrings("waf", opts, "blockedHeaders").map(func(string v): string { return v.lower(); });
+    list<string> blockUa = optionStrings("waf", opts, "blockUserAgents").map(
+        func(string v): string { return v.lower(); }
+    );
+    list<string> allowedMethods = optionStrings("waf", opts, "allowedMethods").map(
+        func(string v): string { return v.upper(); }
+    );
+    list<string> blockedHeaders = optionStrings("waf", opts, "blockedHeaders").map(
+        func(string v): string { return v.lower(); }
+    );
     int maxBody = optionInt("waf", opts, "maxBodyBytes", 0, 0, MAX_BYTES);
-    int maxScan = optionInt("waf", opts, "maxScanBytes", 1048576, 0, MAX_BYTES);
+    int maxScan = optionInt("waf", opts, "maxScanBytes", 262144, 0, MAX_BYTES);
+    int maxScanValues = optionInt(
+        "waf",
+        opts,
+        "maxScanValues",
+        DEFAULT_MAX_SCAN_VALUES,
+        0,
+        1000000000
+    );
     string mode = optionString("waf", opts, "mode", "block");
     if (!ACTIONS.contains(mode)) {
         throw ValueError("waf: mode must be \"block\", \"log\" or \"count\", not \"${mode}\"");
@@ -1767,10 +1974,19 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
         scopes,
         mode
     );
+    policy.maxScanValues = maxScanValues;
     if (routeFeed != null) {
         (routeFeed as callable)(func(dict<string, any> entry): void {
             if (entry["mounted"] == true) {
-                policy.mounted.push(WafRoute(-1, entry["method"] as string, entry["path"] as string, entry["key"] as string));
+                policy.mounted.push(
+                    WafRoute(
+                        -1,
+                        entry["method"] as string,
+                        entry["path"] as string,
+                        entry["key"] as string,
+                        entry["bindsBody"] as ?callable
+                    )
+                );
             } else {
                 addRoutePolicy(policy, entry, sets, setNames, declaredChecks, known, active);
             }
@@ -1800,6 +2016,7 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
         }
 
         if (checksBans && !banKey.isEmpty() && registry.isBanned(banKey)) {
+            rejection.reject(request, "waf", "banned", 403);
             return wafForbidden(message);
         }
 
@@ -1816,11 +2033,22 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
         /* A broken custom check must not ban every client it fails on. */
         if (banOpt != null && !banKey.isEmpty() && ruleHit["target"] != "checkError") {
             let ban = banOpt as dict<string, any>;
-            let started = registry.offend(banKey, "waf", ruleHit["rule"] as string, ban["threshold"] as int, ban["windowSeconds"] as int, ban["banSeconds"] as int);
+            let started = registry.offend(
+                banKey,
+                "waf",
+                ruleHit["rule"] as string,
+                ban["threshold"] as int,
+                ban["windowSeconds"] as int,
+                ban["banSeconds"] as int
+            );
             if (started != null) {
-                wafEmit(logger, "[waf] ban ip=" + logValue(banKey) + " rule=" + logValue(ruleHit["rule"] as string) + " offences=${(started as dict<string, any>)["hits"]} seconds=${ban["banSeconds"]}");
+                wafEmit(
+                    logger,
+                    "[waf] ban ip=" + logValue(banKey) + " rule=" + logValue(ruleHit["rule"] as string) + " offences=${(started as dict<string, any>)["hits"]} seconds=${ban["banSeconds"]}"
+                );
             }
         }
+        rejection.reject(request, "waf", "blocked", 403, ruleHit["rule"] as string);
         return wafForbidden(message);
     };
 }

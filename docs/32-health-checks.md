@@ -80,7 +80,7 @@ io.println(response.status);
 io.println(body["status"]);
 io.println(checks["database"]["status"]);
 io.println(checks["queue"]["status"]);
-io.println(checks["database"]["details"]["dependency"]);
+io.println(checks["database"].contains("details"));
 io.println(checks.contains("process"));
 site_probes.queueState.set("queueReady", true);
 io.println(client.get("/readyz").status);
@@ -92,7 +92,7 @@ io.println(client.get("/readyz").status);
 fail
 ok
 fail
-database
+false
 false
 200
 ```
@@ -138,9 +138,9 @@ Return a `bool` or `gebweb.ProbeResult`:
 
 Other returned values are currently treated as passing; do not rely on a
 missing/incorrect return type to fail a check. Throwing an `Error` becomes a
-failed check whose message is the exception message. Avoid exposing raw
-connection strings, tokens or upstream error bodies: return a safe diagnostic
-as the database probe does above.
+failed check whose message is the exception message. Messages and details
+appear in the response only when `GEBWEB_ENV` is `dev` or `test`; see
+[Response shape](#response-shape).
 
 Probes run sequentially, each through an asynchronous task with its own wait
 timeout. One failure does not skip the remaining probes. The endpoint's total
@@ -154,9 +154,18 @@ repeated health polling must not accumulate permanently blocked work.
 ## Response shape
 
 Each matching check has `status` (`"ok"` or `"fail"`) and integer
-`duration_ms`. Nonempty `message` and `details` are included when supplied.
+`duration_ms`. A nonempty `message` and nonempty `details` are included only
+when `GEBWEB_ENV` is `dev` or `test`. In any other environment, including an
+unset `GEBWEB_ENV`, the response carries no messages and no details, and each
+failing check with a message or details is logged at `warn` as
+`health check <name> failed: <message>` (or `health check <name> failed`
+when the message is empty), with `check` and `message` fields and a `details`
+field when the check supplied details. A passing check's message and details
+are not logged.
+
 Timings vary, so this example asserts stable fields rather than exact JSON
-with a guessed duration. Its probe class is declared in the program itself:
+with a guessed duration. It runs without `GEBWEB_ENV`, so the message is left
+out. Its probe class is declared in the program itself:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
@@ -183,7 +192,7 @@ let check = (body["checks"] as dict<string, any>)["dependency"] as dict<string, 
 io.println(response.status);
 io.println(body["status"]);
 io.println(check["status"]);
-io.println(check["message"]);
+io.println(check.contains("message"));
 io.println(check["duration_ms"] instanceof int);
 ```
 
@@ -191,12 +200,13 @@ io.println(check["duration_ms"] instanceof int);
 503
 fail
 fail
-Dependency unavailable
+false
 true
 ```
 
-A timed-out check also has `status: "fail"`, with its timeout error message;
-there is no separate `"timeout"` status in this response contract.
+A timed-out check also has `status: "fail"`, with its timeout error message
+in dev and test; there is no separate `"timeout"` status in this response
+contract.
 
 ## Liveness vs readiness
 
@@ -208,14 +218,14 @@ Readiness can check the dependencies essential to serving your traffic.
 Health routes run through app middleware. An app-wide login gate, required
 tenant resolver or rate limit can reject a monitor before probes run. Decide
 which endpoints monitors may reach and configure those gates/network access
-accordingly. Probe details may reveal internal state; expose only diagnostics
-appropriate for their audience. See [Middleware](09-middleware.md),
+accordingly. In `dev` and `test`, probe messages and details are sent and
+may reveal internal state. See [Middleware](09-middleware.md),
 [Multi-tenancy](31-multi-tenancy.md) and [Security](27-security.md).
 
 ## The ops bundle
 
 The `ops` section mounts both the health and the metrics endpoints. It takes
-the health paths and the metrics `path`:
+the health paths and the metrics `path`, `token` and `allowIps`:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
@@ -223,6 +233,7 @@ ops:
   livenessPath: /live
   readinessPath: /ready
   path: /observe
+  allowIps: [127.0.0.1]
 ```
 
 <!-- doctest:run -->
@@ -258,7 +269,8 @@ route templates rather than per-record paths:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
-metrics: {}
+metrics:
+  allowIps: [127.0.0.1]
 ```
 
 <!-- doctest:run -->
@@ -305,6 +317,7 @@ true
 | `gebweb_http_requests_total{method,route,status}` | Completed controller-adapter responses by status. |
 | `gebweb_http_request_duration_milliseconds_sum` / `_count` | Adapter duration totals/counts per method and route. |
 | `gebweb_http_requests_in_flight` | Controller adapters currently executing. |
+| `gebweb_rejections_total{source,code}` | Refused requests by [source and code](09-middleware.md#finding-out-why-a-request-was-refused), one per request; absent until the first. After 200 different pairs, new ones count as `other`. |
 
 These counters belong to one app instance/process and reset with it. They are
 not a count of every incoming connection/request: unknown routes, static
@@ -313,7 +326,30 @@ not run these controller adapters. Status/duration are measured at the adapter
 boundary, before any later app response middleware changes. Streaming response
 lifetimes are not represented by the adapter's duration.
 
-Protect `/metrics` at the proxy or with app middleware when it is internal.
+### Who may read metrics
+
+| Option | Effect |
+|--------|--------|
+| `token` | A request with `Authorization: Bearer <token>` may read the endpoint; others get 401. |
+| `allowIps` | IP addresses and CIDR ranges that may read it without a token; others get 403, or 401 when `token` is also set. |
+
+A request is admitted when its client IP is in `allowIps` or it carries the
+token. When `GEBWEB_ENV` is not `dev` or `test`, a `metrics` or `ops` section
+(or `useMetrics` / `useOps` call) without `token` or `allowIps` does not mount
+the endpoint, and startup logs a warning naming the path. In `dev` and `test`
+the endpoint without either option answers every client. The health probes
+are not affected: `/healthz` and `/readyz` answer every client.
+
+```yaml
+metrics:
+  token: "%env(METRICS_TOKEN)%"
+  allowIps: [10.0.0.0/8]
+```
+
+The client IP is the one described in
+[Client identity](27a-waf.md#client-identity); behind a proxy, configure
+`server.trustedProxies`.
+
 Choose monitoring frequency and probe deadlines together to avoid turning
 observability into a dependency load generator.
 
@@ -395,7 +431,7 @@ options replaces the section. See
 | `@HealthCheck(name: ..., kind: ..., timeout: ...)` | Mark a no-argument probe method. |
 | `gebweb.ProbeResult(ok, message = "", details = {})` | Structured result type. |
 | `gebweb.passing(message = "")` / `gebweb.failing(message)` | Result conveniences. |
-| `gebweb.useMetrics(app, opts = {})` | Mount per-controller-route metrics. |
+| `gebweb.useMetrics(app, opts = {})` | Mount per-controller-route metrics; `opts`: `path`, `token`, `allowIps`. |
 | `gebweb.useOps(app, instances = [], opts = {})` | Install health and metrics endpoints. |
 | `gebweb.shutdown(app, opts = {})` | Drain/shut down; return whether shutdown completed cleanly. |
 | `gebweb.isDraining(app)` | Read the app's drain state. |

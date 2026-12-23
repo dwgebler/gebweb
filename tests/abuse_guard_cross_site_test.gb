@@ -1,0 +1,75 @@
+/**
+ * @title The abuse guard counts cross-site probes
+ * @summary A probe marked `Sec-Fetch-Site: cross-site` counts toward a ban;
+ * a subresource load (`Sec-Fetch-Mode: no-cors` with `Sec-Fetch-Dest: image`
+ * and the like) still does not.
+ */
+import test;
+import gebweb;
+import gebweb.middleware as mw;
+
+class Pages {
+    @Get("/ok")
+    func ok(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func byClientId(gebweb.Request request): string {
+    return (request.header("X-Client-Id") ?? "") as string;
+}
+
+class AbuseGuardCrossSiteTest extends test.Test {
+    func client(): gebweb.TestClient {
+        let app = gebweb.app([Pages()]);
+        gebweb.before(app, mw.abuseGuard({"keyFn": byClientId}));
+        return gebweb.TestClient(app);
+    }
+
+    @test
+    func crossSiteProbesCountTowardABan(): void {
+        let client = this.client();
+        dict<string, string> headers = {"X-Client-Id": "scanner", "Sec-Fetch-Site": "cross-site"};
+
+        list<int> statuses = [];
+        for (path in ["/.env", "/wp-admin", "/.git/config", "/ok"]) {
+            statuses.push(client.request("GET", path, null, headers).status);
+        }
+
+        this.assertEquals([404, 404, 403, 403], statuses);
+    }
+
+    @test
+    func crossSiteNavigationsAndFetchesCount(): void {
+        let client = this.client();
+
+        list<int> statuses = [];
+        for (dest in ["document", "empty", "iframe"]) {
+            statuses.push(client.request("GET", "/.env", null, {
+                "X-Client-Id": "nav",
+                "Sec-Fetch-Site": "cross-site",
+                "Sec-Fetch-Dest": dest,
+            }).status);
+        }
+
+        this.assertEquals([404, 404, 403], statuses);
+    }
+
+    @test
+    func crossSiteSubresourceLoadsStillDoNotCount(): void {
+        let client = this.client();
+
+        list<int> statuses = [];
+        for (i in 1..5) {
+            statuses.push(client.request("GET", "/.env", null, {
+                "X-Client-Id": "visitor",
+                "Sec-Fetch-Site": "cross-site",
+                "Sec-Fetch-Dest": "image",
+                "Sec-Fetch-Mode": "no-cors",
+            }).status);
+        }
+        statuses.push(client.request("GET", "/ok", null, {"X-Client-Id": "visitor"}).status);
+
+        this.assertEquals([404, 404, 404, 404, 404, 200], statuses);
+    }
+}

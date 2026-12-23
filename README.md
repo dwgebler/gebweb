@@ -17,7 +17,7 @@ worker loop.
 
 ## Status
 
-Version 1.18.0. Stable public API. Requires Geblang 1.53.2 or later.
+Version 1.19.0. Stable public API. Requires Geblang 1.54.0 or later.
 
 ## Install
 
@@ -31,11 +31,11 @@ worker). They install independently.
 Add the package as a dependency of your project:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.18.0
+geblang install github.com/dwgebler/gebweb@v1.19.0
 ```
 
 Use `@latest` to track the newest release tag, or pin to a
-specific version (e.g. `@v1.18.0`).
+specific version (e.g. `@v1.19.0`).
 
 Then `import gebweb;` from your code. This is all you need to write
 and run Gebweb applications via `geblang src/main.gb` or
@@ -52,7 +52,7 @@ Or build it from this repo's Go source, one of:
 
 ```sh
 # Easiest: install straight from the module path.
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.18.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.19.0
 ```
 
 ```sh
@@ -66,7 +66,7 @@ sudo install -m 0755 gebweb /usr/local/bin/gebweb
 Verify:
 
 ```sh
-gebweb --version    # gebweb 1.18.0
+gebweb --version    # gebweb 1.19.0
 gebweb --help       # list subcommands
 ```
 
@@ -101,7 +101,7 @@ gebweb new myapp                  # interactive
 gebweb new myapp --type api --db postgres --yes
 
 cd myapp
-geblang install github.com/dwgebler/gebweb@v1.18.0
+geblang install github.com/dwgebler/gebweb@v1.19.0
 gebweb dev                        # hot-reloading dev server
 geblang test tests/               # run the generated TestClient suite
 ```
@@ -241,6 +241,47 @@ Or disable them via the environment with `GEBWEB_DOCS=off` or by leaving
 `GEBWEB_ENV` unset or `production`. To keep the routes but require authentication, use
 `gebweb.useDocsAuth(app, guard)`. Pass a controller list to `gebweb.app([...])`
 only to register controllers explicitly instead of by discovery.
+
+## Secure by default
+
+Every Gebweb app sends browser security headers on every response, with no
+configuration: `X-Content-Type-Options`, `X-Frame-Options: DENY`, a
+`Referrer-Policy`, a baseline Content-Security-Policy with a fresh script
+nonce for each request (available to templates as `cspNonce`), and HSTS on
+HTTPS requests outside development. The rest is one setting away:
+
+- **Per-route policies**: `security.routes` in `config/services.yaml` maps
+  path prefixes to their own header settings, and `@Security({...})` does
+  the same on a controller or handler; each is merged over the app-wide
+  policy. See [Security](docs/27-security.md#per-route-policies).
+- **Request body limits**: bodies are capped at 10 MiB, and bodies parsed as
+  JSON or URL-encoded forms at 1 MiB, by default; tune them app-wide or per
+  route with `@MaxBody`. See
+  [Request body limits](docs/27-security.md#request-body-limits).
+- **Web application firewall**: a `waf` section inspects requests for attack
+  payloads and protocol anomalies, with a `log` mode for tuning before you
+  switch it to `block`, and an `abuseGuard` section bans clients that probe
+  for files and admin panels. See [Web application firewall](docs/27a-waf.md).
+- **CSRF protection**: a `csrf` section requires a token on controller and
+  resource routes for every method except GET, HEAD, OPTIONS and TRACE,
+  unless the route is marked `@CsrfExempt`. See [CSRF](docs/23-csrf.md).
+
+The [Security overview](docs/27-security-overview.md) lists what is protected
+by default, attack by attack, with a production checklist.
+
+## Performance
+
+Gebweb and Geblang make a fast combination for busy sites and APIs: one
+process serves many requests at once, sharing the app, its services and its
+database pool. On our test machine, with the server limited to
+`GOMAXPROCS=4`, a small Gebweb app serving a JSON route (`/json/7`) with the
+default security headers handled about 14,100 requests per second at both 16
+and 64 concurrent connections (average of three rounds). The same app with
+the WAF inspecting every request handled about 8,100 to 8,500 requests per
+second. The security headers are applied natively, at about 2 microseconds
+per request. The test apps and load generator are in the
+[Geblang repository](https://github.com/dwgebler/geblang) under
+`benchmarks/web`.
 
 ## What you get
 

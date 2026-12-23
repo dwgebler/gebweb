@@ -1,0 +1,39 @@
+/**
+ * @title Server answers before the app
+ * @summary The 400 the server sends for an encoded traversal in the path
+ * reaches the client before the app, with `nosniff` but without the app's
+ * other security headers, as the security overview states.
+ */
+import http;
+import test;
+import gebweb;
+
+@Controller("/users")
+class ServerAnswersController {
+    @Get("/{id}/delete")
+    func remove(string id): string {
+        return "removed ${id}";
+    }
+}
+
+class SecurityServerAnswersTest extends test.Test {
+    @test
+    func anEncodedTraversalGetsTheServer400WithOnlyNosniff(): void {
+        let app = gebweb.app([ServerAnswersController()], {"docs": false});
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let refused = http.get(base + "/users/%2E%2E/delete");
+            let served = http.get(base + "/users/7/delete");
+
+            this.assertEquals(400, refused.status());
+            this.assertContains(refused.body(), "invalid request path");
+            this.assertEquals("nosniff", refused.header("X-Content-Type-Options"));
+            this.assertNull(refused.header("X-Frame-Options"));
+            this.assertEquals([200, "DENY"], [served.status(), served.header("X-Frame-Options")]);
+        } finally {
+            http.close(server);
+        }
+    }
+}

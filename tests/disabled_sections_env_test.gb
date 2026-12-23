@@ -1,0 +1,173 @@
+/**
+ * @title Disabled sections are not resolved
+ * @summary A section whose `enabled` is false is not read beyond the switch:
+ * an unset variable in its other keys does not fail startup and the feature
+ * stays off. An enabled section still fails on the unset variable, and
+ * `enabled` itself can come from the environment.
+ */
+import test;
+import io;
+import sys;
+import gebweb;
+
+class Api {
+    @Get("/items")
+    func items(): string {
+        return "items";
+    }
+}
+
+let UNSET = "GEBWEB_TEST_DISABLED_SECTION_UNSET";
+let SWITCH = "GEBWEB_TEST_DISABLED_SECTION_ON";
+let ORIGIN = "GEBWEB_TEST_DISABLED_SECTION_ORIGIN";
+let SITE = "https://app.example";
+
+let SECTIONS = {
+    "cors": "origin",
+    "rateLimit": "message",
+    "waf": "mode",
+    "abuseGuard": "message",
+    "server": "onOverload",
+    "tenant": "resolver",
+    "docsAuth": "guard",
+    "oidc": "stateSecret",
+    "permissions": "extractor",
+    "roleExtractor": "extractor",
+    "userScope": "extractor",
+    "auth": "user",
+    "auth_flows": "provider",
+    "mcp": "provider",
+    "health": "livenessPath",
+};
+
+class DisabledSectionsEnvTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-disabled-sections-");
+        sys.unsetenv(UNSET);
+        sys.unsetenv(SWITCH);
+        sys.unsetenv(ORIGIN);
+    }
+
+    func tearDown(): void {
+        sys.unsetenv(SWITCH);
+        sys.unsetenv(ORIGIN);
+        io.remove(this.dir);
+    }
+
+    func section(string name, string enabled): string {
+        return name + ":\n  enabled: " + enabled + "\n  " + (SECTIONS[name] as string) + ": \"%env(" + UNSET + ")%\"\n";
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Api], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func startError(string yaml): string {
+        try {
+            let app = this.configured(yaml);
+            gebweb.TestClient(app).get("/items");
+        } catch (Error error) {
+            return error.message;
+        }
+        return "started";
+    }
+
+    func origin(gebweb.GebwebApp app): any {
+        return gebweb.TestClient(app).request("GET", "/items", null, {"Origin": SITE}).header(
+            "Access-Control-Allow-Origin"
+        );
+    }
+
+    @test
+    func disabledSectionsSkipTheirUnsetVariables(): void {
+        for (name in SECTIONS.keys()) {
+            let app = this.configured(this.section(name as string, "false"));
+
+            let status = gebweb.TestClient(app).get("/items").status;
+
+            this.assertEquals(
+                (name as string) + " 200 off",
+                (name as string) + " ${status} " + (app.featureOwners.contains(name as string) ? "on" : "off")
+            );
+        }
+    }
+
+    @test
+    func disabledSecuritySchemesSkipTheirUnsetVariables(): void {
+        let yaml = "securitySchemes:\n  enabled: false\n  bearer:\n    type: http\n    scheme: \"%env(" + UNSET + ")%\"\n";
+
+        let message = this.startError(yaml);
+
+        this.assertEquals("started", message);
+    }
+
+    @test
+    func enabledSectionsStillFailOnTheUnsetVariable(): void {
+        for (name in SECTIONS.keys()) {
+            let message = this.startError(this.section(name as string, "true"));
+
+            this.assertContains(
+                (name as string) + ": " + message,
+                (name as string) + ": " + "gebweb config: env var '" + UNSET + "' is not set"
+            );
+        }
+    }
+
+    @test
+    func corsSwitchedOffByTheEnvironmentSendsNoHeaders(): void {
+        let yaml = "cors:\n  enabled: \"%env(bool:" + SWITCH + ":-false)%\"\n  origin: \"%env(" + ORIGIN + ")%\"\n";
+
+        let app = this.configured(yaml);
+
+        this.assertNull(this.origin(app));
+        this.assertFalse(app.featureOwners.contains("cors"));
+    }
+
+    @test
+    func corsSwitchedOnByTheEnvironmentAllowsTheOrigin(): void {
+        sys.setenv(SWITCH, "true");
+        sys.setenv(ORIGIN, SITE);
+        let yaml = "cors:\n  enabled: \"%env(bool:" + SWITCH + ":-false)%\"\n  origin: \"%env(" + ORIGIN + ")%\"\n";
+
+        let app = this.configured(yaml);
+
+        this.assertEquals(SITE, this.origin(app));
+    }
+
+    @test
+    func wafSwitchedByTheEnvironmentBothWays(): void {
+        let yaml = "waf:\n  enabled: \"%env(bool:" + SWITCH + ":-false)%\"\n  mode: \"%env(" + ORIGIN + ")%\"\n";
+        let off = this.configured(yaml);
+        let offStatus = gebweb.TestClient(off).get("/items?q=%3Cscript%3E").status;
+        sys.setenv(SWITCH, "true");
+        sys.setenv(ORIGIN, "block");
+
+        let onStatus = gebweb.TestClient(this.configured(yaml)).get("/items?q=%3Cscript%3E").status;
+
+        this.assertEquals(200, offStatus);
+        this.assertEquals(403, onStatus);
+    }
+
+    @test
+    func codeConfiguredCorsIgnoresTheDisabledSection(): void {
+        let app = this.configured(this.section("cors", "false"));
+
+        gebweb.useCors(app, {"origin": SITE});
+
+        this.assertEquals(SITE, this.origin(app));
+    }
+
+    @test
+    func enabledMustStillBeABool(): void {
+        let message = this.startError(
+            "cors:\n  enabled: \"%env(" + ORIGIN + ":-maybe)%\"\n  origin: \"*\"\n"
+        );
+
+        this.assertContains(message, "cors.enabled must be a bool");
+    }
+}

@@ -25,6 +25,7 @@ var projectTypes = []projectType{
 	{"agent", "LLM agent API", true, true, false, []string{"none", "accounts", "apikey"}, nil},
 	{"worker", "background worker", true, false, false, []string{"none", "token"}, []string{"redis", "jobs", "scheduler", "broker", "logging", "secrets"}},
 	{"mcp-stdio", "MCP server over stdio", false, false, false, nil, []string{}},
+	{"serve", "app for geblang serve (Geblang 1.54.0 or later)", false, false, false, nil, []string{}},
 }
 
 func withoutGroups(names ...string) []string {
@@ -148,6 +149,8 @@ func nextSteps(opts newOptions) string {
 	switch opts.typ {
 	case "mcp-stdio":
 		return "  geblang install\n  geblang test tests/\n"
+	case "serve":
+		return "  geblang install\n  geblang serve --dev src/main.gb\n"
 	case "worker":
 		return "  geblang install\n  gebweb migrate up\n  gebweb worker --entry " + opts.namespace + ".worker\n"
 	}

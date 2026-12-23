@@ -63,7 +63,10 @@ class FeatureConnectionsTest extends test.Test {
 
     func configure(gebweb.GebwebApp app): gebweb.GebwebApp {
         string file = this.dir + "/services.yaml";
-        io.writeText(file, "database:\n  url: \"" + this.url("main") + "\"\n  connections:\n    replica:\n      url: \"" + this.url("replica") + "\"\n");
+        io.writeText(
+            file,
+            "database:\n  url: \"" + this.url("main") + "\"\n  connections:\n    replica:\n      url: \"" + this.url("replica") + "\"\n"
+        );
         gebweb.loadConfig(app, file);
         return app;
     }
@@ -124,8 +127,12 @@ class FeatureConnectionsTest extends test.Test {
         gebweb.TestClient(app);
         this.assertTrue(this.tables("own").contains("geblang_jobs_items"));
         this.assertFalse(this.tables("main").contains("geblang_jobs_items"));
-        this.assertThrows(func(): void { gebweb.useJobs(app, conn, {"connection": "replica"}); }, "not both");
-        this.assertThrows(func(): void { gebweb.useJobs(app, opts: {"connection": 3}); }, "a db.Connection or a connection name");
+        this.assertThrows(func(): void {
+            gebweb.useJobs(app, conn, {"connection": "replica"});
+        }, "not both");
+        this.assertThrows(func(): void {
+            gebweb.useJobs(app, opts: {"connection": 3});
+        }, "a db.Connection or a connection name");
         gebweb.shutdown(app);
         conn.close();
     }
@@ -274,7 +281,10 @@ class FeatureConnectionsTest extends test.Test {
     @test
     func authFlowsTakeAConnectionNameFromTheirSection(): void {
         string file = this.dir + "/services.yaml";
-        io.writeText(file, "database:\n  url: \"" + this.url("main") + "\"\n  connections:\n    replica:\n      url: \"" + this.url("replica") + "\"\nauth_flows:\n  provider: AccountProvider\n  routes: false\n  connection: replica\n  secret: \"" + donor.SECRET + "\"\n");
+        io.writeText(
+            file,
+            "database:\n  url: \"" + this.url("main") + "\"\n  connections:\n    replica:\n      url: \"" + this.url("replica") + "\"\nauth_flows:\n  provider: AccountProvider\n  routes: false\n  connection: replica\n  secret: \"" + donor.SECRET + "\"\n"
+        );
         let app = gebweb.app([]);
         gebweb.loadConfig(app, file);
         gebweb.registerInstance(app, accounts.AccountProvider, donor.provider());
@@ -288,13 +298,18 @@ class FeatureConnectionsTest extends test.Test {
     func authFlowsLeaveExistingTablesOnAnExplicitConnection(): void {
         this.url("own");
         let conn = db.connect("sqlite:" + this.dir + "/own.db");
-        conn.exec("CREATE TABLE gebweb_auth_state (user_id VARCHAR(255) NOT NULL PRIMARY KEY, session_epoch BIGINT NOT NULL)");
+        conn.exec(
+            "CREATE TABLE gebweb_auth_state (user_id VARCHAR(255) NOT NULL PRIMARY KEY, session_epoch BIGINT NOT NULL)"
+        );
         conn.exec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES ('kept', 7)");
         let app = gebweb.app([]);
         gebweb.authFlows(app, donor.provider(), {"connection": conn, "secret": donor.SECRET});
         gebweb.TestClient(app);
         this.assertTrue(this.tables("own").contains("gebweb_auth_tokens"));
-        this.assertEquals(7, conn.queryOne("SELECT session_epoch FROM gebweb_auth_state WHERE user_id = 'kept'")["session_epoch"]);
+        this.assertEquals(
+            7,
+            conn.queryOne("SELECT session_epoch FROM gebweb_auth_state WHERE user_id = 'kept'")["session_epoch"]
+        );
         gebweb.shutdown(app);
         conn.close();
     }
@@ -314,7 +329,10 @@ class FeatureConnectionsTest extends test.Test {
             this.startupError(bare)
         );
         this.assertThrows(func(): void {
-            gebweb.authFlows(gebweb.app([]), donor.provider(), {"connection": 3, "secret": donor.SECRET});
+            gebweb.authFlows(gebweb.app([]), donor.provider(), {
+                "connection": 3,
+                "secret": donor.SECRET,
+            });
         }, "opts.connection must be a db.Connection or a connection name");
     }
 
@@ -326,7 +344,9 @@ class FeatureConnectionsTest extends test.Test {
         this.assertFalse(this.tables("replica").contains("gebweb_auth_tokens"));
         gebweb.migrateAuthFlows(app, "replica");
         this.assertTrue(this.tables("replica").contains("gebweb_auth_tokens"));
-        this.assertThrows(func(): void { gebweb.migrateAuthFlows(app, "reports"); }, "unknown database connection 'reports'");
+        this.assertThrows(func(): void {
+            gebweb.migrateAuthFlows(app, "reports");
+        }, "unknown database connection 'reports'");
         this.url("own");
         let conn = db.connect("sqlite:" + this.dir + "/own.db");
         gebweb.migrateAuthFlows(conn);
@@ -346,7 +366,10 @@ class FeatureConnectionsTest extends test.Test {
         let named = this.configured();
         gebweb.useTransactions(named, opts: {"connection": "replica", "all": true});
         gebweb.TestClient(named);
-        this.assertEquals("replica", gebweb.database(named).queryOne("select name from which")["name"]);
+        this.assertEquals(
+            "replica",
+            gebweb.database(named).queryOne("select name from which")["name"]
+        );
         gebweb.shutdown(named);
     }
 
@@ -393,7 +416,10 @@ class FeatureConnectionsTest extends test.Test {
         this.assertFalse(main.contains("geblang_jobs_items"));
         this.assertFalse(main.contains("gebweb_scheduler_leader"));
         this.assertFalse(main.contains("gebweb_auth_tokens"));
-        this.assertEquals("replica", gebweb.database(app).queryOne("select name from which")["name"]);
+        this.assertEquals(
+            "replica",
+            gebweb.database(app).queryOne("select name from which")["name"]
+        );
         gebweb.enqueue(app, "note", {});
         gebweb.runWorker(app, {"drainOnce": true});
         this.assertEquals(1, donor.notes["count"]);

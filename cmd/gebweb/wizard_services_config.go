@@ -98,7 +98,8 @@ func serviceSections(opts newOptions) string {
 		params = append(params, "  llm.model: \"%env(LLM_MODEL)%\"\n")
 	}
 	if s.on("metrics") {
-		b.WriteString("metrics:\n  path: /metrics\n")
+		b.WriteString("## Outside dev and test, /metrics answers only these addresses; add your\n## Prometheus host or a token.\n")
+		b.WriteString("metrics:\n  path: /metrics\n" + proxyAllowIpsNote("  ") + "  allowIps: [\"127.0.0.1\"]\n")
 	}
 	if s.on("i18n") {
 		b.WriteString("i18n:\n  locales: [en, fr]\n  default: en\n  messages: messages\n")
@@ -209,6 +210,9 @@ func servicesTestContent(opts newOptions) string {
 	}
 	if opts.typ == "agent" {
 		b.WriteString("parameters:\n  chat.perSecond: 0                  # no refill, so limit tests are exact\n")
+	}
+	if waf := wafLogOverlay(opts.security); waf != "" {
+		b.WriteString("## The WAF logs matches instead of blocking them.\n" + waf)
 	}
 	if b.Len() == 0 {
 		return ""
@@ -424,4 +428,10 @@ func servicesReadme(opts newOptions) string {
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// proxyAllowIpsNote warns that a same-host proxy makes every client 127.0.0.1 unless it is trusted.
+func proxyAllowIpsNote(indent string) string {
+	return indent + "## With a reverse proxy on this host, set server.trustedProxies, or\n" +
+		indent + "## 127.0.0.1 admits every client the proxy forwards.\n"
 }

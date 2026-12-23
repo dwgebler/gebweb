@@ -117,9 +117,12 @@ class GadgetRepo implements repository.Repository<Gadget> {
 }
 
 @Feature("gadgets")
+@Public
 @ApiResource("/gadgets", {"writeGroups": "all"})
 class FlaggedGadget extends Gadget {
-    static func repositoryClass(): any { return GadgetRepo; }
+    static func repositoryClass(): any {
+        return GadgetRepo;
+    }
 }
 
 func tokenUser(any request): ?any {
@@ -186,7 +189,10 @@ class FeatureEvaluationTest extends test.Test {
     func appExtractorsDecideIdAndRoles(): void {
         let app = gebweb.app([], {"docs": false});
         gebweb.useAuthenticator(app, Account, func(any request): ?any { return null; });
-        gebweb.useRoleExtractor(app, func(any user): list<string> { return (user as Account).groups; });
+        gebweb.useRoleExtractor(
+            app,
+            func(any user): list<string> { return (user as Account).groups; }
+        );
         gebweb.useUserScope(app, func(any user): any { return (user as Account).accountId; });
         gebweb.useFeatures(app, configFlags({"f": {"users": ["acc-1"]}, "g": {"roles": ["ops"]}}));
         this.assertTrue(gebweb.flags(app).enabled("f", Account("acc-1", [])));
@@ -217,7 +223,11 @@ class FeatureEvaluationTest extends test.Test {
 
     @test
     func percentageBoundsAndAnonymousUsers(): void {
-        let flags = flagsFor({"none": {"percentage": 0}, "all": {"percentage": 100}, "half": {"percentage": 50}});
+        let flags = flagsFor({
+            "none": {"percentage": 0},
+            "all": {"percentage": 100},
+            "half": {"percentage": 50},
+        });
         this.assertFalse(flags.enabled("none", "u1"));
         this.assertTrue(flags.enabled("all", "u1"));
         this.assertTrue(flags.enabled("all"));
@@ -233,11 +243,16 @@ class FeatureEvaluationTest extends test.Test {
         this.assertFalse(flags.enabled("env.off"));
         this.assertTrue(flags.enabled("env-on-missing") == false);
         sys.setenv("GEBWEB_FEATURE_ENV_ON", "maybe");
-        this.assertThrows(func(): void { flags.enabled("env-on"); });
+        this.assertThrows(func(): void {
+            flags.enabled("env-on");
+        });
         sys.setenv("GEBWEB_FEATURE_ENV_ON", "");
         sys.setenv("GEBWEB_FEATURE_ENV_OFF", "");
         this.assertFalse(flags.enabled("env-on"));
-        this.assertEquals("GEBWEB_FEATURE_NEW_CHECKOUT_2", featuresmod.envVariable("new-checkout.2"));
+        this.assertEquals(
+            "GEBWEB_FEATURE_NEW_CHECKOUT_2",
+            featuresmod.envVariable("new-checkout.2")
+        );
     }
 
     @test
@@ -250,12 +265,22 @@ class FeatureEvaluationTest extends test.Test {
 
     @test
     func invalidDefinitionsAreRejected(): void {
-        this.assertThrows(func(): void { configFlags({"f": {"percent": 5}}); });
-        this.assertThrows(func(): void { configFlags({"f": {"percentage": 101}}); });
-        this.assertThrows(func(): void { configFlags({"f": {"users": "1"}}); });
-        this.assertThrows(func(): void { configFlags({"f": "yes"}); });
+        this.assertThrows(func(): void {
+            configFlags({"f": {"percent": 5}});
+        });
+        this.assertThrows(func(): void {
+            configFlags({"f": {"percentage": 101}});
+        });
+        this.assertThrows(func(): void {
+            configFlags({"f": {"users": "1"}});
+        });
+        this.assertThrows(func(): void {
+            configFlags({"f": "yes"});
+        });
         let flags = flagsFor({});
-        this.assertThrows(func(): void { flags.set("f", {"enabled": "yes"}); });
+        this.assertThrows(func(): void {
+            flags.set("f", {"enabled": "yes"});
+        });
     }
 
     @test
@@ -271,7 +296,9 @@ class FeatureEvaluationTest extends test.Test {
     @test
     func flagsBeforeUseFeaturesThrows(): void {
         let app = gebweb.app([], {"docs": false});
-        this.assertThrows(func(): void { gebweb.flags(app); });
+        this.assertThrows(func(): void {
+            gebweb.flags(app);
+        });
     }
 }
 
@@ -294,7 +321,9 @@ class FeatureStoreTest extends test.Test {
     @test
     func databaseStoreRejectsUnsafeTableNames(): void {
         let conn = db.connect("sqlite", ":memory:");
-        this.assertThrows(func(): void { gebweb.DatabaseFlagStore(conn, "flags; drop table x"); });
+        this.assertThrows(func(): void {
+            gebweb.DatabaseFlagStore(conn, "flags; drop table x");
+        });
     }
 
     @test
@@ -377,7 +406,9 @@ class FeatureStoreTest extends test.Test {
 
     @test
     func redisStoreNeedsAConnection(): void {
-        this.assertThrows(func(): void { gebweb.RedisFlagStore({}); });
+        this.assertThrows(func(): void {
+            gebweb.RedisFlagStore({});
+        });
     }
 }
 
@@ -393,7 +424,10 @@ class FeatureConfigTest extends test.Test {
     @test
     func featuresSectionIsTheDefaultStore(): void {
         let app = gebweb.app([], {"docs": false});
-        loadYamlConfig(app, "features:\n  cacheTtl: 0\n  flags:\n    beta: true\n    rollout:\n      percentage: 100\n      roles: [staff]\n");
+        loadYamlConfig(
+            app,
+            "features:\n  cacheTtl: 0\n  flags:\n    beta: true\n    rollout:\n      percentage: 100\n      roles: [staff]\n"
+        );
         gebweb.useFeatures(app);
         let flags = gebweb.flags(app);
         this.assertTrue(flags.enabled("beta"));
@@ -424,12 +458,24 @@ class FeatureConfigTest extends test.Test {
     @test
     func configErrorsNameTheProblem(): void {
         let app = gebweb.app([], {"docs": false});
-        this.assertThrows(func(): void { gebweb.featureStoreFromConfig(app, {"driver": "file"}); });
-        this.assertThrows(func(): void { gebweb.featureStoreFromConfig(app, {"driver": "config", "table": "x"}); });
-        this.assertThrows(func(): void { gebweb.featureStoreFromConfig(app, {"driver": "database"}); });
-        this.assertThrows(func(): void { gebweb.featureStoreFromConfig(app, {"driver": "redis", "client": "@missing"}); });
-        this.assertThrows(func(): void { gebweb.useFeatures(app, null, {"cacheTtl": "5"}); });
-        this.assertThrows(func(): void { gebweb.useFeatures(app, null, {"cacheTtl": -1}); });
+        this.assertThrows(func(): void {
+            gebweb.featureStoreFromConfig(app, {"driver": "file"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.featureStoreFromConfig(app, {"driver": "config", "table": "x"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.featureStoreFromConfig(app, {"driver": "database"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.featureStoreFromConfig(app, {"driver": "redis", "client": "@missing"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useFeatures(app, null, {"cacheTtl": "5"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useFeatures(app, null, {"cacheTtl": -1});
+        });
     }
 }
 
@@ -460,24 +506,36 @@ class FeatureRouteTest extends test.Test {
     @test
     func everyFeatureOnARouteMustBeOn(): void {
         this.assertEquals(404, this.client({"beta": true}, [BetaController()]).get("/both").status);
-        this.assertEquals(200, this.client({"beta": true, "gamma": true}, [BetaController()]).get("/both").status);
+        this.assertEquals(
+            200,
+            this.client({"beta": true, "gamma": true}, [BetaController()]).get("/both").status
+        );
     }
 
     @test
     func controllerLevelFeature(): void {
         this.assertEquals(404, this.client({}, [PanelController()]).get("/panel").status);
-        this.assertEquals(200, this.client({"admin-panel": true}, [PanelController()]).get("/panel").status);
+        this.assertEquals(
+            200,
+            this.client({"admin-panel": true}, [PanelController()]).get("/panel").status
+        );
     }
 
     @test
     func crossModuleBaseAndSubclassControllers(): void {
         this.assertEquals(404, this.client({}, [donor.ReportsBase()]).get("/reports").status);
-        this.assertEquals(200, this.client({"reports": true}, [donor.ReportsBase()]).get("/reports").status);
+        this.assertEquals(
+            200,
+            this.client({"reports": true}, [donor.ReportsBase()]).get("/reports").status
+        );
         let child = this.client({"reports": true}, [donor.ReportsChild()]);
         this.assertEquals(200, child.get("/reports").status);
         this.assertEquals(404, child.get("/reports/export").status);
-        this.assertEquals(200, this.client({"reports": true, "exports": true}, [donor.ReportsChild()]).get("/reports/export").status);
-        /* Class decorators are not inherited, as for every Gebweb class decorator. */
+        this.assertEquals(
+            200,
+            this.client({"reports": true, "exports": true}, [donor.ReportsChild()]).get("/reports/export").status
+        );
+        /* A class @Feature is not inherited. */
         let ungated = this.client({"exports": true}, [donor.ReportsChild()]);
         this.assertEquals(200, ungated.get("/reports/export").status);
         this.assertEquals(200, ungated.get("/reports").status);
@@ -523,7 +581,10 @@ class FeatureRouteTest extends test.Test {
         let allowed = c.request("GET", "/checkout", null, {"Authorization": "7:"});
         this.assertEquals(200, allowed.status);
         this.assertEquals({"user": "7"}, allowed.json());
-        this.assertEquals(200, c.request("GET", "/checkout", null, {"Authorization": "9:beta"}).status);
+        this.assertEquals(
+            200,
+            c.request("GET", "/checkout", null, {"Authorization": "9:beta"}).status
+        );
     }
 
     @test
@@ -533,8 +594,14 @@ class FeatureRouteTest extends test.Test {
         gebweb.useFeatures(app, configFlags({"staff-tools": {"roles": ["staff"]}}));
         let c = gebweb.TestClient(app);
         this.assertEquals(404, c.get("/signed-in").status);
-        this.assertEquals(404, c.request("GET", "/signed-in", null, {"Authorization": "1:user"}).status);
-        this.assertEquals(200, c.request("GET", "/signed-in", null, {"Authorization": "1:staff"}).status);
+        this.assertEquals(
+            404,
+            c.request("GET", "/signed-in", null, {"Authorization": "1:user"}).status
+        );
+        this.assertEquals(
+            200,
+            c.request("GET", "/signed-in", null, {"Authorization": "1:staff"}).status
+        );
     }
 
     @test

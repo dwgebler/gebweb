@@ -175,6 +175,9 @@ Output:
 Use `raw` only for HTML your application generated, such as rendered
 Markdown that was sanitised on the way in, never for text a user typed.
 
+In a response, the default Content-Security-Policy runs an inline script only
+when it carries `nonce="{{ cspNonce }}"`; see [Security](27-security.md#defaults).
+
 ## Filters
 
 | Filter | Arguments | Result |
@@ -416,7 +419,7 @@ names, such as `gebweb.htmxRedirect(null, "/login")`.
 | `htmxTrigger(response, event, detail = null)` | `HX-Trigger` | Adds `event`; see below. |
 | `htmxTriggerAfterSettle(response, event, detail = null)` | `HX-Trigger-After-Settle` | As `htmxTrigger`. |
 | `htmxTriggerAfterSwap(response, event, detail = null)` | `HX-Trigger-After-Swap` | As `htmxTrigger`. |
-| `htmxRedirect(response, url)` | `HX-Redirect` | A full page redirect. |
+| `htmxRedirect(response, url)` | `HX-Redirect` | A full page redirect to `url` as given; check a URL taken from the request is a local path first, or it is an open redirect. |
 | `htmxLocation(response, target)` | `HX-Location` | A path, or a dict with `path` and other htmx keys such as `target`; a dict without `path` is a `ValueError`. |
 | `htmxRefresh(response)` | `HX-Refresh` | `true`: reload the page. |
 | `htmxRetarget(response, selector)` | `HX-Retarget` | A CSS selector for the swap target. |
@@ -461,6 +464,12 @@ reloading on, preload is skipped and templates still compile on first use.
 Inheritance and include chains are limited to 128 templates and may not form
 a cycle; a template that breaks a rule fails its own render without affecting
 others.
+
+A template error is a `RuntimeError` whose message names the template that
+failed and, for syntax errors, the line: `views: page.html line 12:
+unexpected token ...`, or `views: page.html: unknown filter ...` when the
+error happens while rendering. An error in an included template or in a block
+a child template overrides names that template.
 
 Template names, including names given to `include` and `extends`, are paths
 inside the views directory. A name that is absolute, contains a `..` segment,

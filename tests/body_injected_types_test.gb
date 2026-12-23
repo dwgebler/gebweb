@@ -1,0 +1,220 @@
+/**
+ * @title An @Body on a framework-supplied value stops the app
+ * @summary `@Body` on a `gebweb.Request`, `gebweb.Locale`, `gebweb.Translator`,
+ * `gebweb.Tenant` or `dict<string, UploadedFile>` parameter names something
+ * the framework supplies, so the app refuses to start with an error naming the
+ * parameter; without `@Body` the same parameters receive those values.
+ */
+import test;
+import gebweb;
+import http;
+import gebweb.uploads as uploads;
+import fixtures.body_request_base as base;
+
+class RequestBodyController {
+    @Post("/notes/{id}")
+    func update(int id, @Body gebweb.Request req): string {
+        return req.method();
+    }
+}
+
+class InheritedRequestBodyController extends base.AuditBase {}
+
+class UploadsBodyController {
+    @Post("/upload")
+    func upload(@Body dict<string, uploads.UploadedFile> files): string {
+        return files.keys().join(",");
+    }
+}
+
+class LocaleBodyController {
+    @Post("/locale")
+    func locale(@Body gebweb.Locale locale): string {
+        return locale.tag;
+    }
+}
+
+class TranslatorBodyController {
+    @Post("/translate")
+    func translate(@Body gebweb.Translator tr): string {
+        return "translated";
+    }
+}
+
+class TenantBodyController {
+    @Post("/tenant/{id}")
+    func tenant(int id, @Body gebweb.Tenant tenant): string {
+        return tenant.id;
+    }
+}
+
+class InheritedLocaleBodyController extends base.RegionBase {}
+
+class InheritedTenantBodyController extends base.AccountBase {}
+
+class PlainFrameworkValuesController {
+    @Get("/values")
+    func values(gebweb.Locale locale, gebweb.Translator tr, gebweb.Tenant tenant): string {
+        return "${locale.tag} ${tenant.id} ${tr.translate(locale.tag, "auth.login.title")}";
+    }
+}
+
+class PlainInjectedController {
+    @Post("/notes/{id}")
+    func update(int id, gebweb.Request req): string {
+        return "${id} ${req.method()}";
+    }
+
+    @Post("/upload")
+    func upload(dict<string, uploads.UploadedFile> files): string {
+        return files.keys().join(",");
+    }
+}
+
+class BodyInjectedTypesTest extends test.Test {
+    func startupError(list<any> controllers): string {
+        try {
+            gebweb.TestClient(gebweb.app(controllers, {"docs": false}));
+        } catch (Error e) {
+            return e.message;
+        }
+        return "started";
+    }
+
+    @test
+    func bodyOnTheRequestObjectStopsTheApp(): void {
+        string message = this.startupError([RequestBodyController()]);
+
+        this.assertEquals(
+            "@Body parameter 'req' of RequestBodyController.update has type gebweb.request.Request, which is the request object, not its body; drop @Body to receive the request object",
+            message
+        );
+    }
+
+    @test
+    func inheritedBodyOnTheRequestObjectStopsTheApp(): void {
+        string message = this.startupError([InheritedRequestBodyController()]);
+
+        this.assertContains(
+            message,
+            "@Body parameter 'req' of InheritedRequestBodyController.audit has type gebweb.request.Request, which is the request object"
+        );
+    }
+
+    @test
+    func bodyOnTheRequestObjectStopsAServedApp(): void {
+        string message = "started";
+
+        try {
+            let server = gebweb.listen(
+                gebweb.app([RequestBodyController()], {"docs": false}),
+                "127.0.0.1:0"
+            );
+            http.close(server);
+        } catch (Error e) {
+            message = e.message;
+        }
+
+        this.assertContains(message, "drop @Body to receive the request object");
+    }
+
+    @test
+    func bodyOnTheUploadsStopsTheApp(): void {
+        string message = this.startupError([UploadsBodyController()]);
+
+        this.assertEquals(
+            "@Body parameter 'files' of UploadsBodyController.upload has type dict<string, uploads.UploadedFile>, which is the uploaded files, not the body; drop @Body to receive the uploaded files",
+            message
+        );
+    }
+
+    @test
+    func withoutBodyTheRequestAndUploadsAreInjected(): void {
+        let client = gebweb.TestClient(gebweb.app([PlainInjectedController()], {"docs": false}));
+        string multipart = "------b\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n------b--\r\n";
+
+        let note = client.request("POST", "/notes/7", "{}", {"Content-Type": "application/json"});
+        let files = client.request("POST", "/upload", multipart, {
+            "Content-Type": "multipart/form-data; boundary=----b",
+        });
+
+        note.assertStatus(200);
+        this.assertEquals("7 POST", note.json());
+        files.assertStatus(200);
+        this.assertEquals("avatar", files.json());
+    }
+
+    @test
+    func bodyOnTheLocaleStopsTheApp(): void {
+        string message = this.startupError([LocaleBodyController()]);
+
+        this.assertContains(
+            message,
+            "@Body parameter 'locale' of LocaleBodyController.locale has type "
+        );
+        this.assertContains(
+            message,
+            "which is the request's locale, not its body; drop @Body to receive the locale"
+        );
+    }
+
+    @test
+    func bodyOnTheTranslatorStopsTheApp(): void {
+        string message = this.startupError([TranslatorBodyController()]);
+
+        this.assertContains(
+            message,
+            "@Body parameter 'tr' of TranslatorBodyController.translate has type "
+        );
+        this.assertContains(
+            message,
+            "which is the request's translator, not its body; drop @Body to receive the translator"
+        );
+    }
+
+    @test
+    func bodyOnTheTenantStopsTheApp(): void {
+        string message = this.startupError([TenantBodyController()]);
+
+        this.assertContains(
+            message,
+            "@Body parameter 'tenant' of TenantBodyController.tenant has type "
+        );
+        this.assertContains(
+            message,
+            "which is the request's tenant, not its body; drop @Body to receive the tenant"
+        );
+    }
+
+    @test
+    func inheritedBodyOnTheLocaleAndTenantStopsTheApp(): void {
+        string locale = this.startupError([InheritedLocaleBodyController()]);
+        string tenant = this.startupError([InheritedTenantBodyController()]);
+
+        this.assertContains(
+            locale,
+            "@Body parameter 'locale' of InheritedLocaleBodyController.region has type "
+        );
+        this.assertContains(locale, "drop @Body to receive the locale");
+        this.assertContains(
+            tenant,
+            "@Body parameter 'tenant' of InheritedTenantBodyController.account has type "
+        );
+        this.assertContains(tenant, "drop @Body to receive the tenant");
+    }
+
+    @test
+    func withoutBodyTheLocaleTranslatorAndTenantAreInjected(): void {
+        let app = gebweb.app([PlainFrameworkValuesController()], {"docs": false});
+        gebweb.useI18n(app, {"locales": ["en", "de"], "messages": "tests/fixtures/messages"});
+        gebweb.useTenant(app, func(any request): ?gebweb.Tenant { return gebweb.Tenant("acme"); }, {
+            "required": false,
+        });
+        let client = gebweb.TestClient(app);
+
+        let r = client.get("/de/values");
+
+        r.assertStatus(200);
+        this.assertEquals("de acme Anmelden", r.json());
+    }
+}

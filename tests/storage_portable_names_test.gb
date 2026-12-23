@@ -1,0 +1,205 @@
+/**
+ * @title Storage names that Windows would misread are refused on local writes
+ * @summary LocalStorage.put refuses names with a colon, any of < > | ? * ", a control character,
+ * a reserved device name as any segment (with or without an extension) or a
+ * segment ending in a dot or space, on every OS. Reading, exists and delete
+ * still reach existing objects with such names, the memory and S3 backends
+ * accept them, and LocalStorage URLs percent-encode each name segment.
+ */
+import test;
+import io;
+import path;
+import bytes;
+import gebweb;
+
+class StoragePortableNamesTest extends test.Test {
+    func rejection(string name): string {
+        let dir = io.tempDir("storage-names-");
+        defer io.remove(dir);
+        let backend = gebweb.localStorage(dir);
+        try {
+            backend.put(name, "x");
+            return "accepted";
+        } catch (Error e) {
+            return e.message;
+        }
+    }
+
+    func segmentAccepted(list<string> names): list<string> {
+        list<string> accepted = [];
+        for (name in names) {
+            if (!this.rejection(name as string).startsWith("storage: name segment")) {
+                accepted.push(name as string);
+            }
+        }
+        return accepted;
+    }
+
+    @test
+    func colonIsRejected(): void {
+        string drive = this.rejection("C:secret.txt");
+        string stream = this.rejection("notes.txt:hidden");
+
+        this.assertEquals("storage: name must not contain a colon: C:secret.txt", drive);
+        this.assertEquals("storage: name must not contain a colon: notes.txt:hidden", stream);
+    }
+
+    @test
+    func reservedDeviceNamesAreRejectedInAnySegment(): void {
+        let accepted = this.segmentAccepted([
+            "CON",
+            "con.txt",
+            "a/NUL.json",
+            "Aux",
+            "prn.tar.gz",
+            "COM1",
+            "lpt9.log",
+            "x/com5/y.txt",
+            "nul .txt",
+        ]);
+
+        this.assertEquals([], accepted);
+    }
+
+    @test
+    func zeroSuperscriptAndConsoleDeviceNamesAreRejected(): void {
+        let accepted = this.segmentAccepted([
+            "COM0",
+            "lpt0.log",
+            "COM\u{B9}",
+            "com\u{B2}.txt",
+            "LPT\u{B3}",
+            "lpt\u{B9}.log",
+            "CONIN$",
+            "conout$.txt",
+            "a/Conin$.log",
+        ]);
+
+        this.assertEquals([], accepted);
+    }
+
+    @test
+    func controlCharactersAreRejected(): void {
+        list<string> accepted = [];
+
+        for (name in ["a\u{1}b", "tab\there.txt", "dir/x\u{1F}.txt", "line\nbreak"]) {
+            if (!this.rejection(name as string).startsWith("storage: name must not contain a control character")) {
+                accepted.push(name as string);
+            }
+        }
+
+        this.assertEquals([], accepted);
+    }
+
+    @test
+    func segmentsEndingInDotOrSpaceAreRejected(): void {
+        let accepted = this.segmentAccepted(["report.", "dir./file.txt", "report ", "dir /file.txt"]);
+
+        this.assertEquals([], accepted);
+    }
+
+    @test
+    func ordinaryNamesResemblingDeviceNamesAreAccepted(): void {
+        list<string> rejected = [];
+
+        for (name in ["console.txt", "com10.txt", "lpt.txt", "nullable/a.txt", "a.b/c.d", ".env.example", "conin.txt", "com\u{B4}.txt"]) {
+            if (this.rejection(name as string) != "accepted") {
+                rejected.push(name as string);
+            }
+        }
+
+        this.assertEquals([], rejected);
+    }
+
+    @test
+    func existingLocalFilesWithWindowsUnsafeNamesStayReachable(): void {
+        let dir = io.tempDir("storage-existing-");
+        defer io.remove(dir);
+        io.mkdir(path.join(dir, "v1."), 493);
+        io.writeText(path.join(dir, "report-2026-12-01T10:00:00.csv"), "a,b");
+        io.writeText(path.join(dir, "v1./CON"), "legacy");
+        let backend = gebweb.localStorage(dir);
+
+        let report = backend.get("report-2026-12-01T10:00:00.csv");
+        bool legacyExists = backend.exists("v1./CON");
+        backend.delete_("report-2026-12-01T10:00:00.csv");
+
+        this.assertEquals("a,b", bytes.toString(report as bytes));
+        this.assertTrue(legacyExists);
+        this.assertFalse(io.exists(path.join(dir, "report-2026-12-01T10:00:00.csv")));
+    }
+
+    @test
+    func memoryStorageAcceptsWindowsUnsafeNames(): void {
+        let backend = gebweb.memoryStorage();
+
+        backend.put("report-2026-12-01T10:00:00.csv", "a,b");
+        backend.put("v1./CON", "legacy");
+
+        this.assertEquals(
+            "a,b",
+            bytes.toString(backend.get("report-2026-12-01T10:00:00.csv") as bytes)
+        );
+        this.assertEquals("legacy", bytes.toString(backend.get("v1./CON") as bytes));
+    }
+
+    @test
+    func traversalIsStillRejectedOnReads(): void {
+        let dir = io.tempDir("storage-traversal-");
+        defer io.remove(dir);
+        let backend = gebweb.localStorage(dir);
+
+        this.assertThrows(func(): void {
+            backend.get("../outside.txt");
+        });
+        this.assertThrows(func(): void {
+            gebweb.memoryStorage().get("a/../b");
+        });
+    }
+
+    @test
+    func localUrlPercentEncodesEachSegment(): void {
+        let dir = io.tempDir("storage-url-");
+        defer io.remove(dir);
+        let backend = gebweb.localStorage(dir).withUrlPrefix("/uploads");
+
+        string url = backend.url("my docs/a#b?c%d.txt");
+
+        this.assertEquals("/uploads/my%20docs/a%23b%3Fc%25d.txt", url);
+    }
+
+    @test
+    func localFileUrlPercentEncodesTheName(): void {
+        let dir = io.tempDir("storage-url-");
+        defer io.remove(dir);
+        let backend = gebweb.localStorage(dir);
+
+        string url = backend.url("a b.txt");
+
+        this.assertTrue(url.endsWith("/a%20b.txt"));
+    }
+
+    @test
+    func windowsForbiddenCharactersAreRejectedOnLocalWrites(): void {
+        list<string> messages = [];
+
+        for (name in ["a<b.txt", "a>b.txt", "dir/a|b", "what?.txt", "star*.txt", "say\"hi\".txt"]) {
+            messages.push(this.rejection(name as string));
+        }
+
+        this.assertEquals(
+            [
+                "storage: name must not contain '<': a<b.txt",
+                "storage: name must not contain '>': a>b.txt",
+                "storage: name must not contain '|': dir/a|b",
+                "storage: name must not contain '?': what?.txt",
+                "storage: name must not contain '*': star*.txt",
+                "storage: name must not contain '\"': say\"hi\".txt",
+            ],
+            messages
+        );
+        let memory = gebweb.memoryStorage();
+        memory.put("a<b|c?.txt", "ok");
+        this.assertEquals("ok", bytes.toString(memory.get("a<b|c?.txt") as bytes));
+    }
+}

@@ -32,17 +32,31 @@ export func assetNames(): list<string> {
 }
 
 func cssUrl(bool embedded): string {
-    if (embedded) { return localPrefix + "/swagger-ui.css"; }
+    if (embedded) {
+        return localPrefix + "/swagger-ui.css";
+    }
     return "https://cdn.jsdelivr.net/npm/swagger-ui-dist@" + swaggerVersion + "/swagger-ui.css";
 }
 
 func jsUrl(bool embedded): string {
-    if (embedded) { return localPrefix + "/swagger-ui-bundle.js"; }
+    if (embedded) {
+        return localPrefix + "/swagger-ui-bundle.js";
+    }
     return "https://cdn.jsdelivr.net/npm/swagger-ui-dist@" + swaggerVersion + "/swagger-ui-bundle.js";
 }
 
+export func cdnStyleUrl(): string {
+    return cssUrl(false);
+}
+
+export func cdnScriptUrl(): string {
+    return jsUrl(false);
+}
+
 func integrityAttr(bool embedded, string hash): string {
-    if (embedded) { return ""; }
+    if (embedded) {
+        return "";
+    }
     return " integrity=\"" + hash + "\" crossorigin=\"anonymous\"";
 }
 
@@ -67,10 +81,22 @@ func escapeHtml(string s): string {
     string out = "";
     for (i in 0..<s.length()) {
         string ch = s.substring(i, i + 1);
-        if (ch == "<") { out = out + "&lt;"; continue; }
-        if (ch == ">") { out = out + "&gt;"; continue; }
-        if (ch == "&") { out = out + "&amp;"; continue; }
-        if (ch == "\"") { out = out + "&quot;"; continue; }
+        if (ch == "<") {
+            out = out + "&lt;";
+            continue;
+        }
+        if (ch == ">") {
+            out = out + "&gt;";
+            continue;
+        }
+        if (ch == "&") {
+            out = out + "&amp;";
+            continue;
+        }
+        if (ch == "\"") {
+            out = out + "&quot;";
+            continue;
+        }
         out = out + ch;
     }
     return out;
@@ -80,13 +106,25 @@ func escapeJs(string s): string {
     string out = "";
     for (i in 0..<s.length()) {
         string ch = s.substring(i, i + 1);
-        if (ch == "'") { out = out + "\\'"; continue; }
-        if (ch == "\\") { out = out + "\\\\"; continue; }
+        if (ch == "'") {
+            out = out + "\\'";
+            continue;
+        }
+        if (ch == "\\") {
+            out = out + "\\\\";
+            continue;
+        }
         /* `<` and `>` get unicode-escaped so a stray `</script>` (or
          * `<!--`) in the spec URL or title cannot break out of the
          * inline script. Belt-and-braces XSS hardening. */
-        if (ch == "<") { out = out + "\\u003c"; continue; }
-        if (ch == ">") { out = out + "\\u003e"; continue; }
+        if (ch == "<") {
+            out = out + "\\u003c";
+            continue;
+        }
+        if (ch == ">") {
+            out = out + "\\u003e";
+            continue;
+        }
         out = out + ch;
     }
     return out;
@@ -97,9 +135,10 @@ func escapeJs(string s): string {
  * true the asset URLs point at the local routes serving the bundled
  * copies; otherwise they point at the pinned CDN distribution. A
  * non-empty `csrfToken` is sent as `X-CSRF-Token` with "Try it out"
- * requests, because the CSRF cookie is not readable from scripts.
+ * requests, because the CSRF cookie is not readable from scripts. A
+ * non-empty `nonce` is set on the inline script for a nonce-based CSP.
  */
-export func htmlPage(string specUrl, string title, bool embedded, string csrfToken = ""): string {
+export func htmlPage(string specUrl, string title, bool embedded, string csrfToken = "", string nonce = ""): string {
     string interceptor = "";
     if (!csrfToken.isEmpty()) {
         interceptor = "        requestInterceptor: function(req) { req.headers['X-CSRF-Token'] = '" + escapeJs(csrfToken) + "'; return req; },\n";
@@ -110,16 +149,30 @@ export func htmlPage(string specUrl, string title, bool embedded, string csrfTok
         + "<head>\n"
         + "  <meta charset=\"utf-8\">\n"
         + "  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
-        + "  <title>" + escapeHtml(title) + "</title>\n"
-        + "  <link rel=\"stylesheet\" href=\"" + cssUrl(embedded) + "\"" + integrityAttr(embedded, cssIntegrity) + ">\n"
+        + "  <title>"
+        + escapeHtml(title)
+        + "</title>\n"
+        + "  <link rel=\"stylesheet\" href=\""
+        + cssUrl(embedded)
+        + "\""
+        + integrityAttr(embedded, cssIntegrity)
+        + ">\n"
         + "</head>\n"
         + "<body>\n"
         + "  <div id=\"swagger-ui\"></div>\n"
-        + "  <script src=\"" + jsUrl(embedded) + "\"" + integrityAttr(embedded, jsIntegrity) + "></script>\n"
-        + "  <script>\n"
+        + "  <script src=\""
+        + jsUrl(embedded)
+        + "\""
+        + integrityAttr(embedded, jsIntegrity)
+        + "></script>\n"
+        + "  <script"
+        + (nonce.isEmpty() ? "" : " nonce=\"" + escapeHtml(nonce) + "\"")
+        + ">\n"
         + "    window.onload = function() {\n"
         + "      window.ui = SwaggerUIBundle({\n"
-        + "        url: '" + escapeJs(specUrl) + "',\n"
+        + "        url: '"
+        + escapeJs(specUrl)
+        + "',\n"
         + "        dom_id: '#swagger-ui',\n"
         + "        deepLinking: true,\n"
         + "        presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset],\n"

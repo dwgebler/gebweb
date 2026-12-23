@@ -96,7 +96,7 @@ Never return a stored or client-supplied dict as it is. A record such as
 `{"status": 302, "headers": {"Location": "https://evil.example"}}` becomes a
 redirect, and its `headers` and `body` can set cookies or serve HTML from your
 origin. Return a class instance, or put the dict inside another value, and
-build responses with the helpers below.
+build responses with the helpers in [Building a response](#building-a-response).
 
 <!-- doctest:run -->
 ```gb
@@ -132,6 +132,31 @@ Output:
 200 {"note":{"status":302,"headers":{"Location":"https://evil.example"}}}
 ```
 
+### Hand-built response dicts
+
+Code that already works with response dicts can return one directly, such as
+`{"status": 201, "headers": {"Location": "/notes/7"}, "body": "created"}`.
+Prefer the helpers, which are easier to read and to get right. Three rules
+apply to a hand-built dict:
+
+- **Client data is never a response.** A dict the handler received as a
+  parameter, such as an `@Body dict<string, any>` it returns unchanged, is
+  always sent as data. So is any dict reachable from a parameter: one nested
+  in it, such as `body["data"]`, or held in a field of a typed `@Body` object,
+  such as `input.meta`.
+- **The check is by identity.** A copy (`body.copy()`), a dict parsed again
+  with `request.json()`, or a dict built from client values is treated like
+  any other returned dict, so it can still become a response. To answer with
+  client data, build the response explicitly, for example with `this.json`.
+- **The app's security headers win.** In a returned dict, the app's security
+  settings replace `X-Content-Type-Options`, `X-Frame-Options`,
+  `Strict-Transport-Security`, `Referrer-Policy` and the
+  Content-Security-Policy header (or its report-only form). A
+  `Strict-Transport-Security` the dict sets is removed on a request that would
+  get no HSTS header from the app. To set one of these headers for one route,
+  return a `Response`, such as `this.html(body, 200, headers)`; see
+  [Security](27-security.md#defaults).
+
 ## Building a response
 
 Controllers that extend `gebweb.Controller` have helpers that return a
@@ -145,12 +170,19 @@ Controllers that extend `gebweb.Controller` have helpers that return a
 | `this.noContent()` | 204, empty body |
 | `this.text(body, status = 200)` | `text/plain` |
 | `this.html(body, status = 200, headers = null)` | `text/html; charset=utf-8` |
-| `this.redirect(location, status = 302)` | a redirect; use 303 after a form post |
+| `this.redirect(location, status = 302)` | a redirect to `location` as given; use 303 after a form post |
 | `this.back(request, fallback = "/")` | 303 to the path of a same-origin `Referer` (scheme, host and port match the request), else `fallback` |
 | `this.problem(status, title, detail, extras = null)` | a Problem Details response, without throwing |
 | `this.view(request, name, ctx, status = 200)` | a rendered template ([Views](04a-views.md)) |
 | `this.partial(request, name, ctx)` | a rendered fragment with `Vary: HX-Request` |
 | `this.stream(handler, opts = null)` | a streaming response (see below) |
+
+`this.redirect` and `this.redirectWithFlash` send `location` unchanged, so a
+location taken from the request (a `next` or `returnTo` parameter, a header)
+is an open redirect: anyone can link to your app and send visitors on to
+another site. Redirect only to paths you choose, or check a supplied value
+is a local path (starts with one `/`, not `//` or `/\`) before using it.
+`this.back` already keeps to same-origin `Referer` values.
 
 A `gebweb.Response` is immutable. `withStatus`, `withHeader` and `withBody`
 return a changed copy, so a helper's result can be adjusted before it is
@@ -285,12 +317,24 @@ and its stack trace are logged through the
     "class": "PaymentFailed",
     "message": "card declined",
     "trace": [
-      {"function": "chargeCard", "line": 19},
-      {"function": "CheckoutController.pay", "line": 25}
+      {"function": "chargeCard", "line": 19, "module": "checkout", "file": "src/checkout.gb"},
+      {"function": "CheckoutController.pay", "line": 25, "module": "checkout", "file": "src/checkout.gb"}
     ]
   }
 }
 ```
+
+When the request prefers HTML, as a browser's does, the dev 500 is an HTML
+page instead, showing the status, exception class, message, request method and
+path, and the stack trace as a table (with module and file columns when the
+frames carry them). A request prefers HTML when its `Accept` header lists
+`text/html` (or `text/*`) at a quality no lower than `application/json` and
+`application/problem+json`; a missing `Accept`, `*/*` or a JSON-first header
+keeps the Problem Details body. The page holds no inline script or style, so it
+renders under the default nonce policy and under any custom `csp`, and it is
+sent with the request's security headers, nonce included. When the
+[profiler](36-profiler-bar.md) is on, the page uses its stylesheet and links
+the request's profile at `/_profiler`.
 
 Every other environment, including an unset `GEBWEB_ENV`, keeps the generic
 500.
@@ -431,15 +475,6 @@ application/xml -> 406 application/problem+json
 - A handler that returns a built response (`this.json(...)` and so on) is
   sent as built; `@Produces` only applies to returned data.
 
-## Hand-built response dicts
-
-Underneath the helpers, a response is a dict with an int `status` and
-optional `headers` and `body`. A returned dict counts as a response only when
-its `status` is an int and it has no keys other than `status`, `headers`,
-`body` and `stream`; any other dict is data, even one with a `status` field.
-Prefer the helpers, which are easier to read and to get right; the raw form
-is for code that already works with response dicts.
-
 ## Reference
 
 | API | Returns |
@@ -450,7 +485,7 @@ is for code that already works with response dicts.
 | `gebweb.stream(handler, opts = null)` | streaming response; options above |
 | `gebweb.Response` | the response type returned by the controller helpers |
 | `Response.withStatus(int)` / `withHeader(name, value)` / `withBody(body)` | a changed copy |
-| `Response.status()` / `header(name)` / `headers()` / `text()` / `json()` | read the response |
+| `Response.status()` / `header(name)` / `headers()` / `body()` / `text()` / `json()` | read the response |
 | `@Produces(formats...)` | content negotiation between `json`, `csv` and `xml` |
 
 Controller helpers and HTTP exceptions are listed in their sections above.

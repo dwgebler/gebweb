@@ -39,7 +39,9 @@ session:
 ```
 
 Use a persistent, application-owned directory in deployment. Over HTTPS the
-session cookie gets `Secure` automatically. When TLS ends at a proxy the app
+session cookie the framework writes gets `Secure` automatically; a direct
+`store.save` or `session.regenerate` writes only the options you pass, so
+pass `gebweb.sessionCookieOptions(app, request)` there. When TLS ends at a proxy the app
 does not trust, add `cookie: {secure: true}` to the section; its keys apply to
 every save the framework makes, including the later flash consumption. See
 [Session stores](24a-session-stores.md#choosing-the-store-in-configuration)
@@ -172,6 +174,9 @@ before serving with `gebweb.cli`; see
 These helpers require a controller extending `gebweb.Controller`, registered
 through the framework so it is bound to its app. `redirectWithFlash` uses 303;
 call `flash` with your own response dictionary when another status is needed.
+Like `this.redirect`, it sends `location` unchanged: never pass a location
+taken from the request without checking it is a local path (see
+[Responses](04-responses.md#building-a-response)).
 
 Multiple flash calls composing one response retain earlier messages and the
 other session data. Keep passing the returned response onward: each helper can
@@ -230,7 +235,7 @@ the engine resolved, so behind a proxy listed in `trustedProxies` an
 the `session` section's `cookie` mapping; those keys apply to every framework save, and a per-flash
 dictionary applies on top for that save only. In your own handlers, pass
 `gebweb.sessionCookieOptions(app, request)` as the options for the same
-attributes.
+attributes; a store given `{}` writes no `Secure` flag.
 
 Flash and form-state saves keep the session id: the store overwrites the
 record in place and sets the same cookie again, so a request still in flight

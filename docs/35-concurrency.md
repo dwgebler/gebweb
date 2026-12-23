@@ -119,6 +119,74 @@ within the active request instead; see [DI lifetimes](06a-dependency-injection.m
 A shallow collection copy also keeps links to nested objects. It does not
 isolate everything a handler can reach.
 
+## Coming from Laravel or Symfony
+
+Under PHP-FPM, Laravel and Symfony build the container, the controllers and
+the services again for every request and throw them away when it ends, so a
+controller property holds one request's data. A Gebweb app works like a PHP
+app in a worker mode, such as Laravel Octane or Symfony on FrankenPHP or
+RoadRunner: the app is built once, when it starts, and every request uses the
+same controllers and singleton services. Unlike a PHP worker, which handles
+one request at a time, Gebweb handles many requests at once in one process,
+so two requests can be inside the same controller method at the same moment.
+
+A controller property therefore is not per-request state. This controller
+counts in a field, and the second request sees the first one's value:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+@Controller("/visits")
+class VisitController {
+    int visits = 0;
+
+    @Get("")
+    func show(): dict<string, any> {
+        this.visits = this.visits + 1;
+        return {"visits": this.visits};
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app([VisitController], {"docs": false}));
+io.println(client.get("/visits").text());
+io.println(client.get("/visits").text());
+```
+
+```text
+{"visits":1}
+{"visits":2}
+```
+
+Under concurrent requests the same field can also lose updates. Put
+per-request data here instead:
+
+- **Handler parameters and locals.** Path, query, body and header values,
+  the signed-in user and a `gebweb.Request` parameter belong to the call that
+  receives them. Pass them to the services that need them; see
+  [Parameter binding](03-parameter-binding.md).
+- **The session.** Data that must last across one visitor's requests goes in
+  the session store; see
+  [Session stores](24a-session-stores.md#using-the-store-in-your-code).
+- **A per-request service.** A class registered with
+  `gebweb.registerPerRequest(app, T, factory)` gets one instance per request.
+  Resolve it during the request with `gebweb.resolve(app, T)`, never in a
+  constructor; see [DI lifetimes](06a-dependency-injection.md#lifetimes).
+
+Data shared by every request, such as counters or a cache, goes in a
+`store.Store` or a database, as the sections above and below show. Each
+`Store` operation is atomic, but several of them, even when each is safe on
+its own, do not form a transaction; see
+[Atomic operations and snapshots](#atomic-operations-and-snapshots) and
+[Request transactions](06c-transactions.md).
+
+The same rules hold however the app is started. `gebweb.cli`,
+`gebweb.serve` and `gebweb.listen` share one app across requests, and so does
+a `geblang serve` entry that exports `gebweb.serveHandler(app)` as `handle`
+and `gebweb.serveOptions(app)` from `serverOptions()`; see
+[Serving with `geblang serve`](37-deployment.md#serving-with-geblang-serve).
+
 ## The one rule
 
 Do not mutate an unprotected `dict`, `list`, `set` or object shared by requests

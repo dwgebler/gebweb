@@ -1,0 +1,413 @@
+/**
+ * @title Inherited controller gates
+ * @summary A controller subclass keeps the class gates of every class it
+ * extends, in the same module or another, for its own and its inherited
+ * routes; `@Public` on a subclass method opens only that route.
+ */
+import http;
+import test;
+import gebweb;
+import fixtures.gated_base as gated;
+
+class Member {
+    string id;
+    list<string> roles;
+    list<string> permissions;
+
+    func Member(string id, list<string> roles, list<string> permissions) {
+        this.id = id;
+        this.roles = roles;
+        this.permissions = permissions;
+    }
+}
+
+/* "Authorization: <id>:<roles>:<permissions>", comma-separated lists. */
+func memberFrom(any request): ?any {
+    let header = request.header("Authorization");
+    if (header == null) {
+        return null;
+    }
+    let parts = (header as string).split(":");
+    list<string> roles = (parts[1] as string).isEmpty() ? [] : (parts[1] as string).split(",");
+    list<string> permissions = (parts[2] as string).isEmpty() ? [] : (parts[2] as string).split(",");
+    return Member(parts[0] as string, roles, permissions);
+}
+
+@Auth
+@Controller("/base")
+class SignedInBase {
+    @Get("/inherited")
+    func inherited(): string {
+        return "inherited";
+    }
+}
+
+@Controller("/sub")
+class SignedInSub extends SignedInBase {
+    @Get("/own")
+    func own(): string {
+        return "own";
+    }
+
+    @Public
+    @Get("/open")
+    func open(): string {
+        return "open";
+    }
+}
+
+@RequiresPermission("reports.read")
+class ReportsBase {
+    @Get("/reports/shared")
+    func shared(): string {
+        return "shared";
+    }
+}
+
+class ReportsMiddle extends ReportsBase {}
+
+@Controller("/leaf")
+class ReportsLeaf extends ReportsMiddle {
+    @Get("/own")
+    func own(): string {
+        return "leaf";
+    }
+}
+
+@Controller("/admin")
+class AdminArea extends gated.AdminBase {
+    @Get("/own")
+    func own(): string {
+        return "admin";
+    }
+}
+
+@Can("read", "Ledger")
+class LedgerBase {}
+
+@Controller("/ledger")
+class LedgerArea extends LedgerBase {
+    @Get("/rows")
+    func rows(): string {
+        return "rows";
+    }
+}
+
+class LedgerPolicy {
+    @Policy("Ledger")
+    func read(Member user): bool {
+        return user.roles.contains("accountant");
+    }
+
+    @Policy("Ledger")
+    func export(Member user): bool {
+        return user.roles.contains("exporter");
+    }
+
+    @Policy("Ledger")
+    func flag(Member user): bool {
+        return user.roles.contains("flagger");
+    }
+}
+
+@RequiresVerified
+class VerifiedBase {}
+
+@Controller("/verified")
+class VerifiedArea extends VerifiedBase {
+    @Get("/page")
+    func page(): string {
+        return "page";
+    }
+}
+
+@Controller("/editors")
+@RequiresRole("editor")
+class EditorArea extends gated.AdminBase {
+    @Get("/own")
+    func own(): string {
+        return "editor";
+    }
+
+    @Get("/either")
+    @RequiresRole("auditor")
+    func either(): string {
+        return "either";
+    }
+}
+
+class AdminMiddle extends gated.AdminBase {}
+
+@Controller("/middle")
+class AdminLeaf extends AdminMiddle {}
+
+@Controller("/middle-editors")
+@RequiresRole("editor")
+class EditorLeaf extends AdminMiddle {}
+
+@Controller("/strict-reports")
+@RequiresPermission("reports.export")
+class ExportReports extends ReportsBase {
+    @Get("/signed")
+    @RequiresPermission("reports.sign")
+    func signed(): string {
+        return "signed";
+    }
+}
+
+@RequiresPermission("reports.archive")
+class ArchiveMiddle extends ReportsBase {}
+
+@Controller("/archive")
+class ArchiveLeaf extends ArchiveMiddle {}
+
+@Controller("/audit")
+@RequiresPermission("audit.export")
+@Can("export", "Ledger")
+class AuditExport extends gated.AuditBase {
+    @Get("/flagged")
+    @Can("flag", "Ledger")
+    func flagged(): string {
+        return "flagged";
+    }
+}
+
+@Controller("/audit-read")
+class AuditRead extends gated.AuditBase {}
+
+@Can("export", "Ledger")
+class LedgerExportBase extends LedgerBase {
+    @Get("/rows")
+    func rows(): string {
+        return "rows";
+    }
+}
+
+@Controller("/ledger-export")
+class LedgerExportLeaf extends LedgerExportBase {}
+
+class AuthInheritedGatesTest extends test.Test {
+    func client(list<any> controllers): gebweb.TestClient {
+        let app = gebweb.app(controllers, {"docs": false});
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        gebweb.registerPolicies(app, [LedgerPolicy()]);
+        return gebweb.TestClient(app);
+    }
+
+    func status(gebweb.TestClient c, string path, string credential = ""): int {
+        dict<string, string> headers = credential.isEmpty() ? {} : {"Authorization": credential};
+        return c.request("GET", path, null, headers).status;
+    }
+
+    @test
+    func aSubclassKeepsItsParentsAuthGate(): void {
+        let c = this.client([SignedInSub]);
+
+        let own = this.status(c, "/sub/own");
+        let inherited = this.status(c, "/sub/inherited");
+        let signedIn = this.status(c, "/sub/inherited", "ann::");
+        let open = this.status(c, "/sub/open");
+
+        this.assertEquals(401, own);
+        this.assertEquals(401, inherited);
+        this.assertEquals(200, signedIn);
+        this.assertEquals(200, open);
+    }
+
+    @test
+    func aServedSubclassRouteNeedsSignIn(): void {
+        let app = gebweb.app([SignedInSub], {"docs": false});
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let anonymous = http.get(base + "/sub/inherited");
+            let signedIn = http.request(base + "/sub/inherited").withHeader("Authorization", "ann::").send();
+
+            this.assertEquals(401, anonymous.status());
+            this.assertEquals(200, signedIn.status());
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func gatesPassDownEveryLevel(): void {
+        let c = this.client([ReportsLeaf]);
+
+        let anonymous = this.status(c, "/leaf/own");
+        let without = this.status(c, "/leaf/reports/shared", "ann::");
+        let withPermission = this.status(c, "/leaf/own", "ann::reports.read");
+
+        this.assertEquals(401, anonymous);
+        this.assertEquals(403, without);
+        this.assertEquals(200, withPermission);
+    }
+
+    @test
+    func aBaseClassFromAnotherModuleGatesTheSubclass(): void {
+        let c = this.client([AdminArea]);
+
+        let member = this.status(c, "/admin/own", "ann:member:");
+        let inherited = this.status(c, "/admin/report", "ann:member:");
+        let admin = this.status(c, "/admin/own", "ann:admin:");
+
+        this.assertEquals(403, member);
+        this.assertEquals(403, inherited);
+        this.assertEquals(200, admin);
+    }
+
+    @test
+    func anInheritedCanGateRunsThePolicy(): void {
+        let c = this.client([LedgerArea]);
+
+        let clerk = this.status(c, "/ledger/rows", "ann:clerk:");
+        let accountant = this.status(c, "/ledger/rows", "ann:accountant:");
+
+        this.assertEquals(403, clerk);
+        this.assertEquals(200, accountant);
+    }
+
+    @test
+    func anInheritedRequiresVerifiedNeedsTheVerificationCheck(): void {
+        let c = this.client([VerifiedArea]);
+
+        let call = func(): void {
+            this.status(c, "/verified/page", "ann::");
+        };
+
+        this.assertThrows(call);
+    }
+
+    @test
+    func aSubclassRoleGateReplacesItsParents(): void {
+        let c = this.client([EditorArea]);
+
+        let admin = this.status(c, "/editors/report", "ann:admin:");
+        let editor = this.status(c, "/editors/report", "ann:editor:");
+        let editorOwn = this.status(c, "/editors/own", "ann:editor:");
+        let auditor = this.status(c, "/editors/either", "ann:auditor:");
+        let member = this.status(c, "/editors/either", "ann:member:");
+
+        this.assertEquals([403, 200, 200], [admin, editor, editorOwn]);
+        this.assertEquals([200, 403], [auditor, member]);
+    }
+
+    @test
+    func theNearestRoleGateAppliesAcrossLevels(): void {
+        let c = this.client([AdminLeaf, EditorLeaf]);
+
+        let inherited = [
+            this.status(c, "/middle/report", "ann:admin:"),
+            this.status(c, "/middle/report", "ann:editor:"),
+        ];
+        let replaced = [
+            this.status(c, "/middle-editors/report", "ann:admin:"),
+            this.status(c, "/middle-editors/report", "ann:editor:"),
+        ];
+
+        this.assertEquals([200, 403], inherited);
+        this.assertEquals([403, 200], replaced);
+    }
+
+    @test
+    func aSubclassPermissionGateReplacesItsParents(): void {
+        let c = this.client([ExportReports]);
+
+        let readOnly = this.status(c, "/strict-reports/reports/shared", "ann::reports.read");
+        let exportOnly = this.status(c, "/strict-reports/reports/shared", "ann::reports.export");
+
+        this.assertEquals([403, 200], [readOnly, exportOnly]);
+    }
+
+    @test
+    func aHandlerPermissionGateAddsToTheClassGate(): void {
+        let c = this.client([ExportReports]);
+
+        let exportOnly = this.status(c, "/strict-reports/signed", "ann::reports.export");
+        let signOnly = this.status(c, "/strict-reports/signed", "ann::reports.sign");
+        let both = this.status(c, "/strict-reports/signed", "ann::reports.export,reports.sign");
+
+        this.assertEquals([403, 403, 200], [exportOnly, signOnly, both]);
+    }
+
+    @test
+    func theNearestPermissionGateAppliesAcrossLevels(): void {
+        let c = this.client([ArchiveLeaf]);
+
+        let readOnly = this.status(c, "/archive/reports/shared", "ann::reports.read");
+        let archive = this.status(c, "/archive/reports/shared", "ann::reports.archive");
+
+        this.assertEquals([403, 200], [readOnly, archive]);
+    }
+
+    @test
+    func aSubclassReplacesPermissionAndCanGatesFromAnotherModule(): void {
+        let c = this.client([AuditExport, AuditRead]);
+
+        let parentOnly = this.status(c, "/audit/entries", "ann:accountant:audit.read");
+        let own = this.status(c, "/audit/entries", "ann:exporter:audit.export");
+        let inherited = this.status(c, "/audit-read/entries", "ann:accountant:audit.read");
+        let inheritedWithout = this.status(c, "/audit-read/entries", "ann:exporter:audit.read");
+
+        this.assertEquals([403, 200], [parentOnly, own]);
+        this.assertEquals([200, 403], [inherited, inheritedWithout]);
+    }
+
+    @test
+    func aHandlerCanGateAddsToTheClassGate(): void {
+        let c = this.client([AuditExport]);
+
+        let exporter = this.status(c, "/audit/flagged", "ann:exporter:audit.export");
+        let flagger = this.status(c, "/audit/flagged", "ann:flagger:audit.export");
+        let both = this.status(c, "/audit/flagged", "ann:exporter,flagger:audit.export");
+
+        this.assertEquals([403, 403, 200], [exporter, flagger, both]);
+    }
+
+    @test
+    func theNearestCanGateAppliesAcrossLevels(): void {
+        let c = this.client([LedgerExportLeaf]);
+
+        let accountant = this.status(c, "/ledger-export/rows", "ann:accountant:");
+        let exporter = this.status(c, "/ledger-export/rows", "ann:exporter:");
+
+        this.assertEquals([403, 200], [accountant, exporter]);
+    }
+
+    @test
+    func aServedSubclassPermissionGateReplacesItsParents(): void {
+        let app = gebweb.app([AuditExport], {"docs": false});
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        gebweb.registerPolicies(app, [LedgerPolicy()]);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string url = "http://" + http.serverAddr(server) + "/audit/entries";
+
+            let parentOnly = http.request(url).withHeader("Authorization", "ann:accountant:audit.read").send();
+            let own = http.request(url).withHeader("Authorization", "ann:exporter:audit.export").send();
+
+            this.assertEquals([403, 200], [parentOnly.status(), own.status()]);
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func aServedSubclassRoleGateReplacesItsParents(): void {
+        let app = gebweb.app([EditorArea], {"docs": false});
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string url = "http://" + http.serverAddr(server) + "/editors/report";
+
+            let admin = http.request(url).withHeader("Authorization", "ann:admin:").send();
+            let editor = http.request(url).withHeader("Authorization", "ann:editor:").send();
+
+            this.assertEquals([403, 200], [admin.status(), editor.status()]);
+        } finally {
+            http.close(server);
+        }
+    }
+}

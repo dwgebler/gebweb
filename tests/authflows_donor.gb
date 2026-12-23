@@ -101,9 +101,11 @@ export class Harness {
     Clock clock;
     gebweb.TestClient client;
 
-    func Harness(dict<string, any> opts = {}, dict<string, any> routeOpts = {}, bool csrf = false, string configPath = "") {
+    func Harness(dict<string, any> opts = {}, dict<string, any> routeOpts = {}, bool csrf = false, string configPath = "", any mailer = null) {
         this.conn = db.connect("sqlite", ":memory:");
-        this.conn.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)");
+        this.conn.exec(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)"
+        );
         gebweb.migrateAuthFlows(this.conn);
         this.clock = Clock();
         this.accounts = AccountRepository(this.conn);
@@ -116,7 +118,7 @@ export class Harness {
         }
         gebweb.useSession(this.app, session.memorySessionStore(3600));
         gebweb.useSignedUrls(this.app, {"keys": ["signed-url-key-for-auth-flow-tests-0123456789"]});
-        this.mailer = gebweb.memoryMailer();
+        this.mailer = mailer ?? gebweb.memoryMailer();
         gebweb.useMailer(this.app, this.mailer);
         let clock = this.clock;
         dict<string, any> settings = {
@@ -147,6 +149,7 @@ export class Harness {
     }
 
     func sent(): list<dict<string, any>> {
+        this.flows.drain();
         return this.mailer.sent as list<dict<string, any>>;
     }
 

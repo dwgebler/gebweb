@@ -21,6 +21,10 @@ func stageConfig(staged string) (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	_, realSecrets, err := realSecretsFiles()
+	if err != nil {
+		return "", nil, err
+	}
 	if err := os.RemoveAll(staged); err != nil {
 		return "", nil, err
 	}
@@ -29,7 +33,8 @@ func stageConfig(staged string) (string, []string, error) {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		if secrets[filepath.Clean(path)] || storeKeyFile(path) {
+		real, _ := realPath(path)
+		if _, linked := realSecrets[real]; secrets[filepath.Clean(path)] || storeKeyFile(path) || linked {
 			skipped = append(skipped, filepath.ToSlash(path))
 			return nil
 		}
@@ -84,6 +89,9 @@ func secretsFiles() (map[string]bool, error) {
 		filepath.Clean(secretsDefaultEnc): true,
 		filepath.Clean(secretsDefaultKey): true,
 	}
+	if !dirExists(configDir) {
+		return out, nil
+	}
 	err := filepath.WalkDir(configDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -112,8 +120,8 @@ func secretsFiles() (map[string]bool, error) {
 	return out, err
 }
 
-// manifestSecretWarnings names the secrets files that a geblang.yaml resources entry embeds anyway.
-func manifestSecretWarnings(manifestPath string) ([]string, error) {
+// manifestSecretsConflicts names each geblang.yaml resources entry that would embed a secrets file, or that resolves outside the project.
+func manifestSecretsConflicts(manifestPath string) ([]string, error) {
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return nil, err
@@ -124,28 +132,125 @@ func manifestSecretWarnings(manifestPath string) ([]string, error) {
 	if err := yaml.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", manifestPath, err)
 	}
-	if len(m.Resources) == 0 || !dirExists(configDir) {
+	if len(m.Resources) == 0 {
 		return nil, nil
 	}
-	secrets, err := secretsFiles()
+	root, secrets, err := realSecretsFiles()
 	if err != nil {
 		return nil, err
 	}
 	var out []string
-	for file := range secrets {
-		if !fileExists(file) {
-			continue
-		}
-		slashed := filepath.ToSlash(file)
-		for _, entry := range m.Resources {
-			pattern := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(entry)), "/")
-			matched, _ := filepath.Match(pattern, slashed)
-			if matched || strings.HasPrefix(slashed, pattern+"/") {
-				out = append(out, fmt.Sprintf("%s (resources entry %q)", slashed, entry))
-				break
-			}
+	for _, entry := range m.Resources {
+		for _, covered := range resourceEntryPaths(entry) {
+			out = append(out, pathSecretsConflicts(fmt.Sprintf("resources entry %q", entry), covered, root, secrets)...)
 		}
 	}
-	sort.Strings(out)
 	return out, nil
+}
+
+// resourceSecretsConflicts names each --resource spec whose files would embed a secrets file; a staged copy is checked at its project source.
+func resourceSecretsConflicts(specs []string) ([]string, error) {
+	root, secrets, err := realSecretsFiles()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, spec := range specs {
+		src, dest, staged := strings.Cut(spec, "=")
+		if staged && strings.HasPrefix(filepath.ToSlash(src), filepath.ToSlash(stageDir)+"/") {
+			src = dest
+		}
+		out = append(out, pathSecretsConflicts(fmt.Sprintf("resource %q", src), src, root, secrets)...)
+	}
+	return out, nil
+}
+
+// realSecretsFiles returns the project's real path and the real path of every existing secrets file, mapped to its config path.
+func realSecretsFiles() (string, map[string]string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", nil, err
+	}
+	root, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "", nil, err
+	}
+	secrets, err := secretsFiles()
+	if err != nil {
+		return "", nil, err
+	}
+	_ = filepath.WalkDir(secretsStoreRoot, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && storeKeyFile(path) {
+			secrets[filepath.Clean(path)] = true
+		}
+		return nil
+	})
+	out := map[string]string{}
+	for file := range secrets {
+		if real, err := realPath(file); err == nil {
+			out[real] = filepath.ToSlash(file)
+		}
+	}
+	return root, out, nil
+}
+
+func realPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// pathSecretsConflicts resolves path, and each file under it as geblang build reads them, against the real secrets paths.
+func pathSecretsConflicts(label, path, root string, secrets map[string]string) []string {
+	real, err := realPath(path)
+	if err != nil {
+		return nil
+	}
+	if !within(root, real) {
+		return []string{fmt.Sprintf("%s resolves outside the project", label)}
+	}
+	var out []string
+	_ = filepath.WalkDir(real, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return nil
+		}
+		if file, ok := secrets[resolved]; ok {
+			out = append(out, fmt.Sprintf("%s includes the secrets file %s", label, file))
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
+// resourceEntryPaths expands a resources entry as geblang build does: an existing path, else a glob.
+func resourceEntryPaths(entry string) []string {
+	matches := []string{entry}
+	if _, err := os.Stat(entry); err != nil {
+		matches, _ = filepath.Glob(entry)
+	}
+	cwd, _ := os.Getwd()
+	var out []string
+	for _, m := range matches {
+		if filepath.IsAbs(m) {
+			rel, err := filepath.Rel(cwd, m)
+			if err != nil {
+				continue
+			}
+			m = rel
+		}
+		out = append(out, filepath.ToSlash(filepath.Clean(m)))
+	}
+	return out
 }

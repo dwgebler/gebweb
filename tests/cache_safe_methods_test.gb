@@ -1,0 +1,138 @@
+/**
+ * @title @Cache stores only GET and HEAD responses that are not streamed
+ * @summary Unsafe methods always run their handler; Server-Sent Events,
+ * streamed and WebSocket responses are never stored.
+ */
+import test;
+import gebweb;
+import store;
+import web.cache as cachemod;
+import web.sse as sse;
+
+store.Store calls = store.Store();
+
+func bump(string name): int {
+    int n = ((calls.get(name) ?? 0) as int) + 1;
+    calls.set(name, n);
+    return n;
+}
+
+@Controller("/w")
+@Cache(ttl: 60)
+class Writes {
+    @Get("/read")
+    func read(): dict<string, any> {
+        return {"n": bump("read")};
+    }
+
+    @Post("/item")
+    func create(): dict<string, any> {
+        return {"n": bump("POST")};
+    }
+
+    @Put("/item")
+    func replace(): dict<string, any> {
+        return {"n": bump("PUT")};
+    }
+
+    @Patch("/item")
+    func update(): dict<string, any> {
+        return {"n": bump("PATCH")};
+    }
+
+    @Delete("/item")
+    func remove(): dict<string, any> {
+        return {"n": bump("DELETE")};
+    }
+
+    @Route("PURGE", "/item")
+    func purge(): dict<string, any> {
+        return {"n": bump("PURGE")};
+    }
+}
+
+class Streams {
+    @Get("/events")
+    @Sse
+    @Cache(ttl: 60)
+    func events(): list<any> {
+        return [sse.data("n=${bump("events")}")];
+    }
+
+    @Get("/manual-events")
+    @Cache(ttl: 60)
+    func manualEvents(): dict<string, any> {
+        return {
+            "status": 200,
+            "headers": {"content-type": "Text/Event-Stream"},
+            "body": "data: n=${bump("manual")}\n\n",
+        };
+    }
+
+    @Get("/stream")
+    @Cache(ttl: 60)
+    func streamed(): dict<string, any> {
+        bump("stream");
+        return gebweb.stream(func(any writer): void {});
+    }
+}
+
+func cachedClient(list<any> controllers): gebweb.TestClient {
+    let app = gebweb.app(controllers, {"docs": false});
+    gebweb.useCacheStore(app, cachemod.memoryCacheStore(60));
+    return gebweb.TestClient(app);
+}
+
+class CacheSafeMethodsTest extends test.Test {
+    func setUp(): void {
+        calls.clear();
+    }
+
+    @test
+    func unsafeMethodsAlwaysRunTheHandler(): void {
+        let client = cachedClient([Writes()]);
+
+        for (method in ["POST", "PUT", "PATCH", "DELETE", "PURGE"]) {
+            client.request(method as string, "/w/item", {"x": 1}, {});
+            client.request(method as string, "/w/item", {"x": 1}, {});
+        }
+
+        for (method in ["POST", "PUT", "PATCH", "DELETE", "PURGE"]) {
+            this.assertEquals(2, calls.get(method as string));
+        }
+    }
+
+    @test
+    func getIsStillCached(): void {
+        let client = cachedClient([Writes()]);
+
+        client.get("/w/read");
+        let second = client.get("/w/read").json() as dict<string, any>;
+
+        this.assertEquals(1, second["n"]);
+        this.assertEquals(1, calls.get("read"));
+    }
+
+    @test
+    func serverSentEventsAreNotCached(): void {
+        let client = cachedClient([Streams()]);
+
+        client.get("/events");
+        let second = client.get("/events").text();
+        client.get("/manual-events");
+        client.get("/manual-events");
+
+        this.assertTrue(second.contains("n=2"));
+        this.assertEquals(2, calls.get("manual"));
+    }
+
+    @test
+    func streamedResponsesAreNotCached(): void {
+        let client = cachedClient([Streams()]);
+
+        client.get("/stream");
+        client.get("/stream");
+
+        this.assertEquals(2, calls.get("stream"));
+    }
+}

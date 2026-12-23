@@ -13,14 +13,15 @@ import async.sync as sync;
 import profile;
 import profiler;
 
-func fixturesDir(): string { return "tests/fixtures/views"; }
+func fixturesDir(): string {
+    return "tests/fixtures/views";
+}
 
 func writeText(string path, string content): void {
     let w = io.open(path, "w");
     io.write(w, content);
     io.close(w);
 }
-
 
 class ViewsTest extends test.Test {
     @test
@@ -184,7 +185,9 @@ class ViewsTest extends test.Test {
         });
         dict<string, any> context = {"items": ["x"]};
         this.assertThrows(
-            func(): void { e.render("fail.html", context); },
+            func(): void {
+                e.render("fail.html", context);
+            },
             "render failed"
         );
         this.assertEquals("clean", e.render("clean.html", context));
@@ -313,9 +316,7 @@ class ViewsTest extends test.Test {
         this.assertEquals(3, builtinExpr["filterId"]);
         this.assertEquals(0, customExpr["filterId"]);
         e.addFilter("upper", func(any v): any { return "OVERRIDE"; });
-        e.addFilter("doubled", func(any v): any {
-            return (v as string) + (v as string);
-        });
+        e.addFilter("doubled", func(any v): any { return (v as string) + (v as string); });
         this.assertEquals("OVERRIDE|AdaAda", e.renderView(view, {"name": "Ada"}));
     }
 
@@ -327,12 +328,60 @@ class ViewsTest extends test.Test {
         writeText(dir + "/if.html", "{% if true %}missing close");
         let e = views.ViewEngine(dir);
         this.assertThrows(
-            func(): void { e.render("filter.html", {"name": "Ada"}); },
+            func(): void {
+                e.render("filter.html", {"name": "Ada"});
+            },
             "unknown filter `missing`"
         );
         this.assertThrows(
-            func(): void { e.render("if.html", {}); },
+            func(): void {
+                e.render("if.html", {});
+            },
             "without `{% endif %}`"
+        );
+    }
+
+    @test
+    func templateErrorsNameTheTemplateThatFailed(): void {
+        let dir = io.tempDir("view-error-names-");
+        defer io.remove(dir);
+        writeText(dir + "/syntax.html", "<p>\n\n{{ page.title. }}</p>");
+        writeText(dir + "/comment.html", "a\n{# never closed");
+        writeText(dir + "/unclosed.html", "x\n{% for item in items %}\n{{ item }}");
+        writeText(dir + "/filter.html", "{{ name|missing }}");
+        writeText(dir + "/base.html", "<main>{% block body %}{% endblock %}</main>");
+        writeText(
+            dir + "/child.html",
+            "{% extends \"base.html\" %}{% block body %}{% for x in 5 %}{% endfor %}{% endblock %}"
+        );
+        writeText(dir + "/host.html", "<div>{% include \"partial.html\" %}</div>");
+        writeText(dir + "/partial.html", "{{ -label }}");
+        writeText(dir + "/badparent.html", "{% extends \"syntax.html\" %}");
+        writeText(dir + "/loop.html", "{% extends \"loop.html\" %}");
+        let e = views.ViewEngine(dir);
+        list<string> messages = [];
+
+        for (name in ["syntax.html", "comment.html", "unclosed.html", "filter.html", "child.html", "host.html", "badparent.html", "loop.html"]) {
+            try {
+                e.render(name as string, {"label": "x"});
+                messages.push("rendered");
+            } catch (RuntimeError error) {
+                messages.push(error.message);
+            }
+        }
+
+        this.assertEquals(
+            [
+                "views: syntax.html line 3: expected member name but got `var_close`",
+                "views: comment.html line 2: unterminated `{# ... #}` comment",
+                "views: unclosed.html line 2: `{% for %}` without `{% endfor %}`",
+                "views: filter.html: unknown filter `missing`",
+                "views: child.html: value of type int is not iterable",
+                "views: partial.html: `-` requires numeric operand",
+                "views: syntax.html line 3: expected member name but got `var_close`",
+                "views: loop.html: cyclic inheritance or maximum template depth exceeded",
+            ],
+            messages
         );
     }
 
@@ -363,9 +412,7 @@ class ViewsTest extends test.Test {
     @test
     func customFilterRegistration(): void {
         let e = views.ViewEngine(fixturesDir());
-        e.addFilter("doubled", func(any v): any {
-            return (v as string) + (v as string);
-        });
+        e.addFilter("doubled", func(any v): any { return (v as string) + (v as string); });
         let result = e.applyFilter("doubled", "abc", []);
         this.assertEquals("abcabc", result as string);
     }
@@ -399,7 +446,7 @@ class ViewsTest extends test.Test {
         let out = e.render("ternary.html", {
             "name": "Ada",
             "flag": true,
-            "items": ["a", "b"]
+            "items": ["a", "b"],
         });
         this.assertEquals("Ada|?|yes|2|missing\n", out);
     }
@@ -461,7 +508,9 @@ class ViewsTest extends test.Test {
         writeText(dir + "/open.html", "{{ ['a', 'b' }}");
         let e = views.ViewEngine(dir);
         this.assertThrows(
-            func(): void { e.render("open.html", {}); },
+            func(): void {
+                e.render("open.html", {});
+            },
             "`]` to close the list"
         );
     }
@@ -472,7 +521,10 @@ class ViewsTest extends test.Test {
         defer io.remove(dir);
         writeText(dir + "/title.html", "{{ name | title }}|{{ 'super' | title }}|{{ '' | title }}");
         let e = views.ViewEngine(dir);
-        this.assertEquals("Hello World  Again|Super|", e.render("title.html", {"name": "hELLO wORLD  again"}));
+        this.assertEquals(
+            "Hello World  Again|Super|",
+            e.render("title.html", {"name": "hELLO wORLD  again"})
+        );
         let view = e.load("title.html");
         this.assertEquals(20, (view.nodes[0]["expr"] as dict<string, any>)["filterId"]);
     }
@@ -480,7 +532,9 @@ class ViewsTest extends test.Test {
 
 class ControlledMtimeViews extends views.ViewEngine {
     int stamp = 1;
-    func ControlledMtimeViews(string dir) { parent(dir); }
+    func ControlledMtimeViews(string dir) {
+        parent(dir);
+    }
     func fileMtime(string file): int {
         io.stat(file);
         return this.stamp;
@@ -497,7 +551,9 @@ class ViewReliabilityTest extends test.Test {
         let engine = ControlledMtimeViews(dir);
         this.assertEquals("first", engine.render("page.html", {}));
         io.remove(file);
-        this.assertThrows(func(): void { engine.load("page.html"); });
+        this.assertThrows(func(): void {
+            engine.load("page.html");
+        });
         writeText(file, "second");
         engine.stamp = 2;
         this.assertEquals("second", engine.render("page.html", {}));
@@ -510,9 +566,13 @@ class ViewReliabilityTest extends test.Test {
         writeText(dir + "/a.html", "{% extends 'b.html' %}");
         writeText(dir + "/b.html", "{% extends './a.html' %}");
         let engine = views.ViewEngine(dir);
-        this.assertThrows(func(): void { engine.render("a.html", {}); });
+        this.assertThrows(func(): void {
+            engine.render("a.html", {});
+        });
         writeText(dir + "/include.html", "{% include './include.html' %}");
-        this.assertThrows(func(): void { engine.render("include.html", {}); });
+        this.assertThrows(func(): void {
+            engine.render("include.html", {});
+        });
         writeText(dir + "/leaf.html", "ok");
         writeText(dir + "/siblings.html", "{% include 'leaf.html' %}{% include 'leaf.html' %}");
         this.assertEquals("okok", engine.render("siblings.html", {}));
@@ -523,7 +583,10 @@ class ViewReliabilityTest extends test.Test {
         let dir = io.tempDir("view-include-child-");
         defer io.remove(dir);
         writeText(dir + "/parent.html", "{% include 'child.html' %}");
-        writeText(dir + "/child.html", "{% extends 'parent.html' %}{% block body %}child{% endblock %}");
+        writeText(
+            dir + "/child.html",
+            "{% extends 'parent.html' %}{% block body %}child{% endblock %}"
+        );
         this.assertEquals("child", views.ViewEngine(dir).render("child.html", {}));
     }
 
@@ -540,15 +603,24 @@ class ViewReliabilityTest extends test.Test {
         let dir = io.tempDir("view-join-");
         defer io.remove(dir);
         writeText(dir + "/join.html", "{{ items|join(',') }}");
-        this.assertEquals("&lt;x&gt;,2", views.ViewEngine(dir).render("join.html", {"items": ["<x>", 2]}));
+        this.assertEquals(
+            "&lt;x&gt;,2",
+            views.ViewEngine(dir).render("join.html", {"items": ["<x>", 2]})
+        );
     }
 }
 
 class ExplicitReloadViews extends views.ViewEngine {
     int stamp = 1;
-    func ExplicitReloadViews(string dir, dict<string, any> options) { parent(dir, options); }
-    func fileMtime(string file): int { io.stat(file); return this.stamp; }
+    func ExplicitReloadViews(string dir, dict<string, any> options) {
+        parent(dir, options);
+    }
+    func fileMtime(string file): int {
+        io.stat(file);
+        return this.stamp;
+    }
 }
+
 class ViewReloadOptionsTest extends test.Test {
     @test
     func explicitPermanentCacheSkipsFileChecks(): void {
@@ -574,9 +646,14 @@ class ViewReloadOptionsTest extends test.Test {
         let engine = ExplicitReloadViews(dir, {"reload": true});
         engine.preload(["missing.html"]);
         this.assertEquals("first", engine.render("page.html", {}));
-        writeText(dir + "/page.html", "second"); engine.stamp = 2;
+        writeText(dir + "/page.html", "second");
+        engine.stamp = 2;
         this.assertEquals("second", engine.render("page.html", {}));
-        this.assertThrows(func(): void { views.ViewEngine(dir, {"reload": "yes"}); });
-        this.assertThrows(func(): void { gebweb.ViewEngine(dir, {"reload": 1}); });
+        this.assertThrows(func(): void {
+            views.ViewEngine(dir, {"reload": "yes"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.ViewEngine(dir, {"reload": 1});
+        });
     }
 }

@@ -1,0 +1,149 @@
+/**
+ * @title An explicit @Body always binds the body
+ * @summary A parameter marked `@Body` takes the request body even when it is
+ * named like a `{name}` path segment or typed as the auth user class, from
+ * the same module or another one; the startup body check agrees.
+ */
+import test;
+import gebweb;
+import http;
+import gebweb.testclient as testclient;
+import fixtures.auth_extension as ext;
+
+class Note {
+    string text;
+}
+
+class Account {
+    string id;
+    func label(): string {
+        return "signed-in";
+    }
+}
+
+interface Member {
+    func label(): string;
+}
+
+class PathNamedController {
+    @Post("/notes/{note}")
+    func update(@Body Note note): string {
+        return note.text;
+    }
+}
+
+class LocalUserController {
+    @Post("/accounts")
+    @Auth
+    func create(@Body Account account): string {
+        return account.id;
+    }
+}
+
+class ImportedUserController {
+    @Post("/users")
+    @Auth
+    func create(@Body ext.ExtensionUser user): string {
+        return user.id;
+    }
+}
+
+class InterfaceBodyController {
+    @Post("/members")
+    @Auth
+    func create(@Body Member member): string {
+        return member.label();
+    }
+}
+
+class BodyExplicitWinsTest extends test.Test {
+    func post(gebweb.TestClient client, string path, string body): testclient.TestResponse {
+        return client.request("POST", path, body, {"Content-Type": "application/json"});
+    }
+
+    @test
+    func pathNamedBodyBindsTheBody(): void {
+        let client = gebweb.TestClient(gebweb.app([PathNamedController()], {"docs": false}));
+
+        let r = this.post(client, "/notes/from-path", "{\"text\": \"from-body\"}");
+
+        r.assertStatus(200);
+        this.assertEquals("from-body", r.json());
+    }
+
+    @test
+    func pathNamedBodyBindsTheBodyWhenServed(): void {
+        let server = gebweb.listen(
+            gebweb.app([PathNamedController()], {"docs": false}),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let r = http.request(base + "/notes/from-path")
+                .withMethod("POST")
+                .withHeader("Content-Type", "application/json")
+                .withBody("{\"text\": \"served-body\"}")
+                .send();
+
+            this.assertEquals(200, r.status());
+            this.assertEquals("\"served-body\"", r.text());
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func userTypedBodyBindsTheBodyNotTheSignedInUser(): void {
+        let app = gebweb.app([LocalUserController()], {"docs": false});
+        gebweb.useAuthenticator(app, Account, func(gebweb.Request request): ?any {
+            let signedIn = Account();
+            signedIn.id = "signed-in";
+            return signedIn;
+        });
+        let client = gebweb.TestClient(app);
+
+        let r = this.post(client, "/accounts", "{\"id\": \"from-body\"}");
+
+        r.assertStatus(200);
+        this.assertEquals("from-body", r.json());
+    }
+
+    @test
+    func importedUserTypedBodyBindsTheBody(): void {
+        let app = gebweb.app([ImportedUserController()], {"docs": false});
+        gebweb.useAuthenticator(
+            app,
+            ext.ExtensionUser,
+            func(gebweb.Request request): ?any { return ext.ExtensionUser("signed-in"); }
+        );
+        let client = gebweb.TestClient(app);
+
+        let r = this.post(client, "/users", "{\"id\": \"from-body\", \"roles\": []}");
+
+        r.assertStatus(200);
+        this.assertEquals("from-body", r.json());
+    }
+
+    @test
+    func interfaceBodyTypedAsTheUserStopsTheApp(): void {
+        string message = "started";
+        let app = gebweb.app([InterfaceBodyController()], {"docs": false});
+        gebweb.useAuthenticator(
+            app,
+            Member,
+            func(gebweb.Request request): ?any { return Account(); }
+        );
+
+        try {
+            gebweb.TestClient(app);
+        } catch (Error e) {
+            message = e.message;
+        }
+
+        this.assertEquals(
+            "@Body parameter 'member' of InterfaceBodyController.create has type Member, which a request body cannot bind",
+            message
+        );
+    }
+}

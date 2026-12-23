@@ -11,7 +11,9 @@ import crypt;
 import time;
 import encoding;
 import secrets;
+import gebweb.csrf as csrfmod;
 import gebweb.errors as errors;
+import gebweb.rejection as rejection;
 import gebweb.request as reqmod;
 
 export class SignedUrlConfig {
@@ -24,9 +26,7 @@ export class SignedUrlConfig {
             throw ValueError("gebweb.useSignedUrls: at least one key is required");
         }
         for (key in keys) {
-            if (key.length() < 32) {
-                throw ValueError("gebweb.useSignedUrls: each key must be at least 32 characters");
-            }
+            csrfmod.requireStrongSecret("gebweb.useSignedUrls: each key", key);
         }
         this.keys = keys;
         this.publicBaseUrl = normalizeBaseUrl(publicBaseUrl);
@@ -79,7 +79,11 @@ export func newConfig(dict<string, any> opts, ?string fallbackSecret, string fal
     } else if (fallbackSecret != null) {
         keys.push(derivedKey(fallbackSecret as string));
     }
-    return SignedUrlConfig(keys, (opts["publicBaseUrl"] ?? fallbackBaseUrl) as string, clock == null ? systemClock : clock as callable);
+    return SignedUrlConfig(
+        keys,
+        (opts["publicBaseUrl"] ?? fallbackBaseUrl) as string,
+        clock == null ? systemClock : clock as callable
+    );
 }
 
 /* A separate key per purpose, so a signed URL can never double as a CSRF token. */
@@ -289,6 +293,7 @@ export func wrapRouteSignature(callable adapter, callable lookup, string routeNa
         }
         string result = verify(cfg as SignedUrlConfig, request);
         if (result != "valid") {
+            rejection.reject(request, "signedUrl", result, 403);
             return forbiddenResponse(result);
         }
         return adapter(request) as dict<string, any>;

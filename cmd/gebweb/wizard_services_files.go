@@ -178,6 +178,9 @@ func serviceFiles(opts newOptions) map[string]string {
 	if overlay := servicesTestContent(opts); overlay != "" {
 		files["config/services_test.yaml"] = overlay
 	}
+	if waf := wafLogOverlay(opts.security); waf != "" {
+		files["config/services_dev.yaml"] = "## Merged over services.yaml when GEBWEB_ENV=dev.\n" + waf
+	}
 	return files
 }
 
@@ -1305,6 +1308,7 @@ export class AuthController extends gebweb.Controller {
     }
 
     @Post("/auth/register")
+    @AuthRateLimit
     @Summary("Create an account")
     @ApiResponse(201, "Created", schema: Profile)
     func register(@Body user.NewUser input): gebweb.Response {
@@ -1315,6 +1319,7 @@ export class AuthController extends gebweb.Controller {
     }
 
     @Post("/auth/token")
+    @AuthRateLimit
     @Summary("Exchange an email and password for an access token")
     func token(@Body Credentials input): http.Response {
         let found = this.users.findByEmail(input.email);

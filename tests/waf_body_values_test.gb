@@ -1,0 +1,310 @@
+/**
+ * @title WAF JSON body value limit
+ * @summary The WAF decodes a JSON body within the request's maxBodyValues
+ * budget and its own maxScanValues budget; a body over either is scanned as
+ * raw text instead.
+ */
+import http;
+import test;
+import io;
+import store;
+import gebweb;
+
+class BodyValuesController {
+    @Post("/submit")
+    func submit(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+class WafBodyValuesTest extends test.Test {
+    store.Store hits;
+    string dir = "";
+
+    func setUp(): void {
+        this.hits = store.Store();
+        this.dir = io.tempDir("gebweb-waf-body-values-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    /* Field exclusions send JSON bodies to the decoded scan. */
+    func client(int maxBodyValues): gebweb.TestClient {
+        return this.wafClient(maxBodyValues, {
+            "exclusions": [{"fields": ["note"], "rules": ["sqli"]}],
+        });
+    }
+
+    func wafClient(int maxBodyValues, dict<string, any> options): gebweb.TestClient {
+        let hits = this.hits;
+        io.writeText(this.dir + "/services.yaml", "server:\n  maxBodyValues: ${maxBodyValues}\n");
+        let app = gebweb.app([BodyValuesController()], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        dict<string, any> config = options.copy();
+        config["logger"] = func(string line): void {};
+        config["onBlock"] = func(any request, dict<string, any> hit): void {
+            hits.set("value", hit["value"]);
+        };
+        gebweb.before(app, gebweb.waf(config));
+        return gebweb.TestClient(app);
+    }
+
+    func post(gebweb.TestClient c, string body): int {
+        return c.request("POST", "/submit", body, {"Content-Type": "application/json"}).status;
+    }
+
+    @test
+    func aBodyWithinTheLimitIsScannedDecoded(): void {
+        let c = this.client(5);
+        string body = "{\"a\":\"<script>\",\"b\":[1]}";
+
+        int status = this.post(c, body);
+
+        this.assertEquals(403, status);
+        this.assertEquals("<script>", this.hits.get("value"));
+    }
+
+    @test
+    func aBodyOverTheLimitIsScannedAsRawText(): void {
+        let c = this.client(3);
+        string body = "{\"a\":\"<script>\",\"b\":[1]}";
+
+        int status = this.post(c, body);
+
+        this.assertEquals(403, status);
+        this.assertEquals(body, this.hits.get("value"));
+    }
+
+    @test
+    func zeroLeavesTheDecodedScanUnbounded(): void {
+        let c = this.client(0);
+        string body = "{\"a\":\"\\u003cscript>\",\"b\":[1,2,3,4,5]}";
+
+        int status = this.post(c, body);
+
+        this.assertEquals(403, status);
+        this.assertEquals("<script>", this.hits.get("value"));
+    }
+
+    @test
+    func fieldTargetedRulesScanTheRawTextOfAnUnreadableBody(): void {
+        let c = this.wafClient(3, {"targets": {"sqli": ["body:where"]}});
+        string over = "{\"where\":\"1 or 1=1\",\"b\":[1,2]}";
+        string malformed = "{\"where\":\"1 or 1=1\",";
+
+        int overStatus = this.post(c, over);
+        string overValue = (this.hits.get("value") ?? "") as string;
+        int malformedStatus = this.post(c, malformed);
+        string malformedValue = (this.hits.get("value") ?? "") as string;
+
+        this.assertEquals([403, 403], [overStatus, malformedStatus]);
+        this.assertEquals([over, malformed], [overValue, malformedValue]);
+    }
+
+    @test
+    func fieldTargetedRulesKeepTheirDecodedScanWithinTheLimit(): void {
+        let c = this.wafClient(3, {"targets": {"sqli": ["body:where"]}});
+
+        int targeted = this.post(c, "{\"where\":\"1 or 1=1\"}");
+        string value = (this.hits.get("value") ?? "") as string;
+        int elsewhere = this.post(c, "{\"note\":\"1 or 1=1\"}");
+
+        this.assertEquals([403, 200], [targeted, elsewhere]);
+        this.assertEquals("1 or 1=1", value);
+    }
+
+    @test
+    func theRawScanDropsRulesExcludedForTheTargetedField(): void {
+        let c = this.wafClient(3, {
+            "targets": {"sqli": ["body:where"]},
+            "exclusions": [{"fields": ["where"], "rules": ["sqli"]}],
+        });
+
+        int status = this.post(c, "{\"where\":\"1 or 1=1\",\"b\":[1,2]}");
+
+        this.assertEquals(200, status);
+    }
+
+    @test
+    func theWafValueBudgetSendsALargerBodyToTheRawScan(): void {
+        let c = this.wafClient(0, {"targets": {"sqli": ["body:where"]}, "maxScanValues": 4});
+        string within = "{\"note\":\"1 or 1=1\",\"b\":[1]}";
+        string over = "{\"note\":\"1 or 1=1\",\"b\":[1,2,3]}";
+
+        int withinStatus = this.post(c, within);
+        int overStatus = this.post(c, over);
+        string overValue = (this.hits.get("value") ?? "") as string;
+
+        this.assertEquals([200, 403], [withinStatus, overStatus]);
+        this.assertEquals(over, overValue);
+    }
+
+    @test
+    func escapesAreDecodedWithinTheWafValueBudget(): void {
+        let c = this.wafClient(0, {"maxScanValues": 10});
+
+        int status = this.post(c, "{\"a\":\"\\u003cscript>\",\"b\":[1,2,3,4,5]}");
+
+        this.assertEquals(403, status);
+        this.assertEquals("<script>", this.hits.get("value"));
+    }
+
+    @test
+    func zeroLeavesOnlyTheRequestLimit(): void {
+        let c = this.wafClient(0, {"maxScanValues": 0});
+        list<string> items = [];
+        for (i in range(0, 6000)) {
+            items.push("1");
+        }
+
+        int status = this.post(c, "{\"a\":\"\\u003cscript>\",\"b\":[" + items.join(",") + "]}");
+
+        this.assertEquals(403, status);
+        this.assertEquals("<script>", this.hits.get("value"));
+    }
+
+    @test
+    func theDefaultBudgetIsAboutFiveThousandValues(): void {
+        let c = this.wafClient(0, {"exclusions": [{"fields": ["note"], "rules": ["sqli"]}]});
+        list<string> few = [];
+        for (i in range(0, 4990)) {
+            few.push("1");
+        }
+        list<string> many = few.copy();
+        for (i in range(0, 20)) {
+            many.push("1");
+        }
+        string within = "{\"a\":\"<script>\",\"b\":[" + few.join(",") + "]}";
+        string over = "{\"a\":\"<script>\",\"b\":[" + many.join(",") + "]}";
+
+        this.post(c, within);
+        string withinValue = (this.hits.get("value") ?? "") as string;
+        this.post(c, over);
+        string overValue = (this.hits.get("value") ?? "") as string;
+
+        this.assertEquals("<script>", withinValue);
+        this.assertTrue(overValue.startsWith("{\"a\":\"<script>\",\"b\":[1,1"));
+    }
+
+    @test
+    func theBudgetMustBeANonNegativeInt(): void {
+        this.assertThrows(func(): void {
+            gebweb.waf({"maxScanValues": -1});
+        });
+        this.assertThrows(func(): void {
+            gebweb.waf({"maxScanValues": "10"});
+        });
+    }
+
+    @test
+    func theWafSectionSetsTheBudget(): void {
+        io.writeText(
+            this.dir + "/services.yaml",
+            "waf:\n  maxScanValues: 4\n  targets:\n    sqli: [\"body:where\"]\n"
+        );
+        let app = gebweb.app([BodyValuesController()], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        let c = gebweb.TestClient(app);
+
+        int within = this.post(c, "{\"note\":\"1 or 1=1\"}");
+        int over = this.post(c, "{\"note\":\"1 or 1=1\",\"b\":[1,2,3]}");
+
+        this.assertEquals([200, 403], [within, over]);
+    }
+
+    @test
+    func aServedBodyOverTheBudgetIsScannedAsRawText(): void {
+        let app = gebweb.app([BodyValuesController()], {"docs": false});
+        gebweb.before(
+            app,
+            gebweb.waf({
+                "targets": {"sqli": ["body:where"]},
+                "maxScanValues": 4,
+                "logger": func(string line): void {},
+            })
+        );
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string url = "http://" + http.serverAddr(server) + "/submit";
+
+            let within = http.postJson(url, {"note": "1 or 1=1"});
+            let over = http.postJson(url, {"note": "1 or 1=1", "b": [1, 2, 3]});
+
+            this.assertEquals(200, within.status());
+            this.assertEquals(403, over.status());
+        } finally {
+            http.close(server);
+        }
+    }
+    func padded(string payload): string {
+        return "{\"a\":\"" + payload + "\",\"b\":[1,2,3,4,5,6]}";
+    }
+
+    @test
+    func anEscapedPayloadInABodyOverTheBudgetIsBlocked(): void {
+        let c = this.wafClient(0, {"maxScanValues": 4});
+
+        int status = this.post(
+            c,
+            this.padded("\\u003cscript\\u003ealert(1)\\u003c\\/script\\u003e")
+        );
+
+        this.assertEquals(403, status);
+        this.assertEquals(
+            this.padded("<script>alert(1)</script>"),
+            (this.hits.get("value") ?? "") as string
+        );
+    }
+
+    @test
+    func anEscapedPayloadInAMalformedBodyIsBlocked(): void {
+        let c = this.wafClient(0, {});
+
+        int status = this.post(c, "{\"a\":\"\\u003cscript\\u003e\",");
+
+        this.assertEquals(403, status);
+    }
+
+    @test
+    func escapedFieldTargetedPayloadsInAnUnreadableBodyAreBlocked(): void {
+        let c = this.wafClient(3, {"targets": {"sqli": ["body:where"]}});
+
+        int over = this.post(c, "{\"where\":\"1 \\u006fr 1=1\",\"b\":[1,2]}");
+        int malformed = this.post(c, "{\"where\":\"1 \\u006fr 1=1\",");
+
+        this.assertEquals([403, 403], [over, malformed]);
+    }
+
+    @test
+    func theUnescapedScanToleratesMalformedEscapesAndSurrogatePairs(): void {
+        let c = this.wafClient(0, {"maxScanValues": 4});
+
+        int bad = this.post(c, this.padded("\\x \\u12 \\ud83d\\ude00 \\ud800 \\u003cscript\\u003e"));
+        int literal = this.post(c, this.padded("\\\\u003cscript\\\\u003e"));
+
+        this.assertEquals([403, 200], [bad, literal]);
+    }
+
+    @test
+    func aServedEscapedPayloadOverTheBudgetIsBlocked(): void {
+        let app = gebweb.app([BodyValuesController()], {"docs": false});
+        gebweb.before(app, gebweb.waf({"maxScanValues": 4, "logger": func(string line): void {}}));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string url = "http://" + http.serverAddr(server) + "/submit";
+            let req = http.request(url).withMethod("POST").withHeader(
+                "Content-Type",
+                "application/json"
+            );
+
+            let blocked = req.withBody(this.padded("\\u003cscript\\u003e")).send();
+            let clean = req.withBody(this.padded("\\u0068ello")).send();
+
+            this.assertEquals([403, 200], [blocked.status(), clean.status()]);
+        } finally {
+            http.close(server);
+        }
+    }
+}

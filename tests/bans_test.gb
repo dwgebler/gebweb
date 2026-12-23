@@ -17,12 +17,18 @@ let events = store.Store();
 class BanListener {
     @On("gebweb.ban")
     func banned(gebweb.Event ev): void {
-        events.set("log", ((events.get("log") ?? "") as string) + "ban:${ev.payload["key"]}:${ev.payload["guard"]}:${ev.payload["rule"]}:${ev.payload["reason"]} ");
+        events.set(
+            "log",
+            ((events.get("log") ?? "") as string) + "ban:${ev.payload["key"]}:${ev.payload["guard"]}:${ev.payload["rule"]}:${ev.payload["reason"]} "
+        );
     }
 
     @On("gebweb.unban")
     func lifted(gebweb.Event ev): void {
-        events.set("log", ((events.get("log") ?? "") as string) + "unban:${ev.payload["key"]}:${ev.payload["guard"]} ");
+        events.set(
+            "log",
+            ((events.get("log") ?? "") as string) + "unban:${ev.payload["key"]}:${ev.payload["guard"]} "
+        );
     }
 }
 
@@ -84,7 +90,13 @@ class BansTest extends test.Test {
     @test
     func guardBansAreListedWithTheirDetails(): void {
         let registryApp = gebweb.app([]);
-        let c = guarded(gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60}, "bans": registryApp, "logger": quiet()}));
+        let c = guarded(
+            gebweb.waf({
+                "ban": {"threshold": 1, "banSeconds": 60},
+                "bans": registryApp,
+                "logger": quiet(),
+            })
+        );
 
         let attack = c.get("/ok?q=1+OR+1%3D1").status;
         let entries = gebweb.bans(registryApp).list();
@@ -119,7 +131,13 @@ class BansTest extends test.Test {
     func offencesCountPerGuard(): void {
         let shared = gebweb.app([]);
         let probing = guarded(gebweb.abuseGuard({"threshold": 2, "bans": shared}));
-        let filtered = guarded(gebweb.waf({"ban": {"threshold": 2, "banSeconds": 60}, "bans": shared, "logger": quiet()}));
+        let filtered = guarded(
+            gebweb.waf({
+                "ban": {"threshold": 2, "banSeconds": 60},
+                "bans": shared,
+                "logger": quiet(),
+            })
+        );
 
         probing.get("/.env");
         filtered.get("/ok?q=1+OR+1%3D1");
@@ -173,7 +191,13 @@ class BansTest extends test.Test {
     @test
     func unbanClearsOffenceCounts(): void {
         let shared = gebweb.app([]);
-        let c = guarded(gebweb.waf({"ban": {"threshold": 2, "banSeconds": 60}, "bans": shared, "logger": quiet()}));
+        let c = guarded(
+            gebweb.waf({
+                "ban": {"threshold": 2, "banSeconds": 60},
+                "bans": shared,
+                "logger": quiet(),
+            })
+        );
 
         c.get("/ok?q=1+OR+1%3D1");
         gebweb.bans(shared).unban("127.0.0.1");
@@ -189,7 +213,12 @@ class BansTest extends test.Test {
     @test
     func wafOffencesExpireWithTheBanWindow(): void {
         list<int> now = [0];
-        let c = guarded(wafmod.wafWithClock({"ban": {"threshold": 2, "banSeconds": 60, "windowSeconds": 10}, "logger": quiet()}, func(): int { return now[0]; }));
+        let c = guarded(
+            wafmod.wafWithClock(
+                {"ban": {"threshold": 2, "banSeconds": 60, "windowSeconds": 10}, "logger": quiet()},
+                func(): int { return now[0]; }
+            )
+        );
 
         c.get("/ok?q=1+OR+1%3D1");
         now[0] = 11000;
@@ -208,13 +237,18 @@ class BansTest extends test.Test {
         let app = gebweb.app([]);
         gebweb.useEvents(app);
         gebweb.registerEventSubscribers(app, [BanListener()]);
-        let c = guarded(gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60}, "bans": app, "logger": quiet()}));
+        let c = guarded(
+            gebweb.waf({"ban": {"threshold": 1, "banSeconds": 60}, "bans": app, "logger": quiet()})
+        );
 
         c.get("/ok?q=%3Cscript%3E");
         gebweb.bans(app).ban("192.0.2.9", 30, "manual");
         gebweb.bans(app).unban("127.0.0.1");
 
-        this.assertEquals("ban:127.0.0.1:waf:xss: ban:192.0.2.9:manual::manual unban:127.0.0.1:waf", ((events.get("log") ?? "") as string).trim());
+        this.assertEquals(
+            "ban:127.0.0.1:waf:xss: ban:192.0.2.9:manual::manual unban:127.0.0.1:waf",
+            ((events.get("log") ?? "") as string).trim()
+        );
     }
 
     @test
@@ -246,9 +280,17 @@ class BansTest extends test.Test {
     func invalidBanSettingsAreRejected(): void {
         let registry = gebweb.bans(gebweb.app([]));
 
-        this.assertThrows(func(): void { registry.ban("192.0.2.1", 0); });
-        this.assertThrows(func(): void { gebweb.waf({"bans": "app"}); });
-        this.assertThrows(func(): void { gebweb.abuseGuard({"bans": 1}); });
-        this.assertThrows(func(): void { gebweb.waf({"ban": {"threshold": 1, "banSeconds": 1, "windowSeconds": 0}}); });
+        this.assertThrows(func(): void {
+            registry.ban("192.0.2.1", 0);
+        });
+        this.assertThrows(func(): void {
+            gebweb.waf({"bans": "app"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.abuseGuard({"bans": 1});
+        });
+        this.assertThrows(func(): void {
+            gebweb.waf({"ban": {"threshold": 1, "banSeconds": 1, "windowSeconds": 0}});
+        });
     }
 }

@@ -1,0 +1,904 @@
+/**
+ * @title Profiler data panels (1.19.0)
+ * @summary A profiled request records its database and HTTP client calls,
+ * rendered templates, log entries, dispatched events, jobs and messages,
+ * cache operations, mail, security decisions and the masked configuration,
+ * each bounded and masked; an unprofiled app installs none of it.
+ */
+import test;
+import io;
+import sys;
+import db;
+import log;
+import json;
+import http;
+import async;
+import streams;
+import profiler;
+import gebweb;
+import gebweb.profiling as profiling;
+import gebweb.profilerui as profileui;
+import web.cache as cachemod;
+import gebweb.mailing as mailingmod;
+import fixtures.profiler_data as data;
+
+const VIEWS = "tests/fixtures/views";
+
+func booksDb(): db.Connection {
+    let conn = db.connect("sqlite", ":memory:");
+    conn.exec("create table books (id integer, title text, owner text)");
+    for (row in [[1, "Dune"], [2, "Emma"], [3, "Ulysses"]]) {
+        conn.exec("insert into books (id, title, owner) values (?, ?, 'ada')", row[0], row[1]);
+    }
+    return conn;
+}
+
+class Member {
+    string id;
+    string password;
+    list<string> roles;
+
+    func Member(string id, list<string> roles) {
+        this.id = id;
+        this.password = "hunter2";
+        this.roles = roles;
+    }
+}
+
+class Doc {
+    string owner;
+
+    func Doc(string owner) {
+        this.owner = owner;
+    }
+}
+
+class DocPolicy {
+    @Policy("Doc")
+    func edit(Member user, Doc doc): bool {
+        return doc.owner == user.id;
+    }
+}
+
+func memberFrom(any request): ?any {
+    let header = request.header("Authorization");
+    if (header == null) {
+        return null;
+    }
+    let parts = (header as string).split(":");
+    return Member(parts[0] as string, (parts[1] as string).split(","));
+}
+
+class Welcome extends gebweb.Mailable {
+    string body;
+
+    func Welcome(string to, string body) {
+        parent();
+        this.to = to;
+        this.body = body;
+    }
+
+    func subject(): string {
+        return "Welcome aboard";
+    }
+
+    func html(): string {
+        return this.body;
+    }
+}
+
+class Queue {
+    list<any> sent = [];
+
+    func publish(any payload): void {
+        this.sent.push(payload);
+    }
+}
+
+class Shelf {
+    @On("book.added")
+    func added(gebweb.Event event): void {}
+}
+
+class Pages extends gebweb.Controller {
+    db.Connection conn;
+    ?gebweb.GebwebApp app = null;
+    string remote = "";
+
+    func Pages(db.Connection conn) {
+        parent();
+        this.conn = conn;
+    }
+
+    func site(): gebweb.GebwebApp {
+        return this.app as gebweb.GebwebApp;
+    }
+
+    @Get("/repeat")
+    func repeat(): dict<string, any> {
+        for (id in [1, 2, 3, 2, 2]) {
+            this.conn.query("select title from books where id = " + ((id as int) as string)).all();
+        }
+        this.conn.query("select title from books where owner = :owner and id = :id", {"owner": "ada", "id": 1}).all();
+        try {
+            this.conn.query("select * from missing").all();
+        } catch (Error e) {}
+        return {"ok": true};
+    }
+
+    @Get("/many/{n}")
+    func many(int n): dict<string, any> {
+        for (i in 0..<n) {
+            this.conn.query("select ? as n", i).all();
+        }
+        return {"ok": true};
+    }
+
+    @Get("/fail")
+    func fail(): dict<string, any> {
+        this.conn.query("select 1 as failing").all();
+        throw ValueError("broke after a query");
+    }
+
+    @Get("/one")
+    func one(): dict<string, any> {
+        this.conn.query("select 2 as only").all();
+        return {"ok": true};
+    }
+
+    @Get("/end-capture")
+    func endCapture(): dict<string, any> {
+        this.conn.query("select 3 as early").all();
+        try {
+            let events = profiler.endCapture();
+            return {"ended": (events as list<any>).length()};
+        } catch (Error e) {
+            return {"error": e.message};
+        }
+    }
+
+    @Get("/leak")
+    func leak(): dict<string, any> {
+        this.conn.query("select 4 as kept").all();
+        profiler.beginCapture();
+        this.conn.query("select 5 as lost").all();
+        return {"depth": profiler.captureDepth()};
+    }
+
+    @Get("/timeline")
+    func timeline(): dict<string, any> {
+        this.conn.query("select 6 as first").all();
+        http.get(this.remote + "/ok?api_key=abc123");
+        return {"ok": true};
+    }
+
+    @Get("/remote")
+    func callRemote(): dict<string, any> {
+        http.get(this.remote + "/ok?api_key=abc123&q=books");
+        http.get(this.remote.replace("http://", "http://user:pw9@") + "/ok");
+        string refused = "";
+        try {
+            http.get("http://127.0.0.1:1/nothing");
+        } catch (Error e) {
+            refused = e.message;
+        }
+        return {"refused": refused};
+    }
+
+    @Get("/views")
+    func views(): dict<string, any> {
+        dict<string, any> deep = {"a": {"b": {"c": {"d": "too deep"}}}};
+        let page = gebweb.view(this.site(), "child.html", {
+            "name": "ada",
+            "password": "pw-secret",
+            "deep": deep,
+            "big": "x".repeat(5000),
+            "member": Member("m1", ["admin"]),
+        });
+        let parts = gebweb.view(this.site(), "includes.html", {"x": 7});
+        return gebweb.html(page + parts);
+    }
+
+    @Get("/logs/{n}")
+    func logs(int n): dict<string, any> {
+        let logger = gebweb.logger(this.site());
+        log.info(logger, "signed in", {"user": "ada", "password": "pw-log"});
+        log.warn(logger, "slow", {});
+        for (i in 0..<n) {
+            log.info(logger, "line ${i}", {});
+        }
+        return {"ok": true};
+    }
+
+    @Get("/dispatch")
+    func dispatch(): dict<string, any> {
+        gebweb.publish(this.site(), "book.added", {"title": "Dune", "apiToken": "t-secret"});
+        gebweb.enqueue(this.site(), "books.index", {"id": 1});
+        gebweb.publishMessage(this.site(), "orders", {"order": 9, "password": "m-secret"});
+        return {"ok": true};
+    }
+
+    @Get("/cached")
+    @Cache(ttl: 60)
+    func cached(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/invalidate")
+    func invalidate(): dict<string, any> {
+        gebweb.cacheInvalidate(this.site(), "books");
+        return {"ok": true};
+    }
+
+    @Get("/mail")
+    func mail(): dict<string, any> {
+        gebweb.send(this.site(), Welcome("ada@example.test", "<p>" + "y".repeat(6000) + "</p>"));
+        return {"ok": true};
+    }
+
+    @Get("/admin")
+    @RequiresRole("admin")
+    func admin(gebweb.Request request): dict<string, any> {
+        gebweb.authorize(this.site(), request, "edit", Doc("m1"));
+        return {"ok": true};
+    }
+
+    @Get("/editor")
+    @RequiresRole("editor")
+    func editor(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/policy")
+    @Auth
+    func policy(gebweb.Request request): dict<string, any> {
+        return {
+            "mine": gebweb.can(this.site(), request, "edit", Doc("m1")),
+            "theirs": gebweb.can(this.site(), request, "edit", Doc("other")),
+        };
+    }
+
+    @Post("/form")
+    func form(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/work/{n}")
+    func work(int n): dict<string, any> {
+        this.conn.query("select ? as n", n).all();
+        log.info(gebweb.logger(this.site()), "work ${n}", {});
+        return {"n": n};
+    }
+}
+
+class PanelTest extends test.Test {
+    ?string savedEnv = null;
+    db.Connection conn = booksDb();
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "test");
+        this.conn = booksDb();
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    func build(dict<string, any> opts = {}, bool profiled = true): gebweb.GebwebApp {
+        let pages = Pages(this.conn);
+        let app = gebweb.app([pages], {"docs": false});
+        pages.app = app;
+        gebweb.useViews(app, VIEWS);
+        gebweb.useLogger(app, log.toStream(streams.memory()));
+        if (profiled) {
+            dict<string, any> settings = opts.copy();
+            settings["enabled"] = true;
+            gebweb.useProfiler(app, settings);
+        }
+        return app;
+    }
+
+    func profileOf(gebweb.GebwebApp app, string path, dict<string, string> headers = {}): dict<string, any> {
+        let r = gebweb.TestClient(app).request("GET", path, null, headers);
+        return r.profile() as dict<string, any>;
+    }
+
+    func noActiveCapture(): bool {
+        try {
+            profiler.endCapture();
+        } catch (Error e) {
+            return e.message.contains("no active capture");
+        }
+        return false;
+    }
+}
+
+class DbPanelTest extends PanelTest {
+    @test
+    func statementsParamsRowsAndErrorsAreRecorded(): void {
+        let p = this.profileOf(this.build({"mask": ["owner"]}), "/repeat");
+        let panel = p["db"] as dict<string, any>;
+        this.assertEquals(7, panel["count"]);
+        this.assertEquals(1, panel["errors"]);
+        let queries = panel["queries"] as list<any>;
+        let first = queries[0] as dict<string, any>;
+        this.assertEquals("query", first["op"]);
+        this.assertEquals("select title from books where id = 1", first["sql"]);
+        this.assertEquals(1, first["rows"]);
+        let named = queries[5] as dict<string, any>;
+        this.assertEquals({"owner": "******", "id": 1}, named["params"]);
+        let failed = queries[6] as dict<string, any>;
+        this.assertContains(failed["error"] as string, "missing");
+        this.assertNull(failed["rows"]);
+        this.assertEquals("", panel["note"]);
+    }
+
+    @test
+    func namedParamsOutsideTheMaskListStayVisible(): void {
+        let p = this.profileOf(this.build(), "/repeat");
+        let named = ((p["db"] as dict<string, any>)["queries"] as list<any>)[5] as dict<string, any>;
+        this.assertEquals({"owner": "ada", "id": 1}, named["params"]);
+    }
+
+    @test
+    func repeatedAndIdenticalStatementsAreGrouped(): void {
+        let panel = this.profileOf(this.build(), "/repeat")["db"] as dict<string, any>;
+        this.assertEquals(
+            [
+                {
+                    "sql": "select title from books where id = ?",
+                    "count": 5,
+                    "variants": 3,
+                    "totalUs": ((panel["nPlusOne"] as list<any>)[0] as dict<string, any>)["totalUs"],
+                },
+            ],
+            panel["nPlusOne"]
+        );
+        this.assertEquals(
+            [{"sql": "select title from books where id = 2", "params": [], "count": 3}],
+            panel["duplicates"]
+        );
+    }
+
+    @test
+    func normalizationRule(): void {
+        this.assertEquals(
+            "select * from t where a = ? and b = ?",
+            profiling.normalizeSql("select *\n  from t where a = 'it''s'   and b = 42")
+        );
+        this.assertEquals(
+            "select * from t where id in (?)",
+            profiling.normalizeSql("select * from t where id in (1, 2.5, 3)")
+        );
+        this.assertEquals(
+            "select * from t2 where id in (?)",
+            profiling.normalizeSql("select * from t2 where id in (?, ?,?)")
+        );
+        this.assertEquals(
+            "select c1 from t where x = $1 and y = :y9",
+            profiling.normalizeSql("select c1 from t where x = $1 and y = :y9")
+        );
+    }
+
+    @test
+    func repeatsBelowTheThresholdOrIdenticalAreNotNPlusOne(): void {
+        let panel = this.profileOf(this.build(), "/many/2")["db"] as dict<string, any>;
+        this.assertEquals([], panel["nPlusOne"]);
+        let same = this.profileOf(this.build(), "/one")["db"] as dict<string, any>;
+        this.assertEquals([], same["duplicates"]);
+    }
+
+    @test
+    func storedStatementsAreCapped(): void {
+        let panel = this.profileOf(this.build(), "/many/600")["db"] as dict<string, any>;
+        this.assertEquals(600, panel["count"]);
+        this.assertEquals(500, (panel["queries"] as list<any>).length());
+        this.assertEquals(100, panel["dropped"]);
+        this.assertEquals(0, panel["overflow"]);
+    }
+
+    @test
+    func captureOverflowIsSurfaced(): void {
+        let panel = this.profileOf(this.build(), "/many/1100")["db"] as dict<string, any>;
+        this.assertEquals(1000, panel["count"]);
+        this.assertEquals(100, panel["overflow"]);
+    }
+
+    @test
+    func detailPageShowsTheDatabasePanel(): void {
+        let client = gebweb.TestClient(this.build());
+        string token = client.get("/repeat").header("X-Debug-Token") as string;
+        string page = client.get("/_profiler/" + token + "?panel=db").text();
+        this.assertContains(page, "Repeated statements (possible N+1)");
+        this.assertContains(page, "select title from books where id = ?");
+    }
+}
+
+class CaptureBalanceTest extends PanelTest {
+    @test
+    func aThrowingHandlerLeavesNoCaptureBehind(): void {
+        let client = gebweb.TestClient(this.build());
+        try {
+            client.get("/fail");
+        } catch (Error e) {
+            this.assertContains(e.message, "broke after a query");
+        }
+        this.assertTrue(this.noActiveCapture());
+        let next = client.get("/one").profile() as dict<string, any>;
+        let queries = (next["db"] as dict<string, any>)["queries"] as list<any>;
+        this.assertEquals(1, queries.length());
+        this.assertEquals("select 2 as only", (queries[0] as dict<string, any>)["sql"]);
+        this.assertTrue(this.noActiveCapture());
+    }
+
+    @test
+    func applicationEndingTheCaptureDoesNotLeak(): void {
+        let client = gebweb.TestClient(this.build());
+        let r = client.get("/end-capture");
+        this.assertEquals({"ended": 1}, r.json());
+        let panel = (r.profile() as dict<string, any>)["db"] as dict<string, any>;
+        this.assertEquals(0, panel["count"]);
+        this.assertContains(panel["note"] as string, "ended by application code");
+        this.assertTrue(this.noActiveCapture());
+        let next = (client.get("/one").profile() as dict<string, any>)["db"] as dict<string, any>;
+        this.assertEquals(1, next["count"]);
+        this.assertEquals("", next["note"]);
+    }
+
+    @test
+    func aCaptureLeftOpenByTheHandlerIsEndedAndCallsAfterItAreDropped(): void {
+        let client = gebweb.TestClient(this.build());
+        let r = client.get("/leak");
+        this.assertEquals({"depth": 2}, r.json());
+        let panel = (r.profile() as dict<string, any>)["db"] as dict<string, any>;
+        let queries = panel["queries"] as list<any>;
+        this.assertEquals(1, queries.length());
+        this.assertEquals("select 4 as kept", (queries[0] as dict<string, any>)["sql"]);
+        this.assertContains(panel["note"] as string, "did not end it");
+        this.assertEquals(0, profiler.captureDepth());
+        let next = (client.get("/one").profile() as dict<string, any>)["db"] as dict<string, any>;
+        this.assertEquals(1, next["count"]);
+        this.assertEquals(
+            "select 2 as only",
+            ((next["queries"] as list<any>)[0] as dict<string, any>)["sql"]
+        );
+        this.assertEquals("", next["note"]);
+        this.assertEquals(0, profiler.captureDepth());
+    }
+
+    @test
+    func aCaptureOpenAroundTheRequestSurvivesALeakingHandler(): void {
+        let client = gebweb.TestClient(this.build());
+        profiler.beginCapture();
+        let r = client.get("/leak");
+        this.assertEquals(1, profiler.captureDepth());
+        let outer = profiler.endCapture();
+        this.assertEquals({"depth": 3}, r.json());
+        this.assertEquals(0, outer.length());
+        let queries = ((r.profile() as dict<string, any>)["db"] as dict<string, any>)["queries"] as list<any>;
+        this.assertEquals(
+            ["select 4 as kept"],
+            queries.map(func(any q): string { return (q as dict<string, any>)["sql"] as string; })
+        );
+        this.assertEquals(0, profiler.captureDepth());
+    }
+
+    @test
+    func unmountedAppBeginsNoCaptureAndInstallsNoHooks(): void {
+        let app = this.build({}, false);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(
+            {"error": "profiler.endCapture called with no active capture on this task"},
+            client.get("/end-capture").json()
+        );
+        client.get("/views");
+        this.assertNull((app.viewEngine as gebweb.ViewEngine)._observer);
+        this.assertNull(app.profilerConfig);
+        let off = this.build({}, false);
+        gebweb.useProfiler(off, {"enabled": false});
+        gebweb.TestClient(off).get("/views");
+        this.assertNull((off.viewEngine as gebweb.ViewEngine)._observer);
+    }
+}
+
+class HttpPanelTest extends PanelTest {
+    @tag("integration")
+    @test
+    func outgoingCallsAreRecordedWithSecretsMasked(): void {
+        let server = http.listen(
+            "127.0.0.1:0",
+            func(dict<string, any> request): dict<string, any> {
+                return {"status": 200, "body": "ok"};
+            }
+        );
+        let pages = Pages(this.conn);
+        pages.remote = "http://${http.serverAddr(server)}";
+        let app = gebweb.app([pages], {"docs": false});
+        pages.app = app;
+        gebweb.useProfiler(app, {"enabled": true});
+        let r = gebweb.TestClient(app).get("/remote");
+        http.close(server);
+        let panel = (r.profile() as dict<string, any>)["http"] as dict<string, any>;
+        this.assertEquals(3, panel["count"]);
+        this.assertEquals(1, panel["errors"]);
+        let calls = panel["calls"] as list<any>;
+        let first = calls[0] as dict<string, any>;
+        this.assertEquals("GET", first["method"]);
+        this.assertEquals(pages.remote + "/ok?api_key=******&q=books", first["url"]);
+        this.assertEquals(200, first["status"]);
+        this.assertEquals(
+            pages.remote.replace("http://", "http://user:******@") + "/ok",
+            (calls[1] as dict<string, any>)["url"]
+        );
+        let refused = calls[2] as dict<string, any>;
+        this.assertNull(refused["status"]);
+        this.assertNotNull(refused["error"]);
+        this.assertFalse(json.stringify(panel).contains("abc123"));
+        this.assertFalse(json.stringify(panel).contains("pw9"));
+    }
+}
+
+class TimelineCallsTest extends PanelTest {
+    @tag("integration")
+    @test
+    func queriesAndHttpCallsAreOnTheTimelineInStartOrder(): void {
+        let server = http.listen(
+            "127.0.0.1:0",
+            func(dict<string, any> request): dict<string, any> {
+                return {"status": 200, "body": "ok"};
+            }
+        );
+        let pages = Pages(this.conn);
+        pages.remote = "http://${http.serverAddr(server)}";
+        let app = gebweb.app([pages], {"docs": false});
+        pages.app = app;
+        gebweb.useProfiler(app, {"enabled": true});
+        gebweb.before(app, func(gebweb.Request request): any { return null; }, {"name": "stamp"});
+        let client = gebweb.TestClient(app);
+        let r = client.get("/timeline");
+        http.close(server);
+        let timeline = (r.profile() as dict<string, any>)["timeline"] as list<any>;
+        list<string> events = [];
+        list<int> starts = [];
+        for (entry in timeline) {
+            let e = entry as dict<string, any>;
+            events.push("${e["kind"]} ${e["label"]}");
+            starts.push(e["startUs"] as int);
+        }
+        this.assertEquals(
+            [
+                "middleware before stamp",
+                "controller Pages.timeline",
+                "db select 6 as first",
+                "http GET " + pages.remote + "/ok?api_key=******",
+            ],
+            events
+        );
+        this.assertEquals(starts.sorted(), starts);
+        string page = client.get("/_profiler/" + (r.header("X-Debug-Token") as string) + "?panel=timeline").text();
+        this.assertContains(page, "select 6 as first");
+        this.assertFalse(page.contains("abc123"));
+    }
+}
+
+class ViewsPanelTest extends PanelTest {
+    @test
+    func templatesParentsIncludesAndVariables(): void {
+        let p = this.profileOf(this.build(), "/views");
+        let templates = (p["views"] as dict<string, any>)["templates"] as list<any>;
+        this.assertEquals(4, templates.length());
+        let child = templates[0] as dict<string, any>;
+        this.assertEquals("render", child["kind"]);
+        this.assertEquals("child.html", child["name"]);
+        this.assertEquals(["layout.html"], child["extends"]);
+        let include = templates[1] as dict<string, any>;
+        this.assertEquals("include", include["kind"]);
+        this.assertEquals("partial.html", include["name"]);
+        this.assertEquals("includes.html", include["in"]);
+        this.assertEquals("includes.html", (templates[3] as dict<string, any>)["name"]);
+        let vars = child["variables"] as dict<string, any>;
+        this.assertEquals("ada", vars["name"]);
+        this.assertEquals("******", vars["password"]);
+        this.assertEquals("{\"a\":{\"b\":{\"c\":\"{...}\"}}}", vars["deep"]);
+        this.assertEquals(4099, (vars["big"] as string).length());
+        this.assertContains(vars["member"] as string, "\"class\":\"Member\"");
+        this.assertContains(vars["member"] as string, "\"password\":\"******\"");
+        this.assertFalse(json.stringify(p["views"]).contains("pw-secret"));
+        list<string> timeline = [];
+        for (event in p["timeline"] as list<any>) {
+            if ((event as dict<string, any>)["kind"] == "view") {
+                timeline.push((event as dict<string, any>)["label"] as string);
+            }
+        }
+        this.assertEquals(["child.html", "includes.html", "partial.html", "partial.html"], timeline);
+    }
+}
+
+class LogsPanelTest extends PanelTest {
+    @test
+    func entriesAreMaskedForwardedAndCapped(): void {
+        let sink = streams.memory();
+        let app = this.build();
+        gebweb.useLogger(app, log.toStream(sink));
+        let p = this.profileOf(app, "/logs/2");
+        let panel = p["logs"] as dict<string, any>;
+        let entries = panel["entries"] as list<any>;
+        this.assertEquals(4, entries.length());
+        let first = entries[0] as dict<string, any>;
+        this.assertEquals("info", first["level"]);
+        this.assertEquals("signed in", first["message"]);
+        this.assertEquals({"user": "ada", "password": "******"}, first["context"]);
+        this.assertEquals(1, (panel["counts"] as dict<string, any>)["warn"]);
+        string written = sink.toString() as string;
+        this.assertContains(written, "pw-log");
+        this.assertContains(written, "line 1");
+        let capped = this.profileOf(app, "/logs/520")["logs"] as dict<string, any>;
+        this.assertEquals(500, (capped["entries"] as list<any>).length());
+        this.assertEquals(22, capped["dropped"]);
+    }
+}
+
+class DispatchPanelsTest extends PanelTest {
+    @test
+    func eventsJobsAndMessagesAreRecorded(): void {
+        let app = this.build();
+        gebweb.useEvents(app);
+        gebweb.registerEventSubscribers(app, [Shelf()]);
+        gebweb.useJobs(app, booksDb());
+        let queue = Queue();
+        gebweb.useMessageQueue(app, "orders", queue);
+        let entries = (this.profileOf(app, "/dispatch")["events"] as dict<string, any>)["entries"] as list<any>;
+        this.assertEquals(3, entries.length());
+        let event = entries[0] as dict<string, any>;
+        this.assertEquals("event", event["kind"]);
+        this.assertEquals("book.added", event["name"]);
+        this.assertEquals(1, event["listeners"]);
+        this.assertEquals("{\"title\":\"Dune\",\"apiToken\":\"******\"}", event["payload"]);
+        let job = entries[1] as dict<string, any>;
+        this.assertEquals("job", job["kind"]);
+        this.assertEquals("books.index", job["name"]);
+        this.assertFalse((job["id"] as string).isEmpty());
+        let message = entries[2] as dict<string, any>;
+        this.assertEquals("message", message["kind"]);
+        this.assertEquals("{\"order\":9,\"password\":\"******\"}", message["payload"]);
+        this.assertEquals(1, queue.sent.length());
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func cacheHitsMissesStoresAndInvalidations(): void {
+        let app = this.build();
+        gebweb.useCacheStore(app, cachemod.memoryCacheStore(60));
+        let client = gebweb.TestClient(app);
+        let first = ((client.get("/cached").profile() as dict<string, any>)["cache"] as dict<string, any>)["entries"] as list<any>;
+        this.assertEquals(["miss", "store"], first.map((any e) => (e as dict<string, any>)["op"]));
+        this.assertEquals(60, (first[1] as dict<string, any>)["ttl"]);
+        let second = (client.get("/cached").profile() as dict<string, any>)["cache"] as dict<string, any>;
+        this.assertEquals(1, (second["counts"] as dict<string, any>)["hit"]);
+        let dropped = ((client.get("/invalidate").profile() as dict<string, any>)["cache"] as dict<string, any>)["entries"] as list<any>;
+        this.assertEquals({"op": "invalidate", "key": "books", "removed": 0}, dropped[0]);
+    }
+
+    @test
+    func mailIsRecordedWithItsBodyCapped(): void {
+        let app = this.build();
+        let mailer = mailingmod.MemoryMailer();
+        gebweb.useMailer(app, mailer);
+        let messages = (this.profileOf(app, "/mail")["mail"] as dict<string, any>)["messages"] as list<any>;
+        this.assertEquals(1, messages.length());
+        let m = messages[0] as dict<string, any>;
+        this.assertEquals("ada@example.test", m["to"]);
+        this.assertEquals("Welcome aboard", m["subject"]);
+        this.assertEquals(6007, m["size"]);
+        this.assertEquals(4099, (m["body"] as string).length());
+        this.assertFalse(m["queued"] as bool);
+        this.assertTrue(gebweb.mailer(app) is mailer);
+        this.assertEquals(1, mailer.sent.length());
+    }
+}
+
+class SecurityPanelTest extends PanelTest {
+    func secured(): gebweb.GebwebApp {
+        let app = this.build();
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        gebweb.registerPolicies(app, [DocPolicy()]);
+        return app;
+    }
+
+    @test
+    func userRolesAndGrantedDecisions(): void {
+        let p = this.profileOf(this.secured(), "/admin", {"Authorization": "m1:admin,ops"});
+        let security = p["security"] as dict<string, any>;
+        let user = security["user"] as dict<string, any>;
+        this.assertEquals("authenticated", user["status"]);
+        this.assertEquals(["admin", "ops"], user["roles"]);
+        this.assertEquals("m1", (user["user"] as dict<string, any>)["id"]);
+        this.assertEquals("******", (user["user"] as dict<string, any>)["password"]);
+        this.assertEquals(
+            [
+                {
+                    "kind": "role",
+                    "action": "any of",
+                    "subject": "admin",
+                    "granted": true,
+                    "reason": "",
+                },
+                {
+                    "kind": "authorize",
+                    "action": "edit",
+                    "subject": "Doc",
+                    "granted": true,
+                    "reason": "",
+                },
+            ],
+            security["decisions"]
+        );
+    }
+
+    @test
+    func deniedDecisionsAreRecordedWithoutChangingThem(): void {
+        let client = gebweb.TestClient(this.secured());
+        let denied = client.request("GET", "/editor", null, {"Authorization": "m1:admin"});
+        this.assertEquals(403, denied.status);
+        let decisions = ((denied.profile() as dict<string, any>)["security"] as dict<string, any>)["decisions"] as list<any>;
+        this.assertEquals(
+            {
+                "kind": "role",
+                "action": "any of",
+                "subject": "editor",
+                "granted": false,
+                "reason": "",
+            },
+            decisions[0]
+        );
+        let policy = client.request("GET", "/policy", null, {"Authorization": "m1:admin"});
+        this.assertEquals({"mine": true, "theirs": false}, policy.json());
+        let checks = ((policy.profile() as dict<string, any>)["security"] as dict<string, any>)["decisions"] as list<any>;
+        this.assertEquals([true, false], checks.map((any d) => (d as dict<string, any>)["granted"]));
+        let anonymous = client.get("/admin");
+        this.assertEquals(401, anonymous.status);
+        this.assertEquals(
+            "absent",
+            (((anonymous.profile() as dict<string, any>)["security"] as dict<string, any>)["user"] as dict<string, any>)["status"]
+        );
+    }
+
+    @test
+    func middlewareAndCsrfRejectionsAreRecorded(): void {
+        let app = this.build();
+        gebweb.before(app, func(gebweb.Request request): any {
+            return request.header("X-Block") == null ? null : {"status": 429, "headers": {}, "body": "slow down"};
+        }, {"name": "limiter"});
+        gebweb.useCsrf(app, {"secret": "0123456789abcdefghijklmnopqrstuvwxyz"});
+        let client = gebweb.TestClient(app);
+        let blocked = client.request("GET", "/one", null, {"X-Block": "1"});
+        this.assertEquals(429, blocked.status);
+        this.assertEquals(
+            [{"source": "before limiter", "status": 429}],
+            ((blocked.profile() as dict<string, any>)["security"] as dict<string, any>)["outcomes"]
+        );
+        let forged = client.request("POST", "/form", {"a": 1}, {});
+        this.assertEquals(403, forged.status);
+        this.assertEquals(
+            [{"source": "csrf", "code": "cookie_missing", "status": 403}],
+            ((forged.profile() as dict<string, any>)["security"] as dict<string, any>)["outcomes"]
+        );
+        this.assertNull(
+            ((client.get("/one").profile() as dict<string, any>)["security"] as dict<string, any>)["user"]
+        );
+    }
+}
+
+class ConfigPanelTest extends PanelTest {
+    @test
+    func configurationIsShownWithSecretsMasked(): void {
+        string dir = io.tempDir("gebweb-profiler-panels-");
+        string file = dir + "/services.yaml";
+        io.writeText(
+            file,
+            "parameters:\n  apiKey: k-secret\n  siteName: Books\nmailer:\n  url: \"smtp://mailer:m-pass@localhost:2525\"\ncsrf:\n  ttlSeconds: 3600\n  secret: \"s-secret-0123456789abcdefghijklmnop\"\n"
+        );
+        let app = this.build();
+        gebweb.loadConfig(app, file);
+        let config = this.profileOf(app, "/one")["config"] as dict<string, any>;
+        io.remove(file);
+        io.remove(dir);
+        this.assertEquals("test", config["env"]);
+        let sections = config["sections"] as dict<string, any>;
+        this.assertEquals("Books", (sections["parameters"] as dict<string, any>)["siteName"]);
+        this.assertEquals("******", (sections["parameters"] as dict<string, any>)["apiKey"]);
+        this.assertEquals(3600, (sections["csrf"] as dict<string, any>)["ttlSeconds"]);
+        this.assertEquals("******", (sections["csrf"] as dict<string, any>)["secret"]);
+        string dumped = json.stringify(config);
+        for (secret in ["k-secret", "m-pass", "s-secret"]) {
+            this.assertFalse(dumped.contains(secret as string));
+        }
+    }
+}
+
+class CrossModuleTest extends PanelTest {
+    @test
+    func repositoryQueriesViewsAndLogsFromAnotherModule(): void {
+        let pages = data.BookPages(data.BookRepo(this.conn));
+        let app = gebweb.app([pages], {"docs": false});
+        pages.app = app;
+        gebweb.useViews(app, VIEWS);
+        gebweb.useLogger(app, log.toStream(streams.memory()));
+        gebweb.useProfiler(app, {"enabled": true});
+        let r = gebweb.TestClient(app).get("/books/each");
+        this.assertContains(r.text(), "HELLO Dune,Emma,Ulysses,Dune");
+        let p = r.profile() as dict<string, any>;
+        let db = p["db"] as dict<string, any>;
+        this.assertEquals(4, db["count"]);
+        this.assertEquals(
+            "select title from books where id = ?",
+            ((db["nPlusOne"] as list<any>)[0] as dict<string, any>)["sql"]
+        );
+        this.assertEquals(2, ((db["duplicates"] as list<any>)[0] as dict<string, any>)["count"]);
+        this.assertEquals(
+            "listed books",
+            (((p["logs"] as dict<string, any>)["entries"] as list<any>)[0] as dict<string, any>)["message"]
+        );
+        this.assertEquals(
+            "child.html",
+            (((p["views"] as dict<string, any>)["templates"] as list<any>)[0] as dict<string, any>)["name"]
+        );
+        for (segment in ["db", "views", "logs"]) {
+            this.assertContains(r.text(), "data-gpb=\"" + (segment as string) + "\"");
+        }
+        this.assertFalse(r.text().contains("data-gpb=\"http\""));
+        let client = gebweb.TestClient(app);
+        string token = client.get("/books/each").header("X-Debug-Token") as string;
+        for (panel in profileui.PANELS) {
+            let page = client.get("/_profiler/" + token + "?panel=" + (panel as string));
+            this.assertEquals(200, page.status);
+            this.assertContains(page.text(), "class=\"gpp-active\">" + (panel as string) + "</a>");
+        }
+    }
+}
+
+class PanelConcurrencyTest extends PanelTest {
+    @tag("integration")
+    @test
+    func parallelRequestsKeepTheirOwnQueriesAndLogs(): void {
+        string dir = io.tempDir("gebweb-profiler-conc-");
+        this.conn = db.connect("sqlite:" + dir + "/c.db");
+        let app = this.build();
+        let server = gebweb.listen(app, "127.0.0.1:0", {});
+        let base = "http://${http.serverAddr(server)}";
+        list<any> tasks = [];
+        for (let int i = 0; i < 20; i++) {
+            let n = i;
+            tasks.push(async.run(func(): dict<string, any> {
+                let r = http.get(base + "/work/${n}");
+                string token = "";
+                for (name, value in r["headers"] as dict<string, any>) {
+                    if ((name as string).lower() == "x-debug-token") {
+                        token = value instanceof list ? (value as list<any>)[0] as string : value as string;
+                    }
+                }
+                return {"n": n, "token": token};
+            }));
+        }
+        for (t in tasks) {
+            let result = async.await(t) as dict<string, any>;
+            int n = result["n"] as int;
+            let p = json.parse(http.get(base + "/_profiler/" + (result["token"] as string) + ".json")["body"] as string) as dict<string, any>;
+            let queries = (p["db"] as dict<string, any>)["queries"] as list<any>;
+            this.assertEquals(1, queries.length());
+            this.assertEquals([n], (queries[0] as dict<string, any>)["params"]);
+            let logs = (p["logs"] as dict<string, any>)["entries"] as list<any>;
+            this.assertEquals(1, logs.length());
+            this.assertEquals("work ${n}", (logs[0] as dict<string, any>)["message"]);
+        }
+        http.close(server);
+        this.conn.close();
+        io.remove(dir + "/c.db");
+        io.remove(dir);
+    }
+}

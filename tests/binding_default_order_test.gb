@@ -1,0 +1,133 @@
+/**
+ * @title A declared default wins over null for an absent or empty value
+ * @summary An absent value, or an empty one when the parameter has a default,
+ * takes the default, then null for a nullable type, then a 400. This covers
+ * nullable parameters with defaults, `@PathParam` defaults and `list<T>`
+ * query parameters with defaults.
+ */
+import test;
+import gebweb;
+
+class Preferences {
+    ?int size = 5;
+    ?string theme;
+}
+
+class DefaultOrderController {
+    @Get("/nullable")
+    func nullable(?int m = 5, @QueryParam("k") ?int keyed = 6, @Header("X-Limit") ?int limit = 7, ?int bare): string {
+        return "m=${m} keyed=${keyed} limit=${limit} bare=${bare}";
+    }
+
+    @Get("/pages")
+    func pages(@PathParam("page") int page = 2, @PathParam("tag") ?string tag = "all", @PathParam("note") ?string note): string {
+        return "page=${page} tag=${tag} note=${note}";
+    }
+
+    @Get("/pages/{page}")
+    func page(@PathParam("page") int page = 2): string {
+        return "page=${page}";
+    }
+
+    @Get("/required-path")
+    func requiredPath(@PathParam("id") int id): string {
+        return "id=${id}";
+    }
+
+    @Get("/sizes")
+    func sizes(list<int> size = [1], @QueryParam("t") list<string> tags = ["any"], ?list<int> picks = [9], list<int> plain, list<string> words): string {
+        return "size=${size} tags=${tags} picks=${picks} plain=${plain} words=${words}";
+    }
+
+    @Post("/prefs")
+    func prefs(Preferences form): string {
+        return "size=${form.size} theme=${form.theme}";
+    }
+}
+
+func client(): gebweb.TestClient {
+    return gebweb.TestClient(gebweb.app([DefaultOrderController()], {"docs": false}));
+}
+
+class BindingDefaultOrderTest extends test.Test {
+    @test
+    func nullableParametersWithADefaultTakeTheDefault(): void {
+        let c = client();
+
+        let absent = c.get("/nullable");
+        let empty = c.request("GET", "/nullable?m=&k=&bare=", null, {"X-Limit": ""});
+        let given = c.request("GET", "/nullable?m=1&k=2&bare=4", null, {"X-Limit": "3"});
+
+        this.assertEquals("m=5 keyed=6 limit=7 bare=null", absent.json());
+        this.assertEquals("m=5 keyed=6 limit=7 bare=null", empty.json());
+        this.assertEquals("m=1 keyed=2 limit=3 bare=4", given.json());
+    }
+
+    @test
+    func pathParamTakesItsDefaultWhenTheKeyIsAbsent(): void {
+        let c = client();
+
+        let absent = c.get("/pages");
+        let given = c.get("/pages/8");
+        let required = c.get("/required-path");
+
+        this.assertEquals("page=2 tag=all note=null", absent.json());
+        this.assertEquals("page=8", given.json());
+        this.assertEquals(400, required.status);
+        this.assertEquals("missing required path parameter 'id'", required.json()["detail"]);
+    }
+
+    @test
+    func listQueryParameterTakesItsDefaultWhenEveryValueIsEmpty(): void {
+        let c = client();
+
+        let absent = c.get("/sizes");
+        let empty = c.get("/sizes?size=&t=&picks=");
+        let repeated = c.get("/sizes?size=&size=&t&t=");
+        let given = c.get("/sizes?size=3&size=4&t=a&picks=2&plain=1&words=w");
+
+        this.assertEquals("size=[1] tags=[\"any\"] picks=[9] plain=[] words=[]", absent.json());
+        this.assertEquals("size=[1] tags=[\"any\"] picks=[9] plain=[] words=[]", empty.json());
+        this.assertEquals("size=[1] tags=[\"any\"] picks=[9] plain=[] words=[]", repeated.json());
+        this.assertEquals(
+            "size=[3, 4] tags=[\"a\"] picks=[2] plain=[1] words=[\"w\"]",
+            given.json()
+        );
+    }
+
+    @test
+    func listWithAnEmptyAmongValuesOrWithoutADefaultBindsAsBefore(): void {
+        let c = client();
+
+        let mixed = c.get("/sizes?size=3&size=");
+        let mixedText = c.get("/sizes?t=a&t=");
+        let noDefault = c.get("/sizes?plain=");
+        let noDefaultText = c.get("/sizes?words=");
+
+        this.assertEquals(400, mixed.status);
+        this.assertEquals("query parameter 'size' expects int, got ''", mixed.json()["detail"]);
+        this.assertEquals(
+            "size=[1] tags=[\"a\", \"\"] picks=[9] plain=[] words=[]",
+            mixedText.json()
+        );
+        this.assertEquals(400, noDefault.status);
+        this.assertEquals("query parameter 'plain' expects int, got ''", noDefault.json()["detail"]);
+        this.assertEquals(
+            "size=[1] tags=[\"any\"] picks=[9] plain=[] words=[\"\"]",
+            noDefaultText.json()
+        );
+    }
+
+    @test
+    func nullableFormFieldWithADefaultTakesTheDefault(): void {
+        let c = client();
+
+        let absent = c.form("/prefs", {});
+        let empty = c.form("/prefs", {"size": "", "theme": ""});
+        let given = c.form("/prefs", {"size": "3", "theme": "dark"});
+
+        this.assertEquals("size=5 theme=null", absent.json());
+        this.assertEquals("size=5 theme=null", empty.json());
+        this.assertEquals("size=3 theme=dark", given.json());
+    }
+}

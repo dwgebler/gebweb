@@ -1,0 +1,100 @@
+/**
+ * @title An empty value gives a parameter its default
+ * @summary A query, header or form value that is present but empty counts as
+ * absent when the parameter or form field declares a default; without a
+ * default the empty value binds as before.
+ */
+import test;
+import http;
+import gebweb;
+
+enum Sort: string {
+    Newest = "newest",
+    Price = "price"
+}
+
+class Signup {
+    string name;
+    int age = 7;
+    bool news = true;
+    ?int score;
+}
+
+class EmptyValueController {
+    @Get("/defaults")
+    func defaults(int n = 3, string s = "dflt", bool flag = true, Sort sort = Sort.Price, @QueryParam("k") int keyed = 4, @Header("X-Budget") int budget = 9): string {
+        return "n=${n} s=${s} flag=${flag} sort=${sort} keyed=${keyed} budget=${budget}";
+    }
+
+    @Get("/required")
+    func required(int n): string {
+        return "n=${n}";
+    }
+
+    @Get("/plain")
+    func plain(string s, ?int m): string {
+        return "s=[${s}] m=${m}";
+    }
+
+    @Post("/signup")
+    func signup(Signup form): string {
+        return "name=${form.name} age=${form.age} news=${form.news} score=${form.score}";
+    }
+}
+
+func client(): gebweb.TestClient {
+    return gebweb.TestClient(gebweb.app([EmptyValueController()], {"docs": false}));
+}
+
+class BindingEmptyValueDefaultTest extends test.Test {
+    @test
+    func emptyQueryAndHeaderValuesTakeTheDefault(): void {
+        let r = client().request("GET", "/defaults?n=&s=&flag=&sort=&k=", null, {"X-Budget": ""});
+
+        r.assertStatus(200);
+        this.assertEquals("n=3 s=dflt flag=true sort=Sort.Price keyed=4 budget=9", r.json());
+    }
+
+    @test
+    func emptyValueWithoutADefaultBindsAsBefore(): void {
+        let c = client();
+
+        let required = c.get("/required?n=");
+        let plain = c.get("/plain?s=&m=");
+
+        this.assertEquals(400, required.status);
+        this.assertEquals("query parameter 'n' expects int, got ''", required.json()["detail"]);
+        this.assertEquals("s=[] m=null", plain.json());
+    }
+
+    @test
+    func emptyFormFieldsTakeTheFieldDefault(): void {
+        let c = client();
+
+        let urlencoded = c.form("/signup", {"name": "", "age": "", "news": "", "score": ""});
+        let multipart = c.multipart("/signup", {"name": "ada", "age": "", "news": ""}, {});
+
+        urlencoded.assertStatus(200);
+        this.assertEquals("name= age=7 news=true score=null", urlencoded.json());
+        multipart.assertStatus(200);
+        this.assertEquals("name=ada age=7 news=true score=null", multipart.json());
+    }
+
+    @test
+    func servedEmptyQueryValueTakesTheDefault(): void {
+        let server = gebweb.listen(
+            gebweb.app([EmptyValueController()], {"docs": false}),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let r = http.request(base + "/defaults?n=&flag=").withHeader("X-Budget", "").send();
+
+            this.assertEquals(200, r.status());
+            this.assertEquals("\"n=3 s=dflt flag=true sort=Sort.Price keyed=4 budget=9\"", r.text());
+        } finally {
+            http.close(server);
+        }
+    }
+}

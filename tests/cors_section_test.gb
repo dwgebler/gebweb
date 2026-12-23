@@ -104,7 +104,10 @@ class CorsSectionTest extends test.Test {
     func preflightCarriesMaxAge(): void {
         let client = this.withFactory({"origin": [SITE], "maxAge": 600});
 
-        let resp = client.request("OPTIONS", "/items", null, {"Origin": SITE, "Access-Control-Request-Method": "POST"});
+        let resp = client.request("OPTIONS", "/items", null, {
+            "Origin": SITE,
+            "Access-Control-Request-Method": "POST",
+        });
 
         this.assertEquals(204, resp.status);
         this.assertEquals(SITE, resp.header("Access-Control-Allow-Origin"));
@@ -113,7 +116,7 @@ class CorsSectionTest extends test.Test {
 
     @test
     func invalidOptionsAreRejected(): void {
-        let credentials = this.factoryError({"credentials": true});
+        let credentials = this.factoryError({"credentials": true, "origin": "*"});
         let withPath = this.factoryError({"origin": ["https://a.example/"]});
         let unknown = this.factoryError({"origins": [SITE]});
         let wrongType = this.factoryError({"origin": 5});
@@ -131,7 +134,10 @@ class CorsSectionTest extends test.Test {
         let client = gebweb.TestClient(gebweb.app([Listed], {"docs": false}));
 
         let get = client.request("GET", "/listed", null, {"Origin": "https://b.example"});
-        let preflight = client.request("OPTIONS", "/listed", null, {"Origin": SITE, "Access-Control-Request-Method": "GET"});
+        let preflight = client.request("OPTIONS", "/listed", null, {
+            "Origin": SITE,
+            "Access-Control-Request-Method": "GET",
+        });
         let other = client.request("GET", "/listed", null, {"Origin": "https://c.example"});
 
         this.assertEquals("https://b.example", get.header("Access-Control-Allow-Origin"));
@@ -142,10 +148,15 @@ class CorsSectionTest extends test.Test {
 
     @test
     func sectionAnswersPreflightsAheadOfTheGuards(): void {
-        let app = this.configured("cors:\n  origin: [\"https://a.example\"]\nwaf:\n  allowedMethods: [GET]\n");
+        let app = this.configured(
+            "cors:\n  origin: [\"https://a.example\"]\nwaf:\n  allowedMethods: [GET]\n"
+        );
         let client = gebweb.TestClient(app);
 
-        let preflight = client.request("OPTIONS", "/items", null, {"Origin": SITE, "Access-Control-Request-Method": "GET"});
+        let preflight = client.request("OPTIONS", "/items", null, {
+            "Origin": SITE,
+            "Access-Control-Request-Method": "GET",
+        });
         let plainOptions = client.request("OPTIONS", "/items", null, {"Origin": SITE});
 
         this.assertEquals(204, preflight.status);
@@ -157,7 +168,9 @@ class CorsSectionTest extends test.Test {
     func guardRefusalsCarryCorsHeaders(): void {
         let app = this.configured("cors:\n  origin: [\"https://a.example\"]\nwaf: {}\n");
 
-        let resp = gebweb.TestClient(app).request("GET", "/items?q=%3Cscript%3E", null, {"Origin": SITE});
+        let resp = gebweb.TestClient(app).request("GET", "/items?q=%3Cscript%3E", null, {
+            "Origin": SITE,
+        });
 
         this.assertEquals(403, resp.status);
         this.assertEquals(SITE, resp.header("Access-Control-Allow-Origin"));
@@ -168,7 +181,9 @@ class CorsSectionTest extends test.Test {
         sys.setenv("GEBWEB_TEST_CORS_ORIGIN", "https://env.example");
         let app = this.configured("cors:\n  origin: \"%env(GEBWEB_TEST_CORS_ORIGIN:-*)%\"\n");
 
-        let resp = gebweb.TestClient(app).request("GET", "/items", null, {"Origin": "https://env.example"});
+        let resp = gebweb.TestClient(app).request("GET", "/items", null, {
+            "Origin": "https://env.example",
+        });
         sys.unsetenv("GEBWEB_TEST_CORS_ORIGIN");
 
         this.assertEquals("https://env.example", resp.header("Access-Control-Allow-Origin"));
@@ -176,14 +191,16 @@ class CorsSectionTest extends test.Test {
 
     @test
     func sectionErrorsNameTheSection(): void {
-        let message = this.loadError("cors:\n  credentials: true\n");
+        let message = this.loadError("cors:\n  origin: \"*\"\n  credentials: true\n");
 
-        this.assertTrue(message.contains("the cors section: cors: credentials need explicit origins"));
+        this.assertTrue(
+            message.contains("the cors section: cors: credentials need explicit origins")
+        );
     }
 
     @test
     func corsInstallsOnce(): void {
-        let app = this.configured("cors: {}\n");
+        let app = this.configured("cors:\n  origin: \"*\"\n");
         gebweb.TestClient(app).get("/items");
         let message = "";
 

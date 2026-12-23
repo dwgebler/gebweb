@@ -1,0 +1,103 @@
+/**
+ * @title Profiler bar popups (1.19.0)
+ * @summary The bar's popups list the first entries of each panel, escaped,
+ * with a count of the rest and a link to the full panel.
+ */
+import test;
+import sys;
+import db;
+import log;
+import streams;
+import gebweb;
+
+class EntryPages extends gebweb.Controller {
+    db.Connection conn;
+    ?gebweb.GebwebApp app = null;
+
+    func EntryPages(db.Connection conn) {
+        parent();
+        this.conn = conn;
+    }
+
+    @Get("/queries/{n}")
+    func queries(int n): dict<string, any> {
+        for (i in 0..<n) {
+            this.conn.query("select ? as n where '<b>' = '<b>'", i).all();
+        }
+        log.warn(gebweb.logger(this.app as gebweb.GebwebApp), "stock <low> & falling", {});
+        return gebweb.html("<html><body><h1>Queries</h1></body></html>");
+    }
+}
+
+class BarEntriesTest extends test.Test {
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "dev");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    func client(): gebweb.TestClient {
+        let pages = EntryPages(db.connect("sqlite", ":memory:"));
+        let app = gebweb.app([pages], {"docs": false});
+        pages.app = app;
+        gebweb.useLogger(app, log.toStream(streams.memory()));
+        gebweb.useProfiler(app);
+        return gebweb.TestClient(app);
+    }
+
+    func popup(string body, string id): string {
+        string start = "<div class=\"gpb-panel gpb-panel-" + id + "\"";
+        int at = body.indexOf(start);
+        this.assertTrue(at >= 0);
+        string rest = body.substring(at);
+        return rest.substring(0, rest.indexOf("</div>"));
+    }
+
+    @test
+    func dbAndLogPopupsListEscapedEntries(): void {
+        let r = this.client().get("/queries/2");
+        string token = r.header("X-Debug-Token") ?? "";
+
+        string dbPopup = this.popup(r.text(), "db");
+        string logPopup = this.popup(r.text(), "logs");
+
+        this.assertContains(
+            dbPopup,
+            "<td>select ? as n where &#39;&lt;b&gt;&#39; = &#39;&lt;b&gt;&#39;</td>"
+        );
+        this.assertContains(dbPopup, "<td>[1]</td>");
+        this.assertFalse(dbPopup.contains("'<b>'"));
+        this.assertFalse(dbPopup.contains(" more</a>"));
+        this.assertContains(
+            dbPopup,
+            "<a href=\"/_profiler/" + token + "?panel=db\">Open the db panel</a>"
+        );
+        this.assertContains(logPopup, "<td>warn</td><td>stock &lt;low&gt; &amp; falling</td>");
+        this.assertContains(
+            logPopup,
+            "<a href=\"/_profiler/" + token + "?panel=logs\">Open the logs panel</a>"
+        );
+    }
+
+    @test
+    func popupsShowTheFirstTenAndLinkTheRest(): void {
+        let r = this.client().get("/queries/13");
+        string token = r.header("X-Debug-Token") ?? "";
+
+        string dbPopup = this.popup(r.text(), "db");
+
+        this.assertEquals(11, dbPopup.split("<tr>").length() - 1);
+        this.assertContains(dbPopup, "<td>[9]</td>");
+        this.assertFalse(dbPopup.contains("<td>[10]</td>"));
+        this.assertContains(dbPopup, "<a href=\"/_profiler/" + token + "?panel=db\">3 more</a>");
+    }
+}

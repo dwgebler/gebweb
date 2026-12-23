@@ -3,7 +3,7 @@
 <!-- doctest:strict -->
 
 This is a framework cheatsheet for editing Gebweb applications. Use Geblang
-1.53.2 or later with Gebweb 1.18.0. Consult the language manual for syntax and
+1.54.0 or later with Gebweb 1.19.0. Consult the language manual for syntax and
 runtime primitives, and the linked chapters for complete framework contracts.
 Ground APIs in the installed version rather than borrowing conventions from
 another language or framework.
@@ -424,8 +424,10 @@ source changes still require a process restart.
 
 `currentEnv()` normalizes `GEBWEB_ENV`: development becomes dev, production
 becomes prod, and an unset value is prod. Only dev enables detailed 500 errors
-and the profiler by default; an explicit profiler option can override its gate.
-CSP nonce policies apply to the bar's inline tags. See [profiler](36-profiler-bar.md).
+and the profiler by default; `enabled: true` turns the profiler on in other
+environments, and the app refuses to start with it enabled in prod. The bar
+loads its CSS and script from `/_profiler/_assets/`, so a CSP must allow
+`'self'` or the nonce. See [profiler](36-profiler-bar.md).
 
 ## Shutdown and logging
 

@@ -1,0 +1,125 @@
+/**
+ * @title @Body classes nested in collections
+ * @summary `@Body` binds a class at any depth of a list, set or string-keyed
+ * dict, resolving the class where the handler declares it, so classes from
+ * another module, import aliases and `from` imports bind.
+ */
+import http;
+import test;
+import gebweb;
+import fixtures.body_shapes as shapes;
+from fixtures.body_shapes import Label as Badge;
+
+class Tag {
+    string name;
+}
+
+class Label {
+    int weight;
+}
+
+@Controller("/")
+class Shapes {
+    @Post("by-key")
+    func byKey(@Body dict<string, Tag> tags): dict<string, any> {
+        return {"name": tags["a"].name};
+    }
+
+    @Post("grid")
+    func grid(@Body list<list<Tag>> rows): dict<string, any> {
+        return {"name": rows[1][0].name};
+    }
+
+    @Post("groups")
+    func groups(@Body dict<string, set<Tag>> groups): dict<string, any> {
+        return {"count": groups["g"].length()};
+    }
+
+    @Post("optional")
+    func optional(@Body list<?Tag> tags): dict<string, any> {
+        return {
+            "nulls": tags.filter(func(?Tag t): bool { return t == null; }).length(),
+            "name": tags[0]?.name,
+        };
+    }
+
+    @Post("remote")
+    func remote(@Body dict<string, shapes.Label> labels): dict<string, any> {
+        return {"text": labels["x"].text};
+    }
+
+    @Post("aliased")
+    func aliased(@Body list<list<Badge>> rows): dict<string, any> {
+        return {"text": rows[0][0].text};
+    }
+
+    @Post("local")
+    func local(@Body dict<string, list<Label>> labels): dict<string, any> {
+        return {"weight": labels["x"][0].weight};
+    }
+}
+
+class BodyNestedClassesTest extends test.Test {
+    func post(string path, string body): any {
+        let c = gebweb.TestClient(gebweb.app([Shapes], {"docs": false}));
+        return c.request("POST", path, body, {"Content-Type": "application/json"});
+    }
+
+    func detail(any r): string {
+        return (r.json()["detail"] ?? "") as string;
+    }
+
+    @test
+    func classesBindInsideDictsListsAndSets(): void {
+        let byKey = this.post("/by-key", "{\"a\":{\"name\":\"x\"}}");
+        let grid = this.post("/grid", "[[],[{\"name\":\"y\"}]]");
+        let groups = this.post("/groups", "{\"g\":[{\"name\":\"p\"},{\"name\":\"q\"}]}");
+        let optional = this.post("/optional", "[{\"name\":\"z\"},null]");
+
+        this.assertEquals({"name": "x"}, byKey.json());
+        this.assertEquals({"name": "y"}, grid.json());
+        this.assertEquals({"count": 2}, groups.json());
+        this.assertEquals({"nulls": 1, "name": "z"}, optional.json());
+    }
+
+    @test
+    func classesFromAnotherModuleAndAliasesBind(): void {
+        let remote = this.post("/remote", "{\"x\":{\"text\":\"far\"}}");
+        let aliased = this.post("/aliased", "[[{\"text\":\"badge\"}]]");
+        let local = this.post("/local", "{\"x\":[{\"weight\":3}]}");
+
+        this.assertEquals({"text": "far"}, remote.json());
+        this.assertEquals({"text": "badge"}, aliased.json());
+        this.assertEquals({"weight": 3}, local.json());
+    }
+
+    @test
+    func aNestedMismatchNamesThePath(): void {
+        let wrongField = this.post("/by-key", "{\"a\":{\"name\":1}}");
+        let notObject = this.post("/grid", "[[1]]");
+        let nullTag = this.post("/by-key", "{\"a\":null}");
+
+        this.assertEquals([400, 400, 400], [wrongField.status, notObject.status, nullTag.status]);
+        this.assertEquals(
+            "request body must be dict<string, Tag>: a is null",
+            this.detail(nullTag)
+        );
+    }
+
+    @test
+    func aServedNestedClassBodyBinds(): void {
+        let server = gebweb.listen(gebweb.app([Shapes], {"docs": false}), "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let remote = http.postJson(base + "/remote", {"x": {"text": "far"}});
+            let grid = http.postJson(base + "/grid", [[], [{"name": "y"}]]);
+
+            this.assertEquals([200, 200], [remote.status(), grid.status()]);
+            this.assertEquals("far", remote.json()["text"]);
+            this.assertEquals("y", grid.json()["name"]);
+        } finally {
+            http.close(server);
+        }
+    }
+}

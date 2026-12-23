@@ -19,9 +19,11 @@ parameterized SQL, output escaping, authentication, authorization and the
 [browser security headers](27-security.md); treat the guards as one layer,
 not the access boundary.
 
-They also do not parse multipart uploads, sanitize HTML, parse SQL or decode
-every possible encoding; [What is inspected](#what-is-inspected) lists exactly
-what they read.
+They also do not inspect uploaded files beyond their raw bytes, sanitize HTML,
+parse SQL or decode every possible encoding; [What is inspected](#what-is-inspected) lists exactly
+what they read. A body larger than `maxScanBytes` is not signature-scanned;
+see [Large bodies](#large-bodies) for which such bodies are blocked and which
+pass.
 
 ## Client identity
 
@@ -162,7 +164,8 @@ sessions, so refused clients cost no session work. The
 them, and the [`cors` section](09-middleware.md#cors) at 850, before both, so
 refusals carry CORS headers.
 
-Every check is listed below, in the order they run. A match whose action is
+Every check is listed below, in the order they run. Each match has an
+action (see [Actions](#actions-block-log-and-count)). A match whose action is
 `block` ends the request with 403. A `log` or `count` match is reported and
 checking continues, so one request can report several rules; each rule is
 reported at most once per request.
@@ -186,10 +189,6 @@ The `rule` in a hit, in `onBlock` and in the log line is the name in the
 first column of each table below. The hit also carries `target`, `value` and
 `action`.
 
-Each match has an action: `block` answers 403, `log` reports the match and lets
-the request continue, and `count` only counts it; see
-[Actions](#actions-block-log-and-count).
-
 ## What is inspected
 
 ### Request constraints
@@ -201,7 +200,7 @@ the request continue, and `count` only counts it; see
 | `blockedHeader` | `blockedHeaders` | Any listed header is present, whatever its value. |
 | `bodySize` | `maxBodyBytes` | The limit is positive and the body is larger, in bytes. A dict or list body counts its JSON serialization. |
 | `userAgent` | `blockUserAgents` | `User-Agent`, lowercased, contains any listed substring. |
-| `scanLimit` | `maxScanBytes` | The body is larger than the limit, in bytes. The body is then not signature-scanned; the path, query string and cookies still are. Its action is `log` unless `actions` or a scope sets one, whatever `mode` is. |
+| `scanLimit` | `maxScanBytes` | The body is larger than the limit, in bytes. The body is not signature-scanned; the path, query string and cookies still are. Whether it is blocked or logged is described in [Large bodies](#large-bodies). |
 
 ### Protocol checks
 
@@ -214,7 +213,7 @@ retuned or switched off through `protocol`, a dict keyed by rule name:
 | `nullByte` | `true` | The path, query string or a header value contains a NUL character or the text `%00`. |
 | `pathTraversal` | `true` | The path, after turning `\` into `/` and decoding up to three more layers, contains a `..` segment. |
 | `encodedSlash` | `true` | The raw path, as sent, contains `%2f` or `%5c` (an encoded `/` or `\`). |
-| `encodedTraversal` | `true` | The raw path, decoded once with `\` turned into `/`, contains a `.` or `..` segment that the server resolved away. |
+| `encodedTraversal` | `true` | The raw path, decoded once with `\` turned into `/`, contains a `.` or `..` segment, encoded or plain (such as `/a/../b`). |
 | `pathNormalized` | `false` | The raw path, decoded once, differs from the cleaned path the application routes on: a doubled slash, a dot segment or a trailing `/.`. |
 | `controlChars` | `true` | The path contains a control character other than NUL (`%01`-`%1f`) or DEL (`%7f`). |
 | `invalidEncoding` | `true` | The path is not valid UTF-8, or the query string has a malformed escape (`%zz`, a truncated `%4`, a lone `%`) or does not decode to valid UTF-8. |
@@ -233,32 +232,33 @@ gebweb.before(
 );
 ```
 
-The defaults are chosen not to break ordinary applications. Browsers send far
-fewer than 100 headers. A browser caps each cookie at about 4 KiB, so a 16 KiB
-`headerSize` leaves room for a `Cookie` header carrying several large cookies;
-it is twice the 8 KiB per-line default of common reverse proxies, so a request
-that passed such a proxy also passes here. The server's own limit on the whole
-header block is 1 MiB.
+The defaults suit ordinary browser traffic. The server's own limit on the
+whole header block is 1 MiB.
 
-Gebweb does not honour method-override headers, so an application never needs
-them; a client sending one is usually probing for a proxy or framework that
-does. Turn `methodOverride` off only if something in front of the application
-relies on them.
+Gebweb does not honour method-override headers. Turn `methodOverride` off only
+if something in front of the application relies on them.
 
-The HTTP server already decodes and canonicalizes the path before the WAF sees
-it: a single-encoded `%2e%2e` or `..%2f` has been resolved, and a malformed
-path escape is rejected with 400. `pathTraversal` therefore catches what
-survives that step: double-encoded forms such as `%252e%252e` or `..%252f`, and
-backslash forms such as `..%5c`. Requests built directly, as `TestClient`
-does, are decoded but not canonicalized, so a plain `..` segment matches too.
-The raw path checks read the path as the client sent it (the request's
-`rawPath()`), which still holds the encoded slashes and dot segments the server
-resolved. `encodedSlash` and `encodedTraversal` catch clients smuggling
-separators past a proxy that matches on the raw form; `pathNormalized` is
-stricter and off by default, since some clients send doubled slashes
-innocently. Their `target` is `rawPath`.
-`invalidEncoding` rejects legacy non-UTF-8 query encodings such as a Latin-1
-`%E9`; switch it off if old clients still send them.
+How the path checks interact with the server:
+
+- **On a served app** the HTTP server checks the path before any middleware
+  or the WAF runs. It answers 400 `invalid request path` to a path whose raw
+  form contains `%2f` or `%5c` (an encoded `/` or `\`, in either case) or a
+  segment that decodes to `.` or `..`, such as `%2e%2e`, and 400 to a
+  malformed path escape. It decodes the rest and resolves plain `.` and `..`
+  segments. `pathTraversal` therefore catches what survives that step:
+  double-encoded forms such as `%252e%252e` or `..%252f`.
+- **Requests built directly**, as `TestClient` does, are decoded but neither
+  checked nor canonicalized, so a plain `..` segment and a backslash form
+  such as `..%5c` match too.
+- **The raw path checks** (`encodedSlash`, `encodedTraversal`,
+  `pathNormalized`) read the path as the client sent it (the request's
+  `rawPath()`), which still holds the dot segments the server resolved. Their
+  `target` is `rawPath`. `encodedSlash` matches only requests built directly,
+  since the server refuses an encoded slash first. `pathNormalized` is
+  stricter and off by default, since some clients send doubled slashes
+  innocently.
+- **`invalidEncoding`** rejects legacy non-UTF-8 query encodings such as a
+  Latin-1 `%E9`; switch it off if old clients still send them.
 
 There is no framing check. The server rejects a request with differing
 `Content-Length` values (400) or an unsupported `Transfer-Encoding` (501), and
@@ -280,28 +280,60 @@ injection), `xss` (script injection), `rce` (shell and command execution) and
 | Path | `path` | Decoded by the server. |
 | Query string | `query`, `queryNames`, `query:NAME` | Raw and after up to three URL-decoding steps. |
 | Form body | `body`, `body:NAME` | Raw and after up to three URL-decoding steps. |
-| JSON body | `body`, `body:NAME` | The text; the parsed values too when it holds a backslash or exclusions name fields. |
+| JSON body | `body`, `body:NAME` | The text; the parsed values too when it holds a backslash, exclusions name fields or a set targets `body:NAME`. |
+| Multipart form body | `body`, `body:NAME` | `body` scans the whole body as received, file parts included; `body:NAME` scans each field's value as the app parses it, and both scan decoded `quoted-printable` fields. |
 | Other text body | `body` | As received. |
 | Cookies | `cookies`, `cookie:NAME` | Each name, and each value raw and URL-decoded once. |
 | Headers | `headers`, `header:NAME` | As received; only scanned when a set's targets ask for them. |
 
-With field exclusions, JSON is parsed and walked;
-without them its text is scanned, and when that text contains a backslash (a
-`Content-Type` containing `json`, or a body starting with `{` or `[`) the parsed
-values are scanned too, so a string escape such as `\u003c` or `\/` cannot hide
-a payload the handler would receive decoded. Raw `bytes` bodies count
-toward the size limit but are not content-signature scanned. This is not a
-multipart/file-upload parser, HTML sanitizer, SQL parser or recursive decoder
-for every possible encoding. Path traversal in the path itself is the protocol
-checks' job; the [abuse guard](#the-abuse-guard) covers known probe
-paths.
+A body counts as JSON when its `Content-Type` contains `json` or, whatever the
+`Content-Type`, when it starts with `{` or `[`. A JSON body is scanned as
+follows:
+
+- **With field exclusions or a `body:NAME` target**, it is parsed and walked
+  value by value.
+- **Otherwise its text is scanned.** When that text contains a backslash the
+  parsed values are scanned too, so a string escape such as `\u003c` or `\/`
+  cannot hide a payload the handler would receive decoded.
+- **Parsing has limits.** JSON is parsed within the WAF's `maxScanValues`
+  budget and the request's `maxBodyValues` limit (see
+  [Request body limits](27-security.md#request-body-limits)). A body that is
+  malformed or holds more values is scanned as text, and the app answers a
+  malformed one, or one over `maxBodyValues`, 400 when it parses it.
+- **Text that cannot be parsed is scanned twice:** as received, then with
+  every JSON string escape (`\u003c`, surrogate pairs, `\/`, `\n` and the
+  rest) decoded and a malformed escape kept as text. Both scans run the
+  `body` rules and every `body:NAME` rule against the whole body, since no
+  field can be told apart; a field exclusion still removes its rules from the
+  `body:NAME` targets that name that field.
+
+A `multipart/form-data` body is scanned as received with the `body` rules.
+Beyond that:
+
+- **With a `body:NAME` target** its fields are also parsed, as the app parses
+  them for `@Body` and uploads, and each `body:NAME` rule scans the value of
+  the field it names. A field exclusion removes its rules from that field and
+  from its part in the whole-body scan (see
+  [Narrow exclusions](#narrow-exclusions-for-legitimate-content)).
+- **A body the app cannot parse** gets every `body:NAME` rule against its
+  whole text, and the app answers it 400. So does a part with a
+  `Content-Transfer-Encoding` other than `7bit`, `8bit` or `binary`.
+- **Quoted-printable parts.** After `gebweb.useQuotedPrintableParts(app)` a
+  `quoted-printable` part is accepted, and its decoded value is scanned by the
+  `body` rules and its `body:NAME` rules (see
+  [Handling files safely](12-file-uploads.md#handling-files-safely)).
+
+A `bytes` body, as `TestClient` or an in-process dispatch can send it, is
+scanned like the same body received by a served app.
 
 ## Rolling out
 
 A new rule set matches some legitimate traffic. Roll it out in steps:
 
 1. Install the WAF with `mode: log` and, if the app has metrics, watch
-   `gebweb_waf_matches_total` and the `[waf]` log lines.
+   `gebweb_waf_matches_total` and the `[waf]` log lines. Large JSON, form and
+   `@Body` bodies are still blocked in `log` mode; see
+   [Large bodies](#large-bodies).
 2. For each false match, narrow what is inspected with
    [targets, scopes or exclusions](#tuning-what-is-inspected).
 3. Give noisy rules `count`, so they are counted but not logged.
@@ -350,7 +382,8 @@ app's metrics endpoint. Turn the endpoint on with the `metrics` section:
 <!-- doctest:file config/services.yaml -->
 ```yaml
 security: {}
-metrics: {}
+metrics:
+  allowIps: [127.0.0.1]
 ```
 
 <!-- doctest:run -->
@@ -417,12 +450,16 @@ starts a ban, one more line records it, such as
 during the ban are not logged. A logger that throws is ignored, so logging
 never turns a match into an error.
 
-`hit` contains `rule`, `target`, `value` and `action`. Signature values are truncated to
-200 characters, but can still contain credentials or personal data. Record
-only what your diagnostic policy allows. Hooks run synchronously and errors
-propagate, so keep them bounded and reliable. `onBlock` runs for `log` and
-`count` matches too; its name does not mean a rejection happened. Already-banned requests return
-403 before new-match hooks/logging.
+`hit` contains `rule`, `target`, `value` and `action`. Signature values are
+truncated to 200 characters, but can still contain credentials or personal
+data, so record only what your diagnostic policy allows.
+
+- Hooks run synchronously and their errors propagate, so keep them bounded
+  and reliable.
+- `onBlock` runs for `log` and `count` matches too; its name does not mean a
+  rejection happened.
+- A request from an already banned client gets 403 before any hook or log
+  line runs.
 
 ## Tuning what is inspected
 
@@ -447,11 +484,11 @@ resembles payloads far more often than real attacks arrive there.
 | `path` | The decoded path. |
 | `query` | Query parameter values (and the whole query string). |
 | `queryNames` | Query parameter names. |
-| `body` | The body: form values, JSON values and other text. |
+| `body` | The body: form values, JSON values, multipart bodies and other text. |
 | `headers` | Every header value except `Cookie`. |
 | `cookies` | Every cookie name and value. |
 | `query:NAME` | One query parameter's value. |
-| `body:NAME` | One form field, or a JSON key at any depth; `body:a.b` is the key `b` inside `a`. |
+| `body:NAME` | One form or multipart field, or a JSON key at any depth; `body:a.b` is the key `b` inside `a`. |
 | `header:NAME` | One header's value, case-insensitively. |
 | `cookie:NAME` | One cookie's value. |
 
@@ -486,14 +523,108 @@ Only signature sets take targets; naming an unknown set or target raises
 `ValueError`. `rawPath` is not a signature target: the raw path is the
 protocol checks' input, and the decoded `path` is what signatures scan.
 
-Scanning cost grows with the body, so `maxScanBytes` bounds it: a larger body
-is reported as `scanLimit` and passed on unscanned. Set
-`"actions": {"scanLimit": "block"}` to refuse such bodies instead, for
-endpoints that never take large uploads. Use application/server body caps to
-protect resource consumption. WAF checking
-happens after a request is available. For dictionary/list bodies, its size
-check uses the JSON serialization supplied to the scanner, not an original
-wire representation with whitespace preserved.
+`maxScanBytes` (256 KiB by default) bounds the scanning cost; a larger body is
+reported as `scanLimit` and handled as [Large bodies](#large-bodies)
+describes. To limit memory, use the server and app body limits. A dict or list
+body is measured by its JSON serialization.
+
+### Large bodies
+
+A body larger than `maxScanBytes` (256 KiB by default) that the app would
+parse gets 403, since it cannot be scanned. This happens in every `mode`,
+`log` and `count` included. These bodies are blocked:
+
+- a body whose `Content-Type` is `application/json`, any `+json` type such as
+  `application/problem+json`, or `application/x-www-form-urlencoded`;
+- any other body, such as `text/plain` or one without a `Content-Type`, sent
+  to a route that binds the body: a handler with an `@Body` parameter (or a
+  parameter bound as the body by its type), or an `@ApiResource` create,
+  replace or patch route. These routes parse such a body as JSON;
+- a `multipart/form-data` body sent to a handler that binds its fields with
+  an `@Body` parameter and takes no uploaded files.
+
+The WAF knows the routes only when it is given the app: `"routes": app` with
+`gebweb.waf(opts)`, or the `waf` section.
+
+Any other body over the limit is logged and passed on unscanned:
+
+- a multipart body sent to an upload route, one with a
+  `dict<string, gebweb.UploadedFile>` parameter, even if it also binds the
+  form's text fields to a DTO, since files make such bodies large;
+- a multipart body sent to a route that does not bind its fields, such as an
+  `@ApiResource` route or a handler taking the request;
+- a `text/plain` body (even one holding JSON) or a body without a
+  `Content-Type` sent to a route that reads the body itself, such as one
+  taking the request.
+
+Bodies within the limit are scanned as usual. Only an explicit `scanLimit`
+action, set as below, changes either outcome.
+
+On an upload route that also binds a form DTO, this means the form's text
+fields bind without a signature scan whenever the whole body is over the
+limit. To refuse such a body instead, put
+`@Waf({"actions": {"scanLimit": "block"}})` on the handler (or its
+controller). Every upload larger than `maxScanBytes` to that route then gets
+403; raise `maxScanBytes` if the route must take larger files, so they are
+scanned instead.
+
+When an endpoint legitimately takes larger JSON or form bodies, such as a bulk
+import, let them through in one of three ways:
+
+- **On the route (preferred).** Put `@Waf({"actions": {"scanLimit": "log"}})`
+  on the handler, or on its controller for all of its routes. Only that route
+  accepts large bodies, and they pass unscanned; its smaller bodies are still
+  scanned. `gebweb.waf(opts)` needs `"routes": app` to read `@Waf`.
+- **On a path.** A scope does the same for every route under a path:
+  `"scopes": [{"paths": ["/imports"], "actions": {"scanLimit": "log"}}]`.
+- **App-wide.** Raise `maxScanBytes` so larger bodies are scanned, not passed
+  on. Scanning takes CPU in proportion to the body: a body near the default
+  limit can take more than a hundred milliseconds to scan, before routing.
+  `"actions": {"scanLimit": "log"}` instead passes every large body on
+  unscanned.
+
+None of these lifts the app's own limit on a body it parses as JSON or as a
+urlencoded form: `maxJsonBytes`, 1 MiB by default. A larger body still gets
+413 when the route binds or parses it. To accept larger ones, raise
+`maxJsonBytes` in the `maxBodyBytes` section, or pass it as the third argument
+of `gebweb.useMaxBodyBytes(app, maxBytes, maxJsonBytes)`. The limit applies to
+the whole app, and `maxBytes` (10 MiB by default) still caps every body; see
+[Request body limits](27-security.md#request-body-limits).
+
+A route that takes large JSON while another does not:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+@Controller("/data")
+class ImportController {
+    @Post("/notes")
+    func notes(): string {
+        return "saved";
+    }
+
+    @Post("/import")
+    @Waf({"actions": {"scanLimit": "log"}})
+    func importAll(): string {
+        return "imported";
+    }
+}
+
+let app = gebweb.app([ImportController], {"docs": false});
+gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+let client = gebweb.TestClient(app);
+string large = "{\"rows\": \"" + "x".repeat(300000) + "\"}";
+dict<string, string> headers = {"Content-Type": "application/json"};
+io.println(client.request("POST", "/data/notes", large, headers).status);
+io.println(client.request("POST", "/data/import", large, headers).status);
+```
+
+```text
+403
+200
+```
 
 ### Scopes
 
@@ -590,21 +721,35 @@ io.println(client.request("POST", "/support", {"message": "1 OR 1=1"}, {}).statu
 | `headers` | Case-insensitive header names whose values are exempt. |
 | `rules` | Signature sets (built-in or custom) and custom checks to omit; omitted or empty means all active sets. |
 
-Every value is a list of strings. An entry needs paths, fields or headers.
-Unknown exclusion keys, unknown excluded rule names and invalid entry shapes
-raise `ValueError` during construction. Multiple matching entries combine
-their exemptions. A paths-only entry exempts all signatures on those paths;
-it does not exempt IP rules, bans, request constraints, protocol checks or
-custom checks. A custom check is exempted only when its name is listed in a
-paths-only entry's `rules`, since a check sees the whole request rather than a
-field; naming a check in an entry with `fields` or `headers` raises
-`ValueError`. Protocol checks are switched off through `protocol`, not
-`exclusions`.
+Every value is a list of strings, and an entry needs `paths`, `fields` or
+`headers`. Unknown exclusion keys, unknown excluded rule names and invalid
+entry shapes raise `ValueError` during construction. Multiple matching
+entries combine their exemptions.
 
-Field exemptions apply to query/form pairs and parsed JSON, not arbitrary raw
-text or multipart file contents. A `headers` exemption for `cookie` exempts
-every cookie. Exempting a field does not make it safe to
-render as HTML or execute. Continue validating and escaping it at its use site.
+What an entry exempts:
+
+- **A paths-only entry** exempts all signatures on those paths. It does not
+  exempt IP rules, bans, request constraints, protocol checks or custom
+  checks.
+- **Custom checks** are exempted only when named in a paths-only entry's
+  `rules`, since a check sees the whole request rather than a field. Naming a
+  check in an entry with `fields` or `headers` raises `ValueError`.
+- **Protocol checks** are switched off through `protocol`, not `exclusions`.
+- **A `headers` exemption for `cookie`** exempts every cookie.
+
+Field exemptions apply to query and form pairs, parsed JSON and multipart
+fields, not arbitrary raw text or multipart file contents. For a multipart
+field, the excluded rules skip that field's part in the scan of the whole
+body as well as its `body:NAME` rules. Every `body` rule still scans:
+
+- a part that is not a plain `form-data; name="..."` field with one
+  `Content-Disposition` header, such as a file part, a part whose header is
+  folded over two lines or a `quoted-printable` part;
+- the earlier of two parts with the same name, since the app keeps only the
+  last.
+
+Exempting a field does not make it safe to render as HTML or execute.
+Continue validating and escaping it at its use site.
 
 ### Route policies with @Waf
 
@@ -617,9 +762,10 @@ health and metrics endpoints): when an undecorated `/docs/new` and a
 `@Waf` route `/docs/{slug}` both match, `/docs/new` keeps the full WAF.
 Routes added straight to `gebweb.router(app)` are not part of that choice.
 `opts` takes the scope keys `skip`, `rules`, `targets` and `actions`, and
-`exclusions` entries with `fields` or `headers` and no `paths`. When both the controller and the handler carry
-`@Waf`, both apply, as two matching scopes do. Allowlists, bans and request
-constraints are unaffected:
+`exclusions` entries with `fields` or `headers` and no `paths`. When both the
+controller and the handler carry `@Waf`, the handler's replaces the
+controller's for that route. Allowlists, bans and request constraints are
+unaffected:
 
 <!-- doctest:run -->
 ```gb
@@ -647,12 +793,14 @@ let client = gebweb.TestClient(app);
 io.println(client.get("/articles/intro/preview?html=%3Cb%3E%3Cscript%3Ex%3C%2Fscript%3E").status);
 io.println(client.get("/articles/intro?html=%3Cscript%3Ex%3C%2Fscript%3E").status);
 io.println(client.get("/articles/intro?q=1+OR+1%3D1").status);
+io.println(client.get("/articles/intro/preview?q=1+OR+1%3D1").status);
 ```
 
 ```text
 200
 403
 200
+403
 ```
 
 The `waf` section and `gebweb.useWaf` read `@Waf` automatically;
@@ -813,11 +961,10 @@ io.println(client.get("/search?q=ordinary").status);
 403
 ```
 
-Each blocked request adds one offence; `threshold` offences within
-`windowSeconds` start the ban, and older offences stop counting. Without
-`bans`, state belongs to this middleware instance and disappears on restart.
-IPv6 identities use a /64 ban key by default; a custom `keyFn` uses its
-returned key directly. `log` and `count` matches do not accumulate offences.
+Offences older than `windowSeconds` stop counting, and `log` and `count`
+matches do not add offences. Without `bans`, ban state belongs to this
+middleware instance and disappears on restart. IPv6 identities use a /64 ban
+key by default; a custom `keyFn` uses its returned key directly.
 
 For connection-level rejection, share a blocklist with the server:
 
@@ -977,15 +1124,24 @@ the path as the client sent it, decoded once, so `/static/..%2f.env` counts
 even though the server resolved it away. `match: "substring"` matches a probe
 anywhere in the path instead, as earlier releases did.
 
-By default a client is banned after 3 probes within 10 minutes, for an hour. A
-request the browser marks as cross-site (`Sec-Fetch-Site: cross-site`) or as a
-subresource load (`Sec-Fetch-Dest` of `image`, `script`, `style`, `font`,
-`audio`, `video`, `track` or `embed`) never counts, so a third-party page that
-embeds a probe URL, such as `<img src="https://your.app/.env">`, cannot get its
-visitors banned. Such requests from an already banned client are still
-refused. Probe windows and bans are timed on the process's monotonic clock, or
-the Redis server's clock with the Redis ban store, so a system clock
-adjustment cannot shorten or extend them.
+By default a client is banned after 3 probes within 10 minutes, for an hour;
+`threshold`, `windowSeconds` and `banSeconds` change that (see
+[Abuse guard options](#abuse-guard-options)). Probe windows and bans are timed
+on the process's monotonic clock, or the Redis server's clock with the Redis
+ban store, so a system clock adjustment cannot shorten or extend them.
+
+A request the browser marks as a subresource load never counts as a probe, so
+a third-party page that embeds a probe URL, such as
+`<img src="https://your.app/.env">`, cannot get its visitors banned:
+
+- It counts as a subresource load when it has `Sec-Fetch-Mode: no-cors` and
+  a `Sec-Fetch-Dest` of `image`, `script`, `style`, `font`, `audio`, `video`,
+  `track` or `embed`. The client sets those headers, so a scanner that sends
+  both is not counted either.
+- A request with one of those destinations in any other mode, such as
+  `cors`, or without `Sec-Fetch-Mode` counts, and so does a probe marked
+  `Sec-Fetch-Site: cross-site` with any other destination.
+- Subresource requests from an already banned client are still refused.
 
 When a ban starts the guard writes one line to its `logger`, such as
 `[abuseGuard] ban ip=203.0.113.9 path=/.env probes=3 seconds=3600`; the section
@@ -999,10 +1155,18 @@ to catch probes and payloads.
 
 - **Scanning cost.** The scanner is built once per set of active rules and
   scans each value in one pass. Its cost grows with the body, so
-  `maxScanBytes` (1 MiB by default) bounds it: a larger body is reported as
-  `scanLimit`, logged, and passed on unscanned. Set
-  `"actions": {"scanLimit": "block"}` to refuse such bodies on endpoints that
-  never take large uploads.
+  `maxScanBytes` (256 KiB by default) bounds it: a larger body is reported as
+  `scanLimit` and not scanned. See [Large bodies](#large-bodies) for what
+  happens to it. A body just under the default limit can take more
+  than a hundred milliseconds of CPU to scan, on any path, before routing;
+  raising the limit raises that cost in proportion.
+- **Decoded JSON.** Walking the parsed values of a JSON body costs per value,
+  so the WAF decodes a body only when it holds at most `maxScanValues` values
+  (5000 by default), counting every object, array, key value and element. A
+  body with more is scanned as text, as a malformed one is: the `body`
+  rules and every `body:NAME` rule run against the whole text, as received
+  and with its string escapes decoded. Zero leaves only the request's
+  `maxBodyValues` limit.
 - **Body size.** `maxBodyBytes` is a WAF match, checked once the body has
   arrived. To stop large bodies before they are read, use the server's and the
   app's body limits; see [Configuration](29-services-yaml.md). A dict or list
@@ -1124,7 +1288,8 @@ the `waf` section.
 | `blockedHeaders` | `[]` | Match header presence, case-insensitively. |
 | `blockUserAgents` | `[]` | Case-insensitive substrings of `User-Agent` to match. |
 | `maxBodyBytes` | `0` | Optional body byte limit; zero disables it. Exceeding it is a WAF match, normally 403. |
-| `maxScanBytes` | `1048576` | Bodies larger than this, in bytes, are not signature-scanned and report a `scanLimit` match; zero scans every body. |
+| `maxScanBytes` | `262144` | Bodies larger than this, in bytes, are not signature-scanned and report a `scanLimit` match; zero scans every body. |
+| `maxScanValues` | `5000` | JSON bodies with more values than this are scanned as text, raw and with string escapes decoded, instead of walked value by value; zero leaves only the request's `maxBodyValues` limit. |
 | `exclusions` | `[]` | Scoped signature and custom-check exemptions; see below. |
 | `message` | `"forbidden"` | The 403 Problem Details `detail`. |
 | `logger` | Stdout; the app logger in a section or `useWaf` | `func(string line): void` receiving a formatted line for each `block` or `log` match, each check failure and each ban it starts; its errors are ignored. A field holding spaces, quotes, control or non-ASCII characters is quoted with those bytes written as `\xNN`, so a request cannot forge a log line. |

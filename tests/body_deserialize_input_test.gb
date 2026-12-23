@@ -1,0 +1,136 @@
+/**
+ * @title @Body input for a __deserialize class
+ * @summary A class with a static `__deserialize` receives the request's keys
+ * as sent, as `json.parseAs` gives them, at the top of the body, nested in
+ * another class, in lists and dicts, from another module and from a form.
+ * Ordinary classes still map wire names to fields.
+ */
+import http;
+import json;
+import test;
+import gebweb;
+import body_deserialize_input_donor as donor;
+
+class Full {
+    string first = "";
+    string last = "";
+
+    static func __deserialize(dict<string, any> data): Full {
+        let full = Full();
+        let parts = (data["full"] as string).split(" ");
+        full.first = parts[0];
+        full.last = parts[1];
+        return full;
+    }
+}
+
+class Person {
+    @SerializedName("display_name")
+    string displayName = "";
+    ?Full name = null;
+    list<Full> aliases = [];
+    dict<string, Full> byRole = {};
+    ?donor.Range range = null;
+}
+
+@Controller("/")
+class DeserializeInputController {
+    @Post("full")
+    func full(@Body Full body): string {
+        return body.first + "|" + body.last;
+    }
+
+    @Post("person")
+    func person(@Body Person body): dict<string, any> {
+        return {
+            "displayName": body.displayName,
+            "name": body.name == null ? "" : (body.name as Full).last,
+            "aliases": body.aliases.map(func(Full f): string { return f.first; }),
+            "roles": body.byRole.keys().sorted(),
+            "hi": body.range == null ? 0 : (body.range as donor.Range).hi,
+        };
+    }
+
+    @Post("fulls")
+    func fulls(@Body list<Full> body): int {
+        return body.length();
+    }
+
+    @Post("range")
+    func range(@Body donor.Range body): int {
+        return body.lo + body.hi;
+    }
+}
+
+class BodyDeserializeInputTest extends test.Test {
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.client = gebweb.TestClient(gebweb.app([DeserializeInputController], {"docs": false}));
+    }
+
+    func post(string path, string body, string contentType = "application/json"): any {
+        return this.client.request("POST", path, body, {"Content-Type": contentType});
+    }
+
+    @test
+    func aTopLevelHookReceivesKeysThatAreNotItsFields(): void {
+        let response = this.post("/full", "{\"full\": \"Ada Lovelace\"}");
+
+        this.assertEquals([200, "Ada|Lovelace"], [response.status, json.parse(response.body)]);
+    }
+
+    @test
+    func nestedHookClassesReceiveTheirOwnKeysBesideWireNamedFields(): void {
+        string body = "{\"display_name\": \"ada\", \"name\": {\"full\": \"Ada Lovelace\"}, \"aliases\": [{\"full\": \"A L\"}], \"byRole\": {\"author\": {\"full\": \"Ada L\"}}, \"range\": {\"range\": \"2-5\"}}";
+
+        let response = this.post("/person", body);
+
+        this.assertEquals(200, response.status);
+        this.assertEquals(
+            {
+                "displayName": "ada",
+                "name": "Lovelace",
+                "aliases": ["A"],
+                "roles": ["author"],
+                "hi": 5,
+            },
+            json.parse(response.body)
+        );
+    }
+
+    @test
+    func aListOfHookClassesAndAHookClassFromAnotherModuleBind(): void {
+        let list = this.post("/fulls", "[{\"full\": \"a b\"}, {\"full\": \"c d\"}]");
+        let range = this.post("/range", "{\"range\": \"2-5\"}");
+
+        this.assertEquals([200, "2"], [list.status, list.body]);
+        this.assertEquals([200, "7"], [range.status, range.body]);
+    }
+
+    @test
+    func aFormBodyGivesTheHookTheSubmittedFields(): void {
+        let response = this.post("/full", "full=Ada+Lovelace", "application/x-www-form-urlencoded");
+
+        this.assertEquals([200, "Ada|Lovelace"], [response.status, json.parse(response.body)]);
+    }
+
+    @test
+    func aServedAppBindsTheSameBody(): void {
+        let server = gebweb.listen(
+            gebweb.app([DeserializeInputController], {"docs": false}),
+            "127.0.0.1:0"
+        );
+        int status = 0;
+        string text = "";
+        try {
+            let response = http.request("http://" + http.serverAddr(server) + "/full").withMethod("POST").withHeader("Content-Type", "application/json").withBody("{\"full\": \"Ada Lovelace\"}").send();
+            status = response.status();
+            text = response.text();
+        } finally {
+            http.close(server);
+        }
+
+        this.assertEquals([200, "Ada|Lovelace"], [status, json.parse(text)]);
+    }
+}

@@ -1,158 +1,431 @@
 module gebweb.profilerbar;
+import json;
 
-import profiler;
-import time;
-import gebweb.response as respmod;
+export const CSS_PATH = "/_profiler/_assets/profiler.css";
+export const JS_PATH = "/_profiler/_assets/profiler.js";
+export const POPUP_ENTRIES = 10;
 
-export func beforeMiddleware(): callable {
-    return func(any request): ?dict<string, any> {
-        request.set("_profilerBar", {"start": time.monotonicNs(), "snap": profiler.snapshot()});
-        if (!request.contains("_serverTiming")) { request.set("_serverTiming", []); }
-        return null;
-    };
-}
-
-export func afterMiddleware(): callable {
-    return func(any request, any response): any {
-        if (!request.contains("_profilerBar")) { return response; }
-        # A streamed file response has no in-memory body to inject into; leave it untouched.
-        if (respmod.isServeFileMarker(response.body())) { return response; }
-        string contentType = (response.header("Content-Type") ?? "") as string;
-        if (!contentType.startsWith("text/html")) { return response; }
-        string body = response.bytes() as string;
-        let state = request["_profilerBar"] as dict<string, any>;
-        float elapsedMs = ((time.monotonicNs() - (state["start"] as int)) as float) / 1000000.0f;
-        let delta = profiler.delta(state["snap"]);
-        let peak = profiler.peak();
-        dict<string, any> ctx = {
-            "request": request, "response": response,
-            "elapsedMs": elapsedMs, "delta": delta, "peak": peak,
-            "timing": (request["_serverTiming"] ?? []) as list<any>
-        };
-        return response.withBody(injectBar(body, renderBar(ctx)));
-    };
-}
-
-/* Insert the bar before the last </body>, else append. */
-func injectBar(string body, string bar): string {
-    int idx = body.lastIndexOf("</body>");
-    if (idx < 0) { return body + bar; }
-    return body.substring(0, idx) + bar + body.substring(idx, body.length());
-}
-
-/* Each collector returns {id, label, segment, detail}. Order = bar order. */
-func collectors(): list<callable> {
-    return [timeCollector, memoryCollector, requestCollector];
-}
-
-func timeCollector(dict<string, any> ctx): dict<string, any> {
-    float elapsedMs = ctx["elapsedMs"] as float;
-    let timing = ctx["timing"] as list<any>;
-    string rows = "";
-    for (int i = 0; i < timing.length(); i = i + 1) {
-        let e = timing[i] as dict<string, any>;
-        rows = rows + "<tr><td>" + escapeHtml(e["label"] as string)
-            + "</td><td>" + ((e["duration"] as int) as string) + " ms</td></tr>";
+/** A whole text/html document in memory, not a file, stream, compressed body or HTMX fragment. */
+export func isFullPage(dict<string, any> request, dict<string, any> response): bool {
+    if (((request["method"] ?? "GET") as string).upper() == "HEAD") {
+        return false;
     }
-    string detail = "<table><tr><th>label</th><th>duration</th></tr>" + rows + "</table>";
-    return {"id": "time", "label": "Time", "segment": (elapsedMs as string) + " ms", "detail": detail};
+    if (response.contains("__serveFile") || response.contains("stream") || response.contains("websocket")) {
+        return false;
+    }
+    let body = response["body"] ?? null;
+    if (!(body instanceof string) && !(body instanceof bytes)) {
+        return false;
+    }
+    if (body instanceof bytes && !(body as bytes).isUtf8()) {
+        return false;
+    }
+    let headers = (response["headers"] ?? {}) as dict<string, any>;
+    if (!headerValue(headers, "content-type").lower().startsWith("text/html")) {
+        return false;
+    }
+    if (!headerValue(headers, "content-encoding").isEmpty()) {
+        return false;
+    }
+    let requestHeaders = (request["headers"] ?? {}) as dict<string, any>;
+    if (headerValue(requestHeaders, "hx-request") == "true") {
+        bool fullPage = headerValue(requestHeaders, "hx-boosted") == "true" || headerValue(requestHeaders, "hx-history-restore-request") == "true";
+        if (!fullPage) {
+            return false;
+        }
+    }
+    return bodyText(body).lower().contains("</body>");
 }
 
-func memoryCollector(dict<string, any> ctx): dict<string, any> {
-    let delta = ctx["delta"] as dict<string, any>;
-    let peak = ctx["peak"] as dict<string, any>;
-    int heapDelta = (delta["heap_alloc"] ?? 0) as int;
-    int peakAlloc = (peak["peak_alloc"] ?? 0) as int;
-    float cpuMs = (delta["cpu_ms"] ?? 0.0f) as float;
-    int gcCount = (delta["gc_count"] ?? 0) as int;
-    string detail = "<table>"
-        + "<tr><td>heap delta</td><td>" + humanizeBytes(heapDelta) + "</td></tr>"
-        + "<tr><td>peak heap</td><td>" + humanizeBytes(peakAlloc) + "</td></tr>"
-        + "<tr><td>cpu</td><td>" + (cpuMs as string) + " ms</td></tr>"
-        + "<tr><td>gc cycles</td><td>" + (gcCount as string) + "</td></tr>"
-        + "</table>";
-    return {"id": "memory", "label": "Memory", "segment": humanizeBytes(heapDelta), "detail": detail};
+export func headerValue(dict<string, any> headers, string lowerName): string {
+    for (name, value in headers) {
+        if ((name as string).lower() == lowerName) {
+            if (value instanceof list) {
+                return (value as list<any>).isEmpty() ? "" : (value as list<any>)[0] as string;
+            }
+            return value as string;
+        }
+    }
+    return "";
 }
 
-func requestCollector(dict<string, any> ctx): dict<string, any> {
-    let request = ctx["request"];
-    let response = ctx["response"];
-    string method = (request["method"] ?? "GET") as string;
-    string path = (request["path"] ?? "") as string;
-    int status = response.status() as int;
-    string ct = (response.header("Content-Type") ?? "") as string;
-    string detail = "<table>"
-        + "<tr><td>method</td><td>" + escapeHtml(method) + "</td></tr>"
-        + "<tr><td>path</td><td>" + escapeHtml(path) + "</td></tr>"
-        + "<tr><td>status</td><td>" + (status as string) + "</td></tr>"
-        + "<tr><td>content-type</td><td>" + escapeHtml(ct) + "</td></tr>"
-        + "</table>";
-    return {"id": "request", "label": "Request", "segment": status as string, "detail": detail};
+func bodyText(any body): string {
+    return body instanceof bytes ? (body as bytes) as string : body as string;
 }
 
-func renderBar(dict<string, any> ctx): string {
+/* Inserted before the last </body>; the body changed, so its ETag and length no longer apply. */
+export func inject(dict<string, any> response, string bar): dict<string, any> {
+    string body = bodyText(response["body"]);
+    int idx = body.lower().lastIndexOf("</body>");
+    dict<string, any> out = response.copy();
+    out["body"] = body.substring(0, idx) + bar + body.substring(idx);
+    dict<string, any> headers = {};
+    for (name, value in (response["headers"] ?? {}) as dict<string, any>) {
+        string lower = (name as string).lower();
+        if (lower != "etag" && lower != "content-length") {
+            headers[name as string] = value;
+        }
+    }
+    out["headers"] = headers;
+    return out;
+}
+
+export func responseNonce(dict<string, any> headers): string {
+    string policy = headerValue(headers, "content-security-policy");
+    if (policy.isEmpty()) {
+        policy = headerValue(headers, "content-security-policy-report-only");
+    }
+    int start = policy.indexOf("'nonce-");
+    if (start < 0) {
+        return "";
+    }
+    string rest = policy.substring(start + 7);
+    int end = rest.indexOf("'");
+    return end < 0 ? "" : rest.substring(0, end);
+}
+
+/** The bar markup: external stylesheet and script only, so no CSP needs inline allowances. */
+export func render(dict<string, any> data, string nonce, string authQuery = ""): string {
+    string nonceAttribute = nonce.isEmpty() ? "" : " nonce=\"" + escapeHtml(nonce) + "\"";
+    string token = data["token"] as string;
+    let perf = data["performance"] as dict<string, any>;
+    let request = data["request"] as dict<string, any>;
+    let response = data["response"] as dict<string, any>;
+    let exceptions = data["exceptions"] as list<any>;
+    list<dict<string, any>> panels = [
+        {
+            "id": "time",
+            "label": "Time",
+            "segment": formatUs(perf["durationUs"] as int),
+            "detail": timeDetail(data),
+        },
+        {
+            "id": "memory",
+            "label": "Memory",
+            "segment": humanizeBytes(perf["heapDelta"] as int),
+            "detail": memoryDetail(perf),
+        },
+        {
+            "id": "request",
+            "label": "Request",
+            "segment": ((response["status"] as int) as string) + " " + (request["method"] as string),
+            "detail": requestDetail(data),
+        },
+    ];
+    if (data["route"] != null) {
+        let route = data["route"] as dict<string, any>;
+        panels.push({
+            "id": "route",
+            "label": "Route",
+            "segment": route["handler"] as string,
+            "detail": routeDetail(route),
+        });
+    }
+    if (!exceptions.isEmpty()) {
+        panels.push({
+            "id": "exceptions",
+            "label": "Exceptions",
+            "segment": (exceptions.length() as string),
+            "detail": exceptionsDetail(exceptions) + panelLinks(token, "exceptions", exceptions.length(), exceptions.length(), authQuery),
+        });
+    }
+    for (extra in dataSegments(data, authQuery)) {
+        panels.push(extra as dict<string, any>);
+    }
+    panels.push({
+        "id": "ajax",
+        "label": "AJAX",
+        "segment": "<span data-gpb-ajax-count>0</span>",
+        "raw": true,
+        "detail": "<ul data-gpb-ajax-list></ul>",
+    });
     string segments = "";
-    string panels = "";
-    let cols = collectors();
-    for (int i = 0; i < cols.length(); i = i + 1) {
-        let result = (cols[i] as callable)(ctx) as dict<string, any>;
-        string id = result["id"] as string;
-        segments = segments + "<button class=\"gpb-seg\" data-gpb=\"" + id + "\">"
-            + escapeHtml(result["label"] as string) + " <span>" + escapeHtml(result["segment"] as string)
-            + "</span></button>";
-        panels = panels + "<div class=\"gpb-panel gpb-panel-" + id + "\" data-gpb-panel=\"" + id + "\">"
-            + (result["detail"] as string) + "</div>";
+    string details = "";
+    for (panel in panels) {
+        string id = panel["id"] as string;
+        string segment = panel.contains("raw") ? panel["segment"] as string : "<span>" + escapeHtml(panel["segment"] as string) + "</span>";
+        segments = segments + "<button type=\"button\" class=\"gpb-seg" + (id == "exceptions" ? " gpb-error" : "") + "\" data-gpb=\"" + id + "\">" + escapeHtml(panel["label"] as string) + " " + segment + "</button>";
+        details = details + "<div class=\"gpb-panel gpb-panel-" + id + "\" data-gpb-panel=\"" + id + "\">" + (panel["detail"] as string) + "</div>";
     }
-    string nonce = cspNonceAttribute(ctx["request"]);
-    return "<div id=\"gebweb-profiler-bar\">" + barStyle(nonce)
-        + "<div class=\"gpb-bar\">" + segments + "</div>" + panels + barScript(nonce) + "</div>";
+    string link = escapeHtml("/_profiler/" + token + (authQuery.isEmpty() ? "" : "?" + authQuery));
+    return "<link rel=\"stylesheet\" href=\""
+        + CSS_PATH
+        + "\""
+        + nonceAttribute
+        + ">"
+        + "<div id=\"gebweb-profiler-bar\" data-token=\""
+        + escapeHtml(token)
+        + "\">"
+        + "<div class=\"gpb-bar\">"
+        + segments
+        + "<a class=\"gpb-link\" href=\""
+        + link
+        + "\">Profile "
+        + escapeHtml(token)
+        + "</a>"
+        + "</div>"
+        + details
+        + "</div>"
+        + "<script src=\""
+        + JS_PATH
+        + "\" defer"
+        + nonceAttribute
+        + "></script>";
 }
 
-/* A nonce-based Content-Security-Policy blocks inline tags that do not carry the request's nonce. */
-func cspNonceAttribute(any request): string {
-    let nonce = request.contains("_cspNonce") ? request["_cspNonce"] : null;
-    return nonce == null || (nonce as string).isEmpty() ? "" : " nonce=\"" + escapeHtml(nonce as string) + "\"";
-}
-
-func barStyle(string nonceAttribute): string {
-    return "<style" + nonceAttribute + ">"
-        + "#gebweb-profiler-bar{position:fixed;bottom:0;left:0;right:0;font:12px monospace;"
-        + "background:#222;color:#eee;z-index:2147483647}"
-        + "#gebweb-profiler-bar .gpb-bar{display:flex;gap:4px;padding:4px 8px}"
-        + "#gebweb-profiler-bar .gpb-seg{background:#333;color:#eee;border:0;padding:2px 8px;cursor:pointer;font:inherit}"
-        + "#gebweb-profiler-bar .gpb-seg span{color:#9cf}"
-        + "#gebweb-profiler-bar .gpb-panel{display:none;padding:8px;border-top:1px solid #444}"
-        + "#gebweb-profiler-bar .gpb-panel.gpb-open{display:block}"
-        + "#gebweb-profiler-bar table{border-collapse:collapse}"
-        + "#gebweb-profiler-bar td,#gebweb-profiler-bar th{padding:2px 8px;text-align:left}"
-        + "</style>";
-}
-
-func barScript(string nonceAttribute): string {
-    return "<script" + nonceAttribute + ">(function(){var r=document.getElementById('gebweb-profiler-bar');"
-        + "r.querySelectorAll('.gpb-seg').forEach(function(b){b.addEventListener('click',function(){"
-        + "var id=b.getAttribute('data-gpb');"
-        + "r.querySelectorAll('.gpb-panel').forEach(function(p){"
-        + "p.classList.toggle('gpb-open',p.getAttribute('data-gpb-panel')===id&&!p.classList.contains('gpb-open'));});});});})();</script>";
-}
-
-func escapeHtml(string s): string {
-    string out = "";
-    for (i in 0..<s.length()) {
-        string ch = s.substring(i, i + 1);
-        if (ch == "<") { out = out + "&lt;"; continue; }
-        if (ch == ">") { out = out + "&gt;"; continue; }
-        if (ch == "&") { out = out + "&amp;"; continue; }
-        if (ch == "\"") { out = out + "&quot;"; continue; }
-        out = out + ch;
+func dataSegments(dict<string, any> data, string authQuery): list<dict<string, any>> {
+    string token = data["token"] as string;
+    list<dict<string, any>> out = [];
+    let db = data["db"] as dict<string, any>;
+    if ((db["count"] as int) > 0) {
+        list<list<string>> rows = [];
+        for (entry in firstEntries(db["queries"] as list<any>)) {
+            let q = entry as dict<string, any>;
+            rows.push([
+                q["sql"] as string,
+                paramsText(q["params"]),
+                formatUs(q["durationUs"] as int),
+                q["error"] == null ? "" : "error: " + (q["error"] as string),
+            ]);
+        }
+        out.push({
+            "id": "db",
+            "label": "DB",
+            "segment": ((db["count"] as int) as string) + " in " + formatUs(db["totalUs"] as int),
+            "detail": entriesTable(["statement", "params", "time", ""], rows) + panelLinks(token, "db", db["count"] as int, rows.length(), authQuery),
+        });
+    }
+    let calls = data["http"] as dict<string, any>;
+    if ((calls["count"] as int) > 0) {
+        list<list<string>> rows = [];
+        for (entry in firstEntries(calls["calls"] as list<any>)) {
+            let c = entry as dict<string, any>;
+            rows.push([
+                (c["method"] ?? "") as string,
+                (c["url"] ?? "") as string,
+                c["error"] == null ? ((c["status"] ?? "") as string) : "error: " + (c["error"] as string),
+                formatUs(c["durationUs"] as int),
+            ]);
+        }
+        out.push({
+            "id": "http",
+            "label": "HTTP",
+            "segment": ((calls["count"] as int) as string) + " in " + formatUs(calls["totalUs"] as int),
+            "detail": entriesTable(["method", "url", "status", "time"], rows) + panelLinks(token, "http", calls["count"] as int, rows.length(), authQuery),
+        });
+    }
+    let viewSection = data["views"] as dict<string, any>;
+    let views = viewSection["templates"] as list<any>;
+    if (!views.isEmpty()) {
+        list<list<string>> rows = [];
+        for (entry in firstEntries(views)) {
+            let e = entry as dict<string, any>;
+            rows.push([e["name"] as string, formatUs(e["durationUs"] as int)]);
+        }
+        out.push({
+            "id": "views",
+            "label": "Views",
+            "segment": views.length() as string,
+            "detail": entriesTable(["template", "time"], rows) + panelLinks(token, "views", views.length() + totalDropped(viewSection), rows.length(), authQuery),
+        });
+    }
+    let logs = data["logs"] as dict<string, any>;
+    let entries = logs["entries"] as list<any>;
+    if (!entries.isEmpty()) {
+        list<list<string>> rows = [];
+        for (entry in firstEntries(entries)) {
+            let e = entry as dict<string, any>;
+            rows.push([e["level"] as string, e["message"] as string, formatUs(e["atUs"] as int)]);
+        }
+        out.push({
+            "id": "logs",
+            "label": "Logs",
+            "segment": entries.length() as string,
+            "detail": entriesTable(["level", "message", "at"], rows) + panelLinks(token, "logs", entries.length() + totalDropped(logs), rows.length(), authQuery),
+        });
+    }
+    let user = (data["security"] as dict<string, any>)["user"];
+    if (user != null) {
+        string status = (user as dict<string, any>)["status"] as string;
+        out.push({
+            "id": "security",
+            "label": "User",
+            "segment": status,
+            "detail": "<table>" + row("status", status) + row("authenticator", (user as dict<string, any>)["authenticator"] as string) + "</table>",
+        });
+    }
+    let cache = data["cache"] as dict<string, any>;
+    let cacheEntries = cache["entries"] as list<any>;
+    if (!cacheEntries.isEmpty()) {
+        let counts = cache["counts"] as dict<string, any>;
+        list<list<string>> rows = [];
+        for (entry in firstEntries(cacheEntries)) {
+            let e = entry as dict<string, any>;
+            rows.push([e["op"] as string, e["key"] as string]);
+        }
+        out.push({
+            "id": "cache",
+            "label": "Cache",
+            "segment": ((counts["hit"] as int) as string) + "/" + (((counts["hit"] as int) + (counts["miss"] as int)) as string),
+            "detail": entriesTable(["op", "key"], rows) + panelLinks(token, "cache", cacheEntries.length() + totalDropped(cache), rows.length(), authQuery),
+        });
+    }
+    let mailSection = data["mail"] as dict<string, any>;
+    let mail = mailSection["messages"] as list<any>;
+    if (!mail.isEmpty()) {
+        list<list<string>> rows = [];
+        for (entry in firstEntries(mail)) {
+            let m = entry as dict<string, any>;
+            rows.push([
+                m["subject"] as string,
+                m["to"] as string,
+                (m["queued"] as bool) ? "queued" : "sent",
+            ]);
+        }
+        out.push({
+            "id": "mail",
+            "label": "Mail",
+            "segment": mail.length() as string,
+            "detail": entriesTable(["subject", "to", ""], rows) + panelLinks(token, "mail", mail.length() + totalDropped(mailSection), rows.length(), authQuery),
+        });
+    }
+    let eventSection = data["events"] as dict<string, any>;
+    let events = eventSection["entries"] as list<any>;
+    if (!events.isEmpty()) {
+        list<list<string>> rows = [];
+        for (entry in firstEntries(events)) {
+            let e = entry as dict<string, any>;
+            rows.push([e["kind"] as string, e["name"] as string]);
+        }
+        out.push({
+            "id": "events",
+            "label": "Events",
+            "segment": events.length() as string,
+            "detail": entriesTable(["kind", "name"], rows) + panelLinks(token, "events", events.length() + totalDropped(eventSection), rows.length(), authQuery),
+        });
     }
     return out;
 }
 
-func humanizeBytes(int n): string {
+func firstEntries(list<any> entries): list<any> {
+    return entries.length() > POPUP_ENTRIES ? entries.slice(0, POPUP_ENTRIES) : entries;
+}
+
+func totalDropped(dict<string, any> section): int {
+    return (section["dropped"] ?? 0) as int;
+}
+
+func paramsText(any params): string {
+    if (params == null) {
+        return "";
+    }
+    if ((params instanceof list && (params as list<any>).isEmpty()) || (params instanceof dict && (params as dict<string, any>).isEmpty())) {
+        return "";
+    }
+    return json.stringify(params);
+}
+
+func entriesTable(list<string> heads, list<list<string>> rows): string {
+    string out = "<table class=\"gpb-entries\"><tr>";
+    for (h in heads) {
+        out = out + "<th>" + escapeHtml(h as string) + "</th>";
+    }
+    out = out + "</tr>";
+    for (r in rows) {
+        out = out + "<tr>";
+        for (cell in r) {
+            out = out + "<td>" + escapeHtml(cell as string) + "</td>";
+        }
+        out = out + "</tr>";
+    }
+    return out + "</table>";
+}
+
+export func panelHref(string token, string panel, string authQuery): string {
+    return "/_profiler/" + token + "?panel=" + panel + (authQuery.isEmpty() ? "" : "&" + authQuery);
+}
+
+func panelLinks(string token, string panel, int total, int shown, string authQuery): string {
+    string href = escapeHtml(panelHref(token, panel, authQuery));
+    string more = total > shown ? "<a href=\"" + href + "\">" + ((total - shown) as string) + " more</a> " : "";
+    return "<p class=\"gpb-more\">" + more + "<a href=\"" + href + "\">Open the " + panel + " panel</a></p>";
+}
+
+func row(string name, string value): string {
+    return "<tr><td>" + escapeHtml(name) + "</td><td>" + escapeHtml(value) + "</td></tr>";
+}
+
+func timeDetail(dict<string, any> data): string {
+    string rows = "";
+    for (entry in data["timings"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows = rows + row(e["label"] as string, ((e["duration"] as int) as string) + " ms");
+    }
+    return "<table><tr><th>label</th><th>duration</th></tr>" + rows + "</table>";
+}
+
+func memoryDetail(dict<string, any> perf): string {
+    return "<table>"
+        + row("heap delta", humanizeBytes(perf["heapDelta"] as int))
+        + row("peak heap", humanizeBytes(perf["peakHeap"] as int))
+        + row("cpu", ((perf["cpuMs"] as float) as string) + " ms")
+        + row("gc cycles", (perf["gcCount"] as int) as string)
+        + "</table>";
+}
+
+func requestDetail(dict<string, any> data): string {
+    let response = data["response"] as dict<string, any>;
+    return "<table>"
+        + row("method", data["method"] as string)
+        + row("path", data["path"] as string)
+        + row("status", (data["status"] as int) as string)
+        + row("content-type", response["contentType"] as string)
+        + "</table>";
+}
+
+func routeDetail(dict<string, any> route): string {
+    return "<table>"
+        + row("route", route["route"] as string)
+        + row("controller", route["controller"] as string)
+        + row("handler", route["handler"] as string)
+        + row("controller time", formatUs(route["durationUs"] as int))
+        + "</table>";
+}
+
+func exceptionsDetail(list<any> exceptions): string {
+    string items = "";
+    for (entry in exceptions) {
+        let e = entry as dict<string, any>;
+        items = items + "<li>" + escapeHtml(e["class"] as string) + ": " + escapeHtml(e["message"] as string) + "</li>";
+    }
+    return "<ul>" + items + "</ul>";
+}
+
+export func formatUs(int us): string {
+    int whole = us // 1000;
+    string frac = ((us % 1000) as string).padStart(3, "0");
+    return (whole as string) + "." + frac + " ms";
+}
+
+export func escapeHtml(string s): string {
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace(
+        "'",
+        "&#39;"
+    );
+}
+
+export func humanizeBytes(int n): string {
     int v = n < 0 ? -n : n;
     string sign = n < 0 ? "-" : "";
-    if (v < 1024) { return sign + (v as string) + " B"; }
-    if (v < 1048576) { return sign + ((v / 1024) as string) + " KB"; }
-    return sign + ((v / 1048576) as string) + " MB";
+    if (v < 1024) {
+        return sign + (v as string) + " B";
+    }
+    if (v < 1048576) {
+        return sign + ((v // 1024) as string) + " KB";
+    }
+    return sign + ((v // 1048576) as string) + " MB";
+}
+
+export func jsonText(any value): string {
+    return json.stringify(value, {"indent": 2});
 }

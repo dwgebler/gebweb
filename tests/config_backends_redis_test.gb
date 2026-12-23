@@ -26,7 +26,14 @@ import web.session as sessmod;
 import redis;
 import fixtures.log_capture as logcap;
 
-let ENV_NAMES = ["REDIS_ON", "REDIS_URL", "REDIS_CACHE_URL", "REDIS_TEST_CA", "GEBWEB_SECRETS_KEY", "GEBWEB_LOG_FORMAT"];
+let ENV_NAMES = [
+    "REDIS_ON",
+    "REDIS_URL",
+    "REDIS_CACHE_URL",
+    "REDIS_TEST_CA",
+    "GEBWEB_SECRETS_KEY",
+    "GEBWEB_LOG_FORMAT",
+];
 
 class Pages {
     @Get("/ping")
@@ -75,16 +82,27 @@ class BackendSectionsTest extends test.Test {
     func secretsYaml(): string {
         let key = secrets.randomBytes(32);
         io.writeText(this.dir + "/secrets.key", bytes.toBase64(key));
-        io.writeText(this.dir + "/secrets.enc", gebweb.encryptSecrets({"csrfKey": "from-the-vault", "token": "t-42"}, key));
+        io.writeText(
+            this.dir + "/secrets.enc",
+            gebweb.encryptSecrets(
+                {"csrfKey": "from-the-vault-0123456789abcdefghij", "token": "t-42"},
+                key
+            )
+        );
         return "secrets:\n  file: " + this.dir + "/secrets.enc\n  keyFile: " + this.dir + "/secrets.key\n";
     }
 
     @test
     func secretMarkersInOtherSectionsResolveThroughTheSecretsSection(): void {
-        let app = this.configured(this.secretsYaml() + "parameters:\n  token: \"%secret(token)%\"\ncsrf:\n  secret: \"%secret(csrfKey)%\"\n");
+        let app = this.configured(
+            this.secretsYaml() + "parameters:\n  token: \"%secret(token)%\"\ncsrf:\n  secret: \"%secret(csrfKey)%\"\n"
+        );
         this.assertEquals("t-42", gebweb.getParameter(app, "token"));
         gebweb.TestClient(app);
-        this.assertEquals("from-the-vault", (app.csrfConfig as csrfmod.CsrfConfig).secret);
+        this.assertEquals(
+            "from-the-vault-0123456789abcdefghij",
+            (app.csrfConfig as csrfmod.CsrfConfig).secret
+        );
         this.assertEquals("section", app.featureOwners["secrets"]);
     }
 
@@ -92,21 +110,32 @@ class BackendSectionsTest extends test.Test {
     func secretsSectionMatchesTheEncryptedFileProvider(): void {
         let app = this.configured(this.secretsYaml());
         gebweb.useSecrets(app);
-        this.assertEquals("t-42", (gebweb.secrets(app) as secretsmod.SecretsProvider).getSecret("token"));
+        this.assertEquals(
+            "t-42",
+            (gebweb.secrets(app) as secretsmod.SecretsProvider).getSecret("token")
+        );
         let coded = this.configured(this.secretsYaml());
         sys.setenv("GEBWEB_SECRETS_KEY", io.readText(this.dir + "/secrets.key"));
         gebweb.useSecrets(coded, gebweb.encryptedFileSecrets(this.dir + "/secrets.enc"));
         this.assertEquals("code", coded.featureOwners["secrets"]);
-        this.assertEquals("from-the-vault", (gebweb.secrets(coded) as secretsmod.SecretsProvider).getSecret("csrfKey"));
+        this.assertEquals(
+            "from-the-vault-0123456789abcdefghij",
+            (gebweb.secrets(coded) as secretsmod.SecretsProvider).getSecret("csrfKey")
+        );
     }
 
     @test
     func disabledSecretsSectionLeavesMarkersUnresolved(): void {
-        let app = this.configured(this.secretsYaml() + "  enabled: false\nparameters:\n  token: \"%secret(token)%\"\n");
+        let app = this.configured(
+            this.secretsYaml() + "  enabled: false\nparameters:\n  token: \"%secret(token)%\"\n"
+        );
         this.assertThrows(func(): void {
             gebweb.getParameter(app, "token");
         }, "requires a secrets provider");
-        this.assertContains(this.loadError("secrets:\n  path: x\n"), "unknown key 'path' in section secrets of " + this.file());
+        this.assertContains(
+            this.loadError("secrets:\n  path: x\n"),
+            "unknown key 'path' in section secrets of " + this.file()
+        );
     }
 
     @test
@@ -144,8 +173,14 @@ class BackendSectionsTest extends test.Test {
 
     @test
     func loggerSectionValuesAreCheckedAndCodeWins(): void {
-        this.assertContains(this.loadError("logger:\n  level: loud\n"), "section logger of " + this.file() + ": level must be one of debug, info, warn, error");
-        this.assertContains(this.loadError("logger:\n  format: xml\n"), "format must be one of text, json");
+        this.assertContains(
+            this.loadError("logger:\n  level: loud\n"),
+            "section logger of " + this.file() + ": level must be one of debug, info, warn, error"
+        );
+        this.assertContains(
+            this.loadError("logger:\n  format: xml\n"),
+            "format must be one of text, json"
+        );
         let app = this.configured("logger:\n  level: error\n");
         let capture = logcap.Capture();
         gebweb.useLogger(app, capture.handle);
@@ -158,7 +193,9 @@ class BackendSectionsTest extends test.Test {
 
     @test
     func redisSectionBuildsDefaultAndNamedClients(): void {
-        let app = this.configured("redis:\n  url: \"redis://:pw%%40x@127.0.0.1:1/3\"\n  poolSize: 3\n  clients:\n    cache:\n      url: \"redis://127.0.0.1:2\"\n");
+        let app = this.configured(
+            "redis:\n  url: \"redis://:pw%%40x@127.0.0.1:1/3\"\n  poolSize: 3\n  clients:\n    cache:\n      url: \"redis://127.0.0.1:2\"\n"
+        );
         let main = gebweb.redisClient(app);
         this.assertEquals("127.0.0.1:1", main.address);
         this.assertEquals("pw@x", main.password);
@@ -175,21 +212,28 @@ class BackendSectionsTest extends test.Test {
     @test
     func redisEnabledFalseLeavesTheSectionOff(): void {
         sys.setenv("REDIS_ON", "false");
-        let off = this.configured("redis:\n  enabled: \"%env(bool:REDIS_ON)%\"\n  url: \"redis://127.0.0.1:1\"\n");
+        let off = this.configured(
+            "redis:\n  enabled: \"%env(bool:REDIS_ON)%\"\n  url: \"redis://127.0.0.1:1\"\n"
+        );
         let on = this.configured("redis:\n  enabled: true\n  url: \"redis://127.0.0.1:1\"\n");
 
         this.assertThrows(func(): void {
             gebweb.redisClient(off);
         }, "redis client 'default'");
         this.assertEquals("127.0.0.1:1", gebweb.redisClient(on).address);
-        this.assertContains(this.loadError("redis:\n  enabled: yes-please\n"), "redis.enabled in " + this.file() + " must be a bool");
+        this.assertContains(
+            this.loadError("redis:\n  enabled: yes-please\n"),
+            "redis.enabled in " + this.file() + " must be a bool"
+        );
     }
 
     @test
     func redisEnvironmentUrlsOverrideTheSection(): void {
         sys.setenv("REDIS_URL", "redis://10.0.0.5:6400/1");
         sys.setenv("REDIS_CACHE_URL", "redis://10.0.0.6");
-        let app = this.configured("redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    cache: {}\n");
+        let app = this.configured(
+            "redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    cache: {}\n"
+        );
         this.assertEquals("10.0.0.5:6400", gebweb.redisClient(app).address);
         this.assertEquals(1, gebweb.redisClient(app).db);
         this.assertEquals("10.0.0.6:6379", gebweb.redisClient(app, "cache").address);
@@ -205,8 +249,7 @@ class BackendSectionsTest extends test.Test {
     @test
     func redisBackedStoresUseTheDefaultClientUnlessTheyNameOne(): void {
         let app = this.configured(
-            "redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    other:\n      url: \"redis://127.0.0.1:2\"\n"
-            + "features:\n  driver: redis\nlocks:\n  driver: redis\n  client: other\nsession:\n  driver: redis\n"
+            "redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    other:\n      url: \"redis://127.0.0.1:2\"\n" + "features:\n  driver: redis\nlocks:\n  driver: redis\n  client: other\nsession:\n  driver: redis\n"
         );
         let flagStore = gebweb.flags(app).store as featuresmod.RedisFlagStore;
         this.assertTrue(flagStore.pool is gebweb.redisClient(app));
@@ -214,19 +257,31 @@ class BackendSectionsTest extends test.Test {
         this.assertTrue(lockStore.pool is gebweb.redisClient(app, "other"));
         appmod.applySection(app, "session");
         let sessionStore = appmod.session(app) as sessmod.RedisSessionStore;
-        this.assertTrue((sessionStore.client as redisbk.PooledClient).pool is gebweb.redisClient(app));
+        this.assertTrue(
+            (sessionStore.client as redisbk.PooledClient).pool is gebweb.redisClient(app)
+        );
         let named = gebweb.sessionStoreFromConfig(app, {"driver": "redis", "client": "other"}) as sessmod.RedisSessionStore;
-        this.assertTrue((named.client as redisbk.PooledClient).pool is gebweb.redisClient(app, "other"));
-        let hubApp = this.configured("redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    fanout:\n      url: \"redis://127.0.0.1:3\"\nbroadcast:\n  backplane: redis\n  client: fanout\n");
+        this.assertTrue(
+            (named.client as redisbk.PooledClient).pool is gebweb.redisClient(app, "other")
+        );
+        let hubApp = this.configured(
+            "redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    fanout:\n      url: \"redis://127.0.0.1:3\"\nbroadcast:\n  backplane: redis\n  client: fanout\n"
+        );
         gebweb.useLogger(hubApp, logcap.Capture().handle);
         defer gebweb.shutdown(hubApp);
         appmod.applySection(hubApp, "broadcast");
-        this.assertTrue((gebweb.broadcastHub(hubApp).backplane as broadcastmod.RedisBackplane).pool is gebweb.redisClient(hubApp, "fanout"));
-        let plainHub = this.configured("redis:\n  url: \"redis://127.0.0.1:1\"\nbroadcast:\n  backplane: redis\n");
+        this.assertTrue(
+            (gebweb.broadcastHub(hubApp).backplane as broadcastmod.RedisBackplane).pool is gebweb.redisClient(hubApp, "fanout")
+        );
+        let plainHub = this.configured(
+            "redis:\n  url: \"redis://127.0.0.1:1\"\nbroadcast:\n  backplane: redis\n"
+        );
         gebweb.useLogger(plainHub, logcap.Capture().handle);
         defer gebweb.shutdown(plainHub);
         appmod.applySection(plainHub, "broadcast");
-        this.assertTrue((gebweb.broadcastHub(plainHub).backplane as broadcastmod.RedisBackplane).pool is gebweb.redisClient(plainHub));
+        this.assertTrue(
+            (gebweb.broadcastHub(plainHub).backplane as broadcastmod.RedisBackplane).pool is gebweb.redisClient(plainHub)
+        );
         let addressed = gebweb.featureStoreFromConfig(app, {"driver": "redis", "address": "127.0.0.1:9"}) as featuresmod.RedisFlagStore;
         this.assertEquals("127.0.0.1:9", (addressed.pool as redisbk.RedisPool).address);
         this.assertThrows(func(): void {
@@ -236,7 +291,9 @@ class BackendSectionsTest extends test.Test {
 
     @test
     func broadcastRetryLoopStopsWhenTheAppShutsDown(): void {
-        let app = this.configured("redis:\n  url: \"redis://127.0.0.1:1\"\nbroadcast:\n  backplane: redis\n  restartDelayMs: 30\n");
+        let app = this.configured(
+            "redis:\n  url: \"redis://127.0.0.1:1\"\nbroadcast:\n  backplane: redis\n  restartDelayMs: 30\n"
+        );
         let capture = logcap.Capture();
         gebweb.useLogger(app, capture.handle);
         appmod.applySection(app, "broadcast");
@@ -266,16 +323,21 @@ class BackendSectionsTest extends test.Test {
     @test
     func redissUrlAndTlsKeyBuildTlsClients(): void {
         let app = this.configured(
-            "redis:\n  url: \"rediss://:pw@cache.example.com\"\n  clients:\n    pinned:\n      url: \"redis://10.0.0.7:6380\"\n      tls:\n        caCerts: \"%env(REDIS_TEST_CA)%\"\n        serverName: cache.internal\n"
-            + "    plain:\n      url: \"redis://10.0.0.8\"\n      tls: false\n"
+            "redis:\n  url: \"rediss://:pw@cache.example.com\"\n  clients:\n    pinned:\n      url: \"redis://10.0.0.7:6380\"\n      tls:\n        caCerts: \"%env(REDIS_TEST_CA)%\"\n        serverName: cache.internal\n" + "    plain:\n      url: \"redis://10.0.0.8\"\n      tls: false\n"
         );
         sys.setenv("REDIS_TEST_CA", "PEM");
         let main = gebweb.redisClient(app);
         this.assertEquals("cache.example.com:6379", main.address);
         this.assertEquals(true, main.tls);
-        this.assertEquals({"caCerts": "PEM", "serverName": "cache.internal"}, gebweb.redisClient(app, "pinned").tls);
+        this.assertEquals(
+            {"caCerts": "PEM", "serverName": "cache.internal"},
+            gebweb.redisClient(app, "pinned").tls
+        );
         this.assertNull(gebweb.redisClient(app, "plain").tls);
-        this.assertEquals({"verify": false}, (gebweb.redisPool({"address": "h:1", "tls": {"verify": false}}) as redisbk.RedisPool).tls);
+        this.assertEquals(
+            {"verify": false},
+            (gebweb.redisPool({"address": "h:1", "tls": {"verify": false}}) as redisbk.RedisPool).tls
+        );
         let downgraded = this.configured("redis:\n  url: \"rediss://h\"\n  tls: false\n");
         this.assertThrows(func(): void {
             gebweb.redisClient(downgraded);
@@ -285,18 +347,29 @@ class BackendSectionsTest extends test.Test {
     @test
     func storeAddressOptionsTakeTls(): void {
         let app = this.configured(
-            "features:\n  driver: redis\n  address: \"127.0.0.1:1\"\n  tls:\n    serverName: flags.internal\n"
-            + "locks:\n  driver: redis\n  address: \"127.0.0.1:2\"\n  tls: true\n"
+            "features:\n  driver: redis\n  address: \"127.0.0.1:1\"\n  tls:\n    serverName: flags.internal\n" + "locks:\n  driver: redis\n  address: \"127.0.0.1:2\"\n  tls: true\n"
         );
-        this.assertEquals({"serverName": "flags.internal"}, ((gebweb.flags(app).store as featuresmod.RedisFlagStore).pool as redisbk.RedisPool).tls);
-        this.assertEquals(true, ((gebweb.locks(app).store as locksmod.RedisLockStore).pool as redisbk.RedisPool).tls);
+        this.assertEquals(
+            {"serverName": "flags.internal"},
+            ((gebweb.flags(app).store as featuresmod.RedisFlagStore).pool as redisbk.RedisPool).tls
+        );
+        this.assertEquals(
+            true,
+            ((gebweb.locks(app).store as locksmod.RedisLockStore).pool as redisbk.RedisPool).tls
+        );
         let plain = gebweb.lockStoreFromConfig(app, {"driver": "redis", "address": "127.0.0.1:3", "tls": false}) as locksmod.RedisLockStore;
         this.assertNull((plain.pool as redisbk.RedisPool).tls);
-        let backplane = broadcastmod.redisBackplane({"address": "127.0.0.1:4", "tls": {"verify": false}});
+        let backplane = broadcastmod.redisBackplane({
+            "address": "127.0.0.1:4",
+            "tls": {"verify": false},
+        });
         this.assertEquals({"verify": false}, backplane.pool.tls);
         backplane.close();
         this.assertThrows(func(): void {
-            broadcastmod.redisBackplane({"pool": gebweb.redisPool({"address": "127.0.0.1:5"}), "tls": true});
+            broadcastmod.redisBackplane({
+                "pool": gebweb.redisPool({"address": "127.0.0.1:5"}),
+                "tls": true,
+            });
         }, "redisBackplane: tls applies only with 'address'");
         this.assertThrows(func(): void {
             redisbk.clientPool({"pool": gebweb.redisPool({"address": "127.0.0.1:5"}), "tls": true});
@@ -304,17 +377,28 @@ class BackendSectionsTest extends test.Test {
         this.assertThrows(func(): void {
             gebweb.redisPool({"address": "127.0.0.1:5", "tls": "on"});
         }, "gebweb redis: tls must be a bool or a mapping");
-        this.assertContains(this.loadError("features:\n  driver: redis\n  tls:\n    cafile: x\n"), "unknown tls key 'cafile'");
-        this.assertContains(this.loadError("locks:\n  driver: redis\n  tls: yes-please\n"), "key 'tls' in section locks of " + this.file() + " must be bool or dict");
-        this.assertContains(this.loadError("session:\n  driver: redis\n  tls:\n    pin: x\n"), "unknown tls key 'pin' (known: verify, caCerts, caCertsOnly, clientCert, clientKey, serverName) in section session of " + this.file());
+        this.assertContains(
+            this.loadError("features:\n  driver: redis\n  tls:\n    cafile: x\n"),
+            "unknown tls key 'cafile'"
+        );
+        this.assertContains(
+            this.loadError("locks:\n  driver: redis\n  tls: yes-please\n"),
+            "key 'tls' in section locks of " + this.file() + " must be bool or dict"
+        );
+        this.assertContains(
+            this.loadError("session:\n  driver: redis\n  tls:\n    pin: x\n"),
+            "unknown tls key 'pin' (known: verify, caCerts, caCertsOnly, clientCert, clientKey, serverName) in section session of " + this.file()
+        );
     }
 
     @tag("integration")
     @test
     func sessionRedisAddressPassesTlsAndTimeout(): void {
-        let server = http.listen("127.0.0.1:0", func(dict<string, any> req): dict<string, any> {
-            return {"status": 200, "body": "ok"};
-        }, {"tls": {"selfSigned": true}});
+        let server = http.listen(
+            "127.0.0.1:0",
+            func(dict<string, any> req): dict<string, any> { return {"status": 200, "body": "ok"}; },
+            {"tls": {"selfSigned": true}}
+        );
         defer http.close(server);
         sys.setenv("REDIS_TEST_CA", http.serverCert(server) as string);
         let app = this.configured(
@@ -330,16 +414,22 @@ class BackendSectionsTest extends test.Test {
     @tag("integration")
     @test
     func tlsRedisClientHandshakesAtStartup(): void {
-        let server = http.listen("127.0.0.1:0", func(dict<string, any> req): dict<string, any> {
-            return {"status": 200, "body": "ok"};
-        }, {"tls": {"selfSigned": true}});
+        let server = http.listen(
+            "127.0.0.1:0",
+            func(dict<string, any> req): dict<string, any> { return {"status": 200, "body": "ok"}; },
+            {"tls": {"selfSigned": true}}
+        );
         defer http.close(server);
         sys.setenv("REDIS_TEST_CA", http.serverCert(server) as string);
-        let trusted = this.configured("redis:\n  url: \"rediss://" + http.serverAddr(server) + "\"\n  tls:\n    caCerts: \"%env(REDIS_TEST_CA)%\"\n");
+        let trusted = this.configured(
+            "redis:\n  url: \"rediss://" + http.serverAddr(server) + "\"\n  tls:\n    caCerts: \"%env(REDIS_TEST_CA)%\"\n"
+        );
         gebweb.useLogger(trusted, logcap.Capture().handle);
         gebweb.TestClient(trusted);
         this.assertTrue(gebweb.shutdown(trusted));
-        let untrusted = this.configured("redis:\n  url: \"rediss://" + http.serverAddr(server) + "\"\n");
+        let untrusted = this.configured(
+            "redis:\n  url: \"rediss://" + http.serverAddr(server) + "\"\n"
+        );
         gebweb.useLogger(untrusted, logcap.Capture().handle);
         string message = "";
         try {
@@ -347,7 +437,10 @@ class BackendSectionsTest extends test.Test {
         } catch (Error error) {
             message = error.message;
         }
-        this.assertContains(message, "gebweb: redis client 'default' (rediss://" + http.serverAddr(server) + ") failed to open");
+        this.assertContains(
+            message,
+            "gebweb: redis client 'default' (rediss://" + http.serverAddr(server) + ") failed to open"
+        );
         this.assertContains(message, "certificate");
     }
 
@@ -361,21 +454,42 @@ class BackendSectionsTest extends test.Test {
         } catch (Error error) {
             message = error.message;
         }
-        this.assertContains(message, "gebweb: redis client 'default' (redis://:xxxxx@127.0.0.1:1/0) failed to open");
+        this.assertContains(
+            message,
+            "gebweb: redis client 'default' (redis://:xxxxx@127.0.0.1:1/0) failed to open"
+        );
         this.assertFalse(message.contains("topsecret"));
     }
 
     @test
     func redisSectionErrorsNameTheFileAndMaskPasswords(): void {
-        this.assertContains(this.loadError("redis:\n  host: x\n"), "unknown key 'host' in section redis of " + this.file());
-        this.assertContains(this.loadError("redis:\n  clients:\n    a:\n      size: 1\n"), "unknown key 'size' in section redis.clients.a of " + this.file());
-        this.assertContains(this.loadError("redis:\n  clients:\n    default: {}\n"), "redis.clients.default in " + this.file() + " is reserved");
+        this.assertContains(
+            this.loadError("redis:\n  host: x\n"),
+            "unknown key 'host' in section redis of " + this.file()
+        );
+        this.assertContains(
+            this.loadError("redis:\n  clients:\n    a:\n      size: 1\n"),
+            "unknown key 'size' in section redis.clients.a of " + this.file()
+        );
+        this.assertContains(
+            this.loadError("redis:\n  clients:\n    default: {}\n"),
+            "redis.clients.default in " + this.file() + " is reserved"
+        );
         string scheme = this.loadError("redis:\n  url: \"memcache://:hush@h\"\n");
-        this.assertContains(scheme, "redis URL memcache://:xxxxx@h has unsupported scheme 'memcache' (supported: redis://, rediss://)");
+        this.assertContains(
+            scheme,
+            "redis URL memcache://:xxxxx@h has unsupported scheme 'memcache' (supported: redis://, rediss://)"
+        );
         this.assertContains(scheme, "section redis of " + this.file());
         this.assertFalse(scheme.contains("hush"));
-        this.assertContains(this.loadError("redis:\n  tls: \"yes\"\n"), "key 'tls' in section redis of " + this.file() + " must be bool or dict");
-        this.assertContains(this.loadError("redis:\n  clients:\n    a:\n      tls:\n        caFile: x\n"), "unknown tls key 'caFile' (known: verify, caCerts, caCertsOnly, clientCert, clientKey, serverName) in section redis.clients.a of " + this.file());
+        this.assertContains(
+            this.loadError("redis:\n  tls: \"yes\"\n"),
+            "key 'tls' in section redis of " + this.file() + " must be bool or dict"
+        );
+        this.assertContains(
+            this.loadError("redis:\n  clients:\n    a:\n      tls:\n        caFile: x\n"),
+            "unknown tls key 'caFile' (known: verify, caCerts, caCertsOnly, clientCert, clientKey, serverName) in section redis.clients.a of " + this.file()
+        );
         let unescaped = this.configured("redis:\n  url: \"redis://:to%psecret@h\"\n");
         string message = "";
         try {
@@ -403,7 +517,14 @@ class BackendSectionsTest extends test.Test {
                 closed.push(message);
             }
         }
-        this.assertEquals(["closed redis client 'cache'", "closed redis client 'default'", "closed database connection 'default'"], closed);
+        this.assertEquals(
+            [
+                "closed redis client 'cache'",
+                "closed redis client 'default'",
+                "closed database connection 'default'",
+            ],
+            closed
+        );
         this.assertThrows(func(): void {
             main.withClient(func(any c): any { return c.ping(); });
         }, "is closed");
@@ -416,10 +537,12 @@ class BackendSectionsTest extends test.Test {
             this.skip("set GEBLANG_REDIS_TEST_ADDR to run against Redis");
             return;
         }
-        let app = this.configured(
-            "redis:\n  url: \"redis://" + addr + "/0\"\n  clients:\n    other:\n      url: \"redis://" + addr + "/1\"\n"
-            + "features:\n  driver: redis\n  key: \"gebweb:cfgtest:flags\"\nlocks:\n  driver: redis\n  client: other\nsession:\n  driver: redis\n"
-        );
+        let app = this.configured("redis:\n  url: \"redis://"
+            + addr
+            + "/0\"\n  clients:\n    other:\n      url: \"redis://"
+            + addr
+            + "/1\"\n"
+            + "features:\n  driver: redis\n  key: \"gebweb:cfgtest:flags\"\nlocks:\n  driver: redis\n  client: other\nsession:\n  driver: redis\n");
         gebweb.TestClient(app);
         let sessionClient = (appmod.session(app) as sessmod.RedisSessionStore).client as redisbk.PooledClient;
         this.assertTrue(sessionClient.set("gebweb:cfgtest:session", "v"));
@@ -431,7 +554,9 @@ class BackendSectionsTest extends test.Test {
         string lockKey = "cfgtest-" + secrets.randomHex(8);
         let held = gebweb.locks(app).acquire(lockKey, 5);
         this.assertTrue(held != null);
-        this.assertTrue(gebweb.redisClient(app, "other").withClient(func(any c): any { return c.exists("gebweb:lock:" + lockKey); }) as bool);
+        this.assertTrue(
+            gebweb.redisClient(app, "other").withClient(func(any c): any { return c.exists("gebweb:lock:" + lockKey); }) as bool
+        );
         (held as locksmod.Lock).release();
         let pool = gebweb.redisClient(app);
         pool.withClient(func(any c): any { return c.del("gebweb:cfgtest:flags"); });

@@ -1,0 +1,96 @@
+/**
+ * @title @Body rejection cost
+ * @summary Locating the rejected field of a deeply nested `@Body` collection
+ * parses its elements about as often as binding the valid body does, so a
+ * client cannot make the diagnosis many times dearer than a request that binds.
+ */
+import test;
+import store;
+import gebweb;
+
+let BUILT = store.Store();
+
+class CostLeaf {
+    string name;
+    int qty;
+
+    func CostLeaf(string name, int qty) {
+        this.name = name;
+        this.qty = qty;
+        BUILT.incr("leaves");
+    }
+}
+
+class CostNode {
+    string label;
+    ?CostNode child = null;
+    list<CostLeaf> leaves = [];
+}
+
+@Controller("/")
+class CostController {
+    @Post("nodes")
+    func nodes(@Body list<CostNode> body): string {
+        return "ok ${body.length()}";
+    }
+}
+
+/* Nine nested children above a node holding every leaf; `bad` gives that node an int label. */
+func nestedBody(int leaves, bool bad): string {
+    list<string> items = [];
+    for (i in range(leaves)) {
+        items.push("{\"name\":\"n\",\"qty\":1}");
+    }
+    string text = "{\"leaves\":[" + items.join(",") + "],\"label\":" + (bad ? "5" : "\"b\"") + ",\"child\":null}";
+    for (i in range(9)) {
+        text = "{\"label\":\"l\",\"leaves\":[],\"child\":" + text + "}";
+    }
+    return "[" + text + "]";
+}
+
+class BodyDiagnosisCostTest extends test.Test {
+    func leavesBuilt(gebweb.TestClient client, string body, int status): int {
+        BUILT.set("leaves", 0);
+        let response = client.request("POST", "/nodes", body, {"Content-Type": "application/json"});
+        if (response.status != status) {
+            throw ValueError("expected ${status}, got ${response.status}: ${response.body}");
+        }
+        return BUILT.get("leaves") as int;
+    }
+
+    @test
+    func rejectedNestedBodyParsesItsLeavesAboutAsOftenAsAValidOne(): void {
+        let client = gebweb.TestClient(gebweb.app([CostController], {"docs": false}));
+        string valid = nestedBody(200, false);
+        string invalid = nestedBody(200, true);
+
+        int validBuilt = this.leavesBuilt(client, valid, 200);
+        int invalidBuilt = this.leavesBuilt(client, invalid, 400);
+        let rejected = client.request("POST", "/nodes", invalid, {
+            "Content-Type": "application/json",
+        });
+
+        this.assertEquals(400, rejected.status);
+        this.assertContains(
+            rejected.body,
+            "[0].child.child.child.child.child.child.child.child is invalid: cannot assign int to string field label"
+        );
+        /* A per-level re-parse builds each leaf once per enclosing node, about 17 times here. */
+        this.assertTrue(validBuilt >= 200);
+        this.assertTrue(invalidBuilt <= validBuilt * 3);
+    }
+
+    @test
+    func convertibleSiblingValuesDoNotHideTheRejectedField(): void {
+        let client = gebweb.TestClient(gebweb.app([CostController], {"docs": false}));
+        string body = "[{\"label\": \"a\", \"leaves\": [{\"name\": \"x\", \"qty\": 3.0}], \"child\": {\"label\": 7}}]";
+
+        let response = client.request("POST", "/nodes", body, {"Content-Type": "application/json"});
+
+        this.assertEquals(400, response.status);
+        this.assertContains(
+            response.body,
+            "request body must be list<CostNode>: [0].child.label is not a string"
+        );
+    }
+}

@@ -1,0 +1,130 @@
+/**
+ * @title gebweb.etag(opts) is the etag section as a middleware
+ * @summary The factory takes the section's `minBytes`, `maxBytes` and `weak`
+ * options, tags every 2xx response, matches `If-None-Match` lists, weak tags
+ * and `*`, and gives the same tag as the section for the same body.
+ */
+import test;
+import io;
+import http;
+import gebweb;
+
+class FactoryController {
+    @Get("/doc")
+    func doc(): string {
+        return "a body long enough to tag";
+    }
+
+    @Post("/created")
+    func created(): dict<string, any> {
+        return {"status": 201, "body": "Created"};
+    }
+
+    @Get("/error")
+    func error(): dict<string, any> {
+        return {"status": 500, "body": "boom"};
+    }
+}
+
+func etagOf(dict<string, any> headers): string {
+    for (key, value in headers) {
+        if ((key as string).lower() == "etag") {
+            return "${value}";
+        }
+    }
+    return "";
+}
+
+func factoryClient(dict<string, any> opts = {}): gebweb.TestClient {
+    let app = gebweb.app([FactoryController()], {"docs": false});
+    gebweb.use(app, gebweb.etag(opts));
+    return gebweb.TestClient(app);
+}
+
+class EtagFactoryOptionsTest extends test.Test {
+    @test
+    func sizeBoundsSkipBodiesOutsideTheWindow(): void {
+        let small = factoryClient({"minBytes": 1000}).get("/doc");
+        let large = factoryClient({"maxBytes": 4}).get("/doc");
+        let inside = factoryClient({"minBytes": 4, "maxBytes": 1000}).get("/doc");
+
+        this.assertEquals("", etagOf(small.headers));
+        this.assertEquals("", etagOf(large.headers));
+        this.assertNotEquals("", etagOf(inside.headers));
+    }
+
+    @test
+    func weakFalseSendsStrongTags(): void {
+        string weak = etagOf(factoryClient().get("/doc").headers);
+        string strong = etagOf(factoryClient({"weak": false}).get("/doc").headers);
+
+        this.assertTrue(weak.startsWith("W/\""));
+        this.assertTrue(strong.startsWith("\""));
+        this.assertEquals(weak.substring(2, weak.length()), strong);
+    }
+
+    @test
+    func everySuccessStatusIsTaggedAndErrorsAreNot(): void {
+        let client = factoryClient();
+
+        let created = client.post("/created", null);
+        let failed = client.get("/error");
+
+        this.assertEquals(201, created.status);
+        this.assertNotEquals("", etagOf(created.headers));
+        this.assertEquals(500, failed.status);
+        this.assertEquals("", etagOf(failed.headers));
+    }
+
+    @test
+    func ifNoneMatchListsWeakTagsAndWildcardMatch(): void {
+        let client = factoryClient({"weak": false});
+        string tag = etagOf(client.get("/doc").headers);
+
+        let listed = client.request("GET", "/doc", null, {"If-None-Match": "\"other\", " + tag});
+        let weakened = client.request("GET", "/doc", null, {"If-None-Match": "W/" + tag});
+        let wildcard = client.request("GET", "/doc", null, {"If-None-Match": "*"});
+        let head = client.request("HEAD", "/doc", null, {"If-None-Match": tag});
+        let miss = client.request("GET", "/doc", null, {"If-None-Match": "\"other\""});
+
+        this.assertEquals(304, listed.status);
+        this.assertEquals(304, weakened.status);
+        this.assertEquals(304, wildcard.status);
+        this.assertEquals(304, head.status);
+        this.assertEquals(200, miss.status);
+    }
+
+    @test
+    func factoryAndSectionGiveTheSameTag(): void {
+        string dir = io.tempDir("gebweb-etag-factory-");
+        string file = dir + "/services.yaml";
+        io.writeText(file, "etag:\n  weak: false\n");
+        let sectionApp = gebweb.app([FactoryController()], {"docs": false});
+        gebweb.loadConfig(sectionApp, file);
+
+        string fromSection = etagOf(gebweb.TestClient(sectionApp).get("/doc").headers);
+        string fromFactory = etagOf(factoryClient({"weak": false}).get("/doc").headers);
+
+        this.assertNotEquals("", fromSection);
+        this.assertEquals(fromSection, fromFactory);
+    }
+
+    @test
+    func servedFactoryHonoursTheOptions(): void {
+        let app = gebweb.app([FactoryController()], {"docs": false});
+        gebweb.use(app, gebweb.etag({"weak": false}));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let first = http.request(base + "/doc").send();
+            string tag = first.header("ETag") ?? "";
+            let again = http.request(base + "/doc").withHeader("If-None-Match", "\"x\", " + tag).send();
+
+            this.assertTrue(tag.startsWith("\""));
+            this.assertEquals(304, again.status());
+        } finally {
+            http.close(server);
+        }
+    }
+}

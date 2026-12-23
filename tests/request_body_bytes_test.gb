@@ -1,0 +1,89 @@
+/**
+ * @title request.bytes() and request.text() read any body
+ * @summary `bytes()` returns the body's raw bytes; `text()` returns the body
+ * as a string holding those bytes, the same for a TestClient bytes body as
+ * for a served one, even when the bytes are not UTF-8.
+ */
+import test;
+import http;
+import gebweb;
+
+class BodyBytesController {
+    @Post("/bytes")
+    func raw(gebweb.Request req): dict<string, any> {
+        return {"bytes": req.bytes().toHex(), "text": (req.text() as bytes).toHex()};
+    }
+}
+
+func binary(): bytes {
+    return bytes.fromList([104, 255, 0, 233, 105]);
+}
+
+func client(): gebweb.TestClient {
+    return gebweb.TestClient(gebweb.app([BodyBytesController()], {"docs": false}));
+}
+
+class RequestBodyBytesTest extends test.Test {
+    @test
+    func nonUtf8BytesBodyReadsAsTextAndBytes(): void {
+        let r = client().request("POST", "/bytes", binary(), {
+            "Content-Type": "application/octet-stream",
+        });
+
+        r.assertStatus(200);
+        this.assertEquals({"bytes": "68ff00e969", "text": "68ff00e969"}, r.json());
+    }
+
+    @test
+    func utf8BytesBodyReadsAsItsText(): void {
+        let r = client().request("POST", "/bytes", "h\u{e9}" as bytes, {
+            "Content-Type": "text/plain",
+        });
+
+        this.assertEquals({"bytes": "68c3a9", "text": "68c3a9"}, r.json());
+    }
+
+    @test
+    func stringBodyGivesItsUtf8Bytes(): void {
+        let r = client().request("POST", "/bytes", "h\u{e9}", {"Content-Type": "text/plain"});
+
+        this.assertEquals({"bytes": "68c3a9", "text": "68c3a9"}, r.json());
+    }
+
+    @test
+    func dictBodyGivesItsJsonBytes(): void {
+        let r = client().post("/bytes", {"a": 1});
+
+        this.assertEquals(("{\"a\":1}" as bytes).toHex(), r.json()["bytes"]);
+    }
+
+    @test
+    func emptyBodyGivesNoBytes(): void {
+        let r = client().request("POST", "/bytes", null, {});
+
+        this.assertEquals({"bytes": "", "text": ""}, r.json());
+    }
+
+    @test
+    func servedNonUtf8BodyMatchesTheTestClient(): void {
+        let server = gebweb.listen(
+            gebweb.app([BodyBytesController()], {"docs": false}),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let r = http.requestWithOptions({
+                "method": "POST",
+                "url": base + "/bytes",
+                "body": binary(),
+                "headers": {"Content-Type": "application/octet-stream"},
+            });
+
+            this.assertEquals(200, r.status());
+            this.assertEquals("{\"bytes\":\"68ff00e969\",\"text\":\"68ff00e969\"}", r.text());
+        } finally {
+            http.close(server);
+        }
+    }
+}

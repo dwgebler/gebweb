@@ -65,7 +65,13 @@ export func regenerateSession(any store, dict<string, any> response, dict<string
 export func preserveInput(any sessionStore, dict<string, any> response, dict<string, any> request, dict<string, any> options = {}): dict<string, any> {
     let data = sessionDataForResponse(sessionStore, response, request);
     data[OLD_INPUT_KEY] = oldInputFields(extractFormFields(request));
-    return saveSession(sessionStore, response, data, sessionCookieOptions(request, options), request);
+    return saveSession(
+        sessionStore,
+        response,
+        data,
+        sessionCookieOptions(request, options),
+        request
+    );
 }
 
 /**
@@ -75,7 +81,13 @@ export func preserveInput(any sessionStore, dict<string, any> response, dict<str
 export func withErrors(any sessionStore, dict<string, any> response, dict<string, any> request, dict<string, list<string>> errors, dict<string, any> options = {}): dict<string, any> {
     let data = sessionDataForResponse(sessionStore, response, request);
     data[ERRORS_KEY] = errors;
-    return saveSession(sessionStore, response, data, sessionCookieOptions(request, options), request);
+    return saveSession(
+        sessionStore,
+        response,
+        data,
+        sessionCookieOptions(request, options),
+        request
+    );
 }
 
 /**
@@ -120,7 +132,13 @@ export func consume(any sessionStore, dict<string, any> response, dict<string, a
     if (!changed) {
         return response;
     }
-    return saveSession(sessionStore, response, data, sessionCookieOptions(request, options), request);
+    return saveSession(
+        sessionStore,
+        response,
+        data,
+        sessionCookieOptions(request, options),
+        request
+    );
 }
 
 /* An earlier helper may have started or regenerated the session in this response. */
@@ -181,7 +199,14 @@ export func formRehydration(callable sessionLookup, ?callable optionsLookup = nu
         let data = store.load(request) as dict<string, any>;
         /* Anonymous submissions must not mint a session record sized by the request body. */
         if (!data.isEmpty()) {
-            data[OLD_INPUT_KEY] = oldInputFields(extractFormFields(request));
+            try {
+                data[OLD_INPUT_KEY] = oldInputFields(extractFormFields(request));
+            } catch (gerrors.BadRequestError unreadable) {
+                if (!isJsonStringBody(request)) {
+                    throw unreadable;
+                }
+                data.remove(OLD_INPUT_KEY);
+            }
         }
         data[ERRORS_KEY] = errorsMap;
         dict<string, any> overrides = optionsLookup == null ? {} : (optionsLookup as callable)() as dict<string, any>;
@@ -202,8 +227,12 @@ export func oldInputFields(dict<string, any> fields): dict<string, any> {
         if (name.length() > MAX_OLD_FIELD_NAME || isSecretField(name)) {
             continue;
         }
-        if (!(value instanceof string) && !(value instanceof list) && !(value instanceof int)
-                && !(value instanceof bool) && !(value instanceof decimal) && !(value instanceof float)) {
+        if (!(value instanceof string)
+            && !(value instanceof list)
+            && !(value instanceof int)
+            && !(value instanceof bool)
+            && !(value instanceof decimal)
+            && !(value instanceof float)) {
             continue;
         }
         int size = (json.stringify(name) as bytes).length() + (json.stringify(value) as bytes).length() + 2;
@@ -249,7 +278,7 @@ func extractFormFields(dict<string, any> request): dict<string, any> {
             return b as dict<string, any>;
         }
         if (b instanceof string) {
-            let contentType = http.requestObject(request).header("Content-Type").lower().split(";")[0].trim();
+            let contentType = bodyContentType(request);
             if (contentType == "application/x-www-form-urlencoded") {
                 dict<string, any> fields = {};
                 for (key, value in binding.parseQueryString(b as string)) {
@@ -258,7 +287,7 @@ func extractFormFields(dict<string, any> request): dict<string, any> {
                 return fields;
             }
             if (contentType == "application/json") {
-                let parsed = json.parse(b as string);
+                let parsed = reqmod.parseBodyJson(request, b as string);
                 if (parsed instanceof dict) {
                     return parsed as dict<string, any>;
                 }
@@ -266,6 +295,14 @@ func extractFormFields(dict<string, any> request): dict<string, any> {
         }
     }
     return {};
+}
+
+func bodyContentType(dict<string, any> request): string {
+    return http.requestObject(request).header("Content-Type").lower().split(";")[0].trim();
+}
+
+func isJsonStringBody(dict<string, any> request): bool {
+    return !request.contains("form") && (request["body"] ?? null) instanceof string && bodyContentType(request) == "application/json";
 }
 
 func groupErrors(list<dict<string, any>> validationErrors): dict<string, list<string>> {

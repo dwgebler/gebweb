@@ -16,9 +16,42 @@ import store;
 import time;
 import url;
 
-let ENGINE_OPTIONS = ["baseUrl", "headers", "timeoutMs", "connectTimeoutMs", "readTimeoutMs", "tls", "proxy", "proxyFromEnv", "followRedirects", "maxResponseBytes", "maxIdleConns", "keepAlive"];
-let CLIENT_OPTIONS = ["auth", "retry", "circuitBreaker", "bulkhead", "onEvent", "logSink", "metrics"];
-let REQUEST_OPTIONS = ["headers", "query", "body", "json", "form", "timeoutMs", "connectTimeoutMs", "readTimeoutMs", "idempotent", "retry"];
+let ENGINE_OPTIONS = [
+    "baseUrl",
+    "headers",
+    "timeoutMs",
+    "connectTimeoutMs",
+    "readTimeoutMs",
+    "tls",
+    "proxy",
+    "proxyFromEnv",
+    "followRedirects",
+    "maxResponseBytes",
+    "maxIdleConns",
+    "keepAlive",
+    "blockPrivateNetworks",
+];
+let CLIENT_OPTIONS = [
+    "auth",
+    "retry",
+    "circuitBreaker",
+    "bulkhead",
+    "onEvent",
+    "logSink",
+    "metrics",
+];
+let REQUEST_OPTIONS = [
+    "headers",
+    "query",
+    "body",
+    "json",
+    "form",
+    "timeoutMs",
+    "connectTimeoutMs",
+    "readTimeoutMs",
+    "idempotent",
+    "retry",
+];
 let IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"];
 
 /** Raised without sending when the client's circuit is open. */
@@ -27,7 +60,9 @@ export class CircuitOpenError extends IOError {
     int retryAfterMs;
 
     func CircuitOpenError(string client, int retryAfterMs) {
-        parent("http client '" + client + "': circuit open, retry in " + (retryAfterMs as string) + "ms");
+        parent(
+            "http client '" + client + "': circuit open, retry in " + (retryAfterMs as string) + "ms"
+        );
         this.client = client;
         this.retryAfterMs = retryAfterMs;
     }
@@ -54,7 +89,15 @@ export class RetryPolicy {
 
     func RetryPolicy(any spec) {
         dict<string, any> o = spec instanceof dict ? spec as dict<string, any> : {};
-        checkKeys("retry", o, ["maxAttempts", "baseDelayMs", "maxDelayMs", "jitter", "methods", "statuses", "maxRetryAfterMs"]);
+        checkKeys("retry", o, [
+            "maxAttempts",
+            "baseDelayMs",
+            "maxDelayMs",
+            "jitter",
+            "methods",
+            "statuses",
+            "maxRetryAfterMs",
+        ]);
         this.maxAttempts = spec == false ? 1 : (o["maxAttempts"] ?? 3) as int;
         this.baseDelayMs = (o["baseDelayMs"] ?? 100) as int;
         this.maxDelayMs = (o["maxDelayMs"] ?? 5000) as int;
@@ -329,8 +372,7 @@ export class HttpClient {
         checkKeys("request", opts, REQUEST_OPTIONS);
         string verb = method.upper();
         dict<string, any> spec = this.requestSpec(verb, target, opts);
-        bool retryable = opts["retry"] != false
-            && (this.retry.methods.contains(verb) || opts["idempotent"] == true);
+        bool retryable = opts["retry"] != false && (this.retry.methods.contains(verb) || opts["idempotent"] == true);
         int attempts = retryable ? this.retry.maxAttempts : 1;
         try {
             this.bulkhead.acquire(this.name);
@@ -345,7 +387,10 @@ export class HttpClient {
                 try {
                     transition = this.breaker.acquire(this.name);
                 } catch (CircuitOpenError e) {
-                    this.observe("rejected", verb, target, {"attempt": attempt, "reason": "circuit_open"});
+                    this.observe("rejected", verb, target, {
+                        "attempt": attempt,
+                        "reason": "circuit_open",
+                    });
                     throw e;
                 }
                 if (!transition.isEmpty()) {
@@ -358,7 +403,11 @@ export class HttpClient {
                     response = this.engine.request(spec) as http.Response;
                 } catch (TlsError e) {
                     this.settle(true);
-                    this.observe("error", verb, target, {"attempt": attempt, "error": e.message, "durationMs": time.monotonic() - started});
+                    this.observe("error", verb, target, {
+                        "attempt": attempt,
+                        "error": e.message,
+                        "durationMs": time.monotonic() - started,
+                    });
                     throw e;
                 } catch (IOError e) {
                     failure = e;
@@ -367,7 +416,11 @@ export class HttpClient {
                 if (failure != null) {
                     this.settle(true);
                     let err = failure as IOError;
-                    this.observe("error", verb, target, {"attempt": attempt, "error": err.message, "durationMs": duration});
+                    this.observe("error", verb, target, {
+                        "attempt": attempt,
+                        "error": err.message,
+                        "durationMs": duration,
+                    });
                     if (attempt >= attempts) {
                         throw err;
                     }
@@ -378,7 +431,11 @@ export class HttpClient {
                 let resp = response as http.Response;
                 int status = resp.status();
                 this.settle(status >= 500);
-                this.observe("response", verb, target, {"attempt": attempt, "status": status, "durationMs": duration});
+                this.observe("response", verb, target, {
+                    "attempt": attempt,
+                    "status": status,
+                    "durationMs": duration,
+                });
                 if (attempt >= attempts || !this.retry.statuses.contains(status)) {
                     return resp;
                 }
@@ -445,13 +502,21 @@ export class HttpClient {
     }
 
     func pause(string verb, string target, int attempt, int delay, string reason): void {
-        this.observe("retry", verb, target, {"attempt": attempt, "delayMs": delay, "reason": reason});
+        this.observe("retry", verb, target, {
+            "attempt": attempt,
+            "delayMs": delay,
+            "reason": reason,
+        });
         time.sleep(delay);
     }
 
     func breakerChanged(string transition): void {
         this.emit({"type": "circuit_" + transition.replace("-", "_"), "client": this.name});
-        this.log(transition == "closed" ? "info" : "warn", "http client '" + this.name + "': circuit " + transition, {"client": this.name});
+        this.log(
+            transition == "closed" ? "info" : "warn",
+            "http client '" + this.name + "': circuit " + transition,
+            {"client": this.name}
+        );
     }
 
     func observe(string kind, string verb, string target, dict<string, any> fields): void {
@@ -462,7 +527,11 @@ export class HttpClient {
         this.emit(event);
         this.recordMetrics(event);
         if (kind == "error") {
-            this.log("warn", "http client '" + this.name + "': " + verb + " " + target + " failed: " + (fields["error"] as string), {"client": this.name});
+            this.log(
+                "warn",
+                "http client '" + this.name + "': " + verb + " " + target + " failed: " + (fields["error"] as string),
+                {"client": this.name}
+            );
         }
     }
 
@@ -568,8 +637,7 @@ export func retryAfterMs(any header): int {
     try {
         int seconds = raw.toInt();
         return seconds < 0 ? -1 : seconds * 1000;
-    } catch (Error e) {
-    }
+    } catch (Error e) {}
     try {
         int at = datetime.parse(raw, "http") as int;
         int ms = (at - (datetime.nowUnix() as int)) * 1000;

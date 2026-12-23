@@ -1,0 +1,407 @@
+/**
+ * @title Inherited @ApiResource gates
+ * @summary An `@ApiResource` class whose parent class carries an auth gate,
+ * in the same module or another, needs no decision of its own: the inherited
+ * gate guards every generated route, as the OpenAPI document states. A
+ * subclass `@RequiresRole` replaces the parent's roles. The nearest class
+ * with `@Public` or a gate decides: the resource's own `@Public` opens it over
+ * inherited gates, and an inherited `@Public` is the decision too.
+ */
+import http;
+import sys;
+import test;
+import gebweb;
+import gebweb.repository as repository;
+import fixtures.gated_entity as gated;
+
+class Entry {
+    @Groups("read", "write")
+    string id = "";
+    @Groups("read", "write")
+    string body = "";
+}
+
+class EntryRepo implements repository.Repository<Entry> {
+    func find(string id): ?Entry {
+        let e = Entry();
+        e.id = id;
+        return e;
+    }
+
+    func list(repository.Page page): list<Entry> {
+        return [];
+    }
+
+    func save(Entry entity): Entry {
+        return entity;
+    }
+
+    func delete(string id): void {}
+}
+
+@Auth
+class SignedInEntry extends Entry {}
+
+class SignedInMiddle extends SignedInEntry {}
+
+@ApiResource("/entries")
+class EntryResource extends SignedInMiddle {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@ApiResource("/admin-entries")
+class AdminEntryResource extends gated.AdminEntry {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@ApiResource("/editor-entries")
+@RequiresRole("editor")
+class EditorEntryResource extends gated.AdminEntry {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@Public
+@ApiResource("/own-public-entries")
+class OwnPublicEntryResource extends SignedInMiddle {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@Public
+@ApiResource("/own-public-admin-entries")
+class OwnPublicAdminEntryResource extends gated.AdminEntry {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@Public
+@Auth
+@ApiResource("/torn-own-entries")
+class TornOwnEntryResource extends SignedInEntry {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@Public
+class OpenEntryBase extends Entry {}
+
+@ApiResource("/open-entries")
+class OpenEntryResource extends OpenEntryBase {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@Public
+class OpenOverSignedIn extends SignedInEntry {}
+
+class OpenMiddle extends OpenOverSignedIn {}
+
+@ApiResource("/reopened-entries")
+class ReopenedEntryResource extends OpenMiddle {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@RequiresRole("admin")
+class AdminOverOpen extends OpenEntryBase {}
+
+@ApiResource("/reclosed-entries")
+class ReclosedEntryResource extends AdminOverOpen {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@ApiResource("/own-gate-entries")
+@Auth
+class OwnGateEntryResource extends OpenEntryBase {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@Public
+@Auth
+class TornEntry extends Entry {}
+
+@ApiResource("/torn-entries")
+class TornEntryResource extends TornEntry {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+@ApiResource("/remote-open-entries")
+class RemoteOpenEntryResource extends gated.OpenEntry {
+    static func repositoryClass(): any {
+        return EntryRepo;
+    }
+}
+
+class Member {
+    string id = "m";
+    list<string> roles = [];
+}
+
+func memberFrom(any request): ?any {
+    let header = request.header("X-Roles");
+    if (header == null) {
+        return null;
+    }
+    let m = Member();
+    m.roles = (header as string).isEmpty() ? [] : (header as string).split(",");
+    return m;
+}
+
+class ResourceInheritedGatesTest extends test.Test {
+    ?string saved = null;
+
+    func setUp(): void {
+        this.saved = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+    }
+
+    func tearDown(): void {
+        if (this.saved == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.saved as string);
+        }
+    }
+
+    func app(list<any> resources): gebweb.GebwebApp {
+        let app = gebweb.app(resources, {"docs": false});
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        return app;
+    }
+
+    func status(gebweb.TestClient c, string path, ?string roles): int {
+        dict<string, any> headers = roles == null ? {} : {"X-Roles": roles};
+        return c.request("GET", path, null, headers).status;
+    }
+
+    @test
+    func anInheritedGateIsTheDecisionAndGuardsTheRoutes(): void {
+        let c = gebweb.TestClient(this.app([EntryResource]));
+
+        int anonymous = this.status(c, "/entries/e1", null);
+        int signedIn = this.status(c, "/entries/e1", "");
+        int listing = this.status(c, "/entries", null);
+
+        this.assertEquals([401, 200, 401], [anonymous, signedIn, listing]);
+    }
+
+    @test
+    func aGateFromAnotherModuleGuardsTheResource(): void {
+        let c = gebweb.TestClient(this.app([AdminEntryResource, EditorEntryResource]));
+
+        let admin = [
+            this.status(c, "/admin-entries/e1", "member"),
+            this.status(c, "/admin-entries/e1", "admin"),
+        ];
+        let editor = [
+            this.status(c, "/editor-entries/e1", "admin"),
+            this.status(c, "/editor-entries/e1", "editor"),
+        ];
+
+        this.assertEquals([403, 200], admin);
+        this.assertEquals([403, 200], editor);
+    }
+
+    @test
+    func anOwnPublicOpensTheResourceOverInheritedGates(): void {
+        let c = gebweb.TestClient(this.app([OwnPublicEntryResource, OwnPublicAdminEntryResource]));
+
+        let local = [
+            this.status(c, "/own-public-entries/e1", null),
+            this.status(c, "/own-public-entries", null),
+        ];
+        let remote = [
+            this.status(c, "/own-public-admin-entries/e1", null),
+            this.status(c, "/own-public-admin-entries/e1", "member"),
+        ];
+
+        this.assertEquals([200, 200], local);
+        this.assertEquals([200, 200], remote);
+    }
+
+    @test
+    func theOpenApiDocumentLeavesAnOwnPublicOverAGateUnsecured(): void {
+        let app = gebweb.app([OwnPublicEntryResource, OwnPublicAdminEntryResource], {"docs": true});
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        let c = gebweb.TestClient(app);
+
+        let paths = (c.get("/openapi.json").json() as dict<string, any>)["paths"] as dict<string, any>;
+        let local = paths["/own-public-entries/{id}"]["get"] as dict<string, any>;
+        let remote = paths["/own-public-admin-entries/{id}"]["get"] as dict<string, any>;
+
+        this.assertEquals([false, false], [local.contains("security"), remote.contains("security")]);
+    }
+
+    @test
+    func aServedOwnPublicResourceSkipsInheritedGates(): void {
+        let server = gebweb.listen(
+            this.app([OwnPublicEntryResource, OwnPublicAdminEntryResource]),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let local = http.get(base + "/own-public-entries/e1");
+            let remote = http.get(base + "/own-public-admin-entries/e1");
+
+            this.assertEquals([200, 200], [local.status(), remote.status()]);
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func anOwnPublicWithAnOwnGateStillStopsTheApp(): void {
+        string message = "";
+
+        try {
+            gebweb.app([TornOwnEntryResource], {"docs": false});
+        } catch (Error e) {
+            message = e.message;
+        }
+
+        this.assertEquals(
+            "@ApiResource TornOwnEntryResource at /torn-own-entries has both @Public and an auth gate; keep one",
+            message
+        );
+    }
+
+    @test
+    func anInheritedPublicIsTheDecision(): void {
+        let c = gebweb.TestClient(this.app([OpenEntryResource, RemoteOpenEntryResource]));
+
+        let local = [
+            this.status(c, "/open-entries/e1", null),
+            this.status(c, "/open-entries", null),
+        ];
+        int remote = this.status(c, "/remote-open-entries/e1", null);
+
+        this.assertEquals([200, 200], local);
+        this.assertEquals(200, remote);
+    }
+
+    @test
+    func aNearerPublicOpensARouteAboveAnOlderGate(): void {
+        let c = gebweb.TestClient(this.app([ReopenedEntryResource]));
+
+        int anonymous = this.status(c, "/reopened-entries/e1", null);
+
+        this.assertEquals(200, anonymous);
+    }
+
+    @test
+    func aNearerGateClosesARouteAboveAnOlderPublic(): void {
+        let c = gebweb.TestClient(this.app([ReclosedEntryResource, OwnGateEntryResource]));
+
+        let reclosed = [
+            this.status(c, "/reclosed-entries/e1", null),
+            this.status(c, "/reclosed-entries/e1", "member"),
+            this.status(c, "/reclosed-entries/e1", "admin"),
+        ];
+        let ownGate = [
+            this.status(c, "/own-gate-entries/e1", null),
+            this.status(c, "/own-gate-entries/e1", ""),
+        ];
+
+        this.assertEquals([401, 403, 200], reclosed);
+        this.assertEquals([401, 200], ownGate);
+    }
+
+    @test
+    func aParentWithPublicAndAGateStopsTheApp(): void {
+        string message = "";
+
+        try {
+            gebweb.app([TornEntryResource], {"docs": false});
+        } catch (Error e) {
+            message = e.message;
+        }
+
+        this.assertContains(
+            message,
+            "@ApiResource TornEntryResource at /torn-entries inherits both @Public and an auth gate from TornEntry"
+        );
+    }
+
+    @test
+    func theOpenApiDocumentLeavesAnInheritedPublicUnsecured(): void {
+        let app = gebweb.app([ReopenedEntryResource, ReclosedEntryResource], {"docs": true});
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        let c = gebweb.TestClient(app);
+
+        let paths = (c.get("/openapi.json").json() as dict<string, any>)["paths"] as dict<string, any>;
+        let reopened = paths["/reopened-entries/{id}"]["get"] as dict<string, any>;
+        let reclosed = paths["/reclosed-entries/{id}"]["get"] as dict<string, any>;
+
+        this.assertFalse(reopened.contains("security"));
+        this.assertTrue(reclosed.contains("security"));
+    }
+
+    @test
+    func aServedResourceTakesTheNearestDecision(): void {
+        let server = gebweb.listen(
+            this.app([ReopenedEntryResource, ReclosedEntryResource]),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let reopened = http.get(base + "/reopened-entries/e1");
+            let reclosed = http.get(base + "/reclosed-entries/e1");
+
+            this.assertEquals([200, 401], [reopened.status(), reclosed.status()]);
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func theOpenApiDocumentAndTheRoutesAgree(): void {
+        let app = gebweb.app([EntryResource], {"docs": true});
+        gebweb.useAuthenticator(app, Member, memberFrom);
+        let c = gebweb.TestClient(app);
+
+        let spec = c.get("/openapi.json").json() as dict<string, any>;
+        let op = (spec["paths"] as dict<string, any>)["/entries/{id}"]["get"] as dict<string, any>;
+
+        this.assertTrue(op.contains("security"));
+        this.assertEquals(401, this.status(c, "/entries/e1", null));
+    }
+
+    @test
+    func aServedResourceKeepsTheInheritedGate(): void {
+        let server = gebweb.listen(this.app([AdminEntryResource]), "127.0.0.1:0");
+        try {
+            string url = "http://" + http.serverAddr(server) + "/admin-entries/e1";
+
+            let anonymous = http.get(url);
+            let member = http.request(url).withHeader("X-Roles", "member").send();
+            let admin = http.request(url).withHeader("X-Roles", "admin").send();
+
+            this.assertEquals([401, 403, 200], [
+                anonymous.status(),
+                member.status(),
+                admin.status(),
+            ]);
+        } finally {
+            http.close(server);
+        }
+    }
+}

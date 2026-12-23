@@ -153,7 +153,12 @@ the handler chose (such as a longer `maxAge`) and rotates the
 
 This login handler only calls `save`, and still gets a new id. It uses the
 configured store, injected as described in
-[Using the store in your code](#using-the-store-in-your-code):
+[Using the store in your code](#using-the-store-in-your-code). A store writes
+only the cookie options it is given plus `Path=/`, `Max-Age`, `HttpOnly` and
+`SameSite=Lax`, so with an empty options dictionary, `{}`, the cookie has no
+`Secure` flag, even over HTTPS, and the `session` section's `cookie` keys are
+not applied. The handlers here pass `gebweb.sessionCookieOptions(app,
+request)`, which adds `Secure` over HTTPS and then those keys:
 
 <!-- doctest:run -->
 ```gb
@@ -163,9 +168,18 @@ import web.session as session;
 
 class LoginPages {
     session.SessionStore sessions;
+    gebweb.GebwebApp app;
 
-    func LoginPages(session.SessionStore sessions) {
+    func LoginPages(session.SessionStore sessions, gebweb.GebwebApp app) {
         this.sessions = sessions;
+        this.app = app;
+    }
+
+    @Post("/cart")
+    func cart(gebweb.Request request): dict<string, any> {
+        let data = this.sessions.load(request.toDict());
+        data["cart"] = 2;
+        return this.saveSession({"status": 204, "headers": {}, "body": ""}, data, request);
     }
 
     @Post("/login")
@@ -173,29 +187,39 @@ class LoginPages {
         let data = this.sessions.load(request.toDict());
         data["user"] = "ada";
         let response = {"status": 303, "headers": {"Location": "/"}, "body": ""};
-        return this.sessions.save(response, data, {}, request.toDict());
+        return this.saveSession(response, data, request);
+    }
+
+    func saveSession(dict<string, any> response, dict<string, any> data, gebweb.Request request): dict<string, any> {
+        let options = gebweb.sessionCookieOptions(this.app, request);
+        return this.sessions.save(response, data, options, request.toDict());
     }
 }
 
-func sessionId(any headers): string {
+func setCookie(any headers): string {
     let cookie = (headers as dict<string, any>)["Set-Cookie"];
-    let first = (cookie instanceof list ? (cookie as list<any>)[0] : cookie) as string;
-    return first.split(";")[0].substring("geb_sid=".length());
+    return (cookie instanceof list ? (cookie as list<any>)[0] : cookie) as string;
+}
+
+func sessionId(any headers): string {
+    return setCookie(headers).split(";")[0].substring("geb_sid=".length());
 }
 
 let app = gebweb.app([LoginPages], {"docs": false});
 let sessions = gebweb.sessionStore(app);
+let client = gebweb.TestClient(app, {"baseUrl": "https://example.test/"});
 
-string before = sessionId(sessions.save({}, {"cart": 2}, {})["headers"]);
-let client = gebweb.TestClient(app);
+string before = sessionId(client.request("POST", "/cart", "", {}).headers);
 let response = client.request("POST", "/login", "", {"Cookie": "geb_sid=" + before});
 string after = sessionId(response.headers);
 io.println(after != before);
+io.println(setCookie(response.headers).contains("Secure"));
 io.println(sessions.load({"headers": {"Cookie": "geb_sid=" + before}}));
 io.println(sessions.load({"headers": {"Cookie": "geb_sid=" + after}}));
 ```
 
 ```text
+true
 true
 {}
 {"cart": 2, "user": "ada"}
@@ -242,9 +266,11 @@ import web.session as session;
 
 class Visits {
     session.SessionStore sessions;
+    gebweb.GebwebApp app;
 
-    func Visits(session.SessionStore sessions) {
+    func Visits(session.SessionStore sessions, gebweb.GebwebApp app) {
         this.sessions = sessions;
+        this.app = app;
     }
 
     @Post("/visit")
@@ -252,7 +278,8 @@ class Visits {
         let data = this.sessions.load(request.toDict());
         data["visits"] = ((data.get("visits") ?? 0) as int) + 1;
         let response = {"status": 200, "headers": {}, "body": "visit " + (data["visits"] as string)};
-        return this.sessions.save(response, data, {}, request.toDict());
+        let options = gebweb.sessionCookieOptions(this.app, request);
+        return this.sessions.save(response, data, options, request.toDict());
     }
 }
 

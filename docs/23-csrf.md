@@ -262,7 +262,7 @@ rendered page, not `document.cookie`. For example, on a page using the form
 above, same-origin code can read its hidden field:
 
 ```html
-<script>
+<script nonce="{{ cspNonce }}">
 document.querySelector("form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -387,7 +387,7 @@ seed a CSRF cookie for another protected form.
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `secret` | Required | JWT signing secret, shared by app instances validating the same cookies. |
+| `secret` | Required | JWT signing secret of at least 32 characters, with at least 8 different characters, shared by app instances validating the same cookies. A shorter or more repetitive secret raises `ValueError`. |
 | `cookieName` | `"geb_csrf"` | Cookie used for issuance and validation (with the `__Host-` prefix over HTTPS); the form/header names stay unchanged. |
 | `cookieOptions` | `{}` | Cookie attributes listed below, with exact case-sensitive keys. |
 | `ttlSeconds` | `7200` | Token lifetime in seconds; must be positive. |

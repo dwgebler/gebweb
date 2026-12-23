@@ -37,16 +37,12 @@ export class ChangePasswordInput {
 
 let PAGE_NAMES = ["login", "twoFactor", "forgot", "reset", "message"];
 
-func problem(int status, string title, string detail): dict<string, any> {
-    return errors.problemResponse(errors.HttpException(status, detail, title));
+func problem(int status, string title, string detail): http.Response {
+    return http.response(errors.problemResponse(errors.HttpException(status, detail, title)));
 }
 
-func jsonResponse(any data, int status = 200): dict<string, any> {
-    return http.jsonResponse(data, status).toDict();
-}
-
-func redirectTo(string location): dict<string, any> {
-    return {"status": 303, "headers": {"Location": location}, "body": ""};
+func redirectTo(string location): http.Response {
+    return http.redirect(location, 303);
 }
 
 func esc(any value): string {
@@ -67,23 +63,29 @@ func defaultPage(string page, dict<string, any> ctx): string {
     string csrf = (ctx["csrf"] ?? "") as string;
     string hidden = csrf.isEmpty() ? "" : "<input type=\"hidden\" name=\"_csrf\" value=\"" + esc(csrf) + "\">";
     if (page == "login") {
-        body += "<form method=\"post\" action=\"/auth/login\">" + hidden
+        body += "<form method=\"post\" action=\"/auth/login\">"
+            + hidden
             + field("Email", "email", "email", (ctx["email"] ?? "") as string, " required autocomplete=\"username\"")
             + field("Password", "password", "password", "", " required autocomplete=\"current-password\"")
             + "<p><label><input type=\"checkbox\" name=\"remember\"> Remember me</label></p>"
             + "<p><button type=\"submit\">Sign in</button></p></form>"
             + "<p><a href=\"/auth/password/forgot\">Forgot your password?</a></p>";
     } else if (page == "twoFactor") {
-        body += "<form method=\"post\" action=\"/auth/two-factor\">" + hidden
+        body += "<form method=\"post\" action=\"/auth/two-factor\">"
+            + hidden
             + field("Authentication code or recovery code", "code", "text", "", " required autocomplete=\"one-time-code\" inputmode=\"numeric\"")
             + "<p><button type=\"submit\">Verify</button></p></form>";
     } else if (page == "forgot") {
-        body += "<form method=\"post\" action=\"/auth/password/forgot\">" + hidden
+        body += "<form method=\"post\" action=\"/auth/password/forgot\">"
+            + hidden
             + field("Email", "email", "email", (ctx["email"] ?? "") as string, " required autocomplete=\"username\"")
             + "<p><button type=\"submit\">Send reset link</button></p></form>";
     } else if (page == "reset") {
-        body += "<form method=\"post\" action=\"/auth/password/reset\">" + hidden
-            + "<input type=\"hidden\" name=\"token\" value=\"" + esc(ctx["token"]) + "\">"
+        body += "<form method=\"post\" action=\"/auth/password/reset\">"
+            + hidden
+            + "<input type=\"hidden\" name=\"token\" value=\""
+            + esc(ctx["token"])
+            + "\">"
             + field("New password", "password", "password", "", " required autocomplete=\"new-password\"")
             + "<p><button type=\"submit\">Set password</button></p></form>";
     } else {
@@ -94,7 +96,12 @@ func defaultPage(string page, dict<string, any> ctx): string {
         }
     }
     return "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>"
-        + esc(title) + "</title></head><body><main><h1>" + esc(title) + "</h1>" + body + "</main></body></html>\n";
+        + esc(title)
+        + "</title></head><body><main><h1>"
+        + esc(title)
+        + "</h1>"
+        + body
+        + "</main></body></html>\n";
 }
 
 let TITLES = {
@@ -134,26 +141,32 @@ export class AuthFlowsController extends controllermod.Controller {
         this.homePath = home;
     }
 
-    func page(reqmod.Request request, string page, dict<string, any> context, int status = 200): dict<string, any> {
+    /* A Response, not a plain dict, so the security config keeps the page's no-referrer. */
+    func page(reqmod.Request request, string page, dict<string, any> context, int status = 200): http.Response {
         dict<string, any> ctx = context.copy();
         if (!ctx.contains("title")) {
             ctx["title"] = TITLES[page];
         }
-        dict<string, any> response = {};
+        http.Response response = http.response("");
         if (this.views.contains(page)) {
-            response = this.view(request, this.views[page], ctx, status).toDict();
+            response = this.view(request, this.views[page], ctx, status);
         } else {
             ctx["csrf"] = request.csrfToken() ?? "";
-            response = {"status": status, "headers": {"Content-Type": "text/html; charset=utf-8"}, "body": defaultPage(page, ctx)};
+            response = this.html(defaultPage(page, ctx), status);
         }
-        let headers = response["headers"] as dict<string, any>;
-        headers["Cache-Control"] = "no-store";
-        headers["Referrer-Policy"] = "no-referrer";
-        return response;
+        return response.withHeader("Cache-Control", "no-store").withHeader(
+            "Referrer-Policy",
+            "no-referrer"
+        );
     }
 
-    func message(reqmod.Request request, string text, int status = 200, string link = "", string linkText = ""): dict<string, any> {
-        return this.page(request, "message", {"message": text, "link": link, "linkText": linkText}, status);
+    func message(reqmod.Request request, string text, int status = 200, string link = "", string linkText = ""): http.Response {
+        return this.page(
+            request,
+            "message",
+            {"message": text, "link": link, "linkText": linkText},
+            status
+        );
     }
 
     func wantsHtml(reqmod.Request request): bool {
@@ -161,27 +174,24 @@ export class AuthFlowsController extends controllermod.Controller {
     }
 
     func currentUser(reqmod.Request request): ?any {
-        let result = this.flows.app.auth == null
-            ? this.flows.authenticate(request)
-            : appmod.authenticate(this.flows.app, request);
+        let result = this.flows.app.auth == null ? this.flows.authenticate(request) : appmod.authenticate(this.flows.app, request);
         return result.status == "authenticated" ? result.user : null;
     }
 
-    func lockedResponse(reqmod.Request request, int retryAfter, string page): dict<string, any> {
+    func lockedResponse(reqmod.Request request, int retryAfter, string page): http.Response {
         string text = "Too many attempts. Try again later.";
-        let response = this.wantsHtml(request) ? this.page(request, page, {"error": text}, 429) : problem(429, "Too Many Requests", text);
-        (response["headers"] as dict<string, any>)["Retry-After"] = retryAfter as string;
-        return response;
+        let response = !page.isEmpty() && this.wantsHtml(request) ? this.page(request, page, {"error": text}, 429) : problem(429, "Too Many Requests", text);
+        return response.withHeader("Retry-After", retryAfter as string);
     }
 
     @Get("/auth/login")
-    func loginForm(reqmod.Request request): dict<string, any> {
+    func loginForm(reqmod.Request request): http.Response {
         return this.page(request, "login", {"email": ""});
     }
 
     @Post("/auth/login")
-    @RateLimit(2, 10)
-    func login(reqmod.Request request, LoginInput input): dict<string, any> {
+    @AuthRateLimit
+    func login(reqmod.Request request, LoginInput input): http.Response {
         let result = this.flows.attempt(input.email, input.password, request.clientIp());
         bool html = this.wantsHtml(request);
         if (result.status == "locked") {
@@ -193,21 +203,25 @@ export class AuthFlowsController extends controllermod.Controller {
         }
         let raw = request.toDict();
         if (result.status == "two_factor") {
-            let base = html ? redirectTo("/auth/two-factor") : jsonResponse({"status": "two_factor_required"});
-            return this.flows.beginTwoFactor(raw, base, result.user, input.remember);
+            let base = html ? redirectTo("/auth/two-factor") : http.jsonResponse({"status": "two_factor_required"});
+            return http.response(
+                this.flows.beginTwoFactor(raw, base.toDict(), result.user, input.remember)
+            );
         }
-        let base = html ? redirectTo(this.homePath) : jsonResponse({"status": "ok"});
-        return this.flows.completeLogin(raw, base, result.user, input.remember);
+        let base = html ? redirectTo(this.homePath) : http.jsonResponse({"status": "ok"});
+        return http.response(
+            this.flows.completeLogin(raw, base.toDict(), result.user, input.remember)
+        );
     }
 
     @Post("/auth/logout")
-    func logout(reqmod.Request request): dict<string, any> {
-        let base = this.wantsHtml(request) ? redirectTo(this.homePath) : jsonResponse({"status": "signed_out"});
-        return this.flows.logout(request.toDict(), base);
+    func logout(reqmod.Request request): http.Response {
+        let base = this.wantsHtml(request) ? redirectTo(this.homePath) : http.jsonResponse({"status": "signed_out"});
+        return http.response(this.flows.logout(request.toDict(), base.toDict()));
     }
 
     @Get("/auth/two-factor")
-    func twoFactorForm(reqmod.Request request): dict<string, any> {
+    func twoFactorForm(reqmod.Request request): http.Response {
         if (this.flows.pendingTwoFactorUser(request.toDict()) == null) {
             return redirectTo("/auth/login");
         }
@@ -215,8 +229,8 @@ export class AuthFlowsController extends controllermod.Controller {
     }
 
     @Post("/auth/two-factor")
-    @RateLimit(2, 10)
-    func twoFactor(reqmod.Request request, CodeInput input): dict<string, any> {
+    @AuthRateLimit
+    func twoFactor(reqmod.Request request, CodeInput input): http.Response {
         let raw = request.toDict();
         bool html = this.wantsHtml(request);
         let user = this.flows.pendingTwoFactorUser(raw);
@@ -224,72 +238,74 @@ export class AuthFlowsController extends controllermod.Controller {
             string text = "Your sign-in has expired. Sign in again.";
             return html ? this.page(request, "login", {"error": text}, 401) : problem(401, "Unauthorized", text);
         }
-        int locked = this.flows.twoFactorLockRemaining(user);
+        int locked = this.flows.twoFactorLockRemaining(user, request.clientIp());
         if (locked > 0) {
             return this.lockedResponse(request, locked, "twoFactor");
         }
         bool remember = this.flows.pendingRemember(raw);
-        if (!this.flows.verifySecondFactor(user, input.code)) {
+        if (!this.flows.verifySecondFactor(user, input.code, request.clientIp())) {
             string text = "That code is not valid.";
             return html ? this.page(request, "twoFactor", {"error": text}, 401) : problem(401, "Unauthorized", text);
         }
-        let base = html ? redirectTo(this.homePath) : jsonResponse({"status": "ok"});
-        return this.flows.completeLogin(raw, base, user, remember);
+        let base = html ? redirectTo(this.homePath) : http.jsonResponse({"status": "ok"});
+        return http.response(this.flows.completeLogin(raw, base.toDict(), user, remember));
     }
 
     @Get("/auth/verify-email/{id}")
     @ValidSignature
-    func verifyEmail(reqmod.Request request, string id): dict<string, any> {
+    func verifyEmail(reqmod.Request request, string id): http.Response {
         bool html = this.wantsHtml(request);
         if (!this.flows.verifyEmail(id, request.query("h") ?? "")) {
             string text = "This verification link is no longer valid.";
             return html ? this.message(request, text, 403) : problem(403, "Forbidden", text);
         }
-        return html ? this.message(request, "Your email address is verified.", 200, this.homePath, "Continue") : jsonResponse({"status": "verified"});
+        return html ? this.message(request, "Your email address is verified.", 200, this.homePath, "Continue") : http.jsonResponse({"status": "verified"});
     }
 
     @Post("/auth/verify-email/resend")
-    @RateLimit(2, 10)
-    func resendVerification(reqmod.Request request): dict<string, any> {
+    @AuthRateLimit
+    func resendVerification(reqmod.Request request): http.Response {
         let user = this.currentUser(request);
         if (user == null) {
             return problem(401, "Unauthorized", "Sign in to request a verification email.");
         }
         this.flows.sendVerification(user);
-        return this.wantsHtml(request)
-            ? this.message(request, "We sent a new verification link if your address still needs one.", 202)
-            : jsonResponse({"status": "sent"}, 202);
+        return this.wantsHtml(request) ? this.message(request, "We sent a new verification link if your address still needs one.", 202) : http.jsonResponse({"status": "sent"}, 202);
     }
 
     @Get("/auth/password/forgot")
-    func forgotForm(reqmod.Request request): dict<string, any> {
+    func forgotForm(reqmod.Request request): http.Response {
         return this.page(request, "forgot", {"email": ""});
     }
 
     @Post("/auth/password/forgot")
-    @RateLimit(2, 10)
-    func forgot(reqmod.Request request, EmailInput input): dict<string, any> {
+    @AuthRateLimit
+    func forgot(reqmod.Request request, EmailInput input): http.Response {
         if (!input.email.trim().isEmpty()) {
             this.flows.requestPasswordReset(input.email);
         }
-        return this.wantsHtml(request)
-            ? this.message(request, "If an account uses that address, we sent it a link to reset the password.", 202)
-            : jsonResponse({"status": "sent"}, 202);
+        return this.wantsHtml(request) ? this.message(request, "If an account uses that address, we sent it a link to reset the password.", 202) : http.jsonResponse({"status": "sent"}, 202);
     }
 
     @Get("/auth/password/reset")
     @ValidSignature
-    func resetForm(reqmod.Request request): dict<string, any> {
+    func resetForm(reqmod.Request request): http.Response {
         string token = request.query("token") ?? "";
         if (!this.flows.resetTokenValid(token)) {
-            return this.message(request, "This reset link has expired or was already used.", 400, "/auth/password/forgot", "Request a new link");
+            return this.message(
+                request,
+                "This reset link has expired or was already used.",
+                400,
+                "/auth/password/forgot",
+                "Request a new link"
+            );
         }
         return this.page(request, "reset", {"token": token});
     }
 
     @Post("/auth/password/reset")
-    @RateLimit(2, 10)
-    func reset(reqmod.Request request, ResetInput input): dict<string, any> {
+    @AuthRateLimit
+    func reset(reqmod.Request request, ResetInput input): http.Response {
         bool html = this.wantsHtml(request);
         let weak = this.flows.passwordProblem(input.password);
         if (weak != null) {
@@ -299,12 +315,12 @@ export class AuthFlowsController extends controllermod.Controller {
             string text = "This reset link has expired or was already used.";
             return html ? this.message(request, text, 400, "/auth/password/forgot", "Request a new link") : problem(400, "Bad Request", text);
         }
-        return html ? this.message(request, "Your password has been reset.", 200, "/auth/login", "Sign in") : jsonResponse({"status": "reset"});
+        return html ? this.message(request, "Your password has been reset.", 200, "/auth/login", "Sign in") : http.jsonResponse({"status": "reset"});
     }
 
     @Post("/auth/password/change")
-    @RateLimit(2, 10)
-    func changePassword(reqmod.Request request, ChangePasswordInput input): dict<string, any> {
+    @AuthRateLimit
+    func changePassword(reqmod.Request request, ChangePasswordInput input): http.Response {
         let user = this.currentUser(request);
         if (user == null) {
             return problem(401, "Unauthorized", "Sign in to change your password.");
@@ -313,14 +329,25 @@ export class AuthFlowsController extends controllermod.Controller {
         if (weak != null) {
             return problem(422, "Unprocessable Entity", weak as string);
         }
-        if (!this.flows.changePassword(user, input.current, input.password)) {
+        int locked = this.flows.signInLockRemaining(user, request.clientIp());
+        if (locked > 0) {
+            return this.lockedResponse(request, locked, "");
+        }
+        if (!this.flows.changePassword(user, input.current, input.password, request.clientIp())) {
             return problem(422, "Unprocessable Entity", "The current password is not correct.");
         }
-        return this.flows.completeLogin(request.toDict(), jsonResponse({"status": "changed"}), user, false);
+        return http.response(
+            this.flows.completeLogin(
+                request.toDict(),
+                http.jsonResponse({"status": "changed"}).toDict(),
+                user,
+                false
+            )
+        );
     }
 
     @Post("/auth/two-factor/enroll")
-    func enroll(reqmod.Request request): dict<string, any> {
+    func enroll(reqmod.Request request): http.Response {
         let user = this.currentUser(request);
         if (user == null) {
             return problem(401, "Unauthorized", "Sign in to set up two-factor authentication.");
@@ -328,47 +355,59 @@ export class AuthFlowsController extends controllermod.Controller {
         if (this.flows.hasTwoFactor(this.flows.provider.idOf(user))) {
             return problem(409, "Conflict", "Two-factor authentication is already enabled.");
         }
-        return jsonResponse(this.flows.beginTotpEnrollment(user));
+        return http.jsonResponse(this.flows.beginTotpEnrollment(user));
     }
 
     @Post("/auth/two-factor/confirm")
-    @RateLimit(2, 10)
-    func confirm(reqmod.Request request, CodeInput input): dict<string, any> {
+    @AuthRateLimit
+    func confirm(reqmod.Request request, CodeInput input): http.Response {
         let user = this.currentUser(request);
         if (user == null) {
             return problem(401, "Unauthorized", "Sign in to set up two-factor authentication.");
         }
-        let codes = this.flows.confirmTotpEnrollment(user, input.code);
+        int locked = this.flows.twoFactorLockRemaining(user, request.clientIp());
+        if (locked > 0) {
+            return this.lockedResponse(request, locked, "");
+        }
+        let codes = this.flows.confirmTotpEnrollment(user, input.code, request.clientIp());
         if (codes == null) {
             return problem(422, "Unprocessable Entity", "That code is not valid.");
         }
-        return jsonResponse({"recoveryCodes": codes});
+        return http.jsonResponse({"recoveryCodes": codes});
     }
 
     @Post("/auth/two-factor/recovery-codes")
-    @RateLimit(2, 10)
-    func recoveryCodes(reqmod.Request request, CodeInput input): dict<string, any> {
+    @AuthRateLimit
+    func recoveryCodes(reqmod.Request request, CodeInput input): http.Response {
         let user = this.currentUser(request);
         if (user == null) {
             return problem(401, "Unauthorized", "Sign in to manage recovery codes.");
         }
-        let codes = this.flows.regenerateRecoveryCodes(user, input.code);
+        int locked = this.flows.twoFactorLockRemaining(user, request.clientIp());
+        if (locked > 0) {
+            return this.lockedResponse(request, locked, "");
+        }
+        let codes = this.flows.regenerateRecoveryCodes(user, input.code, request.clientIp());
         if (codes == null) {
             return problem(422, "Unprocessable Entity", "That code is not valid.");
         }
-        return jsonResponse({"recoveryCodes": codes});
+        return http.jsonResponse({"recoveryCodes": codes});
     }
 
     @Post("/auth/two-factor/disable")
-    @RateLimit(2, 10)
-    func disable(reqmod.Request request, CodeInput input): dict<string, any> {
+    @AuthRateLimit
+    func disable(reqmod.Request request, CodeInput input): http.Response {
         let user = this.currentUser(request);
         if (user == null) {
             return problem(401, "Unauthorized", "Sign in to turn off two-factor authentication.");
         }
-        if (!this.flows.disableTwoFactor(user, input.code)) {
+        int locked = this.flows.twoFactorLockRemaining(user, request.clientIp());
+        if (locked > 0) {
+            return this.lockedResponse(request, locked, "");
+        }
+        if (!this.flows.disableTwoFactor(user, input.code, request.clientIp())) {
             return problem(422, "Unprocessable Entity", "That code is not valid.");
         }
-        return jsonResponse({"status": "disabled"});
+        return http.jsonResponse({"status": "disabled"});
     }
 }

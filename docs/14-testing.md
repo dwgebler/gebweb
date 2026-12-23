@@ -303,6 +303,7 @@ ada@example.com
 | `header(name)` | `?string` | A response header by case-insensitive name. |
 | `assertStatus(want)` | `void` | Throw `AssertionError` if the status differs. |
 | `assertMatchesSchema()` | `void` | Throw `AssertionError` unless the response matches the route's OpenAPI contract; see [Contract tests](#contract-tests-against-openapi). |
+| `profile()` | `?dict<string, any>` | The request's stored profile when the [profiler](36-profiler-bar.md#using-it-in-tests) is on; `null` otherwise. |
 
 Prefer assertions on meaningful fields to snapshots of an entire response
 whose unrelated fields can change. Avoid depending on JSON object key order.
@@ -703,5 +704,5 @@ for connection examples.
   [Factories and seeders](06e-factories-and-seeders.md).
 - Requests: `get`, `post`, `put`, `patch`, `delete`, `request`, `send`, `multipart`.
 - Results: `TestResponse.status`, `headers`, `body`, `json()`, `text()`,
-  `header(name)`, `assertStatus(want)` and `assertMatchesSchema()`.
+  `header(name)`, `assertStatus(want)`, `assertMatchesSchema()` and `profile()`.
 - Runner: `geblang test tests/`; repeat with `--runtime=evaluator` to run on both runtimes.

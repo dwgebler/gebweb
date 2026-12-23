@@ -1,5 +1,4 @@
 module gebweb.etag;
-
 import crypt;
 import bytes;
 
@@ -26,19 +25,23 @@ export func newConfig(dict<string, any> opts = {}): EtagConfig {
 
 /**
  * Returns the response-phase middleware. Hashes the body of any
- * eligible 2xx response, sets the ETag header, and rewrites to
- * 304 with an empty body when the request's `If-None-Match`
- * matches. Skips streaming bodies (any value not coercible to
+ * eligible 2xx response that has no ETag yet, sets the ETag header,
+ * and rewrites to 304 with an empty body when the request's
+ * `If-None-Match` matches. Skips streaming bodies (any value not coercible to
  * string / bytes), non-2xx, and bodies outside the size window.
  */
 export func etagMiddleware(EtagConfig cfg): callable {
     return func(any request, any response): any {
         string method = ((request["method"] ?? "GET") as string).upper();
         int status = response.status();
-        if (status < 200 || status >= 300) { return response; }
+        if (status < 200 || status >= 300 || response.header("ETag") != null) {
+            return response;
+        }
         bytes raw = response.bytes() as bytes;
         int len = raw.length;
-        if (len == 0 || len < cfg.minBytes || len > cfg.maxBytes) { return response; }
+        if (len == 0 || len < cfg.minBytes || len > cfg.maxBytes) {
+            return response;
+        }
         string tag = computeTag(raw, cfg.weak);
         let resp = response.withHeader("ETag", tag);
         let reqHeaders = (request["headers"] ?? {}) as dict<string, any>;
@@ -57,14 +60,20 @@ func computeTag(bytes raw, bool weak): string {
 }
 
 func etagMatches(string computed, string headerValue): bool {
-    if (headerValue == "*") { return true; }
+    if (headerValue == "*") {
+        return true;
+    }
     let parts = headerValue.split(",");
     for (raw in parts) {
         let p = (raw as string).trim();
-        if (p == computed) { return true; }
+        if (p == computed) {
+            return true;
+        }
         let stripped = stripWeakPrefix(p);
         let strippedComputed = stripWeakPrefix(computed);
-        if (stripped == strippedComputed) { return true; }
+        if (stripped == strippedComputed) {
+            return true;
+        }
     }
     return false;
 }

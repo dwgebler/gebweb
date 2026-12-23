@@ -1,0 +1,486 @@
+module gebweb.profilerui;
+import json;
+import url;
+import gebweb.profilerbar as barmod;
+
+export const PANELS = [
+    "request",
+    "response",
+    "route",
+    "session",
+    "timeline",
+    "exceptions",
+    "performance",
+    "db",
+    "http",
+    "views",
+    "logs",
+    "events",
+    "cache",
+    "mail",
+    "security",
+    "config",
+];
+
+func esc(string s): string {
+    return barmod.escapeHtml(s);
+}
+
+func text(any value): string {
+    if (value == null) {
+        return "";
+    }
+    return value instanceof string ? value as string : json.stringify(value);
+}
+
+/* A query token that opened the page is carried on its links. */
+func withAuth(string href, string authQuery): string {
+    if (authQuery.isEmpty()) {
+        return href;
+    }
+    return href + (href.contains("?") ? "&" : "?") + authQuery;
+}
+
+func page(string title, string content, string authQuery, bool listLink = true): string {
+    string home = listLink ? "<a href=\"" + esc(withAuth("/_profiler", authQuery)) + "\">Gebweb profiler</a>" : "<span>Gebweb profiler</span>";
+    return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>"
+        + esc(title)
+        + "</title><link rel=\"stylesheet\" href=\""
+        + barmod.CSS_PATH
+        + "\"></head><body class=\"gpp\"><header>"
+        + home
+        + "<span>"
+        + esc(title)
+        + "</span></header><main>"
+        + content
+        + "</main></body></html>";
+}
+
+func table(list<string> heads, list<list<string>> rows): string {
+    string out = "<table><tr>";
+    for (h in heads) {
+        out = out + "<th>" + esc(h as string) + "</th>";
+    }
+    out = out + "</tr>";
+    for (r in rows) {
+        out = out + "<tr>";
+        for (cell in r) {
+            out = out + "<td>" + esc(cell as string) + "</td>";
+        }
+        out = out + "</tr>";
+    }
+    return out + "</table>";
+}
+
+func dictRows(dict<string, any> values): list<list<string>> {
+    list<list<string>> rows = [];
+    for (name, value in values) {
+        rows.push([name as string, text(value)]);
+    }
+    return rows;
+}
+
+func pairRows(list<any> pairs): list<list<string>> {
+    list<list<string>> rows = [];
+    for (pair in pairs) {
+        let p = pair as dict<string, any>;
+        rows.push([p["name"] as string, p["value"] as string]);
+    }
+    return rows;
+}
+
+export func historyPage(list<dict<string, any>> entries, dict<string, string> filters, string authQuery): string {
+    string method = (filters["method"] ?? "").upper();
+    string status = filters["status"] ?? "";
+    string path = filters["path"] ?? "";
+    string rows = "";
+    int shown = 0;
+    for (entry in entries) {
+        if (!method.isEmpty() && (entry["method"] as string).upper() != method) {
+            continue;
+        }
+        if (!status.isEmpty() && ((entry["status"] as int) as string) != status && !(status.length() == 3 && status.endsWith("xx") && ((entry["status"] as int) as string).startsWith(status.substring(0, 1)))) {
+            continue;
+        }
+        if (!path.isEmpty() && !(entry["path"] as string).contains(path)) {
+            continue;
+        }
+        shown += 1;
+        string token = entry["token"] as string;
+        int code = entry["status"] as int;
+        rows = rows
+            + "<tr><td><a href=\""
+            + esc(withAuth("/_profiler/" + url.encode(token), authQuery))
+            + "\">"
+            + esc(token)
+            + "</a></td><td>"
+            + esc(entry["method"] as string)
+            + "</td><td>"
+            + esc(entry["path"] as string)
+            + "</td><td"
+            + (code >= 500 ? " class=\"gpp-status-error\"" : "")
+            + ">"
+            + (code as string)
+            + "</td><td>"
+            + esc(barmod.formatUs(entry["durationUs"] as int))
+            + "</td><td>"
+            + esc(entry["ip"] as string)
+            + "</td></tr>";
+    }
+    string form = "<form class=\"gpp-filter\" method=\"get\" action=\"/_profiler\">"
+        + "<input name=\"method\" placeholder=\"method\" value=\""
+        + esc(filters["method"] ?? "")
+        + "\">"
+        + "<input name=\"status\" placeholder=\"status or 4xx\" value=\""
+        + esc(status)
+        + "\">"
+        + "<input name=\"path\" placeholder=\"path contains\" value=\""
+        + esc(path)
+        + "\">"
+        + (filters.contains("token") ? "<input type=\"hidden\" name=\"token\" value=\"" + esc(filters["token"] as string) + "\">" : "")
+        + "<button type=\"submit\">Filter</button></form>";
+    string body = rows.isEmpty() ? "<p class=\"gpp-note\">No profiles match.</p>" : "<table><tr><th>token</th><th>method</th><th>path</th><th>status</th><th>time</th><th>ip</th></tr>" + rows + "</table>";
+    return page("History (" + (shown as string) + ")", form + body, authQuery);
+}
+
+/** `listLink` false omits the link to the history list, for a client that cannot open it. */
+export func detailPage(dict<string, any> profile, string panel, string authQuery, bool listLink): string {
+    string token = profile["token"] as string;
+    string tabs = "<nav class=\"gpp-tabs\">";
+    for (name in PANELS) {
+        string href = withAuth(
+            "/_profiler/" + url.encode(token) + "?panel=" + (name as string),
+            authQuery
+        );
+        tabs = tabs + "<a href=\"" + esc(href) + "\"" + (name == panel ? " class=\"gpp-active\"" : "") + ">" + esc(name as string) + "</a>";
+    }
+    tabs = tabs + "<a href=\"" + esc(withAuth("/_profiler/" + url.encode(token) + ".json", authQuery)) + "\">json</a></nav>";
+    string summary = table(
+        ["method", "path", "status", "time", "ip"],
+        [
+            [
+                profile["method"] as string,
+                profile["path"] as string,
+                (profile["status"] as int) as string,
+                barmod.formatUs(profile["durationUs"] as int),
+                profile["ip"] as string,
+            ],
+        ]
+    );
+    return page(
+        (profile["method"] as string) + " " + (profile["path"] as string) + " " + token,
+        summary + tabs + panelHtml(profile, panel),
+        authQuery,
+        listLink
+    );
+}
+
+func note(string message): string {
+    return "<p class=\"gpp-note\">" + esc(message) + "</p>";
+}
+
+func droppedNote(dict<string, any> section, string what): string {
+    int dropped = (section["dropped"] ?? 0) as int;
+    return dropped > 0 ? note((dropped as string) + " more " + what + " were not recorded.") : "";
+}
+
+func usText(any us): string {
+    return barmod.formatUs((us ?? 0) as int);
+}
+
+func dbHtml(dict<string, any> db): string {
+    string out = table(["queries", "time", "errors"], [
+        [text(db["count"]), usText(db["totalUs"]), text(db["errors"])],
+    ]);
+    if (!(db["note"] as string).isEmpty()) {
+        out = out + note(db["note"] as string);
+    }
+    if (((db["overflow"] ?? 0) as int) > 0) {
+        out = out + note(text(db["overflow"]) + " calls past the capture limit were not recorded.");
+    }
+    list<list<string>> rows = [];
+    for (entry in db["nPlusOne"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows.push([text(e["count"]), text(e["variants"]), usText(e["totalUs"]), e["sql"] as string]);
+    }
+    if (!rows.isEmpty()) {
+        out = out + "<h2>Repeated statements (possible N+1)</h2>" + table(["count", "variants", "time", "statement"], rows);
+    }
+    rows = [];
+    for (entry in db["duplicates"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows.push([text(e["count"]), e["sql"] as string, text(e["params"])]);
+    }
+    if (!rows.isEmpty()) {
+        out = out + "<h2>Identical queries</h2>" + table(["count", "statement", "params"], rows);
+    }
+    rows = [];
+    for (entry in db["queries"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows.push([
+            text(e["op"]),
+            e["sql"] as string,
+            text(e["params"]),
+            usText(e["durationUs"]),
+            text(e["rows"]),
+            text(e["error"]),
+        ]);
+    }
+    return out + "<h2>Statements</h2>" + table(["op", "statement", "params", "time", "rows", "error"], rows) + droppedNote(db, "statements");
+}
+
+func httpHtml(dict<string, any> calls): string {
+    list<list<string>> rows = [];
+    for (entry in calls["calls"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows.push([
+            text(e["method"]),
+            text(e["url"]),
+            text(e["status"]),
+            usText(e["durationUs"]),
+            text(e["error"]),
+        ]);
+    }
+    return table(["calls", "time", "errors"], [[text(calls["count"]), usText(calls["totalUs"]), text(calls["errors"])]])
+        + table(["method", "url", "status", "time", "error"], rows)
+        + droppedNote(calls, "calls");
+}
+
+func viewsHtml(dict<string, any> views): string {
+    string out = "";
+    list<list<string>> rows = [];
+    for (entry in views["templates"] as list<any>) {
+        let e = entry as dict<string, any>;
+        string relation = e["kind"] == "include" ? "included in " + text(e["in"]) : ((e["extends"] as list<any>).isEmpty() ? "" : "extends " + (e["extends"] as list<any>).join(" > "));
+        rows.push([text(e["kind"]), text(e["name"]), relation, usText(e["durationUs"])]);
+    }
+    out = table(["kind", "template", "parents", "time"], rows) + droppedNote(views, "templates");
+    for (entry in views["templates"] as list<any>) {
+        let e = entry as dict<string, any>;
+        let variables = e["variables"] as dict<string, any>;
+        if (!variables.isEmpty()) {
+            out = out + "<h2>" + esc(text(e["name"])) + " variables</h2>" + table(["name", "value"], dictRows(variables));
+        }
+    }
+    return out;
+}
+
+func logsHtml(dict<string, any> logs): string {
+    list<list<string>> rows = [];
+    for (entry in logs["entries"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows.push([usText(e["atUs"]), text(e["level"]), text(e["message"]), text(e["context"])]);
+    }
+    return table(["at", "level", "message", "context"], rows) + droppedNote(logs, "entries");
+}
+
+func eventsHtml(dict<string, any> events): string {
+    list<list<string>> rows = [];
+    for (entry in events["entries"] as list<any>) {
+        let e = entry as dict<string, any>;
+        string detail = e.contains("listeners") ? text(e["listeners"]) + " listeners" : (e.contains("id") ? "id " + text(e["id"]) : "");
+        rows.push([text(e["kind"]), text(e["name"]), detail, text(e["payload"])]);
+    }
+    return table(["kind", "name", "detail", "payload"], rows) + droppedNote(events, "entries");
+}
+
+func cacheHtml(dict<string, any> cache): string {
+    list<list<string>> rows = [];
+    for (entry in cache["entries"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows.push([text(e["op"]), text(e["key"]), text(e["ttl"] ?? e["removed"] ?? "")]);
+    }
+    return table(["counts"], [[text(cache["counts"])]]) + table(["op", "key", "ttl / removed"], rows) + droppedNote(cache, "operations");
+}
+
+func mailHtml(dict<string, any> mail): string {
+    string out = "";
+    for (entry in mail["messages"] as list<any>) {
+        let e = entry as dict<string, any>;
+        out = out
+            + table(["to", "from", "subject", "size", "queued"], [[text(e["to"]), text(e["from"]), text(e["subject"]), barmod.humanizeBytes(e["size"] as int), text(e["queued"])]])
+            + "<pre>"
+            + esc(text(e["body"]))
+            + "</pre>";
+    }
+    return out.isEmpty() ? note("No mail was sent.") : out + droppedNote(mail, "messages");
+}
+
+func securityHtml(dict<string, any> security): string {
+    string out = "";
+    if (security["user"] == null) {
+        out = note("No authenticator ran for this request.");
+    } else {
+        let user = security["user"] as dict<string, any>;
+        out = table(["status", "authenticator", "user", "roles"], [
+            [
+                text(user["status"]),
+                text(user["authenticator"]),
+                text(user["user"]),
+                text(user["roles"]),
+            ],
+        ]);
+    }
+    list<list<string>> rows = [];
+    for (entry in security["decisions"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows.push([
+            text(e["kind"]),
+            text(e["action"]),
+            text(e["subject"]),
+            e["granted"] == true ? "granted" : "denied",
+            text(e["reason"]),
+        ]);
+    }
+    out = out + "<h2>Authorization</h2>" + table(["check", "action", "subject", "outcome", "reason"], rows);
+    rows = [];
+    for (entry in security["outcomes"] as list<any>) {
+        let e = entry as dict<string, any>;
+        rows.push([text(e["source"]), text(e.get("code")), text(e["status"])]);
+    }
+    return out + "<h2>Refused or answered early</h2>" + table(["source", "code", "status"], rows) + droppedNote(security, "entries");
+}
+
+func configHtml(?dict<string, any> config): string {
+    if (config == null) {
+        return note("No configuration was recorded.");
+    }
+    let c = config as dict<string, any>;
+    return table(["environment"], [[text(c["env"])]]) + table(["section", "values"], dictRows(c["sections"] as dict<string, any>));
+}
+
+func panelHtml(dict<string, any> profile, string panel): string {
+    if (panel == "db") {
+        return dbHtml(profile["db"] as dict<string, any>);
+    }
+    if (panel == "http") {
+        return httpHtml(profile["http"] as dict<string, any>);
+    }
+    if (panel == "views") {
+        return viewsHtml(profile["views"] as dict<string, any>);
+    }
+    if (panel == "logs") {
+        return logsHtml(profile["logs"] as dict<string, any>);
+    }
+    if (panel == "events") {
+        return eventsHtml(profile["events"] as dict<string, any>);
+    }
+    if (panel == "cache") {
+        return cacheHtml(profile["cache"] as dict<string, any>);
+    }
+    if (panel == "mail") {
+        return mailHtml(profile["mail"] as dict<string, any>);
+    }
+    if (panel == "security") {
+        return securityHtml(profile["security"] as dict<string, any>);
+    }
+    if (panel == "config") {
+        return configHtml(profile["config"] as ?dict<string, any>);
+    }
+    if (panel == "response") {
+        let response = profile["response"] as dict<string, any>;
+        return "<h2>Response headers</h2>"
+            + table(["name", "value"], dictRows(response["headers"] as dict<string, any>))
+            + "<p class=\"gpp-note\">Headers as Gebweb returned them; the server adds transport headers such as Date and Content-Length.</p>";
+    }
+    if (panel == "route") {
+        if (profile["route"] == null) {
+            return "<p class=\"gpp-note\">No controller route matched this request.</p>";
+        }
+        let route = profile["route"] as dict<string, any>;
+        return table(["name", "value"], [
+            ["method", route["method"] as string],
+            ["route", route["route"] as string],
+            ["controller", route["controller"] as string],
+            ["handler", route["handler"] as string],
+            ["controller time", barmod.formatUs(route["durationUs"] as int)],
+        ])
+            + "<h2>Parameters</h2>"
+            + table(["name", "value"], dictRows(route["params"] as dict<string, any>));
+    }
+    if (panel == "session") {
+        if (profile["session"] == null) {
+            return "<p class=\"gpp-note\">No session store is configured.</p>";
+        }
+        let session = profile["session"] as dict<string, any>;
+        if (session.contains("error")) {
+            return "<p class=\"gpp-note\">The session could not be read: " + esc(session["error"] as string) + "</p>";
+        }
+        if (session["active"] != true) {
+            return "<p class=\"gpp-note\">This request had no session.</p>";
+        }
+        return "<h2>Data</h2>"
+            + table(["key", "value"], dictRows(session["data"] as dict<string, any>))
+            + "<h2>Flash messages</h2>"
+            + table(["category", "messages"], dictRows(session["flashes"] as dict<string, any>));
+    }
+    if (panel == "timeline") {
+        list<list<string>> rows = [];
+        for (entry in profile["timeline"] as list<any>) {
+            let e = entry as dict<string, any>;
+            rows.push([
+                e["kind"] as string,
+                e["label"] as string,
+                barmod.formatUs(e["startUs"] as int),
+                barmod.formatUs(e["durationUs"] as int),
+            ]);
+        }
+        list<list<string>> timings = [];
+        for (entry in profile["timings"] as list<any>) {
+            let e = entry as dict<string, any>;
+            timings.push([e["label"] as string, ((e["duration"] as int) as string) + " ms"]);
+        }
+        string dropped = (profile["timelineDropped"] as int) > 0 ? "<p class=\"gpp-note\">" + ((profile["timelineDropped"] as int) as string) + " more events were not recorded.</p>" : "";
+        return table(["kind", "label", "start", "duration"], rows) + dropped + "<h2>Recorded timings</h2>" + table(["label", "duration"], timings);
+    }
+    if (panel == "exceptions") {
+        let exceptions = profile["exceptions"] as list<any>;
+        if (exceptions.isEmpty()) {
+            return "<p class=\"gpp-note\">No exceptions.</p>";
+        }
+        string out = "";
+        for (entry in exceptions) {
+            let e = entry as dict<string, any>;
+            list<list<string>> frames = [];
+            for (frame in e["trace"] as list<any>) {
+                let f = frame as dict<string, any>;
+                frames.push([text(f["function"] ?? ""), text(f["line"] ?? "")]);
+            }
+            out = out
+                + "<h2>"
+                + esc(e["class"] as string)
+                + (e["handled"] == true ? " (handled)" : "")
+                + "</h2><p>"
+                + esc(e["message"] as string)
+                + "</p>"
+                + table(["function", "line"], frames);
+        }
+        return out;
+    }
+    if (panel == "performance") {
+        let perf = profile["performance"] as dict<string, any>;
+        return table(["measure", "value"], [
+            ["total time", barmod.formatUs(perf["durationUs"] as int)],
+            ["heap delta", barmod.humanizeBytes(perf["heapDelta"] as int)],
+            ["peak heap", barmod.humanizeBytes(perf["peakHeap"] as int)],
+            ["cpu", ((perf["cpuMs"] as float) as string) + " ms"],
+            ["gc cycles", (perf["gcCount"] as int) as string],
+        ]) + "<p class=\"gpp-note\">Memory, CPU and GC figures are process-wide.</p>";
+    }
+    let request = profile["request"] as dict<string, any>;
+    let body = request["body"] as dict<string, any>;
+    string bodyNote = (body["note"] as string).isEmpty() ? "" : "<p class=\"gpp-note\">" + esc(body["note"] as string) + "</p>";
+    string truncated = body["truncated"] == true ? "<p class=\"gpp-note\">Truncated; the body is " + ((body["size"] as int) as string) + " bytes.</p>" : "";
+    return "<h2>Query</h2>"
+        + table(["name", "value"], pairRows(request["query"] as list<any>))
+        + "<h2>Headers</h2>"
+        + table(["name", "value"], dictRows(request["headers"] as dict<string, any>))
+        + "<h2>Cookies</h2>"
+        + table(["name", "value"], pairRows(request["cookies"] as list<any>))
+        + "<h2>Body</h2>"
+        + bodyNote
+        + truncated
+        + "<pre>"
+        + esc(body["text"] as string)
+        + "</pre>";
+}

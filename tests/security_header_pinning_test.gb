@@ -1,0 +1,526 @@
+/**
+ * @title Security headers pinned per policy
+ * @summary The exact headers, their spelling and order, and the response
+ * keys every security policy produces for plain dicts, rich responses, data
+ * headers, cookies, bytes, files, streams, errors, redirects, HEAD and views.
+ */
+import bytes;
+import io;
+import json;
+import sys;
+import test;
+import http;
+import gebweb;
+
+string fixtureFile = "";
+const BASELINE_CSP = "default-src 'self'; script-src 'self' 'nonce-N' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css; img-src 'self' data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+const ALL_CASES = [
+    "json",
+    "https",
+    "text",
+    "rich",
+    "data",
+    "datalower",
+    "hostile",
+    "dupcase",
+    "nobody",
+    "cookies",
+    "onecookie",
+    "bytes",
+    "file",
+    "stream",
+    "missing",
+    "gone",
+    "redirect",
+    "head",
+    "page",
+];
+const POLICY_CASES = [
+    "json",
+    "https",
+    "rich",
+    "data",
+    "datalower",
+    "hostile",
+    "dupcase",
+    "nobody",
+    "cookies",
+    "file",
+    "redirect",
+];
+
+@Controller("/")
+class PinPages extends gebweb.Controller {
+    @Get("json")
+    func json(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("text")
+    func text(): string {
+        return "hello";
+    }
+
+    @Get("rich")
+    func rich(): http.Response {
+        return http.response("<p>x</p>", 200)
+            .withHeader("Content-Type", "text/html")
+            .withHeader("X-Frame-Options", "SAMEORIGIN")
+            .withHeader("Cache-Control", "no-store");
+    }
+
+    @Post("echo")
+    func echo(@Body dict<string, any> body): any {
+        return body.copy();
+    }
+
+    @Get("cookies")
+    func cookies(): dict<string, any> {
+        return {
+            "status": 200,
+            "headers": {"Set-Cookie": ["a=1", "b=2"], "Content-Type": "text/plain"},
+            "body": "c",
+        };
+    }
+
+    @Get("onecookie")
+    func oneCookie(): dict<string, any> {
+        return {"status": 200, "headers": {"Set-Cookie": ["a=1"]}, "body": "c"};
+    }
+
+    @Get("bytes")
+    func rawBytes(): dict<string, any> {
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "application/octet-stream"},
+            "body": bytes.fromString("abc"),
+        };
+    }
+
+    @Get("file")
+    func served(): dict<string, any> {
+        return gebweb.file(fixtureFile);
+    }
+
+    @Get("stream")
+    func streamed(): dict<string, any> {
+        return gebweb.stream(func(any handle): void {});
+    }
+
+    @Get("boom")
+    func boom(): string {
+        throw RuntimeError("boom");
+    }
+
+    @Get("gone")
+    func gone(): string {
+        throw gebweb.notFound("gone");
+    }
+
+    @Get("redirect")
+    func moved(): http.Response {
+        return this.redirect("/text");
+    }
+
+    @Get("page")
+    func page(gebweb.Request request): http.Response {
+        return this.view(request, "nonce.html", {});
+    }
+}
+
+/* Replaces each per-request nonce so the rest of the value can be compared exactly. */
+func maskNonces(string text): string {
+    string out = "";
+    string rest = text;
+    while (true) {
+        int at = rest.indexOf("nonce-");
+        if (at < 0) {
+            break;
+        }
+        out = out + rest.substring(0, at) + "nonce-N";
+        rest = rest.substring(at + 6);
+        int end = rest.indexOf("'");
+        rest = end < 0 ? "" : rest.substring(end);
+    }
+    return out + rest;
+}
+
+class SecurityHeaderPinningTest extends test.Test {
+    ?string savedEnv = null;
+    string dir = "";
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+        this.dir = io.tempDir("gebweb-header-pinning-*");
+        io.writeText(this.dir + "/nonce.html", "<script nonce=\"{{ cspNonce }}\"></script>");
+        fixtureFile = this.dir + "/file.txt";
+        io.writeText(fixtureFile, "file body");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+        io.remove(this.dir);
+    }
+
+    func appFor(?dict<string, any> policy): gebweb.GebwebApp {
+        let app = gebweb.app([PinPages], {"docs": false});
+        gebweb.useViews(app, this.dir);
+        if (policy != null) {
+            gebweb.useSecurity(app, policy as dict<string, any>);
+        }
+        return app;
+    }
+
+    func request(string name): dict<string, any> {
+        dict<string, any> echoed = {
+            "data": {
+                "status": 200,
+                "headers": {
+                    "Content-Type": "text/plain",
+                    "X-Frame-Options": "ALLOWALL",
+                    "Referrer-Policy": "unsafe-url",
+                },
+                "body": "x",
+            },
+            "datalower": {
+                "status": 200,
+                "headers": {"content-type": "text/plain", "x-frame-options": "ALLOWALL"},
+                "body": "x",
+            },
+            "hostile": {
+                "status": 200,
+                "headers": {
+                    "Content-Type": "text/html",
+                    "Content-Security-Policy": "script-src 'unsafe-inline'",
+                    "X-Content-Type-Options": "sniff",
+                    "Strict-Transport-Security": "max-age=0",
+                },
+                "body": "<b>x</b>",
+            },
+            "dupcase": {
+                "status": 200,
+                "headers": {"X-Thing": "a", "x-thing": "b"},
+                "body": "x",
+            },
+            "nobody": {"status": 201, "headers": {"X-Extra": "1"}},
+        };
+        string method = "GET";
+        string path = "/" + name;
+        any body = "";
+        dict<string, any> headers = {};
+        if (echoed.contains(name)) {
+            method = "POST";
+            path = "/echo";
+            body = json.stringify(echoed[name]);
+            headers["Content-Type"] = "application/json";
+        } else if (name == "head") {
+            method = "HEAD";
+            path = "/text";
+        } else if (name == "https") {
+            path = "/json";
+        } else if (name == "missing") {
+            path = "/nope";
+        }
+        dict<string, any> out = {
+            "method": method,
+            "path": path,
+            "rawPath": path,
+            "query": "",
+            "headers": headers,
+            "body": body,
+            "clientIp": "127.0.0.1",
+            "remoteAddr": "127.0.0.1:0",
+        };
+        if (name == "https") {
+            out["scheme"] = "https";
+            out["host"] = "example.test";
+        }
+        return out;
+    }
+
+    func pin(?dict<string, any> policy, list<string> cases): string {
+        let dispatch = gebweb.dispatcher(this.appFor(policy));
+        list<string> lines = [];
+        for (name in cases) {
+            let response = dispatch(this.request(name)) as dict<string, any>;
+            string line = maskNonces(
+                "${name} ${response["status"]} ${response.keys()} ${response["headers"]}"
+            );
+            lines.push(line.replace(BASELINE_CSP, "<baseline>"));
+        }
+        return lines.join("\n");
+    }
+
+    @test
+    func defaultsPinEveryResponseKind(): void {
+        string expected = [
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "https 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=31536000\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "text 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "rich 200 [\"body\", \"headers\", \"status\"] {\"Cache-Control\": \"no-store\", \"Content-Type\": \"text/html\", \"X-Frame-Options\": \"SAMEORIGIN\", \"X-Content-Type-Options\": \"nosniff\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "data 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "datalower 200 [\"status\", \"headers\", \"body\"] {\"content-type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "hostile 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/html\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "dupcase 200 [\"status\", \"headers\", \"body\"] {\"X-Thing\": \"a\", \"x-thing\": \"b\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "nobody 201 [\"status\", \"headers\"] {\"X-Extra\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "cookies 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\", \"b=2\"], \"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "onecookie 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\"], \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "bytes 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/octet-stream\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "file 200 [\"status\", \"headers\", \"__serveFile\"] {\"Content-Type\": \"text/plain; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "stream 200 [\"status\", \"headers\", \"stream\"] {\"Content-Type\": \"text/plain; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "missing 404 [\"body\", \"status\", \"headers\"] {\"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "gone 404 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/problem+json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "redirect 302 [\"body\", \"headers\", \"status\"] {\"Location\": \"/text\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "head 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "page 200 [\"body\", \"headers\", \"status\"] {\"Content-Type\": \"text/html; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+        ].join("\n");
+
+        string actual = this.pin(null, ALL_CASES);
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func legacyThreeHeadersPinEveryResponseKind(): void {
+        string expected = [
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "https 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "text 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "rich 200 [\"body\", \"headers\", \"status\"] {\"Cache-Control\": \"no-store\", \"Content-Type\": \"text/html\", \"X-Frame-Options\": \"SAMEORIGIN\", \"X-Content-Type-Options\": \"nosniff\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "data 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "datalower 200 [\"status\", \"headers\", \"body\"] {\"content-type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "hostile 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/html\", \"Content-Security-Policy\": \"script-src 'unsafe-inline'\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "dupcase 200 [\"status\", \"headers\", \"body\"] {\"X-Thing\": \"a\", \"x-thing\": \"b\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "nobody 201 [\"status\", \"headers\"] {\"X-Extra\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "cookies 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\", \"b=2\"], \"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "onecookie 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\"], \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "bytes 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/octet-stream\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "file 200 [\"status\", \"headers\", \"__serveFile\"] {\"Content-Type\": \"text/plain; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "stream 200 [\"status\", \"headers\", \"stream\"] {\"Content-Type\": \"text/plain; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "missing 404 [\"body\", \"status\", \"headers\"] {\"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "gone 404 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/problem+json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "redirect 302 [\"body\", \"headers\", \"status\"] {\"Location\": \"/text\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "head 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "page 200 [\"body\", \"headers\", \"status\"] {\"Content-Type\": \"text/html; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+        ].join("\n");
+
+        string actual = this.pin({"csp": false, "hsts": false}, ALL_CASES);
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func explicitHstsIsSentOnEveryScheme(): void {
+        string expected = [
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "https 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "rich 200 [\"body\", \"headers\", \"status\"] {\"Cache-Control\": \"no-store\", \"Content-Type\": \"text/html\", \"X-Frame-Options\": \"SAMEORIGIN\", \"X-Content-Type-Options\": \"nosniff\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "data 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "datalower 200 [\"status\", \"headers\", \"body\"] {\"content-type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "hostile 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/html\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "dupcase 200 [\"status\", \"headers\", \"body\"] {\"X-Thing\": \"a\", \"x-thing\": \"b\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "nobody 201 [\"status\", \"headers\"] {\"X-Extra\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "cookies 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\", \"b=2\"], \"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "file 200 [\"status\", \"headers\", \"__serveFile\"] {\"Content-Type\": \"text/plain; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "redirect 302 [\"body\", \"headers\", \"status\"] {\"Location\": \"/text\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=600; includeSubDomains; preload\", \"Content-Security-Policy\": \"<baseline>\"}",
+        ].join("\n");
+
+        string actual = this.pin(
+            {"hsts": {"maxAge": 600, "includeSubdomains": true, "preload": true}},
+            POLICY_CASES
+        );
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func cspOffKeepsTheOtherHeaders(): void {
+        string expected = [
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "https 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=31536000\"}",
+            "rich 200 [\"body\", \"headers\", \"status\"] {\"Cache-Control\": \"no-store\", \"Content-Type\": \"text/html\", \"X-Frame-Options\": \"SAMEORIGIN\", \"X-Content-Type-Options\": \"nosniff\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "data 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "datalower 200 [\"status\", \"headers\", \"body\"] {\"content-type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "hostile 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/html\", \"Content-Security-Policy\": \"script-src 'unsafe-inline'\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "dupcase 200 [\"status\", \"headers\", \"body\"] {\"X-Thing\": \"a\", \"x-thing\": \"b\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "nobody 201 [\"status\", \"headers\"] {\"X-Extra\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "cookies 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\", \"b=2\"], \"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "file 200 [\"status\", \"headers\", \"__serveFile\"] {\"Content-Type\": \"text/plain; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+            "redirect 302 [\"body\", \"headers\", \"status\"] {\"Location\": \"/text\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\"}",
+        ].join("\n");
+
+        string actual = this.pin({"csp": false}, POLICY_CASES);
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func reportOnlyCspUsesItsOwnHeader(): void {
+        string expected = [
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "https 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=31536000\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "rich 200 [\"body\", \"headers\", \"status\"] {\"Cache-Control\": \"no-store\", \"Content-Type\": \"text/html\", \"X-Frame-Options\": \"SAMEORIGIN\", \"X-Content-Type-Options\": \"nosniff\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "data 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "datalower 200 [\"status\", \"headers\", \"body\"] {\"content-type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "hostile 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/html\", \"Content-Security-Policy\": \"script-src 'unsafe-inline'\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "dupcase 200 [\"status\", \"headers\", \"body\"] {\"X-Thing\": \"a\", \"x-thing\": \"b\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "nobody 201 [\"status\", \"headers\"] {\"X-Extra\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "cookies 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\", \"b=2\"], \"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "file 200 [\"status\", \"headers\", \"__serveFile\"] {\"Content-Type\": \"text/plain; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+            "redirect 302 [\"body\", \"headers\", \"status\"] {\"Location\": \"/text\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy-Report-Only\": \"default-src 'self'; script-src 'self' 'nonce-N'\"}",
+        ].join("\n");
+
+        string actual = this.pin(
+            {
+                "csp": {"defaultSrc": ["'self'"], "scriptSrc": ["'self'", "'nonce'"]},
+                "cspReportOnly": true,
+            },
+            POLICY_CASES
+        );
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func aCspWithoutANonceIsStatic(): void {
+        string expected = [
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "https 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=31536000\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "rich 200 [\"body\", \"headers\", \"status\"] {\"Cache-Control\": \"no-store\", \"Content-Type\": \"text/html\", \"X-Frame-Options\": \"SAMEORIGIN\", \"X-Content-Type-Options\": \"nosniff\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "data 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "datalower 200 [\"status\", \"headers\", \"body\"] {\"content-type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "hostile 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/html\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "dupcase 200 [\"status\", \"headers\", \"body\"] {\"X-Thing\": \"a\", \"x-thing\": \"b\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "nobody 201 [\"status\", \"headers\"] {\"X-Extra\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "cookies 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\", \"b=2\"], \"Content-Type\": \"text/plain\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "file 200 [\"status\", \"headers\", \"__serveFile\"] {\"Content-Type\": \"text/plain; charset=utf-8\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "redirect 302 [\"body\", \"headers\", \"status\"] {\"Location\": \"/text\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+        ].join("\n");
+
+        string actual = this.pin({"csp": {"defaultSrc": ["'self'"], "imgSrc": []}}, POLICY_CASES);
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func emptiedHeadersAreNotSent(): void {
+        string expected = [
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\"}",
+            "https 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"Strict-Transport-Security\": \"max-age=31536000\"}",
+            "rich 200 [\"body\", \"headers\", \"status\"] {\"Cache-Control\": \"no-store\", \"Content-Type\": \"text/html\", \"X-Frame-Options\": \"SAMEORIGIN\"}",
+            "data 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/plain\", \"X-Frame-Options\": \"ALLOWALL\", \"Referrer-Policy\": \"unsafe-url\"}",
+            "datalower 200 [\"status\", \"headers\", \"body\"] {\"content-type\": \"text/plain\", \"x-frame-options\": \"ALLOWALL\"}",
+            "hostile 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/html\", \"Content-Security-Policy\": \"script-src 'unsafe-inline'\", \"X-Content-Type-Options\": \"sniff\"}",
+            "dupcase 200 [\"status\", \"headers\", \"body\"] {\"X-Thing\": \"a\", \"x-thing\": \"b\"}",
+            "nobody 201 [\"status\", \"headers\"] {\"X-Extra\": \"1\"}",
+            "cookies 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\", \"b=2\"], \"Content-Type\": \"text/plain\"}",
+            "file 200 [\"status\", \"headers\", \"__serveFile\"] {\"Content-Type\": \"text/plain; charset=utf-8\"}",
+            "redirect 302 [\"body\", \"headers\", \"status\"] {\"Location\": \"/text\"}",
+        ].join("\n");
+
+        string actual = this.pin(
+            {"frameOptions": "", "referrerPolicy": "", "contentTypeOptions": false, "csp": false},
+            POLICY_CASES
+        );
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func disabledSecuritySendsNoHeaders(): void {
+        string expected = [
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\"}",
+            "https 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\"}",
+            "rich 200 [\"body\", \"headers\", \"status\"] {\"Cache-Control\": \"no-store\", \"Content-Type\": \"text/html\", \"X-Frame-Options\": \"SAMEORIGIN\"}",
+            "data 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/plain\", \"X-Frame-Options\": \"ALLOWALL\", \"Referrer-Policy\": \"unsafe-url\"}",
+            "datalower 200 [\"status\", \"headers\", \"body\"] {\"content-type\": \"text/plain\", \"x-frame-options\": \"ALLOWALL\"}",
+            "hostile 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"text/html\", \"Content-Security-Policy\": \"script-src 'unsafe-inline'\", \"X-Content-Type-Options\": \"sniff\", \"Strict-Transport-Security\": \"max-age=0\"}",
+            "dupcase 200 [\"status\", \"headers\", \"body\"] {\"X-Thing\": \"a\", \"x-thing\": \"b\"}",
+            "nobody 201 [\"status\", \"headers\"] {\"X-Extra\": \"1\"}",
+            "cookies 200 [\"status\", \"headers\", \"body\"] {\"Set-Cookie\": [\"a=1\", \"b=2\"], \"Content-Type\": \"text/plain\"}",
+            "file 200 [\"status\", \"headers\", \"__serveFile\"] {\"Content-Type\": \"text/plain; charset=utf-8\"}",
+            "redirect 302 [\"body\", \"headers\", \"status\"] {\"Location\": \"/text\"}",
+        ].join("\n");
+
+        string actual = this.pin({"enabled": false}, POLICY_CASES);
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func aDevelopmentErrorPageGetsThePolicy(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        string expected = [
+            "boom 500 [\"body\", \"headers\", \"status\"] {\"Content-Security-Policy\": \"<baseline>\", \"Content-Type\": \"application/problem+json\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\"}",
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"<baseline>\"}",
+            "boom 500 [\"body\", \"headers\", \"status\"] {\"Content-Type\": \"application/problem+json\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=5\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\"}",
+            "json 200 [\"status\", \"headers\", \"body\"] {\"Content-Type\": \"application/json\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Strict-Transport-Security\": \"max-age=5\"}",
+        ].join("\n");
+
+        string actual = this.pin(null, ["boom", "json"]) + "\n" + this.pin({"csp": false, "hsts": {"maxAge": 5}}, ["boom", "json"]);
+
+        this.assertEquals(expected, actual);
+    }
+
+    @test
+    func aViewRendersTheNonceTheHeaderSends(): void {
+        let dispatch = gebweb.dispatcher(this.appFor(null));
+
+        let first = dispatch(this.request("page")) as dict<string, any>;
+        let second = dispatch(this.request("page")) as dict<string, any>;
+
+        string policy = (first["headers"] as dict<string, any>)["Content-Security-Policy"] as string;
+        string nonce = policy.substring(policy.indexOf("'nonce-") + 7);
+        nonce = nonce.substring(0, nonce.indexOf("'"));
+        this.assertEquals("<script nonce=\"${nonce}\"></script>", first["body"]);
+        this.assertTrue(nonce.length() > 0);
+        this.assertTrue(first["body"] != second["body"]);
+    }
+
+    func middlewareApp(dict<string, any> policy): gebweb.GebwebApp {
+        let app = this.appFor(policy);
+        gebweb.before(app, func(gebweb.Request request): ?http.Response {
+            if (request.path() == "/rich") {
+                return http.response("blocked", 403).withHeader("X-Gate", "1");
+            }
+            return null;
+        });
+        gebweb.use(app, func(gebweb.Request request, http.Response response): http.Response {
+            return response.withHeader("X-After", "1");
+        });
+        return app;
+    }
+
+    @test
+    func appMiddlewareKeepsItsPlaceAroundThePolicy(): void {
+        string expected = [
+            "json 200 [\"body\", \"headers\", \"status\"] {\"Content-Type\": \"application/json\", \"X-After\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "rich 403 [\"body\", \"headers\", \"status\"] {\"X-After\": \"1\", \"X-Gate\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "data 200 [\"body\", \"headers\", \"status\"] {\"Content-Type\": \"text/plain\", \"X-After\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"default-src 'self'\"}",
+            "json 200 [\"body\", \"headers\", \"status\"] {\"Content-Type\": \"application/json\", \"X-After\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"script-src 'nonce-N'\"}",
+            "rich 403 [\"body\", \"headers\", \"status\"] {\"X-After\": \"1\", \"X-Gate\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"script-src 'nonce-N'\"}",
+            "data 200 [\"body\", \"headers\", \"status\"] {\"Content-Type\": \"text/plain\", \"X-After\": \"1\", \"X-Content-Type-Options\": \"nosniff\", \"X-Frame-Options\": \"DENY\", \"Referrer-Policy\": \"strict-origin-when-cross-origin\", \"Content-Security-Policy\": \"script-src 'nonce-N'\"}",
+        ].join("\n");
+
+        list<string> lines = [];
+        for (policy in [{"csp": {"defaultSrc": ["'self'"]}}, {"csp": {"scriptSrc": ["'nonce'"]}}]) {
+            let dispatch = gebweb.dispatcher(this.middlewareApp(policy));
+            for (name in ["json", "rich", "data"]) {
+                let response = dispatch(this.request(name)) as dict<string, any>;
+                lines.push(
+                    maskNonces(
+                        "${name} ${response["status"]} ${response.keys()} ${response["headers"]}"
+                    )
+                );
+            }
+        }
+        string actual = lines.join("\n");
+
+        this.assertEquals(expected, actual);
+    }
+}

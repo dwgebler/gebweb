@@ -5,6 +5,7 @@
  * continues, scopes refine rules by path, method and client, and the raw-path
  * protocol checks see what path cleaning resolved away.
  */
+import http;
 import test;
 import store;
 import gebweb;
@@ -67,7 +68,10 @@ class WafTargetingTest extends test.Test {
             lines.set("all", ((lines.get("all") ?? "") as string) + line + "\n");
         };
         opts["onBlock"] = func(any request, dict<string, any> hit): void {
-            hits.set("seen", ((hits.get("seen") ?? "") as string) + "${hit["rule"]}/${hit["target"]}/${hit["action"]} ");
+            hits.set(
+                "seen",
+                ((hits.get("seen") ?? "") as string) + "${hit["rule"]}/${hit["target"]}/${hit["action"]} "
+            );
         };
         let app = gebweb.app([TargetEchoController()]);
         gebweb.before(app, gebweb.waf(opts));
@@ -143,6 +147,42 @@ class WafTargetingTest extends test.Test {
     }
 
     @test
+    func bodyTargetsApplyToJsonWhateverTheContentType(): void {
+        let c = this.client({"targets": {"sqli": ["body:where"]}});
+        string body = "{\"where\":\"1 or 1=1\"}";
+
+        let plain = c.request("POST", "/ok", body, {"Content-Type": "text/plain"}).status;
+        let missing = c.request("POST", "/ok", body, {}).status;
+        let octets = c.request("POST", "/ok", body, {"Content-Type": "application/octet-stream"}).status;
+        let otherField = c.request("POST", "/ok", "{\"note\":\"1 or 1=1\"}", {"Content-Type": "text/plain"}).status;
+        let unreadable = c.request("POST", "/ok", "{\"where\":\"1 or 1=1\"", {"Content-Type": "text/plain"}).status;
+
+        this.assertEquals(403, plain);
+        this.assertEquals(403, missing);
+        this.assertEquals(403, octets);
+        this.assertEquals(200, otherField);
+        this.assertEquals(403, unreadable);
+    }
+
+    @test
+    func aServedTextPlainJsonBodyMeetsBodyTargets(): void {
+        let server = gebweb.listen(this.app({"targets": {"sqli": ["body:where"]}}), "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let r = http.request(base + "/ok")
+                .withMethod("POST")
+                .withHeader("Content-Type", "text/plain")
+                .withBody("{\"where\":\"1 or 1=1\"}")
+                .send();
+
+            this.assertEquals(403, r.status());
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
     func nonBlockingActionsReportAndScanningContinues(): void {
         let c = this.client({"actions": {"xss": "log", "traversal": "count"}});
 
@@ -163,13 +203,18 @@ class WafTargetingTest extends test.Test {
     @test
     func countModeRecordsMetricsWithoutLoggingOrBlocking(): void {
         let app = gebweb.app([TargetEchoController()]);
-        gebweb.useMetrics(app);
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
         let lines = this.lines;
-        gebweb.before(app, gebweb.waf({
-            "mode": "count",
-            "metrics": app,
-            "logger": func(string line): void { lines.set("all", line); },
-        }));
+        gebweb.before(
+            app,
+            gebweb.waf({
+                "mode": "count",
+                "metrics": app,
+                "logger": func(string line): void {
+                    lines.set("all", line);
+                },
+            })
+        );
         let c = gebweb.TestClient(app);
 
         let counted = c.get("/ok?q=%3Cscript%3E");
@@ -178,7 +223,11 @@ class WafTargetingTest extends test.Test {
 
         this.assertEquals(200, counted.status);
         this.assertEquals(null, this.lines.get("all"));
-        this.assertTrue(exposition.contains("gebweb_waf_matches_total{rule=\"xss\",target=\"query\",action=\"count\"} 2"));
+        this.assertTrue(
+            exposition.contains(
+                "gebweb_waf_matches_total{rule=\"xss\",target=\"query\",action=\"count\"} 2"
+            )
+        );
     }
 
     @test
@@ -222,17 +271,36 @@ class WafTargetingTest extends test.Test {
 
     @test
     func targetingOptionsAreValidated(): void {
-        let unknownTarget = rejection(func(): void { gebweb.waf({"targets": {"xss": ["paths"]}}); });
-        let rawPathTarget = rejection(func(): void { gebweb.waf({"targets": {"xss": ["rawPath"]}}); });
-        let unknownSet = rejection(func(): void { gebweb.waf({"targets": {"nosuch": ["path"]}}); });
-        let badAction = rejection(func(): void { gebweb.waf({"actions": {"xss": "warn"}}); });
-        let unknownRule = rejection(func(): void { gebweb.waf({"actions": {"nosuch": "log"}}); });
-        let noSelector = rejection(func(): void { gebweb.waf({"scopes": [{"skip": ["xss"]}]}); });
-        let badScopeKey = rejection(func(): void { gebweb.waf({"scopes": [{"paths": ["/a"], "except": ["xss"]}]}); });
-        let badIp = rejection(func(): void { gebweb.waf({"scopes": [{"ips": ["nope"]}]}); });
+        let unknownTarget = rejection(func(): void {
+            gebweb.waf({"targets": {"xss": ["paths"]}});
+        });
+        let rawPathTarget = rejection(func(): void {
+            gebweb.waf({"targets": {"xss": ["rawPath"]}});
+        });
+        let unknownSet = rejection(func(): void {
+            gebweb.waf({"targets": {"nosuch": ["path"]}});
+        });
+        let badAction = rejection(func(): void {
+            gebweb.waf({"actions": {"xss": "warn"}});
+        });
+        let unknownRule = rejection(func(): void {
+            gebweb.waf({"actions": {"nosuch": "log"}});
+        });
+        let noSelector = rejection(func(): void {
+            gebweb.waf({"scopes": [{"skip": ["xss"]}]});
+        });
+        let badScopeKey = rejection(func(): void {
+            gebweb.waf({"scopes": [{"paths": ["/a"], "except": ["xss"]}]});
+        });
+        let badIp = rejection(func(): void {
+            gebweb.waf({"scopes": [{"ips": ["nope"]}]});
+        });
 
         this.assertEquals("waf: targets \"xss\": unknown target \"paths\"", unknownTarget);
-        this.assertEquals("waf: targets \"xss\": rawPath is for protocol checks; scan \"path\" instead", rawPathTarget);
+        this.assertEquals(
+            "waf: targets \"xss\": rawPath is for protocol checks; scan \"path\" instead",
+            rawPathTarget
+        );
         this.assertEquals("waf: targets: unknown rule set \"nosuch\"", unknownSet);
         this.assertEquals("waf: actions \"xss\" must be \"block\", \"log\" or \"count\"", badAction);
         this.assertEquals("waf: actions: unknown rule \"nosuch\"", unknownRule);
@@ -243,7 +311,10 @@ class WafTargetingTest extends test.Test {
 
     @test
     func rawPathChecksSeeWhatCleaningResolved(): void {
-        let strict = gebweb.waf({"protocol": {"pathNormalized": true}, "logger": func(string line): void {}});
+        let strict = gebweb.waf({
+            "protocol": {"pathNormalized": true},
+            "logger": func(string line): void {},
+        });
         let defaults = gebweb.waf({"logger": func(string line): void {}});
 
         let traversal = defaults(plainRequest("/b", "/a/%2e%2e/b"));

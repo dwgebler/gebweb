@@ -4,40 +4,119 @@ module gebweb.security;
  * Browser-security headers: CSP (with per-request nonce expansion),
  * HSTS, X-Content-Type-Options, X-Frame-Options, Referrer-Policy.
  *
- * Mounted via `gebweb.useSecurity(app, opts)` which wires both the
- * per-request nonce minting (a before-middleware) and the header
- * application (a use-middleware) plus the view context injector
- * that publishes the nonce to templates as `cspNonce`.
+ * `gebweb.useSecurity(app, opts)` compiles the config to the native
+ * `web.headerPolicy` and publishes the nonce to templates as `cspNonce`.
  */
 
+import http;
 import secrets;
+import gebweb.config as configmod;
+import gebweb.swaggerui as swaggerui;
 
 /** Configuration object built from the user-supplied opts dict. */
 export class SecurityConfig {
     ?dict<string, any> csp;
     bool cspReportOnly;
     ?dict<string, any> hsts;
+    bool hstsHttpsOnly;
     string frameOptions;
     string referrerPolicy;
     bool contentTypeOptions;
     bool needsNonce;
+    string cspStatic;
+    list<string> cspParts;
 }
 
 /**
- * Parse the user-supplied opts dict into a SecurityConfig. Defaults
- * are conservative: nosniff + DENY framing + strict-origin-when-cross
- * -origin Referrer-Policy on. CSP and HSTS are off unless asked.
+ * Parse the user-supplied opts dict into a SecurityConfig. Without `csp`
+ * the baseline policy applies; without `hsts` the baseline HSTS header is
+ * sent on HTTPS requests outside dev. `false` turns either off.
  */
 export func newConfig(dict<string, any> opts): SecurityConfig {
     SecurityConfig cfg = SecurityConfig();
-    cfg.csp = opts.contains("csp") ? (opts["csp"] as dict<string, any>) : null;
-    cfg.cspReportOnly = opts.contains("cspReportOnly") ? (opts["cspReportOnly"] as bool) : false;
-    cfg.hsts = opts.contains("hsts") ? (opts["hsts"] as dict<string, any>) : null;
     cfg.frameOptions = opts.contains("frameOptions") ? (opts["frameOptions"] as string) : "DENY";
     cfg.referrerPolicy = opts.contains("referrerPolicy") ? (opts["referrerPolicy"] as string) : "strict-origin-when-cross-origin";
     cfg.contentTypeOptions = opts.contains("contentTypeOptions") ? (opts["contentTypeOptions"] as bool) : true;
+    let csp = opts.contains("csp") ? opts["csp"] : true;
+    if (csp instanceof dict) {
+        cfg.csp = copyCsp(csp as dict<string, any>);
+    } else {
+        cfg.csp = (csp as bool) ? baselineCsp(cfg.frameOptions) : null;
+    }
+    cfg.cspReportOnly = opts.contains("cspReportOnly") ? (opts["cspReportOnly"] as bool) : false;
+    let hsts = opts.contains("hsts") ? opts["hsts"] : true;
+    cfg.hstsHttpsOnly = !(hsts instanceof dict);
+    if (hsts instanceof dict) {
+        cfg.hsts = hsts as dict<string, any>;
+    } else {
+        cfg.hsts = (hsts as bool) && !configmod.isDevEnv() ? {"maxAge": 31536000} : null;
+    }
     cfg.needsNonce = cfg.csp != null && cspMentionsNonce(cfg.csp as dict<string, any>);
+    if (cfg.csp != null) {
+        cacheCsp(cfg, cfg.csp as dict<string, any>);
+    }
     return cfg;
+}
+
+/** The headers `cfg` sends, as a `web.headerPolicy` header set. */
+export func nativeHeaders(SecurityConfig cfg): dict<string, any> {
+    dict<string, any> out = {};
+    if (cfg.contentTypeOptions) {
+        out["X-Content-Type-Options"] = "nosniff";
+    }
+    if (cfg.frameOptions != "") {
+        out["X-Frame-Options"] = cfg.frameOptions;
+    }
+    if (cfg.referrerPolicy != "") {
+        out["Referrer-Policy"] = cfg.referrerPolicy;
+    }
+    if (cfg.hsts != null) {
+        out["Strict-Transport-Security"] = {
+            "value": formatHsts(cfg.hsts as dict<string, any>),
+            "httpsOnly": cfg.hstsHttpsOnly,
+        };
+    }
+    if (cfg.csp != null) {
+        string name = cfg.cspReportOnly ? "Content-Security-Policy-Report-Only" : "Content-Security-Policy";
+        out[name] = cfg.needsNonce ? cfg.cspParts.join("{nonce}") : cfg.cspStatic;
+    }
+    return out;
+}
+
+/** `base` with a per-route entry laid over it; null or false turns a header off. */
+export func mergeRouteEntry(dict<string, any> base, dict<string, any> entry): dict<string, any> {
+    dict<string, any> out = base.copy();
+    for (key, value in entry) {
+        string name = key as string;
+        if (value != null && value != false) {
+            out[name] = value;
+        } else if (name == "frameOptions" || name == "referrerPolicy") {
+            out[name] = "";
+        } else {
+            out[name] = false;
+        }
+    }
+    return out;
+}
+
+/** The policy sent when no `csp` is configured; `frame-ancestors` follows `frameOptions`. */
+export func baselineCsp(string frameOptions = "DENY"): dict<string, any> {
+    dict<string, any> csp = {
+        "defaultSrc": ["'self'"],
+        "scriptSrc": ["'self'", "'nonce'", swaggerui.cdnScriptUrl()],
+        "styleSrc": ["'self'", "'unsafe-inline'", swaggerui.cdnStyleUrl()],
+        "imgSrc": ["'self'", "data:"],
+        "fontSrc": ["'self'", "data:"],
+        "objectSrc": ["'none'"],
+        "baseUri": ["'self'"],
+    };
+    string frames = frameOptions.upper();
+    if (frames == "DENY") {
+        csp["frameAncestors"] = ["'none'"];
+    } else if (frames == "SAMEORIGIN") {
+        csp["frameAncestors"] = ["'self'"];
+    }
+    return csp;
 }
 
 /** Generate a 16-byte URL-safe base64 nonce. */
@@ -45,42 +124,105 @@ export func mintNonce(): string {
     return secrets.randomBase64(16);
 }
 
-/** Build the request-phase middleware that mints the per-request nonce. */
-export func nonceBefore(SecurityConfig cfg): callable {
-    return func(any request): ?dict<string, any> {
-        if (cfg.needsNonce) {
-            request["_cspNonce"] = mintNonce();
+/** The response-phase middleware that applies the headers; plain string headers are added in one new response. */
+export func headersAfterBatched(SecurityConfig cfg): callable {
+    return func(any request, any response): any {
+        list<string> pairs = configuredHeaders(cfg, request);
+        let headers = response.headers();
+        if (!plainHeaders(headers)) {
+            let resp = response;
+            for (let int i = 0; i < pairs.length(); i = i + 2) {
+                resp = withConfigured(request, resp, pairs[i], pairs[i + 1]);
+            }
+            return resp;
         }
-        return null;
+        ?dict<string, any> merged = null;
+        for (let int i = 0; i < pairs.length(); i = i + 2) {
+            if (replacesHeader(request, response, pairs[i])) {
+                if (merged == null) {
+                    merged = (headers as dict<string, any>).copy();
+                }
+                (merged as dict<string, any>)[pairs[i]] = pairs[i + 1];
+            }
+        }
+        if (merged == null) {
+            return response;
+        }
+        return http.response({
+            "status": response["status"],
+            "body": response["body"],
+            "headers": merged,
+            "url": response["url"],
+        });
     };
 }
 
-/** Build the response-phase middleware that applies the headers. */
-export func headersAfter(SecurityConfig cfg): callable {
-    return func(any request, any response): any {
-        let resp = response;
-        if (cfg.contentTypeOptions) {
-            resp = resp.withHeader("X-Content-Type-Options", "nosniff");
+/* Name, value, name, value: the headers the config sends on this request. */
+func configuredHeaders(SecurityConfig cfg, any request): list<string> {
+    list<string> out = [];
+    if (cfg.contentTypeOptions) {
+        out.push("X-Content-Type-Options").push("nosniff");
+    }
+    if (cfg.frameOptions != "") {
+        out.push("X-Frame-Options").push(cfg.frameOptions);
+    }
+    if (cfg.referrerPolicy != "") {
+        out.push("Referrer-Policy").push(cfg.referrerPolicy);
+    }
+    if (cfg.hsts != null && (!cfg.hstsHttpsOnly || isHttps(request))) {
+        out.push("Strict-Transport-Security").push(formatHsts(cfg.hsts as dict<string, any>));
+    }
+    if (cfg.csp != null) {
+        string nonce = request.contains("_cspNonce") ? (request["_cspNonce"] as string) : "";
+        out.push(
+            cfg.cspReportOnly ? "Content-Security-Policy-Report-Only" : "Content-Security-Policy"
+        );
+        out.push(renderCsp(cfg, nonce));
+    }
+    return out;
+}
+
+/* The headers http.response parses: string keys with string or list<string> values. */
+func plainHeaders(any headers): bool {
+    if (!(headers instanceof dict)) {
+        return false;
+    }
+    for (key, value in headers as dict<any, any>) {
+        if (!(key instanceof string)) {
+            return false;
         }
-        if (cfg.frameOptions != "") {
-            resp = resp.withHeader("X-Frame-Options", cfg.frameOptions);
+        if (value instanceof list) {
+            for (item in value as list<any>) {
+                if (!(item instanceof string)) {
+                    return false;
+                }
+            }
+        } else if (!(value instanceof string)) {
+            return false;
         }
-        if (cfg.referrerPolicy != "") {
-            resp = resp.withHeader("Referrer-Policy", cfg.referrerPolicy);
-        }
-        if (cfg.hsts != null) {
-            resp = resp.withHeader(
-                "Strict-Transport-Security",
-                formatHsts(cfg.hsts as dict<string, any>)
-            );
-        }
-        if (cfg.csp != null) {
-            string nonce = request.contains("_cspNonce") ? (request["_cspNonce"] as string) : "";
-            string headerName = cfg.cspReportOnly ? "Content-Security-Policy-Report-Only" : "Content-Security-Policy";
-            resp = resp.withHeader(headerName, formatCsp(cfg.csp as dict<string, any>, nonce));
-        }
-        return resp;
-    };
+    }
+    return true;
+}
+
+func isHttps(any request): bool {
+    let scheme = request["scheme"] ?? "http";
+    return scheme instanceof string && (scheme as string).lower() == "https";
+}
+
+/* A header still holding the value a plain response dict gave it is data, not the handler's choice. */
+func withConfigured(any request, any response, string name, string value): any {
+    return replacesHeader(request, response, name) ? response.withHeader(name, value) : response;
+}
+
+func replacesHeader(any request, any response, string name): bool {
+    let current = response.header(name);
+    return current == null || isDataValue(request, name, current);
+}
+
+func isDataValue(any request, string name, any current): bool {
+    let noted = request.contains("_dataHeaders") ? (request["_dataHeaders"] as dict<string, any>) : {};
+    string lower = name.lower();
+    return noted.contains(lower) && (!(noted[lower] instanceof string) || noted[lower] == current);
 }
 
 func cspMentionsNonce(dict<string, any> csp): bool {
@@ -93,6 +235,49 @@ func cspMentionsNonce(dict<string, any> csp): bool {
         }
     }
     return false;
+}
+
+/* The policy is read once at setup, so later changes to the caller's dict have no effect. */
+func copyCsp(dict<string, any> csp): dict<string, any> {
+    dict<string, any> out = {};
+    for (key in csp.keys()) {
+        out[key as string] = (csp[key] as list<any>).copy();
+    }
+    return out;
+}
+
+/* Split at each nonce so a request joins the parts with its own nonce. */
+func cacheCsp(SecurityConfig cfg, dict<string, any> csp): void {
+    list<string> parts = [];
+    string current = "";
+    bool first = true;
+    for (key in csp.keys()) {
+        let values = csp[key] as list<any>;
+        if (values.length() == 0) {
+            continue;
+        }
+        current = current + (first ? "" : "; ") + camelToKebab(key as string) + " ";
+        first = false;
+        bool firstValue = true;
+        for (v in values) {
+            string s = v as string;
+            current = current + (firstValue ? "" : " ");
+            firstValue = false;
+            if (s == "'nonce'") {
+                parts.push(current + "'nonce-");
+                current = "'";
+            } else {
+                current = current + s;
+            }
+        }
+    }
+    parts.push(current);
+    cfg.cspStatic = formatCsp(csp, "");
+    cfg.cspParts = parts;
+}
+
+func renderCsp(SecurityConfig cfg, string nonce): string {
+    return nonce == "" ? cfg.cspStatic : cfg.cspParts.join(nonce);
 }
 
 func formatCsp(dict<string, any> csp, string nonce): string {

@@ -342,7 +342,7 @@ deployment sets a real value in the environment:
 
 <!-- doctest:file .env -->
 ```text
-CSRF_SECRET=example-only-csrf-secret
+CSRF_SECRET=example-only-csrf-secret-0123456789
 ```
 
 <!-- doctest:run -->
@@ -521,5 +521,8 @@ response view for its success responses. `@ApiResponse` schemas for error
 statuses, such as `errors.Problem`, stay ungrouped because error bodies are not
 filtered. Method write contexts override controller defaults. Nested and inherited fields
 follow the same contract. Resource read/write contexts are also represented,
-and resource PATCH request fields are optional. See
+and resource PATCH request fields are optional. The full component schema
+named after a class that tags any field with `@Groups` leaves out its fields
+without `@Groups`, as every group view does. A handler without `@Groups` that
+returns such a class still sends those fields, so give it a group set. See
 [Serialization groups](07-serialization-groups.md) for a complete example.

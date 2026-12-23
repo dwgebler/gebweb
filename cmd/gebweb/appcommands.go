@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -404,7 +406,7 @@ func runConfig(args []string) int {
 	}
 	for i := 0; i+1 < len(sections.Content); i += 2 {
 		name := sections.Content[i].Value
-		maskConfigNode(sections.Content[i+1], secretLikeKey(name))
+		maskConfigNode(sections.Content[i+1], configMaskKey(name), webhookKey(name))
 		if asJSON {
 			continue
 		}
@@ -448,22 +450,85 @@ func mappingValue(n *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
+var configMaskWords = []string{"key", "secret", "token", "password", "passwd", "passcode", "passphrase", "credential", "authorization"}
+
+// configMaskWholeWords are masked only as a whole word of the name, so "bypass" or "compass" stay visible.
+var configMaskWholeWords = []string{"pass", "pwd"}
+
+var nameWordBoundary = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+
+// configMaskKey matches key names whose values gebweb config hides, ignoring case, '_' and '-'.
+func configMaskKey(key string) bool {
+	norm := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(key))
+	for _, word := range configMaskWords {
+		if strings.Contains(norm, word) {
+			return true
+		}
+	}
+	for _, part := range strings.FieldsFunc(strings.ToLower(nameWordBoundary.ReplaceAllString(key, "${1}_${2}")), func(r rune) bool {
+		return r == '_' || r == '-' || r == '.'
+	}) {
+		for _, word := range configMaskWholeWords {
+			if part == word {
+				return true
+			}
+		}
+	}
+	return secretLikeKey(key)
+}
+
+// privateKeyPEM matches a PEM private key, whatever key it is stored under.
+func privateKeyPEM(value string) bool {
+	return strings.HasPrefix(strings.TrimSpace(value), "-----BEGIN") && strings.Contains(value, "PRIVATE KEY")
+}
+
 // maskConfigNode replaces every scalar under a secret-looking key; null and empty values stay visible.
-func maskConfigNode(n *yaml.Node, secret bool) {
+func maskConfigNode(n *yaml.Node, secret, webhook bool) {
 	switch n.Kind {
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			maskConfigNode(n.Content[i+1], secret || secretLikeKey(n.Content[i].Value))
+			key := n.Content[i].Value
+			maskConfigNode(n.Content[i+1], secret || configMaskKey(key), webhook || webhookKey(key))
 		}
 	case yaml.SequenceNode:
 		for _, c := range n.Content {
-			maskConfigNode(c, secret)
+			maskConfigNode(c, secret, webhook)
 		}
 	case yaml.ScalarNode:
-		if secret && n.Tag != "!!null" && n.Value != "" {
+		if (secret && n.Tag != "!!null" && n.Value != "") || privateKeyPEM(n.Value) {
 			n.Value, n.Tag = "xxxxx", "!!str"
+		} else if n.Tag != "!!null" && strings.Contains(n.Value, "://") {
+			n.Value = maskWebhookURL(n.Value, webhook)
 		}
 	}
+}
+
+func webhookKey(key string) bool {
+	return strings.Contains(strings.ToLower(key), "webhook")
+}
+
+// maskWebhookURL keeps only the scheme and host of a webhook URL, whose path or query is usually its secret.
+func maskWebhookURL(raw string, webhook bool) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		if webhook {
+			return "xxxxx"
+		}
+		return raw
+	}
+	host := strings.ToLower(u.Hostname())
+	if !webhook && !strings.HasPrefix(host, "hooks.") && !strings.Contains(strings.ToLower(u.Path), "webhook") {
+		return raw
+	}
+	out := u.Scheme + "://"
+	if u.User != nil {
+		out += "xxxxx@"
+	}
+	out += u.Host
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		out += "/xxxxx"
+	}
+	return out
 }
 
 func annotateConfigNode(n *yaml.Node, path string, markers map[string]string) {

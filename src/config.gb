@@ -70,10 +70,14 @@ export func loadEnvironment(string dir = ".", list<string> args = []): list<stri
         loaded.push(file);
     }
     if (!ignored.isEmpty()) {
-        io.stderrPrintln("gebweb: ignoring " + ENV_VAR_NAME + " in " + ignored.join(", ") + "; set it in the real environment or pass --dev");
+        io.stderrPrintln(
+            "gebweb: ignoring " + ENV_VAR_NAME + " in " + ignored.join(", ") + "; set it in the real environment or pass --dev"
+        );
     }
     if (!loaded.isEmpty() && currentEnv() == "prod") {
-        io.stderrPrintln("gebweb: the prod environment loaded " + loaded.join(", ") + "; production should use the real environment");
+        io.stderrPrintln(
+            "gebweb: the prod environment loaded " + loaded.join(", ") + "; production should use the real environment"
+        );
     }
     return loaded;
 }
@@ -368,11 +372,16 @@ func maskBareDatabaseUrl(string raw): string {
     if (raw.startsWith("sqlite:")) {
         return maskPasswordParameter(raw);
     }
-    if (raw.containsIgnoreCase("password")) {
+    if (raw.containsIgnoreCase("password") || hasPwdParameter(raw)) {
         return "xxxxx";
     }
     int at = raw.lastIndexOf("@");
     return at < 0 ? raw : "xxxxx" + raw.substring(at, raw.length());
+}
+
+/** True when a connection string sets `pwd=`, the short password key some drivers take. */
+export func hasPwdParameter(string text): bool {
+    return text.lower().matchesRegex("(^|[\\s;?&])pwd=");
 }
 
 func maskPasswordParameter(string text): string {
@@ -387,7 +396,9 @@ func maskPasswordParameter(string text): string {
         try {
             decoded = url.decode(key);
         } catch (Error e) {}
-        params.push(decoded.equalsIgnoreCase("password") ? key + "=xxxxx" : param);
+        params.push(
+            decoded.equalsIgnoreCase("password") || decoded.equalsIgnoreCase("pwd") ? key + "=xxxxx" : param
+        );
     }
     return text.substring(0, query + 1) + params.join("&");
 }
@@ -566,9 +577,10 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
         },
         "security": {
             "priority": "int",
-            "csp": "dict",
+            "routes": "dict",
+            "csp": "bool|dict",
             "cspReportOnly": "bool",
-            "hsts": "dict",
+            "hsts": "bool|dict",
             "frameOptions": "string",
             "referrerPolicy": "string",
             "contentTypeOptions": "bool",
@@ -589,6 +601,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "hooks": "dict",
             "maxBodyBytes": "int",
             "maxScanBytes": "int",
+            "maxScanValues": "int",
             "message": "string",
             "mode": "string",
             "protocol": "dict",
@@ -614,6 +627,9 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "maxConcurrent": "int",
             "queueSize": "int",
             "onOverload": "string",
+            "maxConnections": "int",
+            "maxStreams": "int",
+            "maxBodyValues": "int",
             "readHeaderTimeoutMs": "int",
             "readBodyTimeoutMs": "int",
             "idleTimeoutMs": "int",
@@ -680,6 +696,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "challenge": "string",
             "defaultScheme": "string",
             "loginPath": "string",
+            "rateLimit": "bool|dict",
         },
         "permissions": {"extractor": "string"},
         "roleExtractor": {"extractor": "string"},
@@ -698,6 +715,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
         "auth_flows": {
             "provider": "string",
             "routes": "bool|dict",
+            "rateLimit": "bool|dict",
             "connection": "string",
             "secret": "string",
             "issuer": "string",
@@ -711,6 +729,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "lockoutWindow": "int",
             "lockoutSeconds": "int",
             "ipMaxFailures": "int",
+            "maxPendingResets": "int",
             "totpAlgorithm": "string",
             "totpDigits": "int",
             "totpPeriod": "int",
@@ -722,8 +741,14 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "verifyMailTemplate": "string",
             "resetMailTemplate": "string",
         },
-        "ops": {"livenessPath": "string", "readinessPath": "string", "path": "string"},
-        "metrics": {"path": "string"},
+        "ops": {
+            "livenessPath": "string",
+            "readinessPath": "string",
+            "path": "string",
+            "token": "string",
+            "allowIps": "list",
+        },
+        "metrics": {"path": "string", "token": "string", "allowIps": "list"},
         "views": {"dir": "string", "reload": "bool"},
         "staticAssets": {
             "dir": "string",
@@ -740,7 +765,13 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "cookieOptions": "dict",
             "ttlSeconds": "int",
         },
-        "profilerBar": {"priority": "int"},
+        "profiler": {
+            "bar": "bool",
+            "keep": "int",
+            "allowIps": "list",
+            "token": "string",
+            "mask": "list",
+        },
         "jwks": {"keys": "list|dict", "path": "string"},
         "signedUrls": {"keys": "string|list", "publicBaseUrl": "string"},
         "webhooks": {
@@ -749,6 +780,7 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
             "timestampHeader": "string",
             "timestampSkewSeconds": "int",
             "maxAttempts": "int",
+            "allowPrivateNetworks": "bool",
         },
         "secrets": {"file": "string", "keyFile": "string"},
         "logger": loggerSchema(),
@@ -1338,13 +1370,54 @@ func containsMarker(dict<string, any> spec): bool {
 }
 
 /* Load-time checks beyond key types, skipped where a % marker defers the value. */
+/** Keys a per-route entry may set, with the value kinds each accepts. */
+const SECURITY_ROUTE_KEYS = {
+    "csp": "bool, dict or null",
+    "cspReportOnly": "bool or null",
+    "hsts": "bool, dict or null",
+    "frameOptions": "string, false or null",
+    "referrerPolicy": "string, false or null",
+    "contentTypeOptions": "bool or null",
+};
+
+/** Throws a ValueError naming `where` unless `entry` is a valid per-route entry. */
+export func validateSecurityRouteEntry(any entry, string where): void {
+    if (!(entry instanceof dict)) {
+        throw ValueError("${where} must be a mapping of security keys");
+    }
+    for (key, value in entry as dict<any, any>) {
+        if (!(key instanceof string) || !SECURITY_ROUTE_KEYS.contains(key as string)) {
+            throw ValueError("${where}: unknown key ${key} (known: ${SECURITY_ROUTE_KEYS.keys().join(", ")})");
+        }
+        string name = key as string;
+        bool ok = value == null;
+        if (name == "csp" || name == "hsts") {
+            ok = ok || value instanceof bool || value instanceof dict;
+        } else if (name == "frameOptions" || name == "referrerPolicy") {
+            ok = ok || value instanceof string || value == false;
+        } else {
+            ok = ok || value instanceof bool;
+        }
+        if (!ok) {
+            throw ValueError("${where}: ${name} must be ${SECURITY_ROUTE_KEYS[name]}");
+        }
+    }
+}
+
 func validateSectionValues(string name, any section, string filePath): void {
     if (!(section instanceof dict)) {
         return;
     }
     let spec = section as dict<string, any>;
     string where = "gebweb config: section " + name + " of " + filePath;
-    if (name == "logger") {
+    if (name == "security" && spec.get("routes") instanceof dict) {
+        for (prefix, entry in spec["routes"] as dict<any, any>) {
+            if (!(prefix instanceof string) || !(prefix as string).startsWith("/")) {
+                throw ValueError(where + ": routes key ${prefix} must be a path prefix starting with /");
+            }
+            validateSecurityRouteEntry(entry, where + ": routes[${prefix}]");
+        }
+    } else if (name == "logger") {
         validateLoggerSection(where, spec);
     } else if (name == "cache") {
         checkDriverKeys(where, spec, {"memory": ["capacity"], "redis": ["client"]}, "memory");

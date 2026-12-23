@@ -46,7 +46,13 @@ class AccountController extends gebweb.Controller {
     @Post("/note")
     @CsrfExempt
     func note(gebweb.Request request): dict<string, any> {
-        return gebweb.flash(hardenedApp, request.toDict(), {"status": 303, "headers": {"Location": "/"}, "body": ""}, "ok", "saved");
+        return gebweb.flash(
+            hardenedApp,
+            request.toDict(),
+            {"status": 303, "headers": {"Location": "/"}, "body": ""},
+            "ok",
+            "saved"
+        );
     }
 
     @Post("/login")
@@ -54,7 +60,13 @@ class AccountController extends gebweb.Controller {
     func login(gebweb.Request request): dict<string, any> {
         let store = hardenedStore;
         let response = {"status": 303, "headers": {"Location": "/"}, "body": ""};
-        return wsess.regenerate(store, response, {"user": "ada"}, gebweb.sessionCookieOptions(hardenedApp, request), request.toDict());
+        return wsess.regenerate(
+            store,
+            response,
+            {"user": "ada"},
+            gebweb.sessionCookieOptions(hardenedApp, request),
+            request.toDict()
+        );
     }
 
     @Post("/logout")
@@ -89,7 +101,9 @@ func setCookies(dict<string, any> response): list<string> {
     if (raw == null) {
         return [];
     }
-    return (raw instanceof list ? raw as list<any> : [raw]).map(func(any v): string { return v as string; });
+    return (raw instanceof list ? raw as list<any> : [raw]).map(
+        func(any v): string { return v as string; }
+    );
 }
 
 func sidPair(list<string> cookies): string {
@@ -157,13 +171,19 @@ class SessionHardeningTest extends test.Test {
         let data = this.store.load({"headers": {"Cookie": sidPair(setCookies(response))}}) as dict<string, any>;
         this.assertFalse(data.contains("_oldInput"));
         this.assertTrue((data["_errors"] as dict<string, any>).contains("email"));
-        this.assertTrue(io.readText(this.tmpdir + "/" + (io.listDir(this.tmpdir)[0] as string)).length() < 1024);
+        this.assertTrue(
+            io.readText(this.tmpdir + "/" + (io.listDir(this.tmpdir)[0] as string)).length() < 1024
+        );
     }
 
     @test
     func existingSessionKeepsCappedOldInputWithoutSecrets(): void {
         string cookie = this.existingSession();
-        let response = sendForm("/account", "email=nope&password=hunter2&api_token=t&note=hello&big=" + "y".repeat(5000), {"Cookie": cookie});
+        let response = sendForm(
+            "/account",
+            "email=nope&password=hunter2&api_token=t&note=hello&big=" + "y".repeat(5000),
+            {"Cookie": cookie}
+        );
         let next = {"headers": {"Cookie": sidPair(setCookies(response))}};
         let old = formsmod.currentOldInput(this.store, next);
         this.assertEquals("nope", old["email"]);
@@ -267,10 +287,14 @@ class SessionHardeningTest extends test.Test {
     @test
     func rehydrationIgnoresCrossOriginReferer(): void {
         for (referer in ["https://evil.test/phish", "//evil.test/x", "/\\evil.test", "http://app.test.evil.test/", "https://app.test/x"]) {
-            let response = sendForm("/account", "email=nope&password=p&note=n", {"Referer": referer});
+            let response = sendForm("/account", "email=nope&password=p&note=n", {
+                "Referer": referer,
+            });
             this.assertEquals("/account", (response["headers"] as dict<string, any>)["Location"]);
         }
-        let same = sendForm("/account", "email=nope&password=p&note=n", {"Referer": "http://app.test/signup?step=2#top"});
+        let same = sendForm("/account", "email=nope&password=p&note=n", {
+            "Referer": "http://app.test/signup?step=2#top",
+        });
         this.assertEquals("/signup?step=2", (same["headers"] as dict<string, any>)["Location"]);
         let local = sendForm("/account", "email=nope&password=p&note=n", {"Referer": "/signup"});
         this.assertEquals("/signup", (local["headers"] as dict<string, any>)["Location"]);
@@ -279,12 +303,26 @@ class SessionHardeningTest extends test.Test {
     @test
     func backOnlyFollowsSameOriginReferer(): void {
         let client = gebweb.TestClient(hardenedApp);
-        this.assertEquals("/home", client.request("GET", "/back", null, {"Referer": "https://evil.test/"}).headers["Location"]);
-        this.assertEquals("/home", client.request("GET", "/back", null, {"Referer": "//evil.test/"}).headers["Location"]);
-        this.assertEquals("/list", client.request("GET", "/back", null, {"Referer": "/list"}).headers["Location"]);
+        this.assertEquals(
+            "/home",
+            client.request("GET", "/back", null, {"Referer": "https://evil.test/"}).headers["Location"]
+        );
+        this.assertEquals(
+            "/home",
+            client.request("GET", "/back", null, {"Referer": "//evil.test/"}).headers["Location"]
+        );
+        this.assertEquals(
+            "/list",
+            client.request("GET", "/back", null, {"Referer": "/list"}).headers["Location"]
+        );
         let dispatched = (gebweb.dispatcher(hardenedApp))({
-            "method": "GET", "path": "/back", "query": "", "scheme": "https", "host": "app.test:8443",
-            "headers": {"Referer": "https://app.test:8443/items?page=3"}, "body": "",
+            "method": "GET",
+            "path": "/back",
+            "query": "",
+            "scheme": "https",
+            "host": "app.test:8443",
+            "headers": {"Referer": "https://app.test:8443/items?page=3"},
+            "body": "",
         }) as dict<string, any>;
         this.assertEquals("/items?page=3", (dispatched["headers"] as dict<string, any>)["Location"]);
     }

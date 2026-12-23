@@ -107,7 +107,10 @@ class LostClaimHandler {
     @Job("lost-claim")
     func run(jobsmod.Job job): void {
         let cfg = (job.app as gebweb.GebwebApp).jobConfig as jobsmod.JobConfig;
-        cfg.conn.exec("UPDATE " + cfg.engine.prefix + "_items SET status = 'failed', claim_token = 'replacement', last_error = 'replacement outcome' WHERE id = ?", job.id);
+        cfg.conn.exec(
+            "UPDATE " + cfg.engine.prefix + "_items SET status = 'failed', claim_token = 'replacement', last_error = 'replacement outcome' WHERE id = ?",
+            job.id
+        );
     }
 }
 
@@ -139,8 +142,19 @@ class JobsTest extends test.Test {
     func seedAbandoned(jobsmod.JobConfig cfg, string id, string name, int attempts, int maximum): void {
         jobsmod.open(cfg);
         let generated = cfg.engine.enqueue(name, {});
-        cfg.conn.exec("UPDATE " + cfg.engine.prefix + "_items SET id = ?, status = 'running', attempts = ?, sequence = ?, max_attempts = ?, retry_json = '{\"backoffMs\":[0]}', claim_token = 'lost', owner = 'dead', lease_until_ms = 1 WHERE id = ?", id, attempts, attempts, maximum, generated);
-        cfg.conn.exec("INSERT INTO " + cfg.engine.prefix + "_attempts (job_id, sequence, token, owner, started_at_ms, outcome) VALUES (?, ?, 'lost', 'dead', 1, 'running')", id, attempts);
+        cfg.conn.exec(
+            "UPDATE " + cfg.engine.prefix + "_items SET id = ?, status = 'running', attempts = ?, sequence = ?, max_attempts = ?, retry_json = '{\"backoffMs\":[0]}', claim_token = 'lost', owner = 'dead', lease_until_ms = 1 WHERE id = ?",
+            id,
+            attempts,
+            attempts,
+            maximum,
+            generated
+        );
+        cfg.conn.exec(
+            "INSERT INTO " + cfg.engine.prefix + "_attempts (job_id, sequence, token, owner, started_at_ms, outcome) VALUES (?, ?, 'lost', 'dead', 1, 'running')",
+            id,
+            attempts
+        );
     }
 
     @test
@@ -167,7 +181,9 @@ class JobsTest extends test.Test {
         gebweb.runWorker(app, {"drainOnce": true});
 
         let recovered = jobsmod.get(cfg, "policy-orphan") as dict<string, any>;
-        if (recovered["status"] != "completed") { io.stderrPrintln("recovery state: " + (recovered as string)); }
+        if (recovered["status"] != "completed") {
+            io.stderrPrintln("recovery state: " + (recovered as string));
+        }
         this.assertEquals("completed", recovered["status"]);
         this.assertEquals(1, _scratch["counter"]);
     }
@@ -180,7 +196,11 @@ class JobsTest extends test.Test {
         _scratch["delays"] = [];
         let app = gebweb.app([]);
         let conn = db.connect("sqlite", ":memory:");
-        gebweb.useJobs(app, conn, {"pollIntervalMs": 1, "maxAttempts": 5, "backoffMs": [0, 0, 0, 0, 0]});
+        gebweb.useJobs(app, conn, {
+            "pollIntervalMs": 1,
+            "maxAttempts": 5,
+            "backoffMs": [0, 0, 0, 0, 0],
+        });
         return app;
     }
 
@@ -418,13 +438,17 @@ class JobsTest extends test.Test {
     @test
     func explicitMigrationPreservesOlderSchemaWithoutSilentAlter(): void {
         let conn = db.connect("sqlite", ":memory:");
-        conn.exec("CREATE TABLE gebweb_jobs (id TEXT PRIMARY KEY, name TEXT NOT NULL, " +
-            "payload_json TEXT NOT NULL, run_at TEXT NOT NULL, attempts INTEGER, status TEXT, " +
-            "locked_at TEXT, locked_by TEXT, created_at TEXT, last_error TEXT)");
-        conn.exec("INSERT INTO gebweb_jobs (id, name, payload_json, run_at, attempts, status, created_at) VALUES ('legacy', 'greet', '{}', '2024-01-01T00:00:00Z', 0, 'pending', '2024-01-01T00:00:00Z')");
+        conn.exec("CREATE TABLE gebweb_jobs (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+            + "payload_json TEXT NOT NULL, run_at TEXT NOT NULL, attempts INTEGER, status TEXT, "
+            + "locked_at TEXT, locked_by TEXT, created_at TEXT, last_error TEXT)");
+        conn.exec(
+            "INSERT INTO gebweb_jobs (id, name, payload_json, run_at, attempts, status, created_at) VALUES ('legacy', 'greet', '{}', '2024-01-01T00:00:00Z', 0, 'pending', '2024-01-01T00:00:00Z')"
+        );
         let app = gebweb.app([]);
         gebweb.useJobs(app, conn, {});
-        this.assertThrows(func(): void { gebweb.enqueue(app, "greet", {}); }, "existing job table requires explicit migrateJobs");
+        this.assertThrows(func(): void {
+            gebweb.enqueue(app, "greet", {});
+        }, "existing job table requires explicit migrateJobs");
         this.assertEquals(0, jobsmod.migrate(conn).invalid);
         jobsmod.migrate(conn, {"dryRun": false, "stopped": true});
         gebweb.useJobs(app, conn, {});
@@ -438,23 +462,29 @@ class JobsTest extends test.Test {
     @test
     func emptyLegacyTableDoesNotBlockStartup(): void {
         let conn = db.connect("sqlite", ":memory:");
-        conn.exec("CREATE TABLE gebweb_jobs (id TEXT PRIMARY KEY, name TEXT NOT NULL, " +
-            "payload_json TEXT NOT NULL, run_at TEXT NOT NULL, attempts INTEGER, status TEXT, " +
-            "locked_at TEXT, locked_by TEXT, created_at TEXT, last_error TEXT)");
+        conn.exec("CREATE TABLE gebweb_jobs (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+            + "payload_json TEXT NOT NULL, run_at TEXT NOT NULL, attempts INTEGER, status TEXT, "
+            + "locked_at TEXT, locked_by TEXT, created_at TEXT, last_error TEXT)");
         let app = gebweb.app([]);
 
         gebweb.useJobs(app, conn, {});
 
         let id = gebweb.enqueue(app, "greet", {"name": "X"}, {});
-        this.assertEquals("pending", (jobsmod.get(app.jobConfig as jobsmod.JobConfig, id) as dict<string, any>)["status"]);
+        this.assertEquals(
+            "pending",
+            (jobsmod.get(app.jobConfig as jobsmod.JobConfig, id) as dict<string, any>)["status"]
+        );
     }
 
     @test
     func unknownRetryBackoffIsRejectedAtRegistration(): void {
         let app = this.newApp();
         bool rejected = false;
-        try { gebweb.registerJobHandlers(app, [MistypedRetryHandler()]); }
-        catch (ValueError e) { rejected = e.message.contains("unknown retry backoff"); }
+        try {
+            gebweb.registerJobHandlers(app, [MistypedRetryHandler()]);
+        } catch (ValueError e) {
+            rejected = e.message.contains("unknown retry backoff");
+        }
         this.assertTrue(rejected);
     }
 

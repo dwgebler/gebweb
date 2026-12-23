@@ -13,6 +13,7 @@ import gebweb.auth as authmod;
 import gebweb.decorators as deco;
 import gebweb.errors as errs;
 import gebweb.request as reqmod;
+import gebweb.profiling as profilingmod;
 
 /* A registered policy method. `instance` stays `any` because the policy class
  * is application-defined; `method` is the bound callable for the action. */
@@ -76,12 +77,20 @@ func resolveUser(any app, any request): any {
  * Returns the user on success. */
 export func authorize(any app, any request, string action, any subject): any {
     any user = resolveUser(app, request);
-    let entry = policyEntry(app, reflect.className(subject) as string, action);
+    string typeName = reflect.className(subject) as string;
+    let entry = policyEntry(app, typeName, action);
     if (entry == null) {
+        if (request != null && request.contains("_profile")) {
+            profilingmod.noteDecision(request, "authorize", action, typeName, false, "no policy");
+        }
         throw forbidden();
     }
     let m = (entry as PolicyEntry).method;
-    if (!(m(user, subject) as bool)) {
+    bool granted = m(user, subject) as bool;
+    if (request != null && request.contains("_profile")) {
+        profilingmod.noteDecision(request, "authorize", action, typeName, granted);
+    }
+    if (!granted) {
         throw forbidden();
     }
     return user;
@@ -91,13 +100,18 @@ export func authorize(any app, any request, string action, any subject): any {
  * action) instead of denying. For auto-wired enforcement (e.g. @ApiResource):
  * an action is gated only when the resource's policy opts into it. */
 export func authorizeIfPolicy(any app, any request, string action, any subject): void {
-    let entry = policyEntry(app, reflect.className(subject) as string, action);
+    string typeName = reflect.className(subject) as string;
+    let entry = policyEntry(app, typeName, action);
     if (entry == null) {
         return;
     }
     any user = resolveUser(app, request);
     let m = (entry as PolicyEntry).method;
-    if (!(m(user, subject) as bool)) {
+    bool granted = m(user, subject) as bool;
+    if (request != null && request.contains("_profile")) {
+        profilingmod.noteDecision(request, "authorize", action, typeName, granted);
+    }
+    if (!granted) {
         throw forbidden();
     }
 }
@@ -131,7 +145,17 @@ export func filterAuthorized(any app, any request, string action, list<any> subj
             resolved = true;
         }
         let m = (entry as PolicyEntry).method;
-        if (m(user, subject) as bool) {
+        bool granted = m(user, subject) as bool;
+        if (request != null && request.contains("_profile")) {
+            profilingmod.noteDecision(
+                request,
+                "filter",
+                action,
+                reflect.className(subject) as string,
+                granted
+            );
+        }
+        if (granted) {
             out.push(subject);
         }
     }
@@ -141,28 +165,34 @@ export func filterAuthorized(any app, any request, string action, list<any> subj
 /* True when a policy covers (subject type, action) and grants it. Never throws;
  * use for conditional logic (e.g. hiding a UI action). */
 export func can(any app, any request, string action, any subject): bool {
-    let entry = policyEntry(app, reflect.className(subject) as string, action);
+    string typeName = reflect.className(subject) as string;
+    let entry = policyEntry(app, typeName, action);
     if (entry == null) {
+        if (request != null && request.contains("_profile")) {
+            profilingmod.noteDecision(request, "can", action, typeName, false, "no policy");
+        }
         return false;
     }
     any user = resolveUser(app, request);
     let m = (entry as PolicyEntry).method;
-    return m(user, subject) as bool;
+    bool granted = m(user, subject) as bool;
+    if (request != null && request.contains("_profile")) {
+        profilingmod.noteDecision(request, "can", action, typeName, granted);
+    }
+    return granted;
 }
 
-/* The @Can("action", "Type") checks declared on a handler (and its controller
- * class), as {action, type} dicts. */
+/* The @Can("action", "Type") checks declared on a handler and on the nearest
+ * class of its controller's chain that declares one, as {action, type} dicts. */
 export func canChecksFor(any controllerClass, any handler): list<dict<string, string>> {
     list<dict<string, string>> out = [];
-    appendCanChecks(out, handler);
-    if (controllerClass != null) {
-        appendCanChecks(out, controllerClass);
-    }
+    appendCanChecks(out, handler == null ? [] : deco.decoratorsOf(handler));
+    appendCanChecks(out, authmod.nearestGateDecorators(controllerClass, handler, "Can"));
     return out;
 }
 
-func appendCanChecks(list<dict<string, string>> out, any target): void {
-    for (d in deco.decoratorsOf(target)) {
+func appendCanChecks(list<dict<string, string>> out, list<dict<string, any>> decorators): void {
+    for (d in decorators) {
         if ((d["name"] as string) == "Can") {
             let args = d["args"] as list<any>;
             if (args.length() >= 2) {

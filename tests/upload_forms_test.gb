@@ -26,7 +26,14 @@ class DocumentController {
     @Post("")
     func upload(DocumentUpload meta, dict<string, uploads.UploadedFile> files): dict<string, any> {
         let doc = files["doc"];
-        return {"title": meta.title, "pages": meta.pages, "public": meta.public, "file": doc.filename, "size": doc.size(), "hex": doc.bytes().toHex()};
+        return {
+            "title": meta.title,
+            "pages": meta.pages,
+            "public": meta.public,
+            "file": doc.filename,
+            "size": doc.size(),
+            "hex": doc.bytes().toHex(),
+        };
     }
 }
 
@@ -35,15 +42,29 @@ class UploadFormsTest extends test.Test {
     func textFieldsBindToTheDtoBesideTheFiles(): void {
         let client = gebweb.TestClient(gebweb.app([DocumentController]));
 
-        let r = client.multipart("/documents", {
-            "title": "Report",
-            "pages": "12",
-            "public": "yes",
-            "doc": {"filename": "r.txt", "contentType": "text/plain", "content": "hello"},
-        }, {});
+        let r = client.multipart(
+            "/documents",
+            {
+                "title": "Report",
+                "pages": "12",
+                "public": "yes",
+                "doc": {"filename": "r.txt", "contentType": "text/plain", "content": "hello"},
+            },
+            {}
+        );
 
         r.assertStatus(200);
-        this.assertEquals({"file": "r.txt", "hex": "68656c6c6f", "pages": 12, "public": true, "size": 5, "title": "Report"}, r.json());
+        this.assertEquals(
+            {
+                "file": "r.txt",
+                "hex": "68656c6c6f",
+                "pages": 12,
+                "public": true,
+                "size": 5,
+                "title": "Report",
+            },
+            r.json()
+        );
     }
 
     @test
@@ -51,8 +72,16 @@ class UploadFormsTest extends test.Test {
         let client = gebweb.TestClient(gebweb.app([DocumentController]));
         let file = {"filename": "r.txt", "content": "x"};
 
-        let blank = client.multipart("/documents", {"title": " ", "pages": "1", "public": "no", "doc": file}, {});
-        let badInt = client.multipart("/documents", {"title": "T", "pages": "many", "public": "no", "doc": file}, {});
+        let blank = client.multipart(
+            "/documents",
+            {"title": " ", "pages": "1", "public": "no", "doc": file},
+            {}
+        );
+        let badInt = client.multipart(
+            "/documents",
+            {"title": "T", "pages": "many", "public": "no", "doc": file},
+            {}
+        );
 
         this.assertEquals(422, blank.status);
         this.assertEquals(400, badInt.status);
@@ -64,7 +93,11 @@ class UploadFormsTest extends test.Test {
         let client = gebweb.TestClient(gebweb.app([DocumentController]));
         let file = {"filename": "r.txt", "content": "x"};
 
-        let ticked = client.multipart("/documents", {"title": "T", "pages": "1", "public": "on", "doc": file}, {});
+        let ticked = client.multipart(
+            "/documents",
+            {"title": "T", "pages": "1", "public": "on", "doc": file},
+            {}
+        );
         let unticked = client.multipart("/documents", {"title": "T", "pages": "1", "doc": file}, {});
 
         this.assertEquals(true, ticked.json()["public"]);
@@ -76,7 +109,16 @@ class UploadFormsTest extends test.Test {
         let client = gebweb.TestClient(gebweb.app([DocumentController]));
         let png = bytes.fromHex("89504e470d0a1a0aff00");
 
-        let r = client.multipart("/documents", {"title": "Logo", "pages": "1", "public": "no", "doc": {"filename": "logo.png", "contentType": "image/png", "content": png}}, {});
+        let r = client.multipart(
+            "/documents",
+            {
+                "title": "Logo",
+                "pages": "1",
+                "public": "no",
+                "doc": {"filename": "logo.png", "contentType": "image/png", "content": png},
+            },
+            {}
+        );
 
         r.assertStatus(200);
         this.assertEquals("89504e470d0a1a0aff00", r.json()["hex"]);
@@ -86,12 +128,17 @@ class UploadFormsTest extends test.Test {
     @test
     func csrfProtectedUploadFormAcceptsTheHiddenField(): void {
         let app = gebweb.app([DocumentController]);
-        gebweb.useCsrf(app, {"secret": "upload-forms-test-secret-value"});
+        gebweb.useCsrf(app, {"secret": "upload-forms-test-secret-value-0123"});
         let client = gebweb.TestClient(app);
         let issued = client.get("/documents").headers["Set-Cookie"];
         let cookie = ((issued instanceof list ? (issued as list<any>)[0] : issued) as string).split(";")[0];
         string token = cookie.substring("geb_csrf=".length());
-        let fields = {"title": "T", "pages": "1", "public": "no", "doc": {"filename": "r.txt", "content": "x"}};
+        let fields = {
+            "title": "T",
+            "pages": "1",
+            "public": "no",
+            "doc": {"filename": "r.txt", "content": "x"},
+        };
 
         let missing = client.multipart("/documents", fields, {"Cookie": cookie});
         fields["_csrf"] = token;

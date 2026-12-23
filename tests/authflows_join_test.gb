@@ -23,7 +23,10 @@ func chainNames(gebweb.GebwebApp app): list<string> {
 func resetToken(gebweb.GebwebApp app): string {
     let mailer = gebweb.mailer(app) as gebweb.MemoryMailer;
     string body = mailer.sent[mailer.sent.length() - 1]["body"] as string;
-    string link = body.substring(body.indexOf("href=\"") + 6, body.indexOf("\">")).replace("&amp;", "&");
+    string link = body.substring(body.indexOf("href=\"") + 6, body.indexOf("\">")).replace(
+        "&amp;",
+        "&"
+    );
     return link.substring(link.indexOf("token=") + 6, link.indexOf("&expires="));
 }
 
@@ -83,6 +86,7 @@ class AuthFlowsJoinTest extends test.Test {
 
         this.assertEquals(200, this.login(client, "ada@example.test"));
         gebweb.authFlows(app).requestPasswordReset("ada@example.test");
+        gebweb.authFlows(app).drain();
         this.assertTrue(gebweb.authFlows(app).resetPassword(resetToken(app), "a new passphrase"));
         this.assertEquals(401, client.get("/me").status);
         this.assertEquals(401, this.login(client, "ada@example.test"));
@@ -114,7 +118,10 @@ class AuthFlowsJoinTest extends test.Test {
         let client = gebweb.TestClient(app, {"cookieJar": true});
         this.seed(app);
         this.assertEquals(["authFlows", "apiKey"], chainNames(app));
-        this.assertEquals(200, client.request("GET", "/gate", null, {"X-API-Key": "key-org"}).status);
+        this.assertEquals(
+            200,
+            client.request("GET", "/gate", null, {"X-API-Key": "key-org"}).status
+        );
         this.assertEquals(200, this.login(client, "ada@example.test"));
         this.assertEquals("ada@example.test", client.get("/me").json()["email"]);
     }
@@ -140,7 +147,10 @@ class AuthFlowsJoinTest extends test.Test {
         let client = gebweb.TestClient(app, {"cookieJar": true});
         this.seed(app);
         this.assertEquals(["apiKey", "authFlows"], chainNames(app));
-        this.assertEquals(200, client.request("GET", "/gate", null, {"X-API-Key": "key-org"}).status);
+        this.assertEquals(
+            200,
+            client.request("GET", "/gate", null, {"X-API-Key": "key-org"}).status
+        );
         this.assertEquals(200, this.login(client, "ada@example.test"));
         this.assertEquals("ada@example.test", client.get("/me").json()["email"]);
 
@@ -159,6 +169,21 @@ class AuthFlowsJoinTest extends test.Test {
         } catch (Error error) {
             message = error.message;
         }
-        this.assertContains(message, "the auth section needs at least one of authenticators, apiKey, session or jwt");
+        this.assertContains(
+            message,
+            "the auth section needs at least one of authenticators, apiKey, session or jwt"
+        );
+    }
+
+    @test
+    func theSectionSetsMaxPendingResets(): void {
+        let app = this.configured(this.flowsYaml() + "  maxPendingResets: 3\n");
+
+        let flows = gebweb.authFlows(app);
+
+        this.assertEquals(3, flows.maxPendingResets);
+        this.assertThrows(func(): void {
+            gebweb.authFlows(this.configured(this.flowsYaml() + "  maxPendingResets: 0\n"));
+        }, "maxPendingResets must be an integer of at least 1");
     }
 }

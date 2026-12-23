@@ -1,0 +1,165 @@
+/**
+ * @title Framework-only listener keys
+ * @summary The server section's `autoOptions` and the `discoveryCache` option
+ * are read by gebweb and kept out of the options handed to `http.listen`, so
+ * a listener starts with them set; other keys still reach the engine. Code
+ * listen options' `autoOptions` wins over `useAutoOptions` and the section's.
+ */
+import http;
+import io;
+import test;
+import gebweb;
+import gebweb.app as appmod;
+
+@Controller("/")
+class Ping {
+    @Get("ping")
+    func ping(): string {
+        return "pong";
+    }
+}
+
+class ListenFrameworkKeysTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-listen-keys-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Ping], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    @test
+    func aServerSectionAutoOptionsStillStartsAListener(): void {
+        let server = gebweb.listen(
+            this.configured("server:\n  autoOptions: false\n  maxConcurrent: 8\n"),
+            "127.0.0.1:0"
+        );
+        try {
+            string url = "http://" + http.serverAddr(server) + "/ping";
+
+            let get = http.get(url);
+            let options = http.request(url).withMethod("OPTIONS").send();
+
+            this.assertEquals(200, get.status());
+            this.assertEquals(405, options.status());
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func codeOptionsWithFrameworkKeysStillStartAListener(): void {
+        let server = gebweb.listen(
+            gebweb.app([Ping], {"docs": false}),
+            "127.0.0.1:0",
+            {"autoOptions": true, "discoveryCache": false, "idleTimeoutMs": 5000}
+        );
+        try {
+            string url = "http://" + http.serverAddr(server) + "/ping";
+
+            let r = http.get(url);
+            let options = http.request(url).withMethod("OPTIONS").send();
+
+            this.assertEquals([200, 204], [r.status(), options.status()]);
+        } finally {
+            http.close(server);
+        }
+    }
+
+    func optionsStatus(gebweb.GebwebApp app, dict<string, any> opts): int {
+        let server = gebweb.listen(app, "127.0.0.1:0", opts);
+        try {
+            return http.request("http://" + http.serverAddr(server) + "/ping").withMethod("OPTIONS").send().status();
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func codeListenAutoOptionsIsHonored(): void {
+        int off = this.optionsStatus(gebweb.app([Ping], {"docs": false}), {"autoOptions": false});
+        int on = this.optionsStatus(gebweb.app([Ping], {"docs": false}), {"autoOptions": true});
+
+        this.assertEquals([405, 204], [off, on]);
+    }
+
+    @test
+    func codeListenAutoOptionsWinsOverTheSection(): void {
+        int reopened = this.optionsStatus(
+            this.configured("server:\n  autoOptions: false\n"),
+            {"autoOptions": true}
+        );
+        int closed = this.optionsStatus(
+            this.configured("server:\n  autoOptions: true\n"),
+            {"autoOptions": false}
+        );
+
+        this.assertEquals([204, 405], [reopened, closed]);
+    }
+
+    @test
+    func codeListenAutoOptionsWinsOverUseAutoOptions(): void {
+        let enabled = gebweb.app([Ping], {"docs": false});
+        gebweb.useAutoOptions(enabled, true);
+        let disabled = gebweb.app([Ping], {"docs": false});
+        gebweb.useAutoOptions(disabled, false);
+
+        int closed = this.optionsStatus(enabled, {"autoOptions": false});
+        int reopened = this.optionsStatus(disabled, {"autoOptions": true});
+
+        this.assertEquals([405, 204], [closed, reopened]);
+    }
+
+    @test
+    func useAutoOptionsWinsOverTheSectionWithoutCodeOptions(): void {
+        let app = gebweb.useAutoOptions(this.configured("server:\n  autoOptions: false\n"), true);
+
+        int status = this.optionsStatus(app, {"idleTimeoutMs": 5000});
+
+        this.assertEquals(204, status);
+    }
+
+    @test
+    func aLaterListenCallDoesNotChangeAutoOptions(): void {
+        let app = gebweb.app([Ping], {"docs": false});
+        int first = this.optionsStatus(app, {"autoOptions": false});
+
+        int second = this.optionsStatus(app, {"autoOptions": true});
+
+        this.assertEquals([405, 405], [first, second]);
+    }
+
+    @test
+    func aNonBoolListenAutoOptionsIsRejected(): void {
+        string message = "";
+
+        try {
+            gebweb.listen(gebweb.app([Ping], {"docs": false}), "127.0.0.1:0", {"autoOptions": "no"});
+        } catch (ValueError e) {
+            message = e.message;
+        }
+
+        this.assertEquals("gebweb listen: autoOptions must be a bool", message);
+    }
+
+    @test
+    func theFrameworkKeysAreRemovedAndOthersKept(): void {
+        let out = appmod.engineListenOpts({
+            "autoOptions": false,
+            "discoveryCache": true,
+            "maxConcurrent": 4,
+            "maxConcurent": 4,
+        });
+
+        this.assertEquals({"maxConcurrent": 4, "maxConcurent": 4}, out);
+    }
+}

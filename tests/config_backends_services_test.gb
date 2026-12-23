@@ -25,7 +25,14 @@ import config_backends_donor as donor;
 
 const hits = store.Store();
 
-let ENV_NAMES = ["MAILER_URL", "STORAGE_URL", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "LLM_TEST_KEY"];
+let ENV_NAMES = [
+    "MAILER_URL",
+    "STORAGE_URL",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "LLM_TEST_KEY",
+];
 
 class Pages {
     @Get("/cached")
@@ -122,7 +129,9 @@ class BackendServicesTest extends test.Test {
 
     @test
     func mailerSectionDeliversMailSentByAJobHandler(): void {
-        let app = this.configured("database:\n  url: \"sqlite::memory:\"\njobs: {}\nmailer:\n  url: \"memory:\"\n  from: noreply@example.com\n");
+        let app = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\njobs: {}\nmailer:\n  url: \"memory:\"\n  from: noreply@example.com\n"
+        );
         gebweb.registerJobHandlers(app, [donor.Welcomer(app)]);
         gebweb.TestClient(app);
         gebweb.enqueue(app, "welcome", {"to": "ada@example.com"});
@@ -140,11 +149,19 @@ class BackendServicesTest extends test.Test {
     func mailerSectionMatchesUseMailerAndCodeWins(): void {
         let bare = this.configured("mailer:\n  driver: log\n  from: dev@example.com\n");
         gebweb.useMailer(bare);
-        this.assertEquals("dev@example.com", (gebweb.mailer(bare) as mailingmod.LogMailer).defaultFrom);
+        this.assertEquals(
+            "dev@example.com",
+            (gebweb.mailer(bare) as mailingmod.LogMailer).defaultFrom
+        );
         let out = io.captureStdout();
         string printed = "";
         try {
-            (gebweb.mailer(bare) as mailingmod.MailerContract).deliver("ada@example.com", "Hi", "<p>hi</p>", "");
+            (gebweb.mailer(bare) as mailingmod.MailerContract).deliver(
+                "ada@example.com",
+                "Hi",
+                "<p>hi</p>",
+                ""
+            );
             printed = io.toString(out);
         } finally {
             io.close(out);
@@ -163,7 +180,9 @@ class BackendServicesTest extends test.Test {
 
     @test
     func smtpUrlCarriesDecodedCredentialsAndTlsFlags(): void {
-        let app = this.configured("mailer:\n  url: \"smtp://mailer:p%%40ss%%2Fword@mail.example.com:2525?startTLS=false&requireTLS=false\"\n  from: noreply@example.com\n");
+        let app = this.configured(
+            "mailer:\n  url: \"smtp://mailer:p%%40ss%%2Fword@mail.example.com:2525?startTLS=false&requireTLS=false\"\n  from: noreply@example.com\n"
+        );
         let smtpMailer = gebweb.mailer(app) as mailingmod.SmtpMailer;
         let config = smtpMailer.inner.transport.config;
         this.assertEquals("mail.example.com", config["host"]);
@@ -182,7 +201,9 @@ class BackendServicesTest extends test.Test {
     @test
     func mailerUrlFromTheEnvironmentReplacesTheSection(): void {
         sys.setenv("MAILER_URL", "memory:");
-        let app = this.configured("mailer:\n  driver: smtp\n  host: mail.example.com\n  from: noreply@example.com\n");
+        let app = this.configured(
+            "mailer:\n  driver: smtp\n  host: mail.example.com\n  from: noreply@example.com\n"
+        );
         let mail = gebweb.mailer(app) as mailingmod.MemoryMailer;
         this.assertEquals("noreply@example.com", mail.defaultFrom);
         let empty = this.configured("mailer: {}\n");
@@ -209,26 +230,52 @@ class BackendServicesTest extends test.Test {
             gebweb.mailer(this.configured("mailer:\n  url: \"ses://eu-west-1\"\n"));
         }, "gebweb config: section mailer: no AWS credentials; set accessKey and secretKey, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
         this.assertThrows(func(): void {
-            gebweb.mailer(this.configured("mailer:\n  url: \"ses://eu-west-1\"\n  accessKey: AKIAONLY\n"));
+            gebweb.mailer(
+                this.configured("mailer:\n  url: \"ses://eu-west-1\"\n  accessKey: AKIAONLY\n")
+            );
         }, "set both accessKey and secretKey");
         string message = this.loadError("mailer:\n  url: \"ses://AKIA:leaked@eu-west-1\"\n");
-        this.assertContains(message, "section mailer of " + this.file() + ": URL ses://AKIA:xxxxx@eu-west-1 must not carry credentials");
+        this.assertContains(
+            message,
+            "section mailer of " + this.file() + ": URL ses://AKIA:xxxxx@eu-west-1 must not carry credentials"
+        );
         this.assertFalse(message.contains("leaked"));
     }
 
     @test
     func mailerErrorsNameTheSectionAndMaskPasswords(): void {
         string scheme = this.loadError("mailer:\n  url: \"pop3://u:hush@h\"\n");
-        this.assertContains(scheme, "gebweb config: section mailer of " + this.file() + ": mailer URL pop3://u:xxxxx@h has unsupported scheme 'pop3' (supported: smtp://, smtps://, ses://, log:, memory:)");
+        this.assertContains(
+            scheme,
+            "gebweb config: section mailer of " + this.file() + ": mailer URL pop3://u:xxxxx@h has unsupported scheme 'pop3' (supported: smtp://, smtps://, ses://, log:, memory:)"
+        );
         this.assertFalse(scheme.contains("hush"));
         string param = this.loadError("mailer:\n  url: \"smtp://u:hush@h?tls=maybe\"\n");
-        this.assertContains(param, "URL smtp://u:xxxxx@h?tls=maybe parameter 'tls' must be true or false");
+        this.assertContains(
+            param,
+            "URL smtp://u:xxxxx@h?tls=maybe parameter 'tls' must be true or false"
+        );
         this.assertFalse(param.contains("hush"));
-        this.assertContains(this.loadError("mailer:\n  sender: x\n"), "unknown key 'sender' in section mailer of " + this.file());
-        this.assertContains(this.loadError("mailer:\n  driver: fax\n"), "unknown driver 'fax' (supported: smtp, ses, log, memory)");
-        this.assertContains(this.loadError("mailer:\n  url: \"log:\"\n  host: h\n"), "key 'host' does not apply to the log driver given by url");
-        this.assertContains(this.loadError("mailer:\n  url: \"log:\"\n  driver: log\n"), "sets both url and driver");
-        this.assertContains(this.startError(this.configured("mailer:\n  from: a@b\n")), "gebweb config: section mailer needs url or driver");
+        this.assertContains(
+            this.loadError("mailer:\n  sender: x\n"),
+            "unknown key 'sender' in section mailer of " + this.file()
+        );
+        this.assertContains(
+            this.loadError("mailer:\n  driver: fax\n"),
+            "unknown driver 'fax' (supported: smtp, ses, log, memory)"
+        );
+        this.assertContains(
+            this.loadError("mailer:\n  url: \"log:\"\n  host: h\n"),
+            "key 'host' does not apply to the log driver given by url"
+        );
+        this.assertContains(
+            this.loadError("mailer:\n  url: \"log:\"\n  driver: log\n"),
+            "sets both url and driver"
+        );
+        this.assertContains(
+            this.startError(this.configured("mailer:\n  from: a@b\n")),
+            "gebweb config: section mailer needs url or driver"
+        );
         this.assertThrows(func(): void {
             gebweb.useMailer(gebweb.app([], {"docs": false, "config": false}));
         }, "no transport given and the configuration has no mailer section");
@@ -236,7 +283,10 @@ class BackendServicesTest extends test.Test {
 
     @test
     func storageSectionWritesFilesThroughTheConfiguredDirectory(): void {
-        let app = this.configured("storage:\n  url: \"file:" + this.dir + "/uploads\"\n  urlPrefix: /files\n", []);
+        let app = this.configured(
+            "storage:\n  url: \"file:" + this.dir + "/uploads\"\n  urlPrefix: /files\n",
+            []
+        );
         gebweb.addControllers(app, [Files(app)]);
         let client = gebweb.TestClient(app);
         client.post("/files/notes.txt", {"text": "hello storage"}).assertStatus(200);
@@ -259,7 +309,9 @@ class BackendServicesTest extends test.Test {
     @test
     func storageUrlFromTheEnvironmentAndS3Credentials(): void {
         sys.setenv("STORAGE_URL", "memory:");
-        this.assertTrue(appmod.storage(this.configured("storage:\n  driver: file\n  dir: /nowhere\n")) instanceof storagemod.MemoryStorage);
+        this.assertTrue(
+            appmod.storage(this.configured("storage:\n  driver: file\n  dir: /nowhere\n")) instanceof storagemod.MemoryStorage
+        );
         sys.setenv("STORAGE_URL", "s3://media?region=eu-west-2&endpoint=http://127.0.0.1:9000");
         sys.setenv("AWS_ACCESS_KEY_ID", "AKIAENV");
         sys.setenv("AWS_SECRET_ACCESS_KEY", "env-secret");
@@ -277,9 +329,18 @@ class BackendServicesTest extends test.Test {
         this.assertEquals("", own.sessionToken);
         this.assertEquals(5000, own.timeoutMs);
         this.assertEquals("https://s3.eu-west-2.amazonaws.com", own.endpoint);
-        this.assertContains(this.loadError("storage:\n  url: \"s3://media\"\n"), "storage URL s3://media needs ?region=");
-        this.assertContains(this.loadError("storage:\n  url: \"ftp://u:hush@h\"\n"), "storage URL ftp://u:xxxxx@h has unsupported scheme 'ftp' (supported: file:, s3://, memory:)");
-        this.assertContains(this.loadError("storage:\n  url: \"memory:\"\n  bucket: b\n"), "key 'bucket' does not apply to the memory driver given by url");
+        this.assertContains(
+            this.loadError("storage:\n  url: \"s3://media\"\n"),
+            "storage URL s3://media needs ?region="
+        );
+        this.assertContains(
+            this.loadError("storage:\n  url: \"ftp://u:hush@h\"\n"),
+            "storage URL ftp://u:xxxxx@h has unsupported scheme 'ftp' (supported: file:, s3://, memory:)"
+        );
+        this.assertContains(
+            this.loadError("storage:\n  url: \"memory:\"\n  bucket: b\n"),
+            "key 'bucket' does not apply to the memory driver given by url"
+        );
     }
 
     @test
@@ -306,17 +367,30 @@ class BackendServicesTest extends test.Test {
 
     @test
     func cacheAndIdempotencyRedisDriversUseTheSharedClients(): void {
-        let app = this.configured("redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    replay:\n      url: \"redis://127.0.0.1:2\"\ncache:\n  driver: redis\n  ttl: 30\nidempotency:\n  driver: redis\n  client: replay\n");
+        let app = this.configured(
+            "redis:\n  url: \"redis://127.0.0.1:1\"\n  clients:\n    replay:\n      url: \"redis://127.0.0.1:2\"\ncache:\n  driver: redis\n  ttl: 30\nidempotency:\n  driver: redis\n  client: replay\n"
+        );
         appmod.applySection(app, "cache");
         appmod.applySection(app, "idempotency");
         let cacheStore = app.cache.store as redisbk.RedisCacheStore;
         this.assertTrue(cacheStore.pool is gebweb.redisClient(app));
         this.assertEquals(30, cacheStore.ttl);
-        this.assertTrue((app.idempotencyStore as redisbk.RedisCacheStore).pool is gebweb.redisClient(app, "replay"));
-        this.assertContains(this.loadError("cache:\n  driver: redis\n  capacity: 5\n"), "section cache of " + this.file() + ": key 'capacity' does not apply to the redis driver");
-        this.assertContains(this.loadError("cache:\n  driver: disk\n"), "unknown driver 'disk' (supported: memory, redis)");
+        this.assertTrue(
+            (app.idempotencyStore as redisbk.RedisCacheStore).pool is gebweb.redisClient(app, "replay")
+        );
+        this.assertContains(
+            this.loadError("cache:\n  driver: redis\n  capacity: 5\n"),
+            "section cache of " + this.file() + ": key 'capacity' does not apply to the redis driver"
+        );
+        this.assertContains(
+            this.loadError("cache:\n  driver: disk\n"),
+            "unknown driver 'disk' (supported: memory, redis)"
+        );
         let noRedis = this.configured("cache:\n  driver: redis\n");
-        this.assertContains(this.startError(noRedis), "section cache: the redis driver needs a redis section or 'client'");
+        this.assertContains(
+            this.startError(noRedis),
+            "section cache: the redis driver needs a redis section or 'client'"
+        );
     }
 
     @test
@@ -326,14 +400,22 @@ class BackendServicesTest extends test.Test {
             this.skip("set GEBLANG_REDIS_TEST_ADDR to run against Redis");
             return;
         }
-        let app = this.configured("redis:\n  url: \"redis://" + addr + "/2\"\ncache:\n  driver: redis\n  ttl: 30\nidempotency:\n  driver: redis\n");
+        let app = this.configured(
+            "redis:\n  url: \"redis://" + addr + "/2\"\ncache:\n  driver: redis\n  ttl: 30\nidempotency:\n  driver: redis\n"
+        );
         let client = gebweb.TestClient(app);
         gebweb.redisClient(app).withClient(func(any c): any { return c.command(["FLUSHDB"]); });
         this.assertEquals(1, client.get("/cached").json()["run"]);
         this.assertEquals(1, client.get("/cached").json()["run"]);
         string key = "live-" + (hits.incr("keys") as string);
-        this.assertEquals(1, client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": key}).json()["run"]);
-        this.assertEquals(1, client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": key}).json()["run"]);
+        this.assertEquals(
+            1,
+            client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": key}).json()["run"]
+        );
+        this.assertEquals(
+            1,
+            client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": key}).json()["run"]
+        );
         this.assertTrue(gebweb.shutdown(app));
     }
 
@@ -347,15 +429,31 @@ class BackendServicesTest extends test.Test {
             let replay = client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": "k-1"});
             this.assertEquals(1, first.json()["run"]);
             this.assertEquals(1, replay.json()["run"]);
-            this.assertEquals(422, client.request("POST", "/orders", {"item": 2}, {"Idempotency-Key": "k-1"}).status);
-            this.assertEquals(2, client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": "k-2"}).json()["run"]);
+            this.assertEquals(
+                422,
+                client.request("POST", "/orders", {"item": 2}, {"Idempotency-Key": "k-1"}).status
+            );
+            this.assertEquals(
+                2,
+                client.request("POST", "/orders", {"item": 1}, {"Idempotency-Key": "k-2"}).json()["run"]
+            );
         }
-        let dbApp = this.configured("database:\n  url: \"sqlite::memory:\"\n  connections:\n    replay:\n      url: \"sqlite::memory:\"\nidempotency:\n  driver: database\n  connection: replay\n  table: replays\n");
+        let dbApp = this.configured(
+            "database:\n  url: \"sqlite::memory:\"\n  connections:\n    replay:\n      url: \"sqlite::memory:\"\nidempotency:\n  driver: database\n  connection: replay\n  table: replays\n"
+        );
         gebweb.TestClient(dbApp);
         this.assertTrue(dbApp.idempotencyStore instanceof idemmod.DatabaseIdempotencyStore);
-        this.assertTrue((dbApp.idempotencyStore as idemmod.DatabaseIdempotencyStore).conn is gebweb.connection(dbApp, "replay"));
-        this.assertEquals(0, gebweb.connection(dbApp, "replay").queryOne("SELECT COUNT(*) AS n FROM replays")["n"]);
-        this.assertContains(this.loadError("idempotency:\n  driver: memory\n  table: x\n"), "key 'table' does not apply to the memory driver");
+        this.assertTrue(
+            (dbApp.idempotencyStore as idemmod.DatabaseIdempotencyStore).conn is gebweb.connection(dbApp, "replay")
+        );
+        this.assertEquals(
+            0,
+            gebweb.connection(dbApp, "replay").queryOne("SELECT COUNT(*) AS n FROM replays")["n"]
+        );
+        this.assertContains(
+            this.loadError("idempotency:\n  driver: memory\n  table: x\n"),
+            "key 'table' does not apply to the memory driver"
+        );
         let coded = this.configured("idempotency:\n  driver: database\n");
         let own = gebweb.memoryIdempotencyStore();
         gebweb.useIdempotencyStore(coded, own);
@@ -382,7 +480,10 @@ class BackendServicesTest extends test.Test {
     @test
     func llmSectionBuildsTheClientInjectedIntoControllers(): void {
         sys.setenv("LLM_TEST_KEY", "sk-test");
-        let app = this.configured("llm:\n  provider: openai\n  apiKey: \"%env(LLM_TEST_KEY)%\"\n  endpoint: \"http://127.0.0.1:1\"\n  timeoutMs: 1234\n  organization: acme\n", [Assistant]);
+        let app = this.configured(
+            "llm:\n  provider: openai\n  apiKey: \"%env(LLM_TEST_KEY)%\"\n  endpoint: \"http://127.0.0.1:1\"\n  timeoutMs: 1234\n  organization: acme\n",
+            [Assistant]
+        );
         let client = gebweb.TestClient(app);
         this.assertEquals("http://127.0.0.1:1", client.get("/assistant").json()["endpoint"]);
         let built = gebweb.llm(app) as openai.OpenaiClient;
@@ -394,9 +495,18 @@ class BackendServicesTest extends test.Test {
         gebweb.useLlm(coded, own);
         gebweb.TestClient(coded);
         this.assertTrue(gebweb.llm(coded) is own);
-        this.assertContains(this.loadError("llm:\n  provider: cohere\n"), "provider must be one of openai, anthropic, bedrock");
-        this.assertContains(this.loadError("llm:\n  model: x\n"), "unknown key 'model' in section llm of " + this.file());
-        this.assertContains(this.startError(this.configured("llm:\n  apiKey: k\n")), "section llm needs provider");
+        this.assertContains(
+            this.loadError("llm:\n  provider: cohere\n"),
+            "provider must be one of openai, anthropic, bedrock"
+        );
+        this.assertContains(
+            this.loadError("llm:\n  model: x\n"),
+            "unknown key 'model' in section llm of " + this.file()
+        );
+        this.assertContains(
+            this.startError(this.configured("llm:\n  apiKey: k\n")),
+            "section llm needs provider"
+        );
         let off = this.configured("llm:\n  provider: openai\n  apiKey: k\n  enabled: false\n");
         gebweb.TestClient(off);
         this.assertTrue(gebweb.llm(off) == null);
@@ -410,13 +520,18 @@ class BackendServicesTest extends test.Test {
         let fromEnv = gebweb.llm(this.configured("llm:\n  provider: bedrock\n  region: eu-west-1\n")) as bedrock.BedrockClient;
         this.assertEquals("AKIAENV", fromEnv.accessKey);
         this.assertEquals("env-token", fromEnv.sessionToken);
-        let own = gebweb.llm(this.configured(
-            "llm:\n  provider: bedrock\n  region: eu-west-1\n  accessKey: AKIAOWN\n  secretKey: own-secret\n  sessionToken: own-token\n"
-        )) as bedrock.BedrockClient;
+        let own = gebweb.llm(this.configured("llm:\n  provider: bedrock\n  region: eu-west-1\n  accessKey: AKIAOWN\n  secretKey: own-secret\n  sessionToken: own-token\n")) as bedrock.BedrockClient;
         this.assertEquals("AKIAOWN", own.accessKey);
         this.assertEquals("own-token", own.sessionToken);
         let longTerm = gebweb.llm(this.configured("llm:\n  provider: bedrock\n  region: eu-west-1\n  accessKey: AKIALONG\n  secretKey: long-secret\n")) as bedrock.BedrockClient;
         this.assertEquals("", longTerm.sessionToken);
-        this.assertContains(this.startError(this.configured("llm:\n  provider: bedrock\n  region: eu-west-1\n  accessKey: AKIAOWN\n")), "section llm: set both accessKey and secretKey");
+        this.assertContains(
+            this.startError(
+                this.configured(
+                    "llm:\n  provider: bedrock\n  region: eu-west-1\n  accessKey: AKIAOWN\n"
+                )
+            ),
+            "section llm: set both accessKey and secretKey"
+        );
     }
 }

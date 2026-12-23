@@ -1,0 +1,313 @@
+/**
+ * @title WAF multipart fields
+ * @summary `body:NAME` rules scan the value of each `multipart/form-data`
+ * field as the binder parses it, and the `body` rules still scan the whole
+ * body, file parts included, on a served app. A part with a
+ * Content-Transfer-Encoding other than 7bit, 8bit or binary gets 400 unless
+ * the app accepts quoted-printable parts, whose decoded values are scanned.
+ */
+import bytes;
+import http;
+import test;
+import gebweb;
+
+@Controller("/")
+class MultipartWafController {
+    @Post("fields")
+    func fields(@Body dict<string, any> body): string {
+        return "bound ${body}";
+    }
+}
+
+func multipart(list<string> parts): string {
+    return "--XX\r\n" + parts.join("\r\n--XX\r\n") + "\r\n--XX--\r\n";
+}
+
+func field(string name, string value): string {
+    return "Content-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}";
+}
+
+func filePart(string name, string content): string {
+    return "Content-Disposition: form-data; name=\"${name}\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n${content}";
+}
+
+func encodedField(string name, string encoding, string value): string {
+    return "Content-Disposition: form-data; name=\"${name}\"\r\nContent-Transfer-Encoding: ${encoding}\r\n\r\n${value}";
+}
+
+class WafMultipartTest extends test.Test {
+    func served(dict<string, any> opts, callable check, bool quotedPrintable = false): void {
+        opts["logger"] = func(string line): void {};
+        let app = gebweb.app([MultipartWafController()], {"docs": false});
+        if (quotedPrintable) {
+            gebweb.useQuotedPrintableParts(app);
+        }
+        gebweb.before(app, gebweb.waf(opts));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            check("http://" + http.serverAddr(server) + "/fields");
+        } finally {
+            http.close(server);
+        }
+    }
+
+    func post(string url, string body): http.Response {
+        return http.request(url).withMethod("POST").withHeader("Content-Type", "multipart/form-data; boundary=XX").withBody(body).send();
+    }
+
+    @test
+    func aNamedRuleBlocksItsMultipartField(): void {
+        this.served({"targets": {"sqli": ["body:where"]}}, func(string url): void {
+            let blocked = this.post(url, multipart([field("where", "1 or 1=1")]));
+            let other = this.post(url, multipart([field("note", "1 or 1=1"), field("where", "id")]));
+
+            this.assertEquals(403, blocked.status());
+            this.assertEquals(200, other.status());
+            this.assertContains(other.body(), "1 or 1=1");
+        });
+    }
+
+    @test
+    func aNamedRuleOnAMalformedMultipartBodyScansTheRawText(): void {
+        this.served({"targets": {"sqli": ["body:where"]}}, func(string url): void {
+            let response = this.post(
+                url,
+                "--XX\r\nContent-Disposition: form-data; name=\"where\"\r\n\r\n1 or 1=1"
+            );
+
+            this.assertEquals(403, response.status());
+        });
+    }
+
+    @test
+    func bodyRulesStillScanFileParts(): void {
+        this.served({}, func(string url): void {
+            let blocked = this.post(url, multipart([filePart("doc", "<script>alert(1)</script>")]));
+            let clean = this.post(
+                url,
+                multipart([filePart("doc", "hello"), field("note", "plain")])
+            );
+
+            this.assertEquals(403, blocked.status());
+            this.assertEquals(200, clean.status());
+        });
+    }
+
+    @test
+    func anExcludedFieldSkipsItsNamedRule(): void {
+        dict<string, any> opts = {
+            "targets": {"sqli": ["body:where"]},
+            "exclusions": [{"fields": ["where"], "rules": ["sqli"]}],
+        };
+        this.served(opts, func(string url): void {
+            let response = this.post(url, multipart([field("where", "1 or 1=1")]));
+
+            this.assertEquals(200, response.status());
+        });
+    }
+
+    @test
+    func anEncodedPartGets400ByDefault(): void {
+        this.served({}, func(string url): void {
+            let qp = this.post(
+                url,
+                multipart([encodedField("q", "quoted-printable", "=3Cscript=3E")])
+            );
+            let b64 = this.post(url, multipart([encodedField("q", "base64", "aGVsbG8=")]));
+            let folded = this.post(
+                url,
+                multipart([
+                    "Content-Disposition: form-data; name=\"q\"\r\ncontent-transfer-encoding:\r\n Quoted-Printable\r\n\r\nhi",
+                ])
+            );
+            let plain = this.post(
+                url,
+                multipart([encodedField("q", "8bit", "hello"), encodedField("r", "BINARY", "x")])
+            );
+
+            this.assertEquals([400, 400, 400, 200], [
+                qp.status(),
+                b64.status(),
+                folded.status(),
+                plain.status(),
+            ]);
+            this.assertContains(qp.body(), "unsupported Content-Transfer-Encoding");
+        });
+    }
+
+    @test
+    func encodingTextInsideAPartBodyIsNotAHeader(): void {
+        this.served({}, func(string url): void {
+            let response = this.post(
+                url,
+                multipart([
+                    filePart("mail", "Subject: x\r\nContent-Transfer-Encoding: base64\r\n\r\nAAAA"),
+                ])
+            );
+
+            this.assertEquals(200, response.status());
+        });
+    }
+
+    @test
+    func quotedPrintablePartsAreScannedDecodedWhenAccepted(): void {
+        this.served({}, func(string url): void {
+            let attack = this.post(
+                url,
+                multipart([
+                    encodedField("q", "quoted-printable", "=3Cscript=3Ealert(1)=3C/script=3E"),
+                ])
+            );
+            let clean = this.post(
+                url,
+                multipart([encodedField("q", "quoted-printable", "caf=C3=A9")])
+            );
+            let b64 = this.post(url, multipart([encodedField("q", "base64", "aGVsbG8=")]));
+
+            this.assertEquals([403, 200, 400], [attack.status(), clean.status(), b64.status()]);
+            this.assertContains(clean.body(), "caf\u{e9}");
+        }, true);
+    }
+
+    @test
+    func aNamedRuleScansADecodedQuotedPrintableField(): void {
+        this.served({"targets": {"sqli": ["body:where"]}}, func(string url): void {
+            let response = this.post(
+                url,
+                multipart([encodedField("where", "quoted-printable", "1 or 1=3D1")])
+            );
+
+            this.assertEquals(403, response.status());
+        }, true);
+    }
+
+    @test
+    func anEncodedPartGets400WithoutAWaf(): void {
+        let client = gebweb.TestClient(gebweb.app([MultipartWafController()], {"docs": false}));
+        dict<string, string> headers = {"Content-Type": "multipart/form-data; boundary=XX"};
+
+        let refused = client.request(
+            "POST",
+            "/fields",
+            multipart([encodedField("q", "quoted-printable", "a=3Db")]),
+            headers
+        );
+        let quoted = client.request(
+            "POST",
+            "/fields",
+            multipart([encodedField("q", "base64", "aGVsbG8=")]),
+            {"Content-Type": "multipart/form-data; boundary=\"XX\""}
+        );
+        let extended = client.request(
+            "POST",
+            "/fields",
+            multipart([encodedField("q", "7bit", "a")]),
+            {"Content-Type": "multipart/form-data; boundary*=utf-8''XX"}
+        );
+
+        this.assertEquals([400, 400], [refused.status, quoted.status]);
+        this.assertTrue(extended.status == 400);
+    }
+
+    @test
+    func anEncodedPartIsFoundInLineFeedAndBinaryBodies(): void {
+        let client = gebweb.TestClient(gebweb.app([MultipartWafController()], {"docs": false}));
+        dict<string, string> headers = {"Content-Type": "multipart/form-data; boundary=XX"};
+        string lineFeeds = "--XX\nContent-Disposition: form-data; name=\"q\"\nContent-Transfer-Encoding: quoted-printable\n\n=3Cb=3E\n--XX--\n";
+        bytes binary = bytes.concat(
+            bytes.fromString(
+                "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n"
+            ),
+            bytes.fromHex("ff00fe"),
+            bytes.fromString(
+                "\r\n" + "--XX\r\n" + encodedField("q", "quoted-printable", "x") + "\r\n--XX--\r\n"
+            )
+        );
+
+        let fed = client.request("POST", "/fields", lineFeeds, headers);
+        let raw = client.request("POST", "/fields", binary, headers);
+
+        this.assertEquals([400, 400], [fed.status, raw.status]);
+    }
+
+    @test
+    func aFieldExclusionAppliesToTheRawBodyScanWhenServed(): void {
+        dict<string, any> opts = {"exclusions": [{"fields": ["html"], "rules": ["xss"]}]};
+        string payload = "<script>alert(1)</script>";
+        this.served(opts, func(string url): void {
+            let excluded = this.post(
+                url,
+                multipart([field("html", payload), field("note", "plain")])
+            );
+            let other = this.post(url, multipart([field("note", payload)]));
+            let file = this.post(url, multipart([filePart("html", payload)]));
+            let sqli = this.post(
+                url,
+                multipart([field("html", "1 UNION SELECT password FROM users")])
+            );
+
+            this.assertEquals(200, excluded.status());
+            this.assertContains(excluded.body(), "alert(1)");
+            this.assertEquals([403, 403, 403], [other.status(), file.status(), sqli.status()]);
+        });
+    }
+
+    @test
+    func anAmbiguousExcludedPartKeepsEveryRule(): void {
+        dict<string, any> opts = {"exclusions": [{"fields": ["html"], "rules": ["xss"]}]};
+        string payload = "<script>alert(1)</script>";
+        this.served(opts, func(string url): void {
+            let duplicated = this.post(
+                url,
+                multipart([field("html", payload), field("html", "plain")])
+            );
+            let folded = this.post(
+                url,
+                multipart(["Content-Disposition: form-data;\r\n name=\"html\"\r\n\r\n" + payload])
+            );
+            let twice = this.post(
+                url,
+                multipart([
+                    "Content-Disposition: form-data; name=\"html\"\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n" + payload,
+                ])
+            );
+
+            this.assertEquals([403, 403, 403], [
+                duplicated.status(),
+                folded.status(),
+                twice.status(),
+            ]);
+        });
+    }
+
+    @test
+    func aFieldExclusionAppliesToTheRawBodyScanInProcess(): void {
+        let app = gebweb.app([MultipartWafController()], {"docs": false});
+        gebweb.before(
+            app,
+            gebweb.waf({
+                "logger": func(string line): void {},
+                "exclusions": [{"fields": ["html"], "rules": ["xss"]}],
+            })
+        );
+        let client = gebweb.TestClient(app);
+        dict<string, string> headers = {"Content-Type": "multipart/form-data; boundary=XX"};
+        string payload = "<script>alert(1)</script>";
+
+        let text = client.request("POST", "/fields", multipart([field("html", payload)]), headers);
+        let raw = client.request(
+            "POST",
+            "/fields",
+            bytes.fromString(multipart([field("html", payload)])),
+            headers
+        );
+        let other = client.request(
+            "POST",
+            "/fields",
+            bytes.fromString(multipart([field("note", payload)])),
+            headers
+        );
+
+        this.assertEquals([200, 200, 403], [text.status, raw.status, other.status]);
+    }
+}

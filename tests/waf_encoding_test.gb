@@ -31,8 +31,9 @@ class WafEncodingTest extends test.Test {
         let base = "http://${http.serverAddr(server)}";
         list<int> out = [];
         for (r in requests) {
-            let spec = r as dict<string, any>;
+            let spec = (r as dict<string, any>).copy();
             spec["url"] = base + (spec["path"] as string);
+            spec.delete("path");
             out.push(http.requestWithOptions(spec)["status"] as int);
         }
         http.close(server);
@@ -56,9 +57,24 @@ class WafEncodingTest extends test.Test {
     @test
     func formBodiesAreDecodedJsonBodiesAreNot(): void {
         let got = this.statuses([
-            {"path": "/ok", "method": "POST", "body": "comment=%3Cscript%3Ealert(1)%3C%2Fscript%3E", "headers": {"Content-Type": "application/x-www-form-urlencoded"}},
-            {"path": "/ok", "method": "POST", "body": "comment=hello+world", "headers": {"Content-Type": "application/x-www-form-urlencoded"}},
-            {"path": "/ok", "method": "POST", "body": "{\"note\": \"%3Cscript%3E\"}", "headers": {"Content-Type": "application/json"}},
+            {
+                "path": "/ok",
+                "method": "POST",
+                "body": "comment=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+            },
+            {
+                "path": "/ok",
+                "method": "POST",
+                "body": "comment=hello+world",
+                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+            },
+            {
+                "path": "/ok",
+                "method": "POST",
+                "body": "{\"note\": \"%3Cscript%3E\"}",
+                "headers": {"Content-Type": "application/json"},
+            },
         ]);
         this.assertEquals([403, 200, 200], got);
     }

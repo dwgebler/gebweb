@@ -107,8 +107,10 @@ is checked for upload forms as it is for any other form.
 
 ## Handling files safely
 
-- **Never build a path from client input.** `filename` and the form fields
-  are whatever the client sent, and can contain `../`. Name stored files
+- **Never build a path from client input.** `filename` is the last part of
+  the name the client sent (`../../etc/passwd` arrives as `passwd`), but it
+  can still collide with another file, be empty or carry any extension, and
+  the form fields are exactly what the client sent. Name stored files
   yourself: above, from a hash of the content, which also stores a file
   uploaded twice only once.
 - **Check the type you accept.** `contentType` is also client-supplied, so
@@ -121,6 +123,13 @@ is checked for upload forms as it is for any other form.
   send its whole body, or it answers 408. Raise `readBodyTimeoutMs` in the
   server options (see [Deployment](37-deployment.md)) when clients upload
   large files over slow links.
+- **Encoded parts get 400.** Browsers send every part as is. A part with a
+  `Content-Transfer-Encoding` header other than `7bit`, `8bit` or `binary`
+  answers 400 before the handler runs. If your clients are older mail-style
+  tools that send `quoted-printable` parts, accept them with
+  `gebweb.useQuotedPrintableParts(app)`: the handler then receives the decoded
+  text, and the [WAF](27a-waf.md) scans the decoded values. Other encodings,
+  such as `base64`, still answer 400.
 - **Store files outside the web root**, through a storage backend or a
   directory that static file serving does not expose.
 
@@ -128,7 +137,7 @@ is checked for upload forms as it is for any other form.
 
 | Member | Description |
 |--------|-------------|
-| `filename` | The name the client sent. |
+| `filename` | The last part of the name the client sent, without any directory (`/` or `\`). |
 | `contentType` | The type the client sent; `application/octet-stream` if none. |
 | `bytes()` / `data` | The content. |
 | `size()` | The content length in bytes. |
@@ -166,6 +175,8 @@ let r = client.multipart(
 - Files: a `dict<string, gebweb.UploadedFile>` handler parameter.
 - Text fields: a DTO parameter, bound and validated like an urlencoded form.
 - `@MaxBody(bytes)` / the `maxBodyBytes` section: size limits.
+- `gebweb.useQuotedPrintableParts(app, enabled = true)`: accept
+  quoted-printable parts, which otherwise answer 400.
 - `TestClient.multipart(path, parts, headers)`: send an upload in tests.
 - `web.parseMultipart(request)`: the low-level parser, returning
   `{"fields": ..., "files": ...}`.

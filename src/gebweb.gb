@@ -96,6 +96,7 @@ import gebweb.validation as validationmod;
 import reflect;
 import llm as llmmod;
 import sys;
+import gebweb.rejection as rejectionmod;
 import gebweb.request as requestmod;
 import gebweb.transactions as txmod;
 import gebweb.entities as entitiesmod;
@@ -110,6 +111,7 @@ from gebweb.request import Request;
 /* Type aliases keep class identity: `gebweb.Request` is the class binding injects
  * and `gebweb.Response` is the engine response the builders return. */
 export type Request = requestmod.Request;
+export type Rejection = rejectionmod.Rejection;
 export type AuthResult = authentication.AuthResult;
 export type Authenticator = authentication.Authenticator;
 export type CallbackAuthenticator = authentication.CallbackAuthenticator;
@@ -448,6 +450,11 @@ export func cli(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     /* CLI exits must happen before discovered services are constructed. */
     climod.checkArgs(sys.args(), opts);
     try {
+        let server = opts.get("server");
+        appmod.noteListenAutoOptions(
+            app,
+            server instanceof dict ? server as dict<string, any> : null
+        );
         appmod.startup(app);
         logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
         climod.serve(app, opts);
@@ -471,6 +478,7 @@ export func serve(appmod.GebwebApp app, string address, ?dict<string, any> opts 
     if (cliCommandInstead(app, opts)) {
         return;
     }
+    appmod.noteListenAutoOptions(app, opts);
     appmod.startup(app);
     logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
     appmod.serve(app, address, opts);
@@ -560,6 +568,7 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
  * the same `opts` shape as `serve`.
  */
 export func listen(appmod.GebwebApp app, string address, ?dict<string, any> opts = null): http.ServerHandle {
+    appmod.noteListenAutoOptions(app, opts);
     appmod.startup(app);
     logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
     return appmod.listen(app, address, opts);
@@ -595,11 +604,92 @@ export func requireAppAuth(appmod.GebwebApp app, list<string> requiredRoles = []
     return appmod.requireAppAuth(app, requiredRoles);
 }
 
-/** Starts the app and returns the in-process dispatcher closure: callable(request): response. */
-export func dispatcher(appmod.GebwebApp app): callable {
+/**
+ * Starts the app and returns the in-process dispatcher closure: callable(request): response.
+ * `maxBodyValues` overrides the app's request-body JSON value limit; pass the value given to your own http.listen.
+ */
+export func dispatcher(appmod.GebwebApp app, ?int maxBodyValues = null): callable {
+    if (maxBodyValues != null && (maxBodyValues as int) < 0) {
+        throw ValueError("gebweb dispatcher: maxBodyValues must be a non-negative int");
+    }
     appmod.startup(app);
     ensureDiscovered(app, "");
-    return appmod.dispatcher(app);
+    return appmod.dispatcher(app, maxBodyValues);
+}
+
+const SERVE_IGNORED_ENV = [
+    "GEBWEB_PORT",
+    "GEBWEB_HTTP_PORT",
+    "GEBWEB_TLS_PORT",
+    "GEBWEB_HOST",
+    "GEBWEB_DOMAIN",
+    "GEBWEB_SELF_SIGNED",
+    "GEBWEB_NO_TLS",
+    "GEBWEB_ACME_EMAIL",
+    "GEBWEB_ACME_CACHE",
+    "GEBWEB_HTTP",
+];
+
+/**
+ * Starts the app for `geblang serve` (Geblang 1.54.0 or later) and returns the
+ * dispatcher the entry exports as `handle`. Host, port and TLS come from
+ * the serve flags, so the matching GEBWEB_* variables are reported unused.
+ */
+export func serveHandler(appmod.GebwebApp app): callable {
+    list<string> ignored = [];
+    for (name in SERVE_IGNORED_ENV) {
+        let value = sys.getenv(name as string);
+        if (value != null && !(value as string).isEmpty()) {
+            ignored.push(name as string);
+        }
+    }
+    if (!ignored.isEmpty()) {
+        appmod.logAt(
+            app,
+            "warn",
+            "geblang serve ignores " + ignored.join(", ") + "; use its --host, --port and HTTPS flags",
+            {"ignored": ignored}
+        );
+    }
+    try {
+        appmod.startup(app);
+        logDiscoverySummary(app, ensureDiscovered(app, ""));
+        /* geblang serve binds the listener after the entry loads, so the address is not known here. */
+        appmod.emitStart(app, "");
+        let handler = appmod.dispatcher(app);
+        appmod.beginServing(app);
+        return handler;
+    } catch (Error error) {
+        try {
+            appmod.shutdown(app, {"reason": "startup failed"});
+        } catch (Error cleanupError) {
+            io.stderrPrintln("shutdown after startup failure failed: " + cleanupError.message);
+        }
+        throw error;
+    }
+}
+
+/** The listen options for an entry's `serverOptions()` under `geblang serve`: those `gebweb.serve` uses, with GEBWEB_TRUSTED_PROXIES applied. */
+export func serveOptions(appmod.GebwebApp app): dict<string, any> {
+    dict<string, any> overrides = {};
+    let proxies = sys.getenv("GEBWEB_TRUSTED_PROXIES");
+    if (proxies != null && !(proxies as string).trim().isEmpty()) {
+        list<string> trusted = [];
+        for (entry in (proxies as string).split(",")) {
+            if (!entry.trim().isEmpty()) {
+                trusted.push(entry.trim());
+            }
+        }
+        overrides["trustedProxies"] = trusted;
+    }
+    return appmod.serverOpts(app, overrides);
+}
+
+/** Runs the app's shutdown (job drain and shutdown hooks) for an entry's `shutdown()` under `geblang serve`; throws when a phase had a problem. */
+export func stopServing(appmod.GebwebApp app): void {
+    if (!appmod.shutdown(app, {"reason": "geblang serve stopping"})) {
+        throw RuntimeError("gebweb: shutdown had problems; see the log above");
+    }
 }
 
 /** Returns the route table, running discovery first so discovered controllers are included. */
@@ -1127,10 +1217,9 @@ export func useServerTiming(appmod.GebwebApp app): appmod.GebwebApp {
     return appmod.useServerTiming(app);
 }
 
-/** Mount the dev profiler bar. Enabled in the dev environment (or via opts.enabled); injects
- * a toolbar into HTML responses. */
-export func useProfilerBar(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
-    return appmod.useProfilerBar(app, opts);
+/** Mount the development profiler (/_profiler and the HTML bar): on in dev or with `enabled: true`, refused in prod. */
+export func useProfiler(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
+    return appmod.useProfiler(app, opts);
 }
 
 export func recordTiming(dict<string, any> request, string label, int durationMs): void {
@@ -1413,15 +1502,23 @@ func configureAuthFlows(appmod.GebwebApp app, authflowsmod.UserProvider provider
     if (app.authFlows != null) {
         throw RuntimeError("gebweb.authFlows: already configured for this app");
     }
+    dict<string, any> flowOpts = opts.copy();
+    if (flowOpts.contains("rateLimit")) {
+        appmod.setAuthFlowsRateLimit(app, flowOpts["rateLimit"]);
+        flowOpts.remove("rateLimit");
+    }
     let flows = authflowsmod.AuthFlows(
         app,
         provider,
-        opts,
+        flowOpts,
         func(mailingmod.Mailable mail): void {
             send(app, mail);
         }
     );
     app.authFlows = flows;
+    appmod.onDrain(app, "password reset", func(): void {
+        flows.drain();
+    });
     app.verifiedCheck = func(any user): bool { return flows.provider.isVerified(user); };
     registerInstance(app, authflowsmod.AuthFlows, flows);
     after(app, func(any request, any response): any {
@@ -1540,7 +1637,8 @@ export func useStaticAssets(appmod.GebwebApp app, string dir, dict<string, any> 
  *     });
  *
  * The literal `'nonce'` in any directive expands to
- * `'nonce-<value>'` with a fresh value minted per request.
+ * `'nonce-<value>'` with a fresh value minted per request. `routes`
+ * maps path prefixes to the same keys, merged over the rest.
  */
 export func useSecurity(appmod.GebwebApp app, dict<string, any> opts = {}): appmod.GebwebApp {
     return appmod.useSecurity(app, opts);
@@ -1701,13 +1799,17 @@ export func enqueue(appmod.GebwebApp app, string name, dict<string, any> payload
     if (cfg == null) {
         throw errorsmod.InternalServerError("no job queue registered; add a jobs section to config/services.yaml or call gebweb.useJobs(app)");
     }
-    return jobsmod.enqueue(
+    string id = jobsmod.enqueue(
         cfg as jobsmod.JobConfig,
         name,
         payload,
         opts,
         appmod.currentTransaction(app)
     );
+    if (app.profilerConfig != null) {
+        appmod.profileDispatched(app, "job", name, payload, {"id": id});
+    }
+    return id;
 }
 
 /** Enqueue a job inside `tx`, which must be open on the job queue's connection. */
@@ -1720,7 +1822,11 @@ export func enqueueIn(appmod.GebwebApp app, db.Transaction tx, string name, dict
     if (!(tx._connection is (cfg as jobsmod.JobConfig).conn)) {
         throw ValueError("gebweb.enqueueIn: the transaction must belong to the job queue's connection");
     }
-    return jobsmod.enqueue(cfg as jobsmod.JobConfig, name, payload, opts, tx);
+    string id = jobsmod.enqueue(cfg as jobsmod.JobConfig, name, payload, opts, tx);
+    if (app.profilerConfig != null) {
+        appmod.profileDispatched(app, "job", name, payload, {"id": id});
+    }
+    return id;
 }
 
 /**
@@ -1894,6 +2000,11 @@ export func publish(appmod.GebwebApp app, string name, dict<string, any> payload
     if (cfg == null) {
         throw errorsmod.InternalServerError("no event bus registered; add an events section to config/services.yaml or call gebweb.useEvents(app)");
     }
+    if (app.profilerConfig != null) {
+        appmod.profileDispatched(app, "event", name, payload, {
+            "listeners": eventsmod.subscriberCount(cfg as eventsmod.EventConfig, name),
+        });
+    }
     eventsmod.publish(cfg as eventsmod.EventConfig, app, name, payload);
 }
 
@@ -1938,6 +2049,9 @@ export func publishMessage(appmod.GebwebApp app, string name, any payload): void
         throw RuntimeError("gebweb: unknown messaging handle '" + name + "' (declared: " + (declared.isEmpty() ? "none" : declared) + ")");
     }
     handle.publish(payload);
+    if (app.profilerConfig != null) {
+        appmod.profileDispatched(app, "message", name, payload);
+    }
 }
 
 /** Register a set of `@OnMessage` handler instances. */
@@ -2160,6 +2274,9 @@ export func send(appmod.GebwebApp app, mailingmod.Mailable mail): void {
         func(string template, dict<string, any> ctx): any { return view(app, template, ctx); }
     );
     let jobs = appmod.jobs(app);
+    if (app.profilerConfig != null) {
+        appmod.profileMail(app, payload as dict<string, any>, jobs != null);
+    }
     if (jobs != null) {
         enqueue(app, "_gebweb_mailer_deliver", payload as dict<string, any>);
         return;
@@ -2272,8 +2389,8 @@ export func securityHeaders(dict<string, any> opts): callable {
 }
 
 /**
- * Conditional-GET middleware: weak ETag on 200 GET/HEAD responses and
- * empty 304 replies to matching If-None-Match revalidations.
+ * Conditional-GET middleware, the same as the `etag` section and taking
+ * its `minBytes`, `maxBytes` and `weak` options.
  *
  *   gebweb.use(app, gebweb.etag());
  */
@@ -2495,6 +2612,11 @@ export func useMaxBodyBytes(appmod.GebwebApp app, int maxBytes, ?int maxJsonByte
     return appmod.useMaxBodyBytes(app, maxBytes, maxJsonBytes);
 }
 
+/** Accept multipart parts sent with `Content-Transfer-Encoding: quoted-printable`, which otherwise get 400; the WAF scans their decoded values. */
+export func useQuotedPrintableParts(appmod.GebwebApp app, bool enabled = true): appmod.GebwebApp {
+    return appmod.useQuotedPrintableParts(app, enabled);
+}
+
 /**
  * Serve an MCP server over Streamable HTTP at `opts.path` (default /mcp) through the app's middleware and
  * authentication. `provider` is an `mcp.Server` or a class implementing McpProvider, built by the container at
@@ -2702,6 +2824,15 @@ export func stream(callable handler, ?dict<string, any> opts = null): dict<strin
  */
 export func sseHub(broadcastmod.Hub hub, dict<string, any> opts = {}): dict<string, any> {
     return ssefeed.feed(hub, opts);
+}
+
+/**
+ * Records why a guard is refusing `request`, for `request.rejection()`,
+ * the metrics and the profiler. The caller still returns the response.
+ * Keep `source` and `code` to a small fixed set; `detail` is for logs only.
+ */
+export func reject(any request, string source, string code, int status, string detail = ""): void {
+    rejectionmod.reject(request, source, code, status, detail);
 }
 
 /**

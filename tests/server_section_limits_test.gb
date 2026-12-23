@@ -1,0 +1,170 @@
+/**
+ * @title The server section's connection and stream limits
+ * @summary maxConnections and maxStreams in the server section reach the
+ * listener, take %env()% values and are checked at load.
+ *
+ * Tagged "integration" (binds local ports).
+ */
+import test;
+import http;
+import io;
+import net;
+import sys;
+import async;
+import gebweb;
+import websocket;
+import web.websocket as ws;
+
+class Pinger {
+    @Get("/ping")
+    func ping(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+class Holder {
+    @Get("/hold")
+    @WebSocket
+    func hold(ws.Connection conn): void {
+        conn.sendText("open");
+        try {
+            conn.readText();
+        } catch (IOError closed) {
+            return;
+        }
+    }
+}
+
+class ServerSectionLimitsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-server-limits-");
+    }
+
+    func tearDown(): void {
+        sys.unsetenv("GW_SSL_MAX_CONNECTIONS");
+        sys.unsetenv("GW_SSL_MAX_STREAMS");
+        io.remove(this.dir);
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Pinger, Holder], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    func loadError(string yaml): string {
+        try {
+            this.configured(yaml);
+        } catch (Error error) {
+            return error.message;
+        }
+        return "loaded";
+    }
+
+    /* Holds the only connection slot open, then reports whether a request waited for it and its final status. */
+    func waitsForTheHeldConnection(gebweb.GebwebApp app): list<any> {
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        let addr = http.serverAddr(server);
+        let held = net.connectTcp(addr);
+        await async.sleep(100);
+        let request = async.run(
+            func(): int { return http.get("http://${addr}/ping")["status"] as int; }
+        );
+        await async.sleep(300);
+        bool waited = !async.done(request);
+        net.close(held);
+        int status = async.await(request);
+        gebweb.shutdown(app);
+        return [waited, status];
+    }
+
+    /* Holds one WebSocket open, then returns the status of a second upgrade request. */
+    func secondUpgradeStatus(gebweb.GebwebApp app): int {
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        string url = "ws://" + http.serverAddr(server) + "/hold";
+        let first = websocket.connect(url);
+        websocket.readText(first);
+        let second = http.request("http://" + http.serverAddr(server) + "/hold")
+            .withHeader("Connection", "Upgrade")
+            .withHeader("Upgrade", "websocket")
+            .withHeader("Sec-WebSocket-Version", "13")
+            .withHeader("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send();
+        websocket.close(first);
+        gebweb.shutdown(app);
+        return second.status();
+    }
+
+    @tag("integration")
+    @test
+    func maxConnectionsMakesAnExtraClientWait(): void {
+        let app = this.configured("server:\n  maxConnections: 1\n");
+
+        let outcome = this.waitsForTheHeldConnection(app);
+
+        this.assertEquals([true, 200], outcome);
+    }
+
+    @tag("integration")
+    @test
+    func maxConnectionsTakesAnEnvValue(): void {
+        sys.setenv("GW_SSL_MAX_CONNECTIONS", "1");
+        let app = this.configured(
+            "server:\n  maxConnections: \"%env(int:GW_SSL_MAX_CONNECTIONS)%\"\n"
+        );
+
+        let outcome = this.waitsForTheHeldConnection(app);
+
+        this.assertEquals([true, 200], outcome);
+    }
+
+    @tag("integration")
+    @test
+    func maxStreamsRefusesAnExtraWebSocket(): void {
+        let app = this.configured("server:\n  maxStreams: 1\n");
+
+        let status = this.secondUpgradeStatus(app);
+
+        this.assertEquals(503, status);
+    }
+
+    @tag("integration")
+    @test
+    func maxStreamsTakesAnEnvValue(): void {
+        sys.setenv("GW_SSL_MAX_STREAMS", "1");
+        let app = this.configured("server:\n  maxStreams: \"%env(int:GW_SSL_MAX_STREAMS)%\"\n");
+
+        let status = this.secondUpgradeStatus(app);
+
+        this.assertEquals(503, status);
+    }
+
+    @tag("integration")
+    @test
+    func withoutMaxStreamsASecondWebSocketOpens(): void {
+        let app = this.configured("server:\n  maxConcurrent: 4\n");
+
+        let status = this.secondUpgradeStatus(app);
+
+        this.assertEquals(101, status);
+    }
+
+    @test
+    func invalidValuesFailAtLoad(): void {
+        for (key in ["maxConnections", "maxStreams"]) {
+            let negative = this.loadError("server:\n  " + key + ": -1\n");
+            let text = this.loadError("server:\n  " + key + ": many\n");
+            let zero = this.loadError("server:\n  " + key + ": 0\n");
+
+            this.assertTrue(
+                negative.contains("the server section: " + key + " must be a non-negative int")
+            );
+            this.assertTrue(text.contains("key '" + key + "' in section server of "));
+            this.assertTrue(text.endsWith("must be int"));
+            this.assertEquals("loaded", zero);
+        }
+    }
+}

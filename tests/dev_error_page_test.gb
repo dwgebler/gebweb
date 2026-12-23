@@ -1,0 +1,287 @@
+/**
+ * @title Development error page
+ * @summary In dev a request that prefers text/html gets the unhandled 500 as
+ * an HTML page with no inline code, under the request's CSP nonce; other
+ * requests keep the JSON Problem body, and production is unchanged.
+ * @allowUnusedImports
+ */
+import test;
+import sys;
+import io;
+import json;
+import re;
+import http;
+import log;
+import streams;
+import gebweb;
+import gebweb.errorpage as errorpage;
+import gebweb.negotiation as negotiation;
+import fixtures.dev_error_pages as remote;
+
+const BROWSER_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+string viewsDir = "";
+
+class CardDeclined extends RuntimeError {
+    func CardDeclined(string message) {
+        parent(message);
+    }
+}
+
+func chargeCard(): void {
+    throw CardDeclined("card declined");
+}
+
+class FailingPages extends gebweb.Controller {
+    @Get("/boom")
+    func boom(): string {
+        chargeCard();
+        return "unreachable";
+    }
+
+    @Get("/hostile")
+    func hostile(): string {
+        throw RuntimeError("<script>alert(1)</script> & \"quoted\"");
+    }
+
+    @Get("/broken")
+    func broken(gebweb.Request request): http.Response {
+        return this.view(request, "broken.html", {});
+    }
+}
+
+class DevErrorPageTest extends test.Test {
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "dev");
+        viewsDir = io.tempDir("gebweb-dev-error-page-*");
+        io.writeText(viewsDir + "/broken.html", "<p>\n{{ a.b. }}</p>");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+        io.remove(viewsDir);
+    }
+
+    func appFor(?dict<string, any> policy = null): gebweb.GebwebApp {
+        let app = gebweb.app([FailingPages(), remote.RemoteFailures()], {"docs": false});
+        gebweb.useViews(app, viewsDir);
+        gebweb.useLogger(app, log.toStream(streams.memory()));
+        if (policy != null) {
+            gebweb.useSecurity(app, policy as dict<string, any>);
+        }
+        return app;
+    }
+
+    func send(gebweb.GebwebApp app, string path, ?string accept): dict<string, any> {
+        dict<string, any> headers = {};
+        if (accept != null) {
+            headers["Accept"] = accept as string;
+        }
+        return gebweb.dispatcher(app)({"method": "GET", "path": path, "query": "", "headers": headers, "body": ""}) as dict<string, any>;
+    }
+
+    func assertNoInlineCode(string page): void {
+        string lower = page.lower();
+        this.assertFalse(lower.contains("<script"));
+        this.assertFalse(lower.contains("<style"));
+        this.assertFalse(lower.contains(" style="));
+        this.assertFalse(re.test("\\son[a-z]+\\s*=", lower));
+    }
+
+    @test
+    func aBrowserGetsAnHtmlPage(): void {
+        let response = this.send(this.appFor(), "/boom", BROWSER_ACCEPT);
+
+        let page = response["body"] as string;
+        this.assertEquals(500, response["status"]);
+        this.assertEquals("text/html; charset=utf-8", response["headers"]["Content-Type"]);
+        this.assertContains(page, "<h1>CardDeclined</h1>");
+        this.assertContains(page, "card declined");
+        this.assertContains(page, "<td>GET /boom</td>");
+        this.assertContains(page, "<td>chargeCard</td>");
+        this.assertContains(page, "<td>FailingPages.boom</td>");
+        this.assertNoInlineCode(page);
+    }
+
+    @test
+    func theMessageIsEscaped(): void {
+        let page = this.send(this.appFor(), "/hostile", BROWSER_ACCEPT)["body"] as string;
+
+        this.assertContains(page, "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quoted&quot;");
+        this.assertNoInlineCode(page);
+    }
+
+    @test
+    func otherRequestsKeepTheJsonProblem(): void {
+        let app = this.appFor();
+        for (accept in ["application/json", null, "*/*", "text/html;q=0.5, application/json", "application/problem+json, text/html;q=0.9"]) {
+            let response = this.send(app, "/boom", accept as ?string);
+
+            this.assertEquals(500, response["status"]);
+            this.assertEquals("application/problem+json", response["headers"]["Content-Type"]);
+            let body = json.parse(response["body"] as string) as dict<string, any>;
+            this.assertEquals(["type", "title", "status", "detail", "exception"], body.keys());
+            this.assertEquals("card declined", body["detail"]);
+            this.assertEquals(
+                ["class", "message", "trace"],
+                (body["exception"] as dict<string, any>).keys()
+            );
+        }
+    }
+
+    @test
+    func htmlMustRankAtLeastAsHighAsJson(): void {
+        list<string> preferred = [];
+        for (accept in [BROWSER_ACCEPT, "text/html", "text/*", "text/html, application/json", "application/json;q=0.5, text/html;q=0.5", "*/*", "", "application/json", "text/html;q=0", "text/html;q=0.4, */*"]) {
+            if (negotiation.htmlPreferred(accept as string)) {
+                preferred.push(accept as string);
+            }
+        }
+
+        this.assertEquals(
+            [
+                BROWSER_ACCEPT,
+                "text/html",
+                "text/*",
+                "text/html, application/json",
+                "application/json;q=0.5, text/html;q=0.5",
+            ],
+            preferred
+        );
+    }
+
+    @test
+    func aViewErrorNamesTheTemplateAndLine(): void {
+        let app = this.appFor();
+
+        let page = this.send(app, "/broken", BROWSER_ACCEPT)["body"] as string;
+        let body = json.parse(this.send(app, "/broken", "application/json")["body"] as string) as dict<string, any>;
+
+        string expected = "views: broken.html line 2: expected member name but got `var_close`";
+        this.assertContains(page, expected);
+        this.assertEquals(expected, body["detail"]);
+    }
+
+    @test
+    func theDefaultNonceCspKeepsItsNonce(): void {
+        let app = this.appFor();
+
+        let page = this.send(app, "/boom", BROWSER_ACCEPT);
+        let problem = this.send(app, "/boom", "application/json");
+
+        for (response in [page, problem]) {
+            string policy = (response as dict<string, any>)["headers"]["Content-Security-Policy"] as string;
+            this.assertTrue(re.test("script-src 'self' 'nonce-[A-Za-z0-9_+/=-]+'", policy));
+        }
+        this.assertNoInlineCode(page["body"] as string);
+    }
+
+    @test
+    func aCustomCspWithoutANonceIsSentAsIs(): void {
+        let response = this.send(
+            this.appFor({"csp": {"defaultSrc": ["'self'"]}}),
+            "/boom",
+            BROWSER_ACCEPT
+        );
+
+        this.assertEquals("default-src 'self'", response["headers"]["Content-Security-Policy"]);
+        this.assertContains(response["body"] as string, "<h1>CardDeclined</h1>");
+    }
+
+    @test
+    func productionStillLetsTheErrorEscape(): void {
+        sys.setenv("GEBWEB_ENV", "prod");
+        let dispatch = gebweb.dispatcher(this.appFor());
+        bool escaped = false;
+
+        try {
+            dispatch({
+                "method": "GET",
+                "path": "/boom",
+                "query": "",
+                "headers": {"Accept": BROWSER_ACCEPT},
+                "body": "",
+            });
+        } catch (CardDeclined error) {
+            escaped = true;
+        }
+
+        this.assertTrue(escaped);
+    }
+
+    @test
+    func aCrossModuleControllerErrorIsRendered(): void {
+        let page = this.send(this.appFor(), "/remote/post", BROWSER_ACCEPT)["body"] as string;
+
+        this.assertContains(page, "<h1>LedgerClosed</h1>");
+        this.assertContains(page, "ledger &lt;closed&gt; for 2026");
+        this.assertContains(page, "<td>GET /remote/post</td>");
+        this.assertContains(page, "<td>postEntry</td>");
+        this.assertContains(page, "<td>RemoteFailures.post</td>");
+    }
+
+    @test
+    func aProfiledRequestLinksItsProfile(): void {
+        let app = this.appFor();
+        gebweb.useProfiler(app, {"enabled": true, "bar": false});
+
+        let response = this.send(app, "/boom", BROWSER_ACCEPT);
+
+        string token = response["headers"]["X-Debug-Token"] as string;
+        let page = response["body"] as string;
+        this.assertContains(page, "<a href=\"/_profiler/${token}\">");
+        this.assertContains(
+            page,
+            "<link rel=\"stylesheet\" href=\"/_profiler/_assets/profiler.css\">"
+        );
+        this.assertNoInlineCode(page);
+    }
+
+    @test
+    func anUnprofiledPageHasNoStylesheetOrProfileLink(): void {
+        let page = this.send(this.appFor(), "/boom", BROWSER_ACCEPT)["body"] as string;
+
+        this.assertFalse(page.contains("<link"));
+        this.assertFalse(page.contains("/_profiler/"));
+    }
+
+    @test
+    func framesWithModuleAndFileGainColumns(): void {
+        list<dict<string, any>> located = [
+            {
+                "function": "postEntry",
+                "line": 11,
+                "module": "dev_error_pages",
+                "file": "tests/fixtures/<x>.gb",
+            },
+            {
+                "function": "RemoteFailures.post",
+                "line": 18,
+                "module": "dev_error_pages",
+                "file": "tests/fixtures/dev_error_pages.gb",
+            },
+        ];
+        list<dict<string, any>> bare = [{"function": "chargeCard", "line": 30}, {"line": 0}];
+
+        let withLocations = errorpage.render("E", "m", "GET", "/", located, "", "");
+        let without = errorpage.render("E", "m", "GET", "/", bare, "", "");
+        let empty = errorpage.render("E", "m", "GET", "/", [], "", "");
+
+        this.assertContains(withLocations, "<th>Module</th><th>File</th><th>Line</th>");
+        this.assertContains(
+            withLocations,
+            "<tr><td>0</td><td>postEntry</td><td>dev_error_pages</td><td>tests/fixtures/&lt;x&gt;.gb</td><td>11</td></tr>"
+        );
+        this.assertContains(without, "<tr><th>#</th><th>Function</th><th>Line</th></tr>");
+        this.assertContains(without, "<tr><td>1</td><td></td><td>0</td></tr>");
+        this.assertFalse(without.contains("Module"));
+        this.assertContains(empty, "No stack trace recorded.");
+    }
+}

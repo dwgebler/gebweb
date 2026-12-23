@@ -1,0 +1,225 @@
+/**
+ * @title Inherited controller @Public
+ * @summary The nearest class in a controller's chain with `@Public` or a gate
+ * of its own decides: `@Public` there opens the class routes, a gate there
+ * applies. A handler's own gate still applies, and the nearest class with
+ * both stops the app.
+ */
+import http;
+import json;
+import sys;
+import test;
+import gebweb;
+import fixtures.gated_base as gated;
+
+class Visitor {
+    string id;
+    list<string> roles;
+
+    func Visitor(string id, list<string> roles) {
+        this.id = id;
+        this.roles = roles;
+    }
+}
+
+/* "Authorization: <id>:<roles>", comma-separated roles. */
+func visitorFrom(any request): ?any {
+    let header = request.header("Authorization");
+    if (header == null) {
+        return null;
+    }
+    let parts = (header as string).split(":");
+    list<string> roles = (parts[1] as string).isEmpty() ? [] : (parts[1] as string).split(",");
+    return Visitor(parts[0] as string, roles);
+}
+
+@Auth
+class SignedInBase {
+    @Get("/base")
+    func base(): string {
+        return "base";
+    }
+}
+
+@Public
+class OpenMiddle extends SignedInBase {}
+
+@Controller("/open-leaf")
+class OpenLeaf extends OpenMiddle {
+    @Get("/own")
+    func own(): string {
+        return "own";
+    }
+
+    @Get("/gated")
+    @Auth
+    func gated(): string {
+        return "gated";
+    }
+}
+
+@Public
+class OpenBase {
+    @Get("/base")
+    func base(): string {
+        return "base";
+    }
+}
+
+@RequiresRole("admin")
+class AdminMiddle extends OpenBase {}
+
+@Controller("/admin-leaf")
+class AdminLeaf extends AdminMiddle {}
+
+@Controller("/remote-open")
+class RemoteOpenLeaf extends gated.OpenAdminBase {}
+
+@RequiresRole("auditor")
+@Controller("/remote-gated")
+class RemoteGatedLeaf extends gated.OpenAdminBase {}
+
+@Public
+@Auth
+class TornBase {
+    @Get("/base")
+    func base(): string {
+        return "base";
+    }
+}
+
+@Controller("/torn")
+class TornLeaf extends TornBase {}
+
+@Auth
+@Controller("/mended")
+class MendedLeaf extends TornBase {}
+
+func buildError(list<any> classes): string {
+    try {
+        gebweb.app(classes, {"docs": false});
+    } catch (Error e) {
+        return e.message;
+    }
+    return "";
+}
+
+class ControllerInheritedPublicTest extends test.Test {
+    ?string saved = null;
+
+    func setUp(): void {
+        this.saved = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+    }
+
+    func tearDown(): void {
+        if (this.saved == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.saved as string);
+        }
+    }
+
+    func app(list<any> controllers, bool docs = false): gebweb.GebwebApp {
+        let app = gebweb.app(controllers, {"docs": docs});
+        gebweb.useAuthenticator(app, Visitor, visitorFrom);
+        return app;
+    }
+
+    func status(gebweb.TestClient c, string path, string credential = ""): int {
+        dict<string, string> headers = credential.isEmpty() ? {} : {"Authorization": credential};
+        return c.request("GET", path, null, headers).status;
+    }
+
+    @test
+    func anIntermediatePublicOpensTheRoutesOverOlderGates(): void {
+        let c = gebweb.TestClient(this.app([OpenLeaf]));
+
+        let statuses = [
+            this.status(c, "/open-leaf/own"),
+            this.status(c, "/open-leaf/base"),
+            this.status(c, "/open-leaf/gated"),
+            this.status(c, "/open-leaf/gated", "ann:"),
+        ];
+
+        this.assertEquals([200, 200, 401, 200], statuses);
+    }
+
+    @test
+    func aNearerGateWinsOverAnOlderPublic(): void {
+        let c = gebweb.TestClient(this.app([AdminLeaf]));
+
+        let statuses = [
+            this.status(c, "/admin-leaf/base"),
+            this.status(c, "/admin-leaf/base", "ann:member"),
+            this.status(c, "/admin-leaf/base", "ann:admin"),
+        ];
+
+        this.assertEquals([401, 403, 200], statuses);
+    }
+
+    @test
+    func aPublicParentFromAnotherModuleDecides(): void {
+        let c = gebweb.TestClient(this.app([RemoteOpenLeaf, RemoteGatedLeaf]));
+
+        let open = [this.status(c, "/remote-open/open"), this.status(c, "/remote-open/report")];
+        let gated = [
+            this.status(c, "/remote-gated/report", "ann:admin"),
+            this.status(c, "/remote-gated/report", "ann:auditor"),
+        ];
+
+        this.assertEquals([200, 200], open);
+        this.assertEquals([403, 200], gated);
+    }
+
+    @test
+    func theOpenApiDocumentAgreesWithTheRoutes(): void {
+        let c = gebweb.TestClient(
+            this.app([OpenLeaf, AdminLeaf, RemoteOpenLeaf, RemoteGatedLeaf], true)
+        );
+
+        let paths = (json.parse(c.get("/openapi.json").text()) as dict<string, any>)["paths"] as dict<string, any>;
+        list<bool> secured = [];
+        for (path in ["/open-leaf/own", "/open-leaf/base", "/open-leaf/gated", "/admin-leaf/base", "/remote-open/report", "/remote-gated/report"]) {
+            secured.push(
+                ((paths[path] as dict<string, any>)["get"] as dict<string, any>).contains(
+                    "security"
+                )
+            );
+        }
+
+        this.assertEquals([false, false, true, true, false, true], secured);
+    }
+
+    @test
+    func theNearestClassWithPublicAndAGateStopsTheApp(): void {
+        string torn = buildError([TornLeaf]);
+        string mended = buildError([MendedLeaf]);
+
+        this.assertEquals(
+            "TornLeaf inherits both @Public and an auth gate from TornBase; keep one, or put @Public on the handlers to open",
+            torn
+        );
+        this.assertEquals("", mended);
+    }
+
+    @test
+    func aServedAppAppliesTheNearestDecision(): void {
+        let server = gebweb.listen(this.app([OpenLeaf, AdminLeaf, RemoteOpenLeaf]), "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let statuses = [
+                http.get(base + "/open-leaf/base").status(),
+                http.get(base + "/open-leaf/gated").status(),
+                http.get(base + "/admin-leaf/base").status(),
+                http.request(base + "/admin-leaf/base").withHeader("Authorization", "ann:admin").send().status(),
+                http.get(base + "/remote-open/report").status(),
+            ];
+
+            this.assertEquals([200, 401, 401, 200, 200], statuses);
+        } finally {
+            http.close(server);
+        }
+    }
+}

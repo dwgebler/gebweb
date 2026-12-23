@@ -123,7 +123,7 @@ signedUrls:
 
 | Option | Effect |
 |--------|--------|
-| `keys` | One key or a list of keys, each at least 32 characters. The first key signs; every key is accepted when verifying. |
+| `keys` | One key or a list of keys, each at least 32 characters with at least 8 different characters, or `ValueError`. The first key signs; every key is accepted when verifying. |
 | `publicBaseUrl` | The scheme and host for absolute links, such as `https://app.example.com`. Defaults to the `publicBaseUrl` given to `useOidc`. |
 | `clock` | Code only: a callable returning the current time in Unix milliseconds, used to set and check `expires`. Defaults to the system clock; tests pass a controllable one to check expiry without waiting. |
 
@@ -150,7 +150,11 @@ Removing a key immediately invalidates every link it signed.
 
 `@ValidSignature` on a method, or on a controller for all its routes, answers
 403 with a problem details body unless the request carries a valid, unexpired
-signature. The check runs before the handler and before CSRF handling. Other
+signature. A controller that extends a `@ValidSignature` controller, in the
+same module or another, inherits it: its inherited routes and its own routes
+all need a signed link. There is no way for a subclass to drop it, so put
+routes that must stay open in a controller that does not extend one. An
+`@ApiResource` class uses only its own `@ValidSignature`. The check runs before the handler and before CSRF handling. Other
 ways to check a request:
 
 | Function | Use |

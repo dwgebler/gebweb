@@ -24,7 +24,7 @@ Every example in it runs as shown.
 ## Install Gebweb
 
 Install the [Geblang toolchain](https://github.com/dwgebler/geblang), version
-1.53.2 or later, first.
+1.54.0 or later, first.
 Gebweb has two parts: the framework package that your program imports and an
 optional CLI for creating, developing, and building projects.
 
@@ -34,7 +34,7 @@ it, and put the binary on your `PATH`. If you have Go installed, you can build
 the CLI instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.18.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.19.0
 ```
 
 Keep both `geblang` and `gebweb` on your `PATH`. Create a project, then fetch
@@ -80,7 +80,7 @@ In an existing Geblang project, add and fetch the framework from the project
 root:
 
 ```sh
-geblang install github.com/dwgebler/gebweb@v1.18.0
+geblang install github.com/dwgebler/gebweb@v1.19.0
 ```
 
 Use `@latest` instead of a version tag to select the newest release. The CLI is
@@ -525,11 +525,47 @@ The other ways to run an app are for programs that manage their own process:
 |----------|-----|
 | `gebweb.serve(app, address, opts)` | Serve on one address and block until shutdown. No flags, banner or signal handling. |
 | `gebweb.listen(app, address, opts)` | Start serving in the background and return a handle for `http.wait` or `http.shutdown`, for example to serve several ports. |
-| `gebweb.dispatcher(app)` | Start the app and return the in-process request handler that `TestClient` uses. |
+| `gebweb.dispatcher(app, maxBodyValues?)` | Start the app and return the in-process request handler that `TestClient` uses. A program that serves it with its own `http.listen(address, handler, {"maxBodyValues": n})` passes the same `n`, so the framework parses request bodies within that limit; without it, the `server` section's value or the default applies. |
 | `gebweb.routes(app)` | Return the registered route table. |
 
 `serve` and `listen` take the server options of `http.listen` in `opts`, such
 as `tls`, `maxConcurrent`, `queueSize`, `onOverload` and `trustedProxies`.
+
+### With `geblang serve`
+
+`geblang serve`, available in Geblang 1.54.0 or later, runs the app without
+`main.gb`. It takes an entry file that exports the app's request handler; this
+`serve.gb` serves the same notes app, database included:
+
+<!-- doctest:file serve.gb -->
+```gb
+/** Entry for geblang serve: the notes app's handler, listen options and shutdown. */
+import app;
+import gebweb;
+
+let notes = app.build();
+
+export let handle = gebweb.serveHandler(notes);
+
+export func serverOptions(): dict<string, any> {
+    return gebweb.serveOptions(notes);
+}
+
+export func shutdown(): void {
+    gebweb.stopServing(notes);
+}
+```
+
+```sh
+gebweb migrate up
+geblang serve src/serve.gb
+```
+
+`gebweb.serveHandler` starts the app, which opens the database from
+`config/services.yaml` once. Every request's `NoteRepository` uses that one
+connection pool, and `gebweb.stopServing` closes it when the server stops.
+[Serving with `geblang serve`](37-deployment.md#serving-with-geblang-serve)
+covers the options and flags.
 
 ## Reference
 
@@ -540,6 +576,6 @@ as `tls`, `maxConcurrent`, `queueSize`, `onOverload` and `trustedProxies`.
 - `gebweb.connection(GebwebApp app, string name = "default"): db.Connection`
 - `gebweb.serve(GebwebApp app, string address, ?dict<string, any> opts = null): void`
 - `gebweb.listen(GebwebApp app, string address, ?dict<string, any> opts = null): http.ServerHandle`
-- `gebweb.dispatcher(GebwebApp app): callable`
+- `gebweb.dispatcher(GebwebApp app, ?int maxBodyValues = null): callable`
 - `gebweb.routes(GebwebApp app): list<dict<string, any>>`
 - `gebweb.TestClient(GebwebApp app, dict<string, any> opts = {}): TestClient`

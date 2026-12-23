@@ -1,0 +1,325 @@
+/**
+ * @title @Body class element errors
+ * @summary A class element of an `@Body` collection that is not a JSON object,
+ * or has a wrong-typed field at any depth, answers 400 with the element path
+ * in the same form as the built-in type errors.
+ */
+import http;
+import json;
+import test;
+import gebweb;
+import fixtures.body_shapes as shapes;
+
+class Part {
+    int n;
+    @SerializedName("part_shade")
+    ?Shade shade = null;
+}
+
+enum Shade {
+    Light,
+    Dark
+}
+
+@NamingStrategy("snake_case")
+class Tag {
+    string name;
+    ?Part mainPart = null;
+    list<Part> parts = [];
+    @SerializedName("colour")
+    ?Shade shade = null;
+    ?bytes rawData = null;
+    dict<int, string> byCode = {};
+}
+
+class SubTag extends Tag {}
+
+class Node {
+    string name;
+    list<string> tags = [];
+    ?Node child = null;
+}
+
+/* A list<Node> body whose innermost of `depth` nested children has a non-string name. */
+func nestedNodes(int depth): string {
+    string text = "{\"name\": 1}";
+    for (int i = 0; i < depth; i = i + 1) {
+        text = "{\"name\": \"n\", \"tags\": [\"a\", \"b\"], \"child\": " + text + "}";
+    }
+    return "[" + text + "]";
+}
+
+class Pair {
+    string name;
+    @SerializedName("num")
+    int n = 0;
+    @SerializedName("b")
+    ?Shade a = null;
+    @SerializedName("c")
+    ?Shade b = null;
+}
+
+class Chain {
+    @SerializedName("b")
+    ?bytes a = null;
+    @SerializedName("c")
+    ?bytes b = null;
+}
+
+@Controller("/")
+class Elements {
+    @Post("list")
+    func list_(@Body list<Tag> tags): int {
+        return tags.length();
+    }
+
+    @Post("grid")
+    func grid(@Body list<list<Tag>> rows): int {
+        return rows.length();
+    }
+
+    @Post("keyed")
+    func keyed(@Body dict<string, set<Tag>> groups): int {
+        return groups.length();
+    }
+
+    @Post("remote")
+    func remote(@Body list<shapes.Label> labels): int {
+        return labels.length();
+    }
+
+    @Post("one")
+    func one(@Body Tag tag): string {
+        return tag.name;
+    }
+
+    @Post("subs")
+    func subs(@Body list<SubTag> tags): int {
+        return tags.length();
+    }
+
+    @Post("badges")
+    func badges(@Body list<shapes.Badge> badges): int {
+        return badges.length();
+    }
+
+    @Post("pair")
+    func pair(@Body Pair pair): string {
+        return pair.name;
+    }
+
+    @Post("chain")
+    func chain(@Body Chain chain): int {
+        return 1;
+    }
+
+    @Post("nodes")
+    func nodes(@Body list<Node> nodes): int {
+        return nodes.length();
+    }
+}
+
+class BodyElementErrorsTest extends test.Test {
+    func detail(string path, string body): string {
+        let c = gebweb.TestClient(gebweb.app([Elements], {"docs": false}));
+        let r = c.request("POST", path, body, {"Content-Type": "application/json"});
+        r.assertStatus(400);
+        return r.json()["detail"] as string;
+    }
+
+    @test
+    func aWrongTypedFieldNamesTheElementAndField(): void {
+        string detail = this.detail("/list", "[{\"name\": \"a\"}, {\"name\": 1}]");
+
+        this.assertEquals("request body must be list<Tag>: [1].name is not a string", detail);
+    }
+
+    @test
+    func aNonObjectElementNamesTheElement(): void {
+        list<string> details = [
+            this.detail("/list", "[{\"name\": \"a\"}, 5]"),
+            this.detail("/list", "[[{\"name\": \"a\"}]]"),
+            this.detail("/keyed", "{\"g\": [\"x\"]}"),
+        ];
+
+        this.assertEquals(
+            [
+                "request body must be list<Tag>: [1] is not a JSON object",
+                "request body must be list<Tag>: [0] is not a JSON object",
+                "request body must be dict<string, set<Tag>>: g[0] is not a JSON object",
+            ],
+            details
+        );
+    }
+
+    @test
+    func aNestedClassFieldNamesItsFullWirePath(): void {
+        list<string> details = [
+            this.detail("/list", "[{\"name\": \"a\", \"main_part\": {\"n\": \"x\"}}]"),
+            this.detail("/list", "[{\"name\": \"a\", \"parts\": [{\"n\": 1}, {\"n\": true}]}]"),
+            this.detail("/list", "[{\"name\": \"a\", \"main_part\": 3}]"),
+            this.detail("/list", "[{\"name\": \"a\", \"parts\": {}}]"),
+        ];
+
+        this.assertEquals(
+            [
+                "request body must be list<Tag>: [0].main_part.n is not an integer",
+                "request body must be list<Tag>: [0].parts[1].n is not an integer",
+                "request body must be list<Tag>: [0].main_part is not a JSON object",
+                "request body must be list<Tag>: [0].parts is not a JSON array",
+            ],
+            details
+        );
+    }
+
+    @test
+    func elementsAtAnyCollectionDepthAreNamed(): void {
+        list<string> details = [
+            this.detail("/grid", "[[{\"name\": \"a\"}], [{\"name\": \"b\"}, {\"name\": null}]]"),
+            this.detail("/keyed", "{\"g\": [{\"name\": \"a\"}], \"h\": [{\"name\": 2}]}"),
+            this.detail("/remote", "[{\"text\": \"a\"}, {\"text\": 7}]"),
+        ];
+
+        this.assertEquals(
+            [
+                "request body must be list<list<Tag>>: [1][1].name is null",
+                "request body must be dict<string, set<Tag>>: h[0].name is not a string",
+                "request body must be list<shapes.Label>: [1].text is not a string",
+            ],
+            details
+        );
+    }
+
+    @test
+    func aFieldTypeTheBinderCannotCheckKeepsTheEngineDetail(): void {
+        string detail = this.detail("/list", "[{\"name\": \"a\", \"colour\": 5}]");
+
+        this.assertContains(detail, "request body must be list<Tag>: [0].colour is invalid: ");
+    }
+
+    @test
+    func anEngineDetailNamesTheWireField(): void {
+        list<string> details = [
+            this.detail("/list", "[{\"name\": \"a\", \"colour\": 5}]"),
+            this.detail("/list", "[{\"name\": \"a\", \"raw_data\": 5}]"),
+            this.detail("/list", "[{\"name\": \"a\", \"by_code\": {\"x\": \"y\"}}]"),
+            this.detail("/list", "[{\"name\": \"a\", \"parts\": [{\"n\": 1, \"part_shade\": 5}]}]"),
+        ];
+
+        this.assertEquals(
+            [
+                "request body must be list<Tag>: [0].colour is invalid: field \"colour\": expects a case name string, got 5",
+                "request body must be list<Tag>: [0].raw_data is invalid: cannot assign int to ?bytes field raw_data",
+                "request body must be list<Tag>: [0].by_code is invalid: cannot assign dict<string,string> to dict<int, string> field by_code",
+                "request body must be list<Tag>: [0].parts[0].part_shade is invalid: field \"part_shade\": expects a case name string, got 5",
+            ],
+            details
+        );
+    }
+
+    @test
+    func anInheritedOrImportedFieldNamesTheWireField(): void {
+        list<string> details = [
+            this.detail("/subs", "[{\"name\": \"a\", \"colour\": \"Pink\"}]"),
+            this.detail("/subs", "[{\"name\": \"a\", \"raw_data\": 5}]"),
+            this.detail("/badges", "[{}, {\"badge_tone\": 1}]"),
+        ];
+
+        this.assertEquals(
+            [
+                "request body must be list<SubTag>: [0].colour is invalid: field \"colour\": has no case for \"Pink\"",
+                "request body must be list<SubTag>: [0].raw_data is invalid: cannot assign int to ?bytes field raw_data",
+                "request body must be list<shapes.Badge>: [1].badge_tone is invalid: field \"badge_tone\": expects a case name string, got 1",
+            ],
+            details
+        );
+    }
+
+    @test
+    func aWireNameRewritesOnlyItsOwnField(): void {
+        list<string> details = [
+            this.detail("/pair", "{\"name\": 1}"),
+            this.detail("/pair", "{\"name\": \"x\", \"b\": 2}"),
+        ];
+
+        this.assertEquals(
+            [
+                "invalid JSON body: cannot assign int to string field name",
+                "invalid JSON body: field \"b\": expects a case name string, got 2",
+            ],
+            details
+        );
+    }
+
+    @test
+    func aDotFormRenameDoesNotFeedTheNextRename(): void {
+        string detail = this.detail("/chain", "{\"b\": 5}");
+
+        this.assertEquals("invalid JSON body: cannot assign int to ?bytes field b", detail);
+    }
+
+    @test
+    func aFieldWithinTheDiagnosisDepthIsNamed(): void {
+        string detail = this.detail("/nodes", nestedNodes(7));
+
+        this.assertEquals(
+            "request body must be list<Node>: [0]" + ".child".repeat(7) + ".name is not a string",
+            detail
+        );
+    }
+
+    @test
+    func pastTheDiagnosisDepthTheClassAtTheLimitIsNamed(): void {
+        list<string> details = [
+            this.detail("/nodes", nestedNodes(8)),
+            this.detail("/nodes", nestedNodes(40)),
+        ];
+
+        string expected = "request body must be list<Node>: [0]"
+            + ".child".repeat(8)
+            + " is invalid: cannot assign int to string field name";
+        this.assertEquals([expected, expected], details);
+    }
+
+    @test
+    func aTopLevelClassBodyKeepsItsDetail(): void {
+        string detail = this.detail("/one", "{\"name\": 1}");
+
+        this.assertEquals("invalid JSON body: cannot assign int to string field name", detail);
+    }
+
+    @test
+    func validElementsStillBind(): void {
+        let c = gebweb.TestClient(gebweb.app([Elements], {"docs": false}));
+
+        let r = c.request(
+            "POST",
+            "/list",
+            "[{\"name\": \"a\", \"main_part\": {\"n\": 1}, \"parts\": [{\"n\": 2}], \"colour\": \"Dark\"}]",
+            {"Content-Type": "application/json"}
+        );
+
+        this.assertEquals([200, "1"], [r.status, r.text()]);
+    }
+
+    @test
+    func aServedAppNamesTheElement(): void {
+        let server = gebweb.listen(gebweb.app([Elements], {"docs": false}), "127.0.0.1:0");
+        try {
+            let r = http.request("http://" + http.serverAddr(server) + "/grid")
+                .withMethod("POST")
+                .withHeader("Content-Type", "application/json")
+                .withBody("[[{\"name\": 1}]]")
+                .send();
+
+            let detail = (json.parse(r.text()) as dict<string, any>)["detail"];
+
+            this.assertEquals(
+                [400, "request body must be list<list<Tag>>: [0][0].name is not a string"],
+                [r.status(), detail]
+            );
+        } finally {
+            http.close(server);
+        }
+    }
+}

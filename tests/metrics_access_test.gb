@@ -1,0 +1,180 @@
+/**
+ * @title Metrics endpoint access
+ * @summary Outside dev and test, /metrics is mounted only with a token or an
+ * IP allow list, and a warning is logged otherwise; the health probes stay
+ * public. dev and test keep an unrestricted endpoint.
+ */
+import io;
+import log;
+import sys;
+import test;
+import gebweb;
+
+class Lines {
+    list<string> all = [];
+}
+
+class LineSink implements log.LogInterface {
+    Lines lines;
+
+    func LineSink(Lines lines) {
+        this.lines = lines;
+    }
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        this.lines.all.push(level + " " + message);
+    }
+}
+
+@Controller("/")
+class Home {
+    @Get("")
+    func home(): string {
+        return "home";
+    }
+}
+
+class MetricsAccessTest extends test.Test {
+    ?string saved = null;
+
+    func setUp(): void {
+        this.saved = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+    }
+
+    func tearDown(): void {
+        if (this.saved == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.saved as string);
+        }
+    }
+
+    func appWith(Lines lines): gebweb.GebwebApp {
+        let app = gebweb.app([Home], {"docs": false});
+        gebweb.useLogger(app, log.custom(LineSink(lines)));
+        return app;
+    }
+
+    @test
+    func unrestrictedMetricsAreNotMountedInProdAndWarn(): void {
+        let lines = Lines();
+        let app = this.appWith(lines);
+        gebweb.useOps(app);
+        let client = gebweb.TestClient(app);
+
+        int metrics = client.get("/metrics").status;
+        int live = client.get("/healthz").status;
+        int ready = client.get("/readyz").status;
+
+        this.assertEquals(404, metrics);
+        this.assertEquals(200, live);
+        this.assertEquals(200, ready);
+        this.assertTrue(
+            lines.all.contains(
+                "warn metrics: /metrics is not mounted because GEBWEB_ENV is prod and neither token nor allowIps is set"
+            )
+        );
+    }
+
+    @test
+    func otherEnvironmentsAlsoNeedARestriction(): void {
+        sys.setenv("GEBWEB_ENV", "staging");
+        let app = this.appWith(Lines());
+        gebweb.useMetrics(app);
+
+        int status = gebweb.TestClient(app).get("/metrics").status;
+
+        this.assertEquals(404, status);
+    }
+
+    @test
+    func tokenProtectsTheEndpoint(): void {
+        let app = this.appWith(Lines());
+        gebweb.useMetrics(app, {"token": "s3cret-scrape"});
+        let client = gebweb.TestClient(app);
+
+        let missing = client.get("/metrics");
+        let wrong = client.request("GET", "/metrics", null, {"Authorization": "Bearer nope"});
+        let right = client.request("GET", "/metrics", null, {
+            "Authorization": "Bearer s3cret-scrape",
+        });
+
+        this.assertEquals(401, missing.status);
+        this.assertEquals("Bearer", missing.header("WWW-Authenticate"));
+        this.assertEquals(401, wrong.status);
+        this.assertEquals(200, right.status);
+        this.assertContains(right.text(), "gebweb_http_requests_total");
+    }
+
+    @test
+    func allowListAdmitsListedAddressesOnly(): void {
+        let app = this.appWith(Lines());
+        gebweb.useMetrics(app, {"allowIps": ["10.0.0.0/8"]});
+
+        int inside = gebweb.TestClient(app, {"clientIp": "10.1.2.3"}).get("/metrics").status;
+        int outside = gebweb.TestClient(app, {"clientIp": "192.0.2.9"}).get("/metrics").status;
+
+        this.assertEquals(200, inside);
+        this.assertEquals(403, outside);
+    }
+
+    @test
+    func eitherAllowedAddressOrTokenIsEnough(): void {
+        let app = this.appWith(Lines());
+        gebweb.useMetrics(app, {"allowIps": ["10.0.0.1"], "token": "s3cret-scrape"});
+        let outsider = gebweb.TestClient(app, {"clientIp": "192.0.2.9"});
+
+        int byAddress = gebweb.TestClient(app, {"clientIp": "10.0.0.1"}).get("/metrics").status;
+        int byToken = outsider.request("GET", "/metrics", null, {"Authorization": "Bearer s3cret-scrape"}).status;
+        int neither = outsider.get("/metrics").status;
+
+        this.assertEquals(200, byAddress);
+        this.assertEquals(200, byToken);
+        this.assertEquals(401, neither);
+    }
+
+    @test
+    func devAndTestServeMetricsWithoutARestriction(): void {
+        for (env in ["dev", "test"]) {
+            sys.setenv("GEBWEB_ENV", env);
+            let app = this.appWith(Lines());
+            gebweb.useMetrics(app);
+
+            int status = gebweb.TestClient(app).get("/metrics").status;
+
+            this.assertEquals(200, status);
+        }
+    }
+
+    @test
+    func sectionTakesTokenAndAllowIps(): void {
+        string dir = io.tempDir("gebweb-metrics-access-");
+        io.writeText(
+            dir + "/services.yaml",
+            "metrics:\n  token: yaml-token\n  allowIps: [10.0.0.0/8]\n"
+        );
+        let app = gebweb.app([Home], {"docs": false});
+        gebweb.loadConfig(app, dir + "/services.yaml");
+        io.remove(dir);
+        let outsider = gebweb.TestClient(app, {"clientIp": "192.0.2.9"});
+
+        int anonymous = outsider.get("/metrics").status;
+        int withToken = outsider.request("GET", "/metrics", null, {"Authorization": "Bearer yaml-token"}).status;
+
+        this.assertEquals(401, anonymous);
+        this.assertEquals(200, withToken);
+    }
+
+    @test
+    func invalidOptionsAreRejected(): void {
+        let app = this.appWith(Lines());
+
+        this.assertThrows(func(): void {
+            gebweb.useMetrics(app, {"token": ""});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useMetrics(app, {"allowIps": ["not-an-ip"]});
+        });
+    }
+}

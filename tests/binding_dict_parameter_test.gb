@@ -1,0 +1,128 @@
+/**
+ * @title A dict parameter must be the request, the body or the only parameter
+ * @summary A `dict<string, any>` or `dict` parameter that is not named
+ * `request`, not `@Body` and not the only parameter stops the app at startup
+ * with a message naming it; the documented dict parameters keep binding.
+ */
+import test;
+import http;
+import gebweb;
+
+class QueryDictController {
+    @Get("/search")
+    func search(int page, dict<string, any> opts): string {
+        return "unreachable";
+    }
+}
+
+class NullableDictController {
+    @Get("/items")
+    func items(int page, ?dict filters): string {
+        return "unreachable";
+    }
+}
+
+class DecoratedDictController {
+    @Get("/tagged")
+    func tagged(int page, @QueryParam("f") dict<string, any> filters): string {
+        return "unreachable";
+    }
+}
+
+class DocumentedDictsController {
+    @Get("/raw/{id}")
+    func raw(int id, dict<string, any> request): string {
+        return "${id} ${request["method"]}";
+    }
+
+    @Post("/body/{id}")
+    func body(int id, @Body dict<string, any> fields): string {
+        return "${id} ${fields["name"]}";
+    }
+
+    @Get("/only")
+    func only(dict anything): string {
+        return "${anything["method"]}";
+    }
+
+    @Get("/any")
+    func extra(int page, any tag): string {
+        return "${page} ${tag}";
+    }
+}
+
+func startupError(any controller): string {
+    try {
+        gebweb.TestClient(gebweb.app([controller], {"docs": false}));
+    } catch (Error e) {
+        return e.message;
+    }
+    return "started";
+}
+
+class BindingDictParameterTest extends test.Test {
+    @test
+    func queryReadDictStopsTheApp(): void {
+        let message = startupError(QueryDictController());
+
+        this.assertEquals(
+            "parameter 'opts' of QueryDictController.search has type dict<string, any>, which cannot be read from the path, query or a header; name it 'request' for the raw request dictionary, declare it as gebweb.Request, or mark it @Body for the request body",
+            message
+        );
+    }
+
+    @test
+    func nullableDictStopsTheApp(): void {
+        let message = startupError(NullableDictController());
+
+        this.assertTrue(
+            message.startsWith(
+                "parameter 'filters' of NullableDictController.items has type ?dict, "
+            )
+        );
+    }
+
+    @test
+    func decoratedQueryDictStopsTheApp(): void {
+        let message = startupError(DecoratedDictController());
+
+        this.assertTrue(
+            message.startsWith(
+                "parameter 'filters' of DecoratedDictController.tagged has type dict<string, any>, "
+            )
+        );
+    }
+
+    @test
+    func documentedDictParametersStillBind(): void {
+        let client = gebweb.TestClient(gebweb.app([DocumentedDictsController()], {"docs": false}));
+
+        let raw = client.get("/raw/7");
+        let body = client.post("/body/8", {"name": "ada"});
+        let only = client.get("/only");
+        let extra = client.get("/any?page=2&tag=x");
+
+        this.assertEquals("7 GET", raw.json());
+        this.assertEquals("8 ada", body.json());
+        this.assertEquals("GET", only.json());
+        this.assertEquals("2 x", extra.json());
+    }
+
+    @test
+    func documentedDictParametersBindWhenServed(): void {
+        let server = gebweb.listen(
+            gebweb.app([DocumentedDictsController()], {"docs": false}),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let raw = http.request(base + "/raw/7").send();
+
+            this.assertEquals(200, raw.status());
+            this.assertEquals("\"7 GET\"", raw.text());
+        } finally {
+            http.close(server);
+        }
+    }
+}

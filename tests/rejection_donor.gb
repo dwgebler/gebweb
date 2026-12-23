@@ -1,0 +1,105 @@
+module rejection_donor;
+
+/** Guarded controllers for the request rejection tests, imported so gates are read across a module boundary. */
+import gebweb;
+
+export class Member {
+    string name;
+    list<string> roles;
+    list<string> permissions;
+
+    func Member(string name) {
+        this.name = name;
+        this.roles = name == "ada" ? ["admin"] : [];
+        this.permissions = name == "ada" ? ["books.edit"] : [];
+    }
+}
+
+export class Book {
+    int id;
+}
+
+export class BookPolicy {
+    @Policy("Book")
+    func publish(Member user): bool {
+        return user.name == "ada";
+    }
+}
+
+export class GuardedBase {
+    @Get("/role")
+    @RequiresRole("admin")
+    func role(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+@Controller("/guarded")
+export class GuardedController extends GuardedBase {
+    @Get("/open")
+    func open(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/auth")
+    @Auth
+    func auth(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/permission")
+    @RequiresPermission("books.edit")
+    func permission(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/policy")
+    @Can("publish", "Book")
+    func policy(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/limited")
+    @RateLimit(1, 1)
+    func limited(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Post("/small")
+    @MaxBody(4)
+    func small(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/signed")
+    @ValidSignature
+    func signed(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Post("/form")
+    func form(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/forbidden")
+    func refuse(): dict<string, any> {
+        throw gebweb.forbidden("not your book");
+    }
+
+    @Get("/unauthorized")
+    func anonymous(): dict<string, any> {
+        throw gebweb.unauthorized("sign in first");
+    }
+
+    @Get("/missing")
+    func missing(): dict<string, any> {
+        throw gebweb.notFound("no such book");
+    }
+
+    @Get("/own")
+    func own(gebweb.Request request): dict<string, any> {
+        gebweb.reject(request, "shop", "closed", 403, "holiday");
+        throw gebweb.forbidden("closed today");
+    }
+}

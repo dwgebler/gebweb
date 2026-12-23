@@ -192,6 +192,32 @@ class ConfigHooksAuthTest extends test.Test {
     }
 
     @test
+    func jwtSectionAcceptsEveryVerifyOption(): void {
+        string token = gebweb.jwtIssue(
+            donor.JWT_SECRET,
+            {"sub": "ada", "iss": "app", "aud": "api"},
+            300
+        );
+        string otherAudience = gebweb.jwtIssue(
+            donor.JWT_SECRET,
+            {"sub": "ada", "iss": "app", "aud": "web"},
+            300
+        );
+
+        let client = this.client(
+            this.configured(
+                "auth:\n  user: Member\n  jwt:\n    key: \"%env(HOOK_TEST_JWT_SECRET)%\"\n    allowedAlgs: [HS256]\n    leewaySeconds: 5\n    issuer: app\n    audience: api\n    requireExp: true\n    requiredClaims: [sub]\n    maxAgeSeconds: 60\n    resolver: ClaimsUsers\n"
+            )
+        );
+
+        this.assertEquals(200, this.status(client, "/me", {"Authorization": "Bearer " + token}));
+        this.assertEquals(
+            401,
+            this.status(client, "/me", {"Authorization": "Bearer " + otherAudience})
+        );
+    }
+
+    @test
     func sessionSectionUsesTheSessionStore(): void {
         let app = this.configured(
             "session:\n  driver: file\n  directory: \"" + this.dir + "/sessions\"\nauth:\n  user: Member\n  session:\n    loader: SessionMembers\n"
@@ -362,11 +388,29 @@ class ConfigHooksAuthTest extends test.Test {
             ),
             "auth.jwt.key is required"
         );
+        sys.setenv("HOOK_TEST_JWT_SECRET", "short-secret");
+        string weak = this.loadError(
+            "auth:\n  user: Member\n  jwt:\n    key: \"%env(HOOK_TEST_JWT_SECRET)%\"\n    alg: HS256\n    resolver: ClaimsUsers\n"
+        );
+        if (weak.isEmpty()) {
+            weak = this.startupError(
+                this.configured(
+                    "auth:\n  user: Member\n  jwt:\n    key: \"%env(HOOK_TEST_JWT_SECRET)%\"\n    alg: HS256\n    resolver: ClaimsUsers\n"
+                )
+            );
+        }
+        this.assertContains(weak, "gebweb config: auth.jwt.key must be at least 32 characters");
         this.assertContains(
             this.loadError(
                 "auth:\n  user: Member\n  apiKey:\n    resolver: KeyLookup\n    query: k\n"
             ),
             "unknown key 'query' in section auth.apiKey"
+        );
+        this.assertContains(
+            this.loadError(
+                "auth:\n  user: Member\n  jwt:\n    key: k\n    alg: HS256\n    audiance: api\n    resolver: ClaimsUsers\n"
+            ),
+            "unknown key 'audiance' in section auth.jwt"
         );
         this.assertContains(
             this.loadError("auth:\n  user: Nobody\n  apiKey:\n    resolver: KeyLookup\n"),

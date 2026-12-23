@@ -1,18 +1,119 @@
 /**
  * @title WAF scan limit
  * @summary A body larger than `maxScanBytes` is not signature-scanned and is
- * reported as a `scanLimit` match that logs by default; other targets are
- * still scanned.
+ * reported as a `scanLimit` match; a JSON or urlencoded body, or a body the
+ * matched route binds (multipart fields included, unless it takes uploads), is
+ * blocked by default, other bodies only log. A route, a path scope, `actions` or a larger
+ * `maxScanBytes` lets large bodies through; other targets are still scanned.
  */
+import http;
 import test;
 import store;
 import gebweb;
+import gebweb.repository as repository;
 
 class ScanLimitController {
     @Post("/submit")
     func submit(): dict<string, any> {
         return {"ok": true};
     }
+
+    @Post("/import")
+    @Waf({"actions": {"scanLimit": "log"}})
+    func importData(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Post("/bulk/load")
+    func bulk(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+class SearchQuery {
+    string q;
+}
+
+@Controller("/bound")
+class BoundBodyController {
+    @Post("/dto")
+    func dto(@Body SearchQuery query): string {
+        return query.q;
+    }
+
+    @Post("/dict")
+    func asDict(@Body dict<string, any> data): string {
+        return "ok";
+    }
+
+    @Post("/raw")
+    func raw(dict<string, any> request): string {
+        return "raw";
+    }
+
+    @Post("/none")
+    func none(): string {
+        return "none";
+    }
+
+    @Post("/upload")
+    func upload(SearchQuery form, dict<string, gebweb.UploadedFile> files): string {
+        return form.q + ":" + files.keys().sorted().join(",");
+    }
+
+    @Post("/files")
+    func files(dict<string, gebweb.UploadedFile> files): string {
+        return files.keys().sorted().join(",");
+    }
+}
+
+@Controller("/strict")
+class StrictUploadController {
+    @Post("/upload")
+    @Waf({"actions": {"scanLimit": "block"}})
+    func upload(SearchQuery form, dict<string, gebweb.UploadedFile> files): string {
+        return form.q;
+    }
+}
+
+@Public
+@ApiResource("/notes")
+class ScanNote {
+    @Groups("read")
+    string id;
+    @Groups("read", "write")
+    string q;
+
+    static func repositoryClass(): any {
+        return ScanNoteRepo;
+    }
+}
+
+class ScanNoteRepo implements repository.Repository<ScanNote> {
+    func find(string id): ?ScanNote {
+        return null;
+    }
+
+    func list(repository.Page page): list<ScanNote> {
+        return [];
+    }
+
+    func save(ScanNote entity): ScanNote {
+        return entity;
+    }
+
+    func delete(string id): void {}
+}
+
+/* A JSON body just over the default 256 KiB limit with a script in it. */
+func largeJson(): string {
+    return "{\"q\":\"<script>alert(1)</script>\",\"pad\":\"" + " ".repeat(262200) + "\"}";
+}
+
+/* One part of a multipart body with boundary XX; a filename makes it a file. */
+func multipartPart(string name, string filename, string content): string {
+    string file = filename.isEmpty() ? "" : "; filename=\"${filename}\"";
+    return "--XX\r\nContent-Disposition: form-data; name=\"${name}\"${file}\r\n\r\n${content}\r\n";
 }
 
 func rejection(dict<string, any> opts): string {
@@ -38,7 +139,10 @@ class WafScanLimitTest extends test.Test {
         };
         opts["onBlock"] = func(any request, dict<string, any> hit): void {
             string detail = hit["rule"] == "scanLimit" ? "/${hit["value"]}" : "";
-            seen.set("hits", ((seen.get("hits") ?? "") as string) + "${hit["rule"]}/${hit["action"]}${detail} ");
+            seen.set(
+                "hits",
+                ((seen.get("hits") ?? "") as string) + "${hit["rule"]}/${hit["action"]}${detail} "
+            );
         };
         let app = gebweb.app([ScanLimitController()]);
         gebweb.before(app, gebweb.waf(opts));
@@ -102,18 +206,39 @@ class WafScanLimitTest extends test.Test {
     }
 
     @test
-    func zeroDisablesTheLimitAndTheDefaultIsOneMebibyte(): void {
+    func zeroDisablesTheLimitAndTheDefaultIs256KiB(): void {
         let unlimited = this.client({"maxScanBytes": 0});
         let scanned = this.post(unlimited, "/submit", "<script>" + "x".repeat(2000000));
         string unlimitedHits = this.hits();
         this.seen.set("hits", "");
         let defaults = this.client({});
-        let large = this.post(defaults, "/submit", "<script>" + "x".repeat(1048576));
+        let atLimit = this.post(defaults, "/submit", "<script>" + "x".repeat(262136));
+        string atLimitHits = this.hits();
+        this.seen.set("hits", "");
+        let large = this.post(defaults, "/submit", "<script>" + "x".repeat(262137));
 
         this.assertEquals(403, scanned);
         this.assertEquals("xss/block", unlimitedHits);
+        this.assertEquals([403, "xss/block"], [atLimit, atLimitHits]);
         this.assertEquals(200, large);
-        this.assertEquals("scanLimit/log/1048584", this.hits());
+        this.assertEquals("scanLimit/log/262145", this.hits());
+    }
+
+    @test
+    func aServedAppUsesThe256KiBDefault(): void {
+        let app = gebweb.app([ScanLimitController()], {"docs": false});
+        gebweb.before(app, gebweb.waf({"logger": func(string line): void {}}));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string url = "http://" + http.serverAddr(server) + "/submit";
+
+            let atLimit = http.request(url).withMethod("POST").withBody("<script>" + "x".repeat(262136)).send();
+            let over = http.request(url).withMethod("POST").withBody("<script>" + "x".repeat(262137)).send();
+
+            this.assertEquals([403, 200], [atLimit.status(), over.status()]);
+        } finally {
+            http.close(server);
+        }
     }
 
     @test
@@ -123,5 +248,242 @@ class WafScanLimitTest extends test.Test {
 
         this.assertTrue(negative.contains("maxScanBytes"));
         this.assertTrue(text.contains("maxScanBytes"));
+    }
+
+    func served(dict<string, any> opts, callable check): void {
+        opts["logger"] = func(string line): void {};
+        let app = gebweb.app([ScanLimitController()], {"docs": false});
+        opts["routes"] = app;
+        gebweb.before(app, gebweb.waf(opts));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            check("http://" + http.serverAddr(server));
+        } finally {
+            http.close(server);
+        }
+    }
+
+    func send(string url, string contentType, string body): int {
+        return http.request(url).withMethod("POST").withHeader("Content-Type", contentType).withBody(body).send().status();
+    }
+
+    @test
+    func oversizedJsonAndFormBodiesAreBlockedByDefault(): void {
+        this.served({}, func(string base): void {
+            int json = this.send(base + "/submit", "application/json", largeJson());
+            int sniffed = this.send(base + "/submit", "text/plain", largeJson());
+            int problem = this.send(
+                base + "/submit",
+                "application/problem+json; charset=utf-8",
+                largeJson()
+            );
+            int form = this.send(
+                base + "/submit",
+                "application/x-www-form-urlencoded",
+                "q=%3Cscript%3E&pad=" + "x".repeat(262200)
+            );
+            int upload = this.send(
+                base + "/submit",
+                "multipart/form-data; boundary=XX",
+                "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\n" + "x".repeat(262200) + "\r\n--XX--\r\n"
+            );
+
+            this.assertEquals([403, 200, 403, 403, 200], [json, sniffed, problem, form, upload]);
+        });
+    }
+
+    @test
+    func aJsonLookingBodyWithAnotherContentTypeIsOnlyLogged(): void {
+        let c = this.client({});
+
+        let plain = c.request("POST", "/submit", largeJson(), {"Content-Type": "text/plain"}).status;
+
+        this.assertEquals([200, "scanLimit/log/262242"], [plain, this.hits()]);
+    }
+
+    @test
+    func aRouteOrPathScopeCanLetLargeJsonThrough(): void {
+        dict<string, any> opts = {"scopes": [{"paths": ["/bulk"], "actions": {"scanLimit": "log"}}]};
+        this.served(opts, func(string base): void {
+            int plain = this.send(base + "/submit", "application/json", largeJson());
+            int route = this.send(base + "/import", "application/json", largeJson());
+            int scoped = this.send(base + "/bulk/load", "application/json", largeJson());
+
+            this.assertEquals([403, 200, 200], [plain, route, scoped]);
+        });
+    }
+
+    @test
+    func appWideScanLimitActionOrALargerLimitLetsLargeJsonThrough(): void {
+        let logging = this.client({"actions": {"scanLimit": "log"}});
+        let logged = logging.request("POST", "/submit", largeJson(), {"Content-Type": "application/json"}).status;
+        string loggedHits = this.hits();
+        this.seen.set("hits", "");
+        let raised = this.client({"maxScanBytes": 1048576});
+        let scanned = raised.request("POST", "/submit", largeJson(), {"Content-Type": "application/json"}).status;
+        string scannedHits = this.hits();
+        this.seen.set("hits", "");
+        let watching = this.client({"mode": "log"});
+        let watched = watching.request("POST", "/submit", largeJson(), {"Content-Type": "application/json"}).status;
+
+        this.assertEquals([200, "scanLimit/log/262242"], [logged, loggedHits]);
+        this.assertEquals([403, "xss/block"], [scanned, scannedHits]);
+        this.assertEquals([403, "scanLimit/block/262242"], [watched, this.hits()]);
+    }
+
+    @test
+    func logAndCountModesStillBlockLargeJsonAndFormsWhenServed(): void {
+        string form = "q=%3Cscript%3E&pad=" + "x".repeat(262200);
+        list<int> statuses = [];
+        for (mode in ["log", "count"]) {
+            this.served({"mode": mode}, func(string base): void {
+                statuses.push(this.send(base + "/submit", "application/json", largeJson()));
+                statuses.push(
+                    this.send(base + "/submit", "application/x-www-form-urlencoded", form)
+                );
+                statuses.push(
+                    this.send(base + "/submit", "text/plain", "<script>" + "x".repeat(262200))
+                );
+                statuses.push(this.send(base + "/import", "application/json", largeJson()));
+            });
+        }
+
+        this.assertEquals([403, 403, 200, 200, 403, 403, 200, 200], statuses);
+    }
+
+    func servedBound(callable check, string mode = "block"): void {
+        let app = gebweb.app([BoundBodyController, ScanNote], {"docs": false});
+        gebweb.before(
+            app,
+            gebweb.waf({"routes": app, "mode": mode, "logger": func(string line): void {}})
+        );
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            check("http://" + http.serverAddr(server));
+        } finally {
+            http.close(server);
+        }
+    }
+
+    func sendUntyped(string url, string body): int {
+        return http.request(url).withMethod("POST").withBody(body).send().status();
+    }
+
+    @test
+    func largeBodiesARouteParsesAsJsonAreBlockedWhateverTheirContentType(): void {
+        list<int> statuses = [];
+
+        this.servedBound(func(string base): void {
+            for (path in ["/bound/dto", "/bound/dict", "/notes"]) {
+                statuses.push(this.send(base + path, "text/plain", largeJson()));
+                statuses.push(this.sendUntyped(base + path, largeJson()));
+            }
+        });
+
+        this.assertEquals([403, 403, 403, 403, 403, 403], statuses);
+    }
+
+    @test
+    func largeUntypedBodiesToRoutesThatDoNotParseThemAreLogged(): void {
+        list<int> statuses = [];
+
+        this.servedBound(func(string base): void {
+            for (path in ["/bound/raw", "/bound/none"]) {
+                statuses.push(this.send(base + path, "text/plain", largeJson()));
+                statuses.push(this.sendUntyped(base + path, largeJson()));
+            }
+            statuses.push(
+                http.request(base + "/notes/1").withMethod("DELETE").withBody(largeJson()).send().status()
+            );
+        });
+
+        this.assertEquals([200, 200, 200, 200, 204], statuses);
+    }
+
+    func sendMultipart(string url, string body): int {
+        return this.send(url, "multipart/form-data; boundary=XX", body);
+    }
+
+    @test
+    func largeMultipartBodiesToRoutesThatBindTheirFieldsAreBlocked(): void {
+        string field = multipartPart("q", "", "<script>" + "x".repeat(262200)) + "--XX--\r\n";
+        string withFile = multipartPart("q", "", "a") + multipartPart("f", "a.bin", "x".repeat(262200)) + "--XX--\r\n";
+        list<int> statuses = [];
+
+        this.servedBound(func(string base): void {
+            for (path in ["/bound/dto", "/bound/dict"]) {
+                statuses.push(this.sendMultipart(base + path, field));
+                statuses.push(this.sendMultipart(base + path, withFile));
+            }
+        });
+        this.servedBound(func(string base): void {
+            statuses.push(this.sendMultipart(base + "/bound/dto", field));
+        }, "log");
+
+        this.assertEquals([403, 403, 403, 403, 403], statuses);
+    }
+
+    @test
+    func largeMultipartBodiesToUploadAndRawRoutesAreLogged(): void {
+        string body = multipartPart("q", "", "a") + multipartPart("f", "a.bin", "x".repeat(262200)) + "--XX--\r\n";
+        list<any> results = [];
+
+        this.servedBound(func(string base): void {
+            for (path in ["/bound/upload", "/bound/files", "/bound/raw", "/bound/none", "/notes"]) {
+                let response = http.request(base + path).withMethod("POST").withHeader("Content-Type", "multipart/form-data; boundary=XX").withBody(body).send();
+                results.push([path, response.status()]);
+            }
+        });
+
+        this.assertEquals(
+            [
+                ["/bound/upload", 200],
+                ["/bound/files", 200],
+                ["/bound/raw", 200],
+                ["/bound/none", 200],
+                ["/notes", 400],
+            ],
+            results
+        );
+    }
+
+    @test
+    func aBoundRouteBlocksALargeMultipartBodyThroughTheTestClient(): void {
+        let app = gebweb.app([BoundBodyController], {"docs": false});
+        gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+        let client = gebweb.TestClient(app);
+        string upload = "--XX\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n" + "x".repeat(262200) + "\r\n--XX--\r\n";
+
+        let status = client.request("POST", "/bound/dto", upload, {"Content-Type": "multipart/form-data; boundary=XX"}).status;
+
+        this.assertEquals(403, status);
+    }
+
+    @test
+    func withoutTheAppsRoutesALargeUntypedBodyIsLogged(): void {
+        let app = gebweb.app([BoundBodyController], {"docs": false});
+        gebweb.before(app, gebweb.waf({"logger": func(string line): void {}}));
+        let client = gebweb.TestClient(app);
+
+        let status = client.request("POST", "/bound/dict", largeJson(), {"Content-Type": "text/plain"}).status;
+
+        this.assertEquals(200, status);
+    }
+
+    @test
+    func anUploadRouteWithAScanLimitBlockActionRefusesALargeBody(): void {
+        let app = gebweb.app([StrictUploadController], {"docs": false});
+        gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+        let client = gebweb.TestClient(app);
+        dict<string, string> headers = {"Content-Type": "multipart/form-data; boundary=XX"};
+        string large = multipartPart("q", "", "<script>") + multipartPart("f", "a.bin", "x".repeat(262200)) + "--XX--\r\n";
+        string small = multipartPart("q", "", "a") + multipartPart("f", "a.bin", "x") + "--XX--\r\n";
+
+        list<int> statuses = [
+            client.request("POST", "/strict/upload", large, headers).status,
+            client.request("POST", "/strict/upload", small, headers).status,
+        ];
+
+        this.assertEquals([403, 200], statuses);
     }
 }

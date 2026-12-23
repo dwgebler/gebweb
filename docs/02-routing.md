@@ -127,10 +127,10 @@ GET     /books/{id}                   BookController.show
 404
 ```
 
-`gebweb.routes(app)` returns the route table, running discovery first, and
-`gebweb.formatRouteTable` formats it; `gebweb routes` prints the same table
-for a whole app. Discovery builds the controllers, so register their
-dependencies before calling `routes`.
+`gebweb.routes(app)` returns the route table and `gebweb.formatRouteTable`
+formats it; the `gebweb routes` command prints the same table for a whole app.
+`routes` runs discovery first, which builds the controllers, so register their
+dependencies before calling it.
 
 ## HTTP method decorators
 
@@ -144,11 +144,6 @@ dependencies before calling `routes`.
 | `@Options(path)` | OPTIONS |
 | `@Route(method, path)` | any method, including nonstandard ones such as `PURGE` |
 | `@Route([methods], path)` | each method in the list |
-
-A `@Get` route also answers HEAD requests: the server sends the same status
-and headers without a body. So does every GET route gebweb mounts itself: API
-resources, `/openapi.json`, `/docs`, and the health and metrics endpoints. `TestClient` returns the body for a HEAD request
-too, so assert on status and headers there.
 
 The decorators can be written module-qualified, such as `@gebweb.Get`, which
 helps when another imported module defines its own `Get` decorator.
@@ -192,18 +187,35 @@ A request with a method the route does not list gets `405 Method Not
 Allowed`, with an `Allow` header naming the methods that path does serve
 (`Allow: GET, HEAD, OPTIONS, POST` here). A path no route matches gets `404`.
 
-### OPTIONS
+### HEAD and OPTIONS
+
+A `@Get` route also answers `HEAD` requests with the same status and headers
+and no body. So does every GET route Gebweb mounts itself: API resources,
+`/openapi.json`, `/docs`, and the health and metrics endpoints. `TestClient`
+returns the body for a `HEAD` request too, so assert on status and headers
+there.
 
 An `OPTIONS` request to a routed path gets `204 No Content` with the same
 `Allow` header, so clients can ask what a path supports. Gebweb answers it
-with its own route for each path, so middleware, logs and metrics see the 204
-like any other response. An `@Options` route on the path answers instead, and
-CORS preflights still go to `gebweb.cors` or `@Cors` (see
-[Middleware](09-middleware.md)). To answer `OPTIONS` with 405 instead, set
-`autoOptions: false` in the `server` section of `config/services.yaml`, or call
-`gebweb.useAutoOptions(app, false)`, which wins over the section. Both are read
-when the app starts. Routes added straight to `gebweb.router(app)` get no
-automatic answer.
+through a route of its own for each path, so middleware, logs and metrics see
+the 204 like any other response. Two kinds of request are not answered this
+way:
+
+- an `@Options` route on the path answers instead;
+- a CORS preflight (with `Origin` and `Access-Control-Request-Method`) still
+  goes to `gebweb.cors` or `@Cors`; see [Middleware](09-middleware.md#cors).
+
+To answer `OPTIONS` with 405 instead, turn `autoOptions` off in one of these
+places; a later one wins over an earlier one:
+
+1. `autoOptions: false` in the `server` section of `config/services.yaml`;
+2. `gebweb.useAutoOptions(app, false)`;
+3. `"autoOptions": false` in the options of `gebweb.listen` or `gebweb.serve`,
+   or in the `server` options of `gebweb.cli`.
+
+A value that is not a bool raises `ValueError`. The setting is read when the
+app starts, so only the first listener's options count. Routes added straight
+to `gebweb.router(app)` get no automatic answer.
 
 ## Path parameters
 
@@ -219,10 +231,11 @@ func book(int authorId, string slug): dict<string, any> {
 ```
 
 A segment that does not convert gets a 400 Problem Details response, such as
-`path parameter 'authorId' expects int, got 'abc'`, before the handler runs.
-To use a different parameter name than the segment, mark it
+`path parameter 'authorId' expects int, got 'abc'`, before the handler runs;
+see [Conversion rules](03-parameter-binding.md#conversion-rules) for each
+type. To use a different parameter name than the segment, mark it
 `@PathParam("authorId") int id`; see
-[Parameter binding](03-parameter-binding.md#explicit-binding-decorators).
+[Explicit binding decorators](03-parameter-binding.md#explicit-binding-decorators).
 
 A fixed segment takes precedence over a parameter in the same position, so
 `/users/new` and `/users/{id}` can be declared together, in any order and in
@@ -262,15 +275,28 @@ Output:
 
 `@Controller(prefix)` marks a class for discovery and prepends `prefix` to
 each of its routes. `@Controller` with no argument mounts the routes as
-written. Use `@Get("")` for the collection itself, so the route is `/books`
-rather than `/books/`; requests match with or without a trailing slash either
-way.
+written.
+
+Use `@Get("")` for the collection itself, so the route is `/books` rather than
+`/books/`. Requests match with or without a trailing slash either way.
+
+The parts are joined with single slashes: `@Controller("/api/")` with
+`@Get("/x")` is the route `/api/x`, and `@Controller("/")` with
+`@Get("/import")` is `/import`. The same applies to an `@ApiVersion` and to an
+`@ApiResource` path that ends in `/`. The joined path is the one the router
+serves and the one `gebweb routes`, the OpenAPI spec, the metrics `route`
+label and route `@Waf` policies show.
 
 ## Inherited routes
 
 A controller inherits its parent's decorated methods, so shared routes can
-live in a base class. Overriding a method replaces the inherited route along
-with the method; decorate the override to keep serving it:
+live in a base class. It also inherits the parent's auth gates (see
+[Gating routes](08-auth.md#gating-routes)) and its `@RateLimit`,
+`@AuthRateLimit`, `@MaxBody`, `@Waf` and `@Cors` (see
+[Per-route overrides](09-middleware.md#per-route-overrides)).
+
+Overriding a method replaces the inherited route along with the method;
+decorate the override to keep serving it:
 
 <!-- doctest:run -->
 ```gb
@@ -332,10 +358,10 @@ the current ones. The label is used as the path segment as written; a leading
 `/` is optional.
 
 `@Deprecated` on a method or a controller marks its routes deprecated in
-OpenAPI and adds a `Deprecation: true` response header. Give it a date,
-`@Deprecated("2026-12-31T23:59:59Z")`, to also send a `Sunset` header
-(RFC 8594) and an `x-sunset` OpenAPI field. The date is passed through as
-written, so use an RFC 3339 or HTTP-date value.
+OpenAPI and adds a `Deprecation: true` response header. Give it a date, such
+as `@Deprecated("2026-12-31T23:59:59Z")`, to also send a `Sunset` header
+(RFC 8594) and an `x-sunset` OpenAPI field. The date is sent as written, so
+use an RFC 3339 or HTTP-date value.
 
 <!-- doctest:run -->
 ```gb

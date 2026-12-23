@@ -108,4 +108,44 @@ class AssetRootTest extends test.Test {
         this.assertEquals("public content", response.text());
         this.assertTrue(url.startsWith("/assets/link-"));
     }
+
+    @test
+    func nestedAssetsAreServed(): void {
+        io.mkdir(path.join(this.publicDir, "css", "theme"), 0o755);
+        io.writeText(path.join(this.publicDir, "css", "theme", "site.css"), "body{}");
+        let app = this.app();
+        string url = assets.assetUrl(app.assetConfig as assets.AssetConfig, "css/theme/site.css");
+
+        let response = gebweb.TestClient(app).get(url);
+
+        response.assertStatus(200);
+        this.assertEquals("body{}", response.text());
+    }
+
+    @test
+    func nestedAssetsGetFingerprintedUrls(): void {
+        io.mkdir(path.join(this.publicDir, "css", "theme"), 0o755);
+        io.writeText(path.join(this.publicDir, "css", "theme", "site.css"), "body{}");
+        let app = this.app();
+
+        string url = assets.assetUrl(app.assetConfig as assets.AssetConfig, "css/theme/site.css");
+
+        this.assertTrue(url.contains("/css/theme/site-"));
+        this.assertTrue(url.endsWith(".css"));
+    }
+
+    @test
+    func linkIntoASiblingDirectorySharingThePrefixIsRejected(): void {
+        string sibling = this.publicDir + "-private";
+        io.mkdir(sibling, 0o755);
+        io.writeText(path.join(sibling, "secret.css"), "private content");
+        io.symlink(path.join(sibling, "secret.css"), path.join(this.publicDir, "sibling.css"));
+        let app = this.app();
+        string url = assets.assetUrl(app.assetConfig as assets.AssetConfig, "sibling.css");
+
+        let response = gebweb.TestClient(app).get(url);
+
+        response.assertStatus(404);
+        this.assertFalse(response.text().contains("private content"));
+    }
 }

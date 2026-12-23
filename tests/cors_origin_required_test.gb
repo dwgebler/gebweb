@@ -1,0 +1,165 @@
+/**
+ * @title CORS needs an origin
+ * @summary `cors()`, the `cors` section, `useCors` and `@Cors` raise when no
+ * origin is given instead of allowing any; an explicit "*" still works, and a
+ * single origin must be scheme://host[:port] like each listed one.
+ */
+import http;
+import io;
+import test;
+import gebweb;
+
+@Controller("/bare")
+class BareCors {
+    @Get("")
+    @Cors
+    func list(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+@Controller("/methods-only")
+class MethodsOnlyCors {
+    @Get("")
+    @Cors({"methods": "GET"})
+    func list(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+@Controller("/class-level")
+@Cors({})
+class ClassLevelCors {
+    @Get("")
+    func list(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+@Controller("/any")
+class AnyOrigin {
+    @Get("")
+    @Cors({"origin": "*"})
+    func list(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+func errorOf(callable build): string {
+    try {
+        build();
+    } catch (Error e) {
+        return e.message;
+    }
+    return "";
+}
+
+class CorsOriginRequiredTest extends test.Test {
+    @test
+    func factoryWithoutOriginRaises(): void {
+        string message = errorOf(func(): void {
+            gebweb.cors({});
+        });
+
+        this.assertEquals(
+            "cors: origin is required; list the allowed origins, or set \"*\" to allow any",
+            message
+        );
+    }
+
+    @test
+    func useCorsAndTheSectionWithoutOriginRaise(): void {
+        string dir = io.tempDir("gebweb-cors-origin-");
+        io.writeText(dir + "/services.yaml", "cors:\n  methods: GET\n");
+
+        string code = errorOf(func(): void {
+            gebweb.useCors(gebweb.app([AnyOrigin]), {"methods": "GET"});
+        });
+        string section = errorOf(func(): void {
+            let app = gebweb.app([AnyOrigin], {"docs": false});
+            gebweb.loadConfig(app, dir + "/services.yaml");
+            gebweb.TestClient(app).get("/any");
+        });
+        io.remove(dir);
+
+        this.assertContains(code, "origin is required");
+        this.assertContains(section, "origin is required");
+    }
+
+    @test
+    func decoratorsWithoutOriginFailAppConstruction(): void {
+        for (controller in [BareCors, MethodsOnlyCors, ClassLevelCors]) {
+            string message = errorOf(func(): void {
+                gebweb.app([controller], {"docs": false});
+            });
+
+            this.assertContains(message, "@Cors: origin is required");
+        }
+    }
+
+    @test
+    func explicitWildcardIsAllowed(): void {
+        let app = gebweb.app([AnyOrigin], {"docs": false});
+        gebweb.use(app, gebweb.cors({"origin": "*"}));
+
+        let r = gebweb.TestClient(app).request("GET", "/any", null, {"Origin": "https://a.example"});
+
+        this.assertEquals("*", r.header("Access-Control-Allow-Origin"));
+    }
+
+    @test
+    func aSingleOriginIsCheckedLikeAListedOne(): void {
+        for (origin in ["null", "https://app.example/", "https://*.example.com", "app.example", "ftp://app.example"]) {
+            string single = errorOf(func(): void {
+                gebweb.cors({"origin": origin, "credentials": true});
+            });
+            string listed = errorOf(func(): void {
+                gebweb.cors({"origin": [origin]});
+            });
+
+            this.assertContains(single, "must be scheme://host[:port]");
+            this.assertContains(listed, "must be scheme://host[:port]");
+        }
+    }
+
+    @test
+    func aValidSingleOriginIsAccepted(): void {
+        let app = gebweb.app([AnyOrigin], {"docs": false});
+        gebweb.use(app, gebweb.cors({"origin": "https://app.example:8443", "credentials": true}));
+
+        let r = gebweb.TestClient(app).request("GET", "/any", null, {
+            "Origin": "https://app.example:8443",
+        });
+
+        this.assertEquals("https://app.example:8443", r.header("Access-Control-Allow-Origin"));
+    }
+
+    @test
+    func aSectionWithASingleNullOriginStopsTheApp(): void {
+        string dir = io.tempDir("gebweb-cors-null-*");
+        io.writeText(dir + "/services.yaml", "cors:\n  origin: \"null\"\n  credentials: true\n");
+
+        string message = errorOf(func(): void {
+            let app = gebweb.app([AnyOrigin], {"docs": false});
+            gebweb.loadConfig(app, dir + "/services.yaml");
+            gebweb.TestClient(app).get("/any");
+        });
+        io.remove(dir);
+
+        this.assertContains(message, "origin \"null\" must be scheme://host[:port]");
+    }
+
+    @test
+    func aServedSingleOriginIsAllowed(): void {
+        let app = gebweb.app([AnyOrigin], {"docs": false});
+        gebweb.use(app, gebweb.cors({"origin": "https://app.example"}));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            let r = http.request("http://" + http.serverAddr(server) + "/any").withHeader("Origin", "https://app.example").send();
+
+            this.assertEquals("https://app.example", r.header("Access-Control-Allow-Origin"));
+        } finally {
+            http.close(server);
+        }
+    }
+}

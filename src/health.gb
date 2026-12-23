@@ -1,5 +1,4 @@
 module gebweb.health;
-
 import reflect;
 import gebweb.decorators as gwdec;
 import time;
@@ -65,12 +64,17 @@ export func newConfig(dict<string, any> opts = {}): HealthConfig {
 }
 
 func probeFromDecorator(dict<string, any> dec, callable method): ?Probe {
-    if ((dec["name"] as string) != "HealthCheck") { return null; }
+    if ((dec["name"] as string) != "HealthCheck") {
+        return null;
+    }
     dict<string, any> named = dec["namedArgs"] as dict<string, any>;
     list<any> args = dec["args"] as list<any>;
     string name = "";
-    if (named.contains("name")) { name = named["name"] as string; }
-    else if (args.length() > 0 && args[0] instanceof string) { name = args[0] as string; }
+    if (named.contains("name")) {
+        name = named["name"] as string;
+    } else if (args.length() > 0 && args[0] instanceof string) {
+        name = args[0] as string;
+    }
     string kind = named.contains("kind") ? named["kind"] as string : "readiness";
     int timeoutMs = named.contains("timeout") ? named["timeout"] as int : 5000;
     return Probe(name, kind, timeoutMs, method);
@@ -90,7 +94,9 @@ export func registerProbes(HealthConfig config, list<any> instances): void {
             for (decValue in gwdec.decoratorsOf(methodRef)) {
                 let dec = decValue as dict<string, any>;
                 let probe = probeFromDecorator(dec, methodRef);
-                if (probe == null) { continue; }
+                if (probe == null) {
+                    continue;
+                }
                 let p = probe as Probe;
                 if (p.name.isEmpty()) {
                     p.name = className + "." + methodName;
@@ -107,13 +113,18 @@ export func registerProbes(HealthConfig config, list<any> instances): void {
  * response body. Returns a `{status, body}` pair the request
  * handler emits as JSON. A probe that throws or exceeds its
  * timeout fails the overall check; aggregate status is 200 when
- * every probe passes, 503 otherwise.
+ * every probe passes, 503 otherwise. Without `showMessages` the body
+ * carries no probe messages or details and
+ * `onHiddenFailure(name, message, details)` receives each failing
+ * probe's message and details.
  */
-export func runProbes(HealthConfig config, string kind): dict<string, any> {
+export func runProbes(HealthConfig config, string kind, bool showMessages = true, ?callable onHiddenFailure = null): dict<string, any> {
     dict<string, any> checks = {};
     bool allOk = true;
     for (probe in config.probes) {
-        if (probe.kind != kind) { continue; }
+        if (probe.kind != kind) {
+            continue;
+        }
         int started = time.monotonic();
         bool ok = false;
         string message = "";
@@ -136,16 +147,26 @@ export func runProbes(HealthConfig config, string kind): dict<string, any> {
         }
         let elapsed = time.monotonic() - started;
         dict<string, any> entry = {"status": ok ? "ok" : "fail", "duration_ms": elapsed};
-        if (!message.isEmpty()) { entry["message"] = message; }
-        if (details.length() > 0) { entry["details"] = details; }
+        if (showMessages) {
+            if (!message.isEmpty()) {
+                entry["message"] = message;
+            }
+            if (details.length() > 0) {
+                entry["details"] = details;
+            }
+        } else if (!ok && onHiddenFailure != null && (!message.isEmpty() || details.length() > 0)) {
+            (onHiddenFailure as callable)(probe.name, message, details);
+        }
         checks[probe.name] = entry;
-        if (!ok) { allOk = false; }
+        if (!ok) {
+            allOk = false;
+        }
     }
     dict<string, any> body = {"status": allOk ? "ok" : "fail", "checks": checks};
     return {
         "status": allOk ? 200 : 503,
         "headers": {"Content-Type": "application/json"},
-        "body": json.stringify(body)
+        "body": json.stringify(body),
     };
 }
 

@@ -2,7 +2,8 @@
  * @title Database URL masking
  * @summary gebweb.config.maskDatabaseUrl masks passwords with the engine's
  * pkg/dburl.Redact rule (REDACT_CASES is its TestRedact table) and masks input
- * it cannot parse instead of echoing the password.
+ * it cannot parse instead of echoing the password; a `pwd=` key is masked
+ * like `password=`.
  */
 import test;
 import gebweb.config as configmod;
@@ -60,11 +61,22 @@ let MALFORMED_CASES = {
     "postgres:app:secret@db/shop": "xxxxx@db/shop",
 };
 
+let PWD_CASES = {
+    "host=db user=app pwd=secret": "xxxxx",
+    "Server=db;Uid=app;Pwd=secret;": "xxxxx",
+    "postgres://db/shop?user=a&pwd=secret": "postgres://db/shop?user=a&pwd=xxxxx",
+    "sqlite:app.db?PWD=secret": "sqlite:app.db?PWD=xxxxx",
+    "host=db user=app passwdhint=none": "host=db user=app passwdhint=none",
+};
+
 class DatabaseUrlMaskingTest extends test.Test {
     func check(dict<string, any> cases): void {
         for (raw, want in cases) {
             string label = (raw as string) + " -> ";
-            this.assertEquals(label + (want as string), label + configmod.maskDatabaseUrl(raw as string));
+            this.assertEquals(
+                label + (want as string),
+                label + configmod.maskDatabaseUrl(raw as string)
+            );
         }
     }
 
@@ -87,5 +99,10 @@ class DatabaseUrlMaskingTest extends test.Test {
                 this.assertFalse(masked.contains(fragment as string));
             }
         }
+    }
+
+    @test
+    func masksAPwdKeyLikeAPasswordKey(): void {
+        this.check(PWD_CASES);
     }
 }

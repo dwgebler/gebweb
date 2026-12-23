@@ -1,0 +1,299 @@
+/**
+ * @title Security headers by default
+ * @summary Without a security section or useSecurity call, responses carry
+ * nosniff, X-Frame-Options, Referrer-Policy, a baseline CSP and, on HTTPS
+ * outside dev, HSTS; the section tunes them,
+ * `enabled: false` turns them off, and a header the response sets is kept.
+ * Gebweb's own pages keep working with the defaults.
+ */
+import http;
+import io;
+import sys;
+import test;
+import gebweb;
+
+@Controller("/")
+class Pages {
+    @Get("")
+    func home(): string {
+        return "home";
+    }
+
+    @Get("private")
+    func privatePage(): http.Response {
+        return http.response("secret", 200)
+            .withHeader("Content-Type", "text/plain")
+            .withHeader("Referrer-Policy", "no-referrer");
+    }
+
+    @Get("page")
+    func page(): dict<string, any> {
+        return gebweb.html("<html><body><h1>Hi</h1></body></html>");
+    }
+
+    @Get("boom")
+    func boom(): string {
+        throw RuntimeError("boom");
+    }
+}
+
+class SecurityDefaultsTest extends test.Test {
+    ?string savedEnv = null;
+    string dir = "";
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+        this.dir = io.tempDir("gebweb-security-defaults-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    @test
+    func bareAppSendsTheDefaultHeaders(): void {
+        let app = gebweb.app([Pages], {"docs": false});
+
+        let r = gebweb.TestClient(app).get("/");
+
+        this.assertEquals("nosniff", r.header("X-Content-Type-Options"));
+        this.assertEquals("DENY", r.header("X-Frame-Options"));
+        this.assertEquals("strict-origin-when-cross-origin", r.header("Referrer-Policy"));
+        this.assertContains(r.header("Content-Security-Policy") ?? "", "default-src 'self'");
+        this.assertEquals(null, r.header("Strict-Transport-Security"));
+        this.assertFalse(app.featureOwners.contains("security"));
+    }
+
+    @test
+    func baselineCspHasTheDocumentedDirectivesAndAFreshNonce(): void {
+        let client = gebweb.TestClient(gebweb.app([Pages], {"docs": false}));
+
+        string first = client.get("/").header("Content-Security-Policy") ?? "";
+        string second = client.get("/").header("Content-Security-Policy") ?? "";
+
+        string nonce = first.split("'nonce-")[1].split("'")[0];
+        this.assertEquals(
+            "default-src 'self'; script-src 'self' 'nonce-"
+                + nonce
+                + "' "
+                + "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js; "
+                + "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css; "
+                + "img-src 'self' data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; "
+                + "frame-ancestors 'none'",
+            first
+        );
+        this.assertFalse(second.contains(nonce));
+    }
+
+    @test
+    func baselineFrameAncestorsFollowFrameOptions(): void {
+        let same = this.configured("security:\n  frameOptions: SAMEORIGIN\n");
+        let off = this.configured("security:\n  frameOptions: \"\"\n");
+
+        string sameCsp = gebweb.TestClient(same).get("/").header("Content-Security-Policy") ?? "";
+        string offCsp = gebweb.TestClient(off).get("/").header("Content-Security-Policy") ?? "";
+
+        this.assertContains(sameCsp, "frame-ancestors 'self'");
+        this.assertFalse(offCsp.contains("frame-ancestors"));
+    }
+
+    @test
+    func configuredCspReplacesTheBaselineAndFalseTurnsItOff(): void {
+        let own = this.configured("security:\n  csp:\n    defaultSrc: [\"'none'\"]\n");
+        let off = this.configured("security:\n  csp: false\n");
+        let report = this.configured("security:\n  cspReportOnly: true\n");
+
+        let ownResponse = gebweb.TestClient(own).get("/");
+        let offResponse = gebweb.TestClient(off).get("/");
+        let reportResponse = gebweb.TestClient(report).get("/");
+
+        this.assertEquals("default-src 'none'", ownResponse.header("Content-Security-Policy"));
+        this.assertEquals(null, offResponse.header("Content-Security-Policy"));
+        this.assertEquals("nosniff", offResponse.header("X-Content-Type-Options"));
+        this.assertEquals(null, reportResponse.header("Content-Security-Policy"));
+        this.assertContains(
+            reportResponse.header("Content-Security-Policy-Report-Only") ?? "",
+            "default-src 'self'"
+        );
+    }
+
+    @test
+    func baselineHstsOnlyOnHttpsRequestsOutsideDev(): void {
+        let app = gebweb.app([Pages], {"docs": false});
+        let client = gebweb.TestClient(app);
+        let https = gebweb.TestClient(app, {"baseUrl": "https://example.test/"});
+
+        let plain = client.get("/");
+        let secure = https.get("/");
+        let forwarded = client.request("GET", "/", null, {"X-Forwarded-Proto": "https"});
+
+        this.assertEquals(null, plain.header("Strict-Transport-Security"));
+        this.assertEquals("max-age=31536000", secure.header("Strict-Transport-Security"));
+        this.assertEquals(null, forwarded.header("Strict-Transport-Security"));
+    }
+
+    @test
+    func baselineHstsCanBeTurnedOffAndIsNotSentInDev(): void {
+        let off = this.configured("security:\n  hsts: false\n");
+        let offResponse = gebweb.TestClient(off, {"baseUrl": "https://example.test/"}).get("/");
+        sys.setenv("GEBWEB_ENV", "dev");
+
+        let devResponse = gebweb.TestClient(gebweb.app([Pages], {"docs": false}), {"baseUrl": "https://example.test/"}).get(
+            "/"
+        );
+
+        this.assertEquals(200, offResponse.status);
+        this.assertEquals(200, devResponse.status);
+
+        this.assertEquals(null, offResponse.header("Strict-Transport-Security"));
+        this.assertEquals(null, devResponse.header("Strict-Transport-Security"));
+    }
+
+    @test
+    func notFoundAndGuardResponsesCarryTheHeaders(): void {
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.useAbuseGuard(app, {"threshold": 1});
+        let client = gebweb.TestClient(app);
+
+        let missing = client.get("/nope");
+        let refused = client.get("/.env");
+
+        this.assertEquals(404, missing.status);
+        this.assertEquals("nosniff", missing.header("X-Content-Type-Options"));
+        this.assertEquals(403, refused.status);
+        this.assertEquals("DENY", refused.header("X-Frame-Options"));
+    }
+
+    @test
+    func sectionTunesTheHeaders(): void {
+        let app = this.configured("security:\n  frameOptions: SAMEORIGIN\n  referrerPolicy: \"\"\n");
+
+        let r = gebweb.TestClient(app).get("/");
+
+        this.assertEquals("SAMEORIGIN", r.header("X-Frame-Options"));
+        this.assertEquals(null, r.header("Referrer-Policy"));
+        this.assertEquals("nosniff", r.header("X-Content-Type-Options"));
+    }
+
+    @test
+    func enabledFalseInTheSectionSendsNone(): void {
+        let app = this.configured("security:\n  enabled: false\n");
+
+        let r = gebweb.TestClient(app).get("/");
+
+        this.assertEquals(null, r.header("X-Content-Type-Options"));
+        this.assertEquals(null, r.header("X-Frame-Options"));
+        this.assertEquals(null, r.header("Referrer-Policy"));
+    }
+
+    @test
+    func enabledFalseInCodeSendsNone(): void {
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.useSecurity(app, {"enabled": false});
+
+        let r = gebweb.TestClient(app).get("/");
+
+        this.assertEquals(null, r.header("X-Content-Type-Options"));
+        this.assertEquals(null, r.header("X-Frame-Options"));
+        this.assertThrows(func(): void {
+            gebweb.useSecurity(gebweb.app([Pages]), {"enabled": "no"});
+        });
+    }
+
+    @test
+    func headerSetByTheResponseIsKept(): void {
+        let app = gebweb.app([Pages], {"docs": false});
+
+        let r = gebweb.TestClient(app).get("/private");
+
+        this.assertEquals("no-referrer", r.header("Referrer-Policy"));
+        this.assertEquals("DENY", r.header("X-Frame-Options"));
+    }
+
+    @test
+    func swaggerUiServesWithTheDefaults(): void {
+        let client = gebweb.TestClient(gebweb.app([Pages], {"docs": true}));
+
+        let page = client.get("/docs");
+        let spec = client.get("/openapi.json");
+
+        this.assertEquals(200, page.status);
+        this.assertContains(page.text(), "SwaggerUIBundle");
+        this.assertEquals("nosniff", page.header("X-Content-Type-Options"));
+        string csp = page.header("Content-Security-Policy") ?? "";
+        string nonce = csp.split("'nonce-")[1].split("'")[0];
+        this.assertContains(page.text(), "<script nonce=\"" + nonce + "\">");
+        this.assertContains(
+            page.text(),
+            "<script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js\""
+        );
+        this.assertContains(
+            csp,
+            "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"
+        );
+        this.assertEquals(200, spec.status);
+    }
+
+    @test
+    func devErrorPageAndProfilerBarServeWithTheDefaults(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = gebweb.app([Pages], {"docs": false});
+        gebweb.useProfiler(app);
+        let client = gebweb.TestClient(app);
+
+        let page = client.get("/page");
+        let error = client.get("/boom");
+
+        this.assertEquals(200, page.status);
+        this.assertContains(page.text(), "gebweb-profiler");
+        this.assertEquals("DENY", page.header("X-Frame-Options"));
+        string nonce = (page.header("Content-Security-Policy") ?? "").split("'nonce-")[1].split("'")[0];
+        this.assertContains(
+            page.text(),
+            "<script src=\"/_profiler/_assets/profiler.js\" defer nonce=\"" + nonce + "\">"
+        );
+        this.assertContains(
+            page.text(),
+            "<link rel=\"stylesheet\" href=\"/_profiler/_assets/profiler.css\" nonce=\"" + nonce + "\">"
+        );
+        this.assertEquals(500, error.status);
+        this.assertContains(error.text(), "boom");
+    }
+
+    @test
+    func devErrorResponseCarriesTheSecurityHeaders(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let defaults = gebweb.app([Pages], {"docs": false});
+        let tuned = gebweb.app([Pages], {"docs": false});
+        gebweb.useSecurity(tuned, {"frameOptions": "SAMEORIGIN", "referrerPolicy": "no-referrer"});
+
+        let plain = gebweb.TestClient(defaults).get("/boom");
+        let explicit = gebweb.TestClient(tuned).get("/boom");
+
+        this.assertEquals(500, plain.status);
+        this.assertEquals("DENY", plain.header("X-Frame-Options"));
+        this.assertEquals("strict-origin-when-cross-origin", plain.header("Referrer-Policy"));
+        this.assertEquals("nosniff", plain.header("X-Content-Type-Options"));
+        this.assertContains(plain.header("Content-Security-Policy") ?? "", "default-src 'self'");
+        this.assertEquals(500, explicit.status);
+        this.assertEquals("SAMEORIGIN", explicit.header("X-Frame-Options"));
+        this.assertEquals("no-referrer", explicit.header("Referrer-Policy"));
+        this.assertContains(
+            explicit.header("Content-Security-Policy") ?? "",
+            "frame-ancestors 'self'"
+        );
+    }
+}

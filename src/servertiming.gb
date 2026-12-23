@@ -1,5 +1,4 @@
 module servertiming;
-
 import time;
 
 export func record(any request, string label, int durationMs): void {
@@ -25,16 +24,23 @@ export func measure(any request, string label, callable fn): any {
 
 export func beforeMiddleware(): callable {
     return func(any request): ?dict<string, any> {
-        request.set("_serverTiming", []);
+        /* The profiler primes the list before routing and reads the same one back. */
+        if (!request.contains("_serverTiming")) {
+            request.set("_serverTiming", []);
+        }
         return null;
     };
 }
 
 export func afterMiddleware(): callable {
     return func(any request, any response): any {
-        if (!request.contains("_serverTiming")) { return response; }
+        if (!request.contains("_serverTiming")) {
+            return response;
+        }
         let entries = request["_serverTiming"] as list<any>;
-        if (entries.length() == 0) { return response; }
+        if (entries.length() == 0) {
+            return response;
+        }
         return response.withHeader("Server-Timing", encodeEntries(entries));
     };
 }
@@ -42,7 +48,9 @@ export func afterMiddleware(): callable {
 func encodeEntries(list<any> entries): string {
     string out = "";
     for (let int i = 0; i < entries.length(); i = i + 1) {
-        if (i > 0) { out = out + ", "; }
+        if (i > 0) {
+            out = out + ", ";
+        }
         let e = entries[i] as dict<string, any>;
         string label = sanitiseLabel(e["label"] as string);
         int dur = e["duration"] as int;
@@ -65,9 +73,15 @@ func sanitiseLabel(string s): string {
 }
 
 func isTokenChar(string ch): bool {
-    if (ch.length() != 1) { return false; }
+    if (ch.length() != 1) {
+        return false;
+    }
     string lc = ch.lower();
-    if (lc >= "a" && lc <= "z") { return true; }
-    if (ch >= "0" && ch <= "9") { return true; }
+    if (lc >= "a" && lc <= "z") {
+        return true;
+    }
+    if (ch >= "0" && ch <= "9") {
+        return true;
+    }
     return ch == "-" || ch == "_" || ch == ".";
 }

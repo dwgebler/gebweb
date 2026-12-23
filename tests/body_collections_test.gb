@@ -1,0 +1,209 @@
+/**
+ * @title @Body collections of built-in types
+ * @summary `@Body` binds a JSON body to lists, sets and string-keyed dicts of
+ * scalars, dicts and lists, checking every element against the declared type;
+ * a mismatch, or a shape JSON cannot fill, answers 400 naming the expected
+ * body type.
+ */
+import http;
+import test;
+import gebweb;
+
+class Tag {
+    string name;
+}
+
+@Controller("/")
+class Collections {
+    @Post("dicts")
+    func dicts(@Body list<dict<string, any>> items): dict<string, any> {
+        return {"count": items.length(), "first": items[0]};
+    }
+
+    @Post("strings")
+    func strings(@Body list<string> items): dict<string, any> {
+        return {"joined": items.join("+")};
+    }
+
+    @Post("ints")
+    func ints(@Body list<int> items): dict<string, any> {
+        int total = 0;
+        for (i in items) {
+            total += i;
+        }
+        return {"total": total};
+    }
+
+    @Post("floats")
+    func floats(@Body list<float> items): dict<string, any> {
+        return {"first": items[0] + 0.5f};
+    }
+
+    @Post("optional")
+    func optional(@Body list<?int> items): dict<string, any> {
+        return {"nulls": items.filter(func(?int i): bool { return i == null; }).length()};
+    }
+
+    @Post("set")
+    func uniq(@Body set<string> items): dict<string, any> {
+        return {"count": items.length()};
+    }
+
+    @Post("counts")
+    func counts(@Body dict<string, int> counts): dict<string, any> {
+        return {"a": counts["a"] + 1};
+    }
+
+    @Post("grid")
+    func grid(@Body list<list<int>> rows): dict<string, any> {
+        return {"cell": rows[1][0]};
+    }
+
+    @Post("tags")
+    func tags(@Body list<Tag> items): dict<string, any> {
+        return {"name": items[0].name};
+    }
+}
+
+@Controller("/")
+class Blobs {
+    @Post("blobs")
+    func blobs(@Body list<bytes> items): dict<string, any> {
+        return {"count": items.length()};
+    }
+}
+
+class BodyCollectionsTest extends test.Test {
+    func post(string path, string body): any {
+        let c = gebweb.TestClient(gebweb.app([Collections], {"docs": false}));
+        return c.request("POST", path, body, {"Content-Type": "application/json"});
+    }
+
+    func detail(any r): string {
+        return (r.json()["detail"] ?? "") as string;
+    }
+
+    @test
+    func aListOfDictsBinds(): void {
+        let r = this.post("/dicts", "[{\"a\":1},{\"b\":[2]}]");
+
+        this.assertEquals(200, r.status);
+        this.assertEquals({"count": 2, "first": {"a": 1}}, r.json());
+    }
+
+    @test
+    func listsOfScalarsBind(): void {
+        let strings = this.post("/strings", "[\"a\",\"b\"]");
+        let ints = this.post("/ints", "[1,2,3]");
+        let floats = this.post("/floats", "[1, 2.25]");
+        let optional = this.post("/optional", "[1,null,null]");
+
+        this.assertEquals("a+b", strings.json()["joined"]);
+        this.assertEquals(6, ints.json()["total"]);
+        this.assertEquals(200, floats.status);
+        this.assertEquals(2, optional.json()["nulls"]);
+    }
+
+    @test
+    func setsDictsAndNestedListsBind(): void {
+        let uniq = this.post("/set", "[\"a\",\"a\",\"b\"]");
+        let counts = this.post("/counts", "{\"a\":4}");
+        let grid = this.post("/grid", "[[1,2],[3]]");
+
+        this.assertEquals(2, uniq.json()["count"]);
+        this.assertEquals(5, counts.json()["a"]);
+        this.assertEquals(3, grid.json()["cell"]);
+    }
+
+    @test
+    func aMismatchNamesTheExpectedBodyType(): void {
+        let notArray = this.post("/dicts", "{\"a\":1}");
+        let scalar = this.post("/dicts", "[{\"a\":1},2]");
+        let wrongInt = this.post("/ints", "[1,\"2\"]");
+        let nullInt = this.post("/ints", "[null]");
+        let deep = this.post("/counts", "{\"a\":\"x\"}");
+        let grid = this.post("/grid", "[[1],[true]]");
+
+        this.assertEquals(
+            [400, 400, 400, 400, 400, 400],
+            [
+                notArray.status,
+                scalar.status,
+                wrongInt.status,
+                nullInt.status,
+                deep.status,
+                grid.status,
+            ]
+        );
+        this.assertEquals(
+            "request body must be list<dict<string, any>>: the body is not a JSON array",
+            this.detail(notArray)
+        );
+        this.assertEquals(
+            "request body must be list<dict<string, any>>: [1] is not a JSON object",
+            this.detail(scalar)
+        );
+        this.assertEquals(
+            "request body must be list<int>: [1] is not an integer",
+            this.detail(wrongInt)
+        );
+        this.assertEquals("request body must be list<int>: [0] is null", this.detail(nullInt));
+        this.assertEquals(
+            "request body must be dict<string, int>: a is not an integer",
+            this.detail(deep)
+        );
+        this.assertEquals(
+            "request body must be list<list<int>>: [1][0] is not an integer",
+            this.detail(grid)
+        );
+    }
+
+    @test
+    func aShapeJsonCannotFillStopsTheAppAtStartup(): void {
+        string message = "started";
+        try {
+            gebweb.TestClient(gebweb.app([Blobs], {"docs": false}));
+        } catch (ValueError e) {
+            message = e.message;
+        }
+
+        this.assertEquals(
+            "@Body parameter 'items' of Blobs.blobs has type list<bytes>, which a request body cannot bind",
+            message
+        );
+    }
+
+    @test
+    func aListOfClassesStillBinds(): void {
+        let ok = this.post("/tags", "[{\"name\":\"x\"}]");
+        let notArray = this.post("/tags", "{\"name\":\"x\"}");
+
+        this.assertEquals("x", ok.json()["name"]);
+        this.assertEquals(400, notArray.status);
+        this.assertEquals(
+            "request body must be list<Tag>: the body is not a JSON array",
+            this.detail(notArray)
+        );
+    }
+
+    @test
+    func aServedListOfDictsBinds(): void {
+        let server = gebweb.listen(gebweb.app([Collections], {"docs": false}), "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let ok = http.postJson(base + "/dicts", [{"a": 1}]);
+            let bad = http.postJson(base + "/dicts", [1]);
+
+            this.assertEquals(200, ok.status());
+            this.assertEquals(1, ok.json()["count"]);
+            this.assertEquals(400, bad.status());
+            this.assertEquals(
+                "request body must be list<dict<string, any>>: [0] is not a JSON object",
+                bad.json()["detail"]
+            );
+        } finally {
+            http.close(server);
+        }
+    }
+}

@@ -49,6 +49,7 @@ import reflect;
 import async.sync as sync;
 import path;
 import math;
+import time;
 
 /* Stable internal opcodes for compiled template nodes. */
 const NODE_TEXT = 1;
@@ -58,6 +59,7 @@ const NODE_FOR = 4;
 const NODE_SET = 5;
 const NODE_INCLUDE = 6;
 const NODE_BLOCK = 7;
+const NODE_TEMPLATE = 8;
 
 /* Stable internal opcodes for compiled expressions. */
 const EXPR_LITERAL = 1;
@@ -157,7 +159,7 @@ func tokenize(string source): list<dict<string, any>> {
             /* Comment - skip to matching `#}`. */
             int endIdx = findPair(chars, i + 2, "#", "}");
             if (endIdx < 0) {
-                throw error("views: unterminated `{# ... #}` comment starting at line " + (line as string));
+                throw fault("unterminated `{# ... #}` comment", line);
             }
             line = line + countNewlinesBetween(chars, i, endIdx);
             i = endIdx + 2;
@@ -304,9 +306,9 @@ func lexExpressionTokens(list<any> chars, int start, int startLine, string endMa
             i = i + 1;
             continue;
         }
-        throw error("views: unexpected character `" + ch + "` at line " + (line as string));
+        throw fault("unexpected character `" + ch + "`", line);
     }
-    throw error("views: unterminated expression (missing `" + endMarker + "`)");
+    throw fault("unterminated expression (missing `" + endMarker + "`)", 0);
 }
 
 func isDigitChar(string ch): bool {
@@ -358,12 +360,12 @@ func lexString(list<any> chars, int start, int line): dict<string, any> {
             };
         }
         if (ch == "\n") {
-            throw error("views: newline inside string literal at line " + (line as string));
+            throw fault("newline inside string literal", line);
         }
         value = value + ch;
         i = i + 1;
     }
-    throw error("views: unterminated string literal starting at line " + (line as string));
+    throw fault("unterminated string literal", line);
 }
 
 func lexNumber(list<any> chars, int start, int line): dict<string, any> {
@@ -591,7 +593,7 @@ func parseNodes(dict<string, any> state, list<string> stopTags): dict<string, an
             let parsed = parseTagAt(state);
             if (parsed["extends"] != null) {
                 if (extendsExpr != null) {
-                    throw error("views: multiple `{% extends %}` in template");
+                    throw fault("multiple `{% extends %}` in template", 0);
                 }
                 extendsExpr = parsed["extends"] as dict<string, any>;
             }
@@ -605,7 +607,7 @@ func parseNodes(dict<string, any> state, list<string> stopTags): dict<string, an
             }
             continue;
         }
-        throw error("views: unexpected token `" + kind + "` at line " + ((token["line"] ?? 0) as string));
+        throw fault("unexpected token `" + kind + "`", (token["line"] ?? 0) as int);
     }
     return {"nodes": nodes, "extends": extendsExpr, "blocks": blocks, "stoppedAt": "eof"};
 }
@@ -634,10 +636,11 @@ func parseTagAt(dict<string, any> state): dict<string, any> {
     if (name == "block") {
         return parseBlock(state);
     }
-    throw error("views: unknown tag `" + name + "` at line " + ((token["line"] ?? 0) as string));
+    throw fault("unknown tag `" + name + "`", (token["line"] ?? 0) as int);
 }
 
 func parseIf(dict<string, any> state): dict<string, any> {
+    int openLine = (peek(state)["line"] ?? 0) as int;
     let firstCond = parseExpression(state);
     expect(state, "tag_close", "`%}`");
     let firstBody = parseNodes(state, ["elseif", "else", "endif"]);
@@ -668,7 +671,7 @@ func parseIf(dict<string, any> state): dict<string, any> {
         stopped = body["stoppedAt"] as string;
     }
     if (stopped != "endif") {
-        throw error("views: `{% if %}` without `{% endif %}`");
+        throw fault("`{% if %}` without `{% endif %}`", openLine);
     }
     consume(state); /* endif */
     expect(state, "tag_close", "`%}`");
@@ -692,7 +695,7 @@ func parseFor(dict<string, any> state): dict<string, any> {
     expect(state, "tag_close", "`%}`");
     let body = parseNodes(state, ["endfor"]);
     if ((body["stoppedAt"] as string) != "endfor") {
-        throw error("views: `{% for %}` without `{% endfor %}`");
+        throw fault("`{% for %}` without `{% endfor %}`", (varTok["line"] ?? 0) as int);
     }
     consume(state); /* endfor */
     expect(state, "tag_close", "`%}`");
@@ -761,7 +764,7 @@ func parseBlock(dict<string, any> state): dict<string, any> {
     expect(state, "tag_close", "`%}`");
     let body = parseNodes(state, ["endblock"]);
     if ((body["stoppedAt"] as string) != "endblock") {
-        throw error("views: `{% block " + blockName + " %}` without `{% endblock %}`");
+        throw fault("`{% block " + blockName + " %}` without `{% endblock %}`", (nameTok["line"] ?? 0) as int);
     }
     consume(state); /* endblock */
     /* Optional trailing name on `{% endblock name %}`. */
@@ -1092,7 +1095,7 @@ func parseIsTest(dict<string, any> state): dict<string, any> {
     }
     string testName = nameTok["value"] as string;
     if (testName != "defined" && testName != "null" && testName != "empty") {
-        throw error("views: unknown test `" + testName + "` at line " + ((nameTok["line"] ?? 0) as string));
+        throw fault("unknown test `" + testName + "`", (nameTok["line"] ?? 0) as int);
     }
     return {
         "kind": EXPR_IS,
@@ -1199,7 +1202,7 @@ func parseAtom(dict<string, any> state): dict<string, any> {
         expect(state, "rbracket", "`]` to close the list");
         return {"kind": EXPR_LIST, "items": items} as dict<string, any>;
     }
-    throw error("views: unexpected token `" + kind + "` (`" + (token["value"] as string) + "`) at line " + ((token["line"] ?? 0) as string));
+    throw fault("unexpected token `" + kind + "` (`" + (token["value"] as string) + "`)", (token["line"] ?? 0) as int);
 }
 
 func parseArgList(dict<string, any> state): list<dict<string, any>> {
@@ -1234,13 +1237,44 @@ func consume(dict<string, any> state): dict<string, any> {
 func expect(dict<string, any> state, string kind, string label): dict<string, any> {
     let token = peek(state) as dict<string, any>;
     if ((token["type"] as string) != kind) {
-        throw error("views: expected " + label + " but got `" + (token["type"] as string) + "` at line " + ((token["line"] ?? 0) as string));
+        throw fault("expected " + label + " but got `" + (token["type"] as string) + "`", (token["line"] ?? 0) as int);
     }
     return consume(state);
 }
 
 func error(string message): any {
     return errors.new("RuntimeError", message);
+}
+
+/* Raised inside the engine and renamed at the template boundary, so the message names the template once. */
+class ViewFault extends RuntimeError {
+    string reason;
+    int line;
+
+    func ViewFault(string reason, int line) {
+        parent("views: " + reason + (line > 0 ? " at line " + (line as string) : ""));
+        this.reason = reason;
+        this.line = line;
+    }
+}
+
+func fault(string reason, int line): ViewFault {
+    return ViewFault(reason, line);
+}
+
+func templateError(ViewFault f, string name): any {
+    string where = f.line > 0 ? name + " line " + (f.line as string) : name;
+    return errors.new("RuntimeError", "views: " + where + ": " + f.reason);
+}
+
+/* path.rel handles both separators, so the check also holds for Windows paths. */
+func pathWithin(string root, string target): bool {
+    try {
+        string rel = path.rel(root, target);
+        return rel != ".." && !rel.startsWith("../") && !rel.startsWith("..\\");
+    } catch (Error e) {
+        return false;
+    }
 }
 
 func resolveRealPath(string p): string {
@@ -1388,12 +1422,31 @@ func renderNode(dict<string, any> node, list<any> ctx, ViewEngine engine, dict<s
         let name = evalExpression(node["name"] as dict<string, any>, ctx, engine) as string;
         string canonical = path.clean(path.abs(engine.dir + "/" + name));
         if (active.contains(canonical) || active.length() >= 128) {
-            throw error("views: cyclic include or maximum template depth exceeded");
+            throw fault("cyclic include or maximum template depth exceeded", 0);
         }
         let included = engine.load(name);
         let nested = active.copy();
         nested.push(canonical);
-        renderNodes(included.nodes, ctx, engine, blocks, sbHandle, nested);
+        if (engine._observer == null) {
+            renderTemplateNodes(name, included.nodes, ctx, engine, blocks, sbHandle, nested);
+            return;
+        }
+        int started = time.monotonicNs();
+        try {
+            renderTemplateNodes(name, included.nodes, ctx, engine, blocks, sbHandle, nested);
+        } finally {
+            string root = path.clean(path.abs(engine.dir)) + "/";
+            (engine._observer as callable)(
+                {
+                    "kind": "include",
+                    "name": name,
+                    "in": active[active.length() - 1].removePrefix(root),
+                },
+                started,
+                time.monotonicNs(),
+                null
+            );
+        }
         return;
     }
     if (kind == NODE_BLOCK) {
@@ -1402,7 +1455,27 @@ func renderNode(dict<string, any> node, list<any> ctx, ViewEngine engine, dict<s
         renderNodes(overrideBody, ctx, engine, blocks, sbHandle, active);
         return;
     }
-    throw error("views: unknown node opcode `${kind}`");
+    if (kind == NODE_TEMPLATE) {
+        renderTemplateNodes(
+            node["name"] as string,
+            node["body"] as list<dict<string, any>>,
+            ctx,
+            engine,
+            blocks,
+            sbHandle,
+            active
+        );
+        return;
+    }
+    throw fault("unknown node opcode `${kind}`", 0);
+}
+
+func renderTemplateNodes(string name, list<dict<string, any>> nodes, list<any> ctx, ViewEngine engine, dict<string, list<dict<string, any>>> blocks, any sbHandle, list<string> active): void {
+    try {
+        renderNodes(nodes, ctx, engine, blocks, sbHandle, active);
+    } catch (ViewFault f) {
+        throw templateError(f, name);
+    }
 }
 
 /* Convert a rendered expression value to a string for the output
@@ -1487,7 +1560,7 @@ func iterableElements(any value): list<any> {
         }
         return out;
     }
-    throw error("views: value of type " + reflectType(value) + " is not iterable");
+    throw fault("value of type " + reflectType(value) + " is not iterable", 0);
 }
 
 func reflectType(any value): string {
@@ -1601,9 +1674,9 @@ func evalExpression(dict<string, any> expr, list<any> ctx, ViewEngine engine): a
             if (operand instanceof decimal) {
                 return -(operand as decimal);
             }
-            throw error("views: `-` requires numeric operand");
+            throw fault("`-` requires numeric operand", 0);
         }
-        throw error("views: unknown unary op `" + op + "`");
+        throw fault("unknown unary op `" + op + "`", 0);
     }
     if (kind == EXPR_FILTER) {
         let inner = evalExpression(expr["expr"] as dict<string, any>, ctx, engine);
@@ -1626,7 +1699,7 @@ func evalExpression(dict<string, any> expr, list<any> ctx, ViewEngine engine): a
         }
         if (name == "safe") {
             if (argValues.length() != 1) {
-                throw error("views: safe() expects one argument");
+                throw fault("safe() expects one argument", 0);
             }
             return SafeString(toStringValue(argValues[0]));
         }
@@ -1643,7 +1716,7 @@ func evalExpression(dict<string, any> expr, list<any> ctx, ViewEngine engine): a
             argValues.length() > 1 ? sliceFrom(argValues, 1) : []
         );
     }
-    throw error("views: unknown expression opcode `${kind}`");
+    throw fault("unknown expression opcode `${kind}`", 0);
 }
 
 func evalBinary(string op, dict<string, any> leftExpr, dict<string, any> rightExpr, list<any> ctx, ViewEngine engine): any {
@@ -1696,7 +1769,7 @@ func evalBinary(string op, dict<string, any> leftExpr, dict<string, any> rightEx
     if (op == "slash") {
         return numericDiv(left, right);
     }
-    throw error("views: unknown binary op `" + op + "`");
+    throw fault("unknown binary op `" + op + "`", 0);
 }
 
 func valuesEqual(any a, any b): bool {
@@ -1755,7 +1828,7 @@ func numericAsDecimal(any v): decimal {
     if (v == null) {
         return 0 as decimal;
     }
-    throw error("views: not a number: " + reflectType(v));
+    throw fault("not a number: " + reflectType(v), 0);
 }
 
 func numericAdd(any a, any b): any {
@@ -1845,7 +1918,7 @@ func evalIsTest(string test, dict<string, any> operand, list<any> ctx, ViewEngin
         }
         return false;
     }
-    throw error("views: unknown test `" + test + "`");
+    throw fault("unknown test `" + test + "`", 0);
 }
 
 func isDefined(dict<string, any> operand, list<any> ctx, ViewEngine engine): bool {
@@ -1964,6 +2037,7 @@ export class ViewEngine {
     /* Guards the lazily-populated compile cache; the engine is a shared
      * singleton and templates are compiled on first render, concurrently. */
     sync.RWMutex _cacheLock;
+    ?callable _observer;
 
     func ViewEngine(string dir, dict<string, any> options = {}) {
         /* In a built binary templates live under the bundle extract dir at the
@@ -1983,6 +2057,7 @@ export class ViewEngine {
         this.filters = builtinFilters();
         this._compiledFilters = compiledFilterTable(this.filters);
         this._cacheLock = sync.RWMutex();
+        this._observer = null;
     }
 
     /** Resolves a template name to its path, rejecting absolute names and `..` segments. */
@@ -2001,7 +2076,7 @@ export class ViewEngine {
     func requireContained(string name, string path): void {
         string root = resolveRealPath(this.dir);
         string real = resolveRealPath(path);
-        if (!real.isEmpty() && !root.isEmpty() && real != root && !real.startsWith(root + "/")) {
+        if (!real.isEmpty() && !root.isEmpty() && !pathWithin(root, real)) {
             throw error("views: template name \"${name}\" leaves the views directory");
         }
     }
@@ -2027,8 +2102,12 @@ export class ViewEngine {
         this.requireContained(name, path);
         int mtime = this._dev ? this.fileMtime(path) : 0;
         string source = io.readText(path);
-        let tokens = tokenize(source);
-        let parsed = parseTemplate(tokens);
+        dict<string, any> parsed = {};
+        try {
+            parsed = parseTemplate(tokenize(source));
+        } catch (ViewFault f) {
+            throw templateError(f, name);
+        }
         let view = View(
             name,
             parsed["nodes"] as list<dict<string, any>>,
@@ -2077,6 +2156,24 @@ export class ViewEngine {
     }
 
     func renderView(View view, dict<string, any> context): string {
+        if (this._observer == null) {
+            return this.renderChain(view, context, null);
+        }
+        int started = time.monotonicNs();
+        list<string> parents = [];
+        try {
+            return this.renderChain(view, context, parents);
+        } finally {
+            (this._observer as callable)(
+                {"kind": "render", "name": view.name, "extends": parents},
+                started,
+                time.monotonicNs(),
+                context
+            );
+        }
+    }
+
+    func renderChain(View view, dict<string, any> context, ?list<string> parents): string {
         list<any> ctx = [copyDict(context), null];
         /* Resolve the extends chain. The outermost (deepest parent)
          * template gets rendered; child blocks are layered on top
@@ -2085,12 +2182,20 @@ export class ViewEngine {
         View current = view;
         list<string> ancestry = [path.clean(path.abs(this.dir + "/" + view.name))];
         while (current.extendsExpr != null) {
-            let parentName = evalExpression(current.extendsExpr as dict<string, any>, ctx, this) as string;
+            string parentName = "";
+            try {
+                parentName = evalExpression(current.extendsExpr as dict<string, any>, ctx, this) as string;
+            } catch (ViewFault f) {
+                throw templateError(f, current.name);
+            }
             string canonical = path.clean(path.abs(this.dir + "/" + parentName));
             if (ancestry.contains(canonical) || ancestry.length() >= 128) {
-                throw error("views: cyclic inheritance or maximum template depth exceeded");
+                throw templateError(fault("cyclic inheritance or maximum template depth exceeded", 0), current.name);
             }
             ancestry.push(canonical);
+            if (parents != null) {
+                (parents as list<string>).push(parentName);
+            }
             let parentView = this.load(parentName);
             chain.push(parentView);
             current = parentView;
@@ -2102,7 +2207,9 @@ export class ViewEngine {
         for (let i = chain.length() - 1; i >= 0; i = i - 1) {
             let v = chain[i];
             for (k in v.blocks.keys()) {
-                mergedBlocks[k] = v.blocks[k] as list<dict<string, any>>;
+                mergedBlocks[k] = [
+                    {"kind": NODE_TEMPLATE, "name": v.name, "body": v.blocks[k]} as dict<string, any>,
+                ];
             }
         }
         /* Render the root template's nodes. Block nodes consult
@@ -2112,7 +2219,7 @@ export class ViewEngine {
         list<string> active = [path.clean(path.abs(this.dir + "/" + root.name))];
         let sbHandle = strbuilder.new("");
         try {
-            renderNodes(root.nodes, ctx, this, mergedBlocks, sbHandle, active);
+            renderTemplateNodes(root.name, root.nodes, ctx, this, mergedBlocks, sbHandle, active);
             return strbuilder.build(sbHandle);
         } finally {
             strbuilder.dispose(sbHandle);
@@ -2139,7 +2246,7 @@ export class ViewEngine {
 
     func applyFilter(string name, any value, list<any> args): any {
         if (!this.filters.contains(name)) {
-            throw error("views: unknown filter `" + name + "`");
+            throw fault("unknown filter `" + name + "`", 0);
         }
         let fn = this.filters[name];
         return invokeFilter(fn, value, args);
@@ -2160,7 +2267,7 @@ func invokeFilter(callable fn, any value, list<any> args): any {
     if (args.length() == 3) {
         return fn(value, args[0], args[1], args[2]);
     }
-    throw error("views: filters accept at most 3 trailing arguments");
+    throw fault("filters accept at most 3 trailing arguments", 0);
 }
 
 /* --------------------------------------------------------------- *

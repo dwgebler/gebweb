@@ -45,14 +45,25 @@ export class TestResponse {
     string method;
     string path;
     ?callable contractSource;
+    ?callable profileSource;
 
-    func TestResponse(int status, dict<string, any> headers, any body, string method = "", string path = "", ?callable contractSource = null) {
+    func TestResponse(int status, dict<string, any> headers, any body, string method = "", string path = "", ?callable contractSource = null, ?callable profileSource = null) {
         this.status = status;
         this.headers = headers;
         this.body = body;
         this.method = method;
         this.path = path;
         this.contractSource = contractSource;
+        this.profileSource = profileSource;
+    }
+
+    /** The profiler's record of this request; null when the profiler did not profile it. */
+    func profile(): ?dict<string, any> {
+        let token = this.header("X-Debug-Token");
+        if (token == null || this.profileSource == null) {
+            return null;
+        }
+        return (this.profileSource as callable)(token as string) as ?dict<string, any>;
     }
 
     /**
@@ -444,7 +455,8 @@ export class TestClient {
             respBody,
             method,
             decodedPath,
-            func(): contractmod.Contract { return client.contractFor(); }
+            func(): contractmod.Contract { return client.contractFor(); },
+            func(string token): ?dict<string, any> { return appmod.profileFor(client.app, token); }
         );
         if (this.validateSchemas) {
             let failure = this.contractFor().check(

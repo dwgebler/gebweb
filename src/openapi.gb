@@ -223,6 +223,9 @@ func classSchema(any cls, SchemaNames names, ContextSchemas contexts): dict<stri
     let chain = bindingChain(cls, [], names);
     for (field in serialization.fields(cls)) {
         let f = field as dict<string, any>;
+        if (serialization.untaggedInGroupedClass(f, cls)) {
+            continue;
+        }
         string fname = serialization.fieldName(f, cls);
         /* `type` is a keyword, so the Problem schema projects its typeUri field. */
         if (fname == "typeUri" && f["declaringClass"] == errors.Problem) {
@@ -431,7 +434,13 @@ class ContextSchemas {
         bool declared = scope != null && !t.isEmpty();
         if (isGenericClass(cls) || isGenericClass(element) || (declared && (hasTypeArguments(parseType(t)) || (cls == null && element == null && !types.isPrimitiveType(t))))) {
             if (scope != null && !t.isEmpty()) {
-                return this.shapeSchema(resolveShape(parseType(t), scope, {}), groups, writing, legacy, partial);
+                return this.shapeSchema(
+                    resolveShape(parseType(t), scope, {}),
+                    groups,
+                    writing,
+                    legacy,
+                    partial
+                );
             }
             let raw = shapeOf("class", "", t.startsWith("?"));
             raw.target = cls;
@@ -441,13 +450,18 @@ class ContextSchemas {
             return typedSchema(t, cls, element, this.names);
         }
         if (element != null) {
-            let result = {"type": "array", "items": this.schema("", element, null, groups, writing, legacy, partial)};
+            let result = {
+                "type": "array",
+                "items": this.schema("", element, null, groups, writing, legacy, partial),
+            };
             if (t.startsWith("?")) {
                 result["type"] = ["array", "null"];
             }
             return result;
         }
-        string key = this.names.nameOf(cls) + (writing ? (legacy ? "__legacy_write_" : "__write_") : "__read_") + (partial ? "partial_" : "")
+        string key = this.names.nameOf(cls)
+            + (writing ? (legacy ? "__legacy_write_" : "__write_") : "__read_")
+            + (partial ? "partial_" : "")
             + crypt.sha256(json.stringify(groups)).substring(0, 12);
         if (!this.schemas.contains(key)) {
             this.schemas[key] = {};
@@ -455,9 +469,7 @@ class ContextSchemas {
             list<string> required = [];
             let chain = bindingChain(cls, [], this.names);
             for (field in serialization.fields(cls)) {
-                bool visible = writing && !legacy
-                    ? serialization.fieldWritable(field, groups)
-                    : serialization.fieldVisible(field, groups as list<string>);
+                bool visible = writing && !legacy ? serialization.fieldWritable(field, groups) : serialization.fieldVisible(field, groups as list<string>, writing ? null : cls);
                 if (!visible) {
                     continue;
                 }
@@ -488,12 +500,24 @@ class ContextSchemas {
         let bindings = chain[this.names.key(owner)] ?? {};
         if ((bindings as dict<string, Shape>).isEmpty()) {
             return {
-                "schema": this.schema(ftype, field["class"], field["elementClass"], groups, writing, legacy, false, owner),
+                "schema": this.schema(
+                    ftype,
+                    field["class"],
+                    field["elementClass"],
+                    groups,
+                    writing,
+                    legacy,
+                    false,
+                    owner
+                ),
                 "nullable": ftype.startsWith("?"),
             };
         }
         let typed = fieldShape(field, cls, chain, this.names);
-        return {"schema": this.shapeSchema(typed, groups, writing, legacy, false), "nullable": typed.nullable};
+        return {
+            "schema": this.shapeSchema(typed, groups, writing, legacy, false),
+            "nullable": typed.nullable,
+        };
     }
 
     /* Path, query and header schemas; only enums need the declaring scope. */
@@ -526,9 +550,7 @@ class ContextSchemas {
         if (kind == "enum") {
             return enumSchema(shape.target, shape.text, shape.nullable);
         }
-        dict<string, any> reference = isGenericClass(shape.target)
-            ? {"$ref": "#/components/schemas/" + this.instance(shape, groups, writing, legacy, partial)}
-            : this.schema("", shape.target, null, groups, writing, legacy, partial);
+        dict<string, any> reference = isGenericClass(shape.target) ? {"$ref": "#/components/schemas/" + this.instance(shape, groups, writing, legacy, partial)} : this.schema("", shape.target, null, groups, writing, legacy, partial);
         return shape.nullable ? {"oneOf": [reference, {"type": "null"}]} : reference;
     }
 
@@ -567,7 +589,9 @@ class ContextSchemas {
         let cls = shape.target;
         string key = this.instanceName(shape);
         if (groups != null) {
-            key = key + (writing ? (legacy ? "__legacy_write_" : "__write_") : "__read_") + (partial ? "partial_" : "")
+            key = key
+                + (writing ? (legacy ? "__legacy_write_" : "__write_") : "__read_")
+                + (partial ? "partial_" : "")
                 + crypt.sha256(json.stringify(groups)).substring(0, 12);
         }
         if (this.schemas.contains(key)) {
@@ -579,9 +603,7 @@ class ContextSchemas {
         list<string> required = [];
         for (field in serialization.fields(cls)) {
             if (groups != null) {
-                bool visible = writing && !legacy
-                    ? serialization.fieldWritable(field, groups)
-                    : serialization.fieldVisible(field, groups as list<string>);
+                bool visible = writing && !legacy ? serialization.fieldWritable(field, groups) : serialization.fieldVisible(field, groups as list<string>, writing ? null : cls);
                 if (!visible) {
                     continue;
                 }
@@ -655,6 +677,14 @@ func collectType(string t, any scope, SchemaNames names, list<string> seen): voi
     }
 }
 
+/* A resource route records the class its auth decision picked; `null` there means public. */
+func gateTarget(dict<string, any> route): any {
+    if (route.contains("gateClass")) {
+        return route["gateClass"];
+    }
+    return route["controllerClass"] ?? route["entityClass"];
+}
+
 /**
  * Build the OpenAPI operation object for a single route. Pure: only
  * reads the route's metadata and the handler's reflection. The caller
@@ -672,7 +702,11 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
     list<dict<string, any>> parameters = [];
     int bodyIdx = binding.bodyParameterIndex(params, pathParamNames, userClassName);
     any bodyClass = bodyIdx < 0 ? null : (params[bodyIdx]["class"] ?? params[bodyIdx]["elementClass"]);
-    let inputGroups = serialization.writeGroups(handler, route["controllerClass"] ?? null, bodyClass);
+    let inputGroups = serialization.writeGroups(
+        handler,
+        route["controllerClass"] ?? null,
+        bodyClass
+    );
     let outputGroups = serialization.outputGroups(handler);
     dict<string, any> requestBody = {};
     bool hasBody = false;
@@ -703,7 +737,16 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                     "required": !t.startsWith("?"),
                     "content": {
                         "application/json": {
-                            "schema": contexts.schema(t, p["class"], p["elementClass"], inputGroups, true, false, false, handler),
+                            "schema": contexts.schema(
+                                t,
+                                p["class"],
+                                p["elementClass"],
+                                inputGroups,
+                                true,
+                                false,
+                                false,
+                                handler
+                            ),
                         },
                     },
                 };
@@ -757,7 +800,16 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                 "required": !t.startsWith("?"),
                 "content": {
                     "application/json": {
-                        "schema": contexts.schema(t, p["class"], p["elementClass"], inputGroups, true, false, false, handler),
+                        "schema": contexts.schema(
+                            t,
+                            p["class"],
+                            p["elementClass"],
+                            inputGroups,
+                            true,
+                            false,
+                            false,
+                            handler
+                        ),
                     },
                 },
             };
@@ -815,7 +867,11 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
         if (cls != null) {
             string mediaType = isProblemSchema(cls) ? "application/problem+json" : "application/json";
             bool grouped = status >= 200 && status < 300 && !outputGroups.isEmpty();
-            response["content"] = {mediaType: {"schema": contexts.schema("", cls, null, grouped ? outputGroups : null, false)}};
+            response["content"] = {
+                mediaType: {
+                    "schema": contexts.schema("", cls, null, grouped ? outputGroups : null, false),
+                },
+            };
         }
         responses[code] = response;
     }
@@ -865,8 +921,19 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
         if (method == "POST" || method == "PUT" || method == "PATCH") {
             op["requestBody"] = {
                 "required": true,
-                "content": {"application/json": {"schema": contexts.schema("", cls, null, writes, true,
-                    !(route["resourceStrictWrites"] as bool), method == "PATCH")}},
+                "content": {
+                    "application/json": {
+                        "schema": contexts.schema(
+                            "",
+                            cls,
+                            null,
+                            writes,
+                            true,
+                            !(route["resourceStrictWrites"] as bool),
+                            method == "PATCH"
+                        ),
+                    },
+                },
             };
         }
         if (method == "DELETE") {
@@ -874,14 +941,18 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
         } else {
             any result = contexts.schema("", cls, null, reads, false);
             if (method == "GET" && !pathParamNames.contains("id")) {
-                result = {"type": "object", "properties": {
-                    "items": {"type": "array", "items": result},
-                }, "required": ["items"]};
+                result = {
+                    "type": "object",
+                    "properties": {"items": {"type": "array", "items": result}},
+                    "required": ["items"],
+                };
             }
-            op["responses"] = {(method == "POST" ? "201" : "200"): {
-                "description": method == "POST" ? "Created" : "OK",
-                "content": {"application/json": {"schema": result}},
-            }};
+            op["responses"] = {
+                (method == "POST" ? "201" : "200"): {
+                    "description": method == "POST" ? "Created" : "OK",
+                    "content": {"application/json": {"schema": result}},
+                },
+            };
         }
     }
     /* Attach a security requirement when the handler (or its
@@ -889,8 +960,7 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
      * required scopes / roles aren't expressed here - OpenAPI's
      * HTTP-bearer scheme has no scope concept - so we just declare
      * "authentication required" via the empty-array form. */
-    let controllerClass = route["controllerClass"] ?? route["entityClass"];
-    if (!securityScheme.isEmpty() && authmod.requiresAuth(controllerClass, handler)) {
+    if (!securityScheme.isEmpty() && authmod.requiresAuth(gateTarget(route), handler)) {
         op["security"] = [{securityScheme: []}];
     }
     return op;
@@ -930,7 +1000,12 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
         let returned = reflect.returnClass(route["handlerValue"]) as dict<string, any>;
         names.add(returned["class"]);
         names.add(returned["elementClass"]);
-        collectType(reflect.returnType(route["handlerValue"]) as string, route["handlerValue"], names, seen);
+        collectType(
+            reflect.returnType(route["handlerValue"]) as string,
+            route["handlerValue"],
+            names,
+            seen
+        );
         for (response in route["apiResponses"] as list<dict<string, any>>) {
             names.add(responseSchemaClass(response));
         }
@@ -961,12 +1036,17 @@ export func build(dict<string, any> info, list<dict<string, any>> routes, ?authm
         let route = routeAny as dict<string, any>;
         string path = route["path"] as string;
         string method = (route["method"] as string).lower();
-        dict<string, any> op = operationFromMetadata(route, userClassName, defaultScheme, names, contexts);
-        let target = route["controllerClass"] ?? route["entityClass"];
+        dict<string, any> op = operationFromMetadata(
+            route,
+            userClassName,
+            defaultScheme,
+            names,
+            contexts
+        );
         if (auth != null
             && (auth as authmod.AuthConfig).composed
             && defaultScheme.isEmpty()
-            && authmod.requiresAuth(target, route["handlerValue"])) {
+            && authmod.requiresAuth(gateTarget(route), route["handlerValue"])) {
             list<dict<string, any>> alternatives = [];
             for (scheme in securitySchemes.keys()) {
                 alternatives.push({scheme: []});

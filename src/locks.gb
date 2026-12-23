@@ -167,7 +167,9 @@ export class DatabaseLockStore implements LockStore {
     }
 
     func install(): void {
-        this.conn.exec("CREATE TABLE IF NOT EXISTS " + this.table + " (lock_key VARCHAR(191) NOT NULL PRIMARY KEY, owner VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL)");
+        this.conn.exec(
+            "CREATE TABLE IF NOT EXISTS " + this.table + " (lock_key VARCHAR(191) NOT NULL PRIMARY KEY, owner VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL)"
+        );
     }
 
     /* Leases must be visible to other connections at once, so only SQLite, which already admits one writer, joins a request transaction. */
@@ -180,7 +182,9 @@ export class DatabaseLockStore implements LockStore {
         string table = this.table;
         bool got = claimLease(sql, table, key, token, ttlMs);
         if (got) {
-            sql.redoOnRollback(func(txmod.StoreConnection again): void { claimLease(again, table, key, token, ttlMs); });
+            sql.redoOnRollback(func(txmod.StoreConnection again): void {
+                claimLease(again, table, key, token, ttlMs);
+            });
         }
         return got;
     }
@@ -201,7 +205,9 @@ export class DatabaseLockStore implements LockStore {
         string table = this.table;
         bool kept = extendLease(sql, table, key, token, ttlMs);
         if (kept) {
-            sql.redoOnRollback(func(txmod.StoreConnection again): void { extendLease(again, table, key, token, ttlMs); });
+            sql.redoOnRollback(func(txmod.StoreConnection again): void {
+                extendLease(again, table, key, token, ttlMs);
+            });
         }
         return kept;
     }
@@ -218,24 +224,12 @@ func claimLease(txmod.StoreConnection sql, string table, string key, string toke
     if (affected(sql.exec(insert, key, token, now + ttlMs)) > 0) {
         return true;
     }
-    return affected(sql.exec(
-        "UPDATE " + table + " SET owner = ?, expires_at = ? WHERE lock_key = ? AND expires_at <= ?",
-        token,
-        now + ttlMs,
-        key,
-        now
-    )) > 0;
+    return affected(sql.exec("UPDATE " + table + " SET owner = ?, expires_at = ? WHERE lock_key = ? AND expires_at <= ?", token, now + ttlMs, key, now)) > 0;
 }
 
 func extendLease(txmod.StoreConnection sql, string table, string key, string token, int ttlMs): bool {
     int now = time.now();
-    return affected(sql.exec(
-        "UPDATE " + table + " SET expires_at = ? WHERE lock_key = ? AND owner = ? AND expires_at > ?",
-        now + ttlMs,
-        key,
-        token,
-        now
-    )) > 0;
+    return affected(sql.exec("UPDATE " + table + " SET expires_at = ? WHERE lock_key = ? AND owner = ? AND expires_at > ?", now + ttlMs, key, token, now)) > 0;
 }
 
 /** Leases as Redis keys (`gebweb:lock:<key>`) set with NX and PX, so expiry follows the Redis clock. */

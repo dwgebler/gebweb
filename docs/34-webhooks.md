@@ -27,7 +27,9 @@ This complete example uses that in-memory queue and a local receiver. The
 first `subscribeWebhook` or `dispatchWebhook` applies the sections, so this
 works before the app starts. In a real application, use a durable database
 shared by producer and worker processes, then run the worker independently
-with the same configuration.
+with the same configuration. The receiver runs on this machine, so the example
+sets `GEBWEB_ENV` to `dev`: outside `dev` and `test`, deliveries to loopback and
+private addresses are refused (see [Configuration](#configuration)).
 
 <!-- doctest:run -->
 ```gb
@@ -35,7 +37,9 @@ import gebweb;
 import gebweb.jobs as jobs;
 import http;
 import io;
+import sys;
 
+sys.setenv("GEBWEB_ENV", "dev");
 let receiver = http.listen(
     "127.0.0.1:0",
     func(dict<string, any> request): dict<string, any> { return {"status": 204, "body": ""}; }
@@ -46,7 +50,7 @@ try {
         app,
         "user.created",
         "http://" + http.serverAddr(receiver) + "/hook",
-        "example-secret"
+        "example-only-webhook-secret-0123456789"
     );
 
     io.println(gebweb.dispatchWebhook(app, "user.created", {"id": "u1"}));
@@ -72,8 +76,11 @@ worker shutdown, queue migrations, concurrency and operational configuration.
 
 `subscribeWebhook(app, event, url, secret)` appends a subscription; it does not
 deduplicate registrations. Events match exactly. An empty secret selects
-unsigned delivery. Use a nonempty, randomly generated secret for authenticated
-receivers, and keep subscription management behind application authorization.
+unsigned delivery. Any other secret must have at least 32 characters, with at
+least 8 different characters, or `ValueError` is thrown; this is the
+[CSRF secret rule](23-csrf.md). Use a randomly generated secret for
+authenticated receivers, and keep subscription management behind application
+authorization.
 
 The registry is local to the app process. Persist subscriptions in your own
 model and replay them at startup, or pass `seed: list<WebhookSubscription>` to
@@ -131,7 +138,7 @@ class WebhookReceiver {
     @Post("/inbound")
     func receive(gebweb.Request request): dict<string, any> {
         string signature = request.header("X-Gebweb-Signature") ?? "";
-        if (!gebweb.verifyWebhookSignature(request.text(), "example-secret", signature)) {
+        if (!gebweb.verifyWebhookSignature(request.text(), "example-only-webhook-secret-0123456789", signature)) {
             return gebweb.html("Invalid signature", 401);
         }
         return gebweb.html("Accepted", 202);
@@ -151,7 +158,7 @@ import webhook_receiver;
 
 let client = gebweb.TestClient(gebweb.app());
 string body = '{"id":"u1"}';
-string signature = webhooks.defaultSign(body, "example-secret");
+string signature = webhooks.defaultSign(body, "example-only-webhook-secret-0123456789");
 io.println(client.request("POST", "/hooks/inbound", body, {
     "Content-Type": "application/json",
     "X-Gebweb-Signature": signature,
@@ -180,9 +187,11 @@ import gebweb.webhooks as webhooks;
 import io;
 
 string body = '{"event":"created","data":{"id":"u1"}}';
-string signature = webhooks.defaultSign(body, "example-secret");
-io.println(gebweb.verifyWebhookSignature(body, "example-secret", signature));
-io.println(gebweb.verifyWebhookSignature(body + " ", "example-secret", signature));
+string signature = webhooks.defaultSign(body, "example-only-webhook-secret-0123456789");
+io.println(gebweb.verifyWebhookSignature(body, "example-only-webhook-secret-0123456789", signature));
+io.println(
+    gebweb.verifyWebhookSignature(body + " ", "example-only-webhook-secret-0123456789", signature)
+);
 ```
 
 ```text
@@ -193,7 +202,9 @@ false
 The helper uses a constant-time comparison. It verifies only the default
 signature format, without freshness or replay protection. It returns `false`
 when the secret or the header value is empty, so a receiver with no configured
-secret rejects every request instead of accepting unsigned ones.
+secret rejects every request instead of accepting unsigned ones. A nonempty
+secret that breaks the secret rule makes `verifyWebhookSignature` and
+`webhooks.defaultSign` throw `ValueError`.
 The timestamp header is not part of the HMAC input. `timestampSkewSeconds` is
 stored configuration but is not enforced by either delivery or verification.
 Implement a receiver policy using authenticated event data and durable replay
@@ -227,8 +238,8 @@ escape through the worker failure path.
 The `webhooks` section sets up the dispatcher at startup, or on the first
 `subscribeWebhook`, `unsubscribeWebhook` or `dispatchWebhook` before it, with
 the data options of `useWebhooks`: `httpClient` as a client name,
-`signatureHeader`, `timestampHeader`, `timestampSkewSeconds` and
-`maxAttempts`.
+`signatureHeader`, `timestampHeader`, `timestampSkewSeconds`,
+`maxAttempts` and `allowPrivateNetworks`.
 
 ```yaml
 jobs: {}
@@ -263,3 +274,4 @@ See [Feature sections](29-services-yaml.md#feature-sections).
 | `maxAttempts` | `5` | Callback threshold; keep aligned with queue retries. |
 | `timestampSkewSeconds` | `300` | Stored only; no freshness check. |
 | `httpClient` | a `webhooks` client | A `gebweb.HttpClient` or the name of a registered client; client retries are never used. |
+| `allowPrivateNetworks` | `true` in `dev` and `test`, otherwise `false` | When `false`, the default `webhooks` client refuses receivers on loopback, private, link-local and other non-public addresses, checked after name resolution and on every redirect. The check also applies when deliveries go through a proxy, against the app's own resolution of the name; the proxy resolves it again. A client passed as `httpClient` keeps its own `blockPrivateNetworks` setting. |

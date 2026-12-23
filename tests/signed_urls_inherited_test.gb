@@ -1,0 +1,78 @@
+/**
+ * @title Inherited @ValidSignature
+ * @summary A controller subclass takes `@ValidSignature` from the nearest
+ * class it extends that carries it, in the same module or another, so its
+ * inherited and own routes refuse unsigned links and accept signed ones.
+ */
+import test;
+import gebweb;
+import fixtures.policy_base as policy;
+
+let signingKey = "signed-url-inherit-key-aaaaaaaaaaaaaaaaaaaaa";
+
+@ValidSignature
+class SignedParent extends gebweb.Controller {
+    @Get("/inherited")
+    func inherited(): string {
+        return "inherited";
+    }
+}
+
+class SignedMiddle extends SignedParent {}
+
+@Controller("/local")
+class SignedLeaf extends SignedMiddle {
+    @Get("/own")
+    func own(): string {
+        return "own";
+    }
+}
+
+@Controller("/remote")
+class RemoteSignedLeaf extends policy.SignedBase {}
+
+@Controller("/plain")
+class PlainController extends gebweb.Controller {
+    @Get("/open")
+    func open(): string {
+        return "open";
+    }
+}
+
+class SignedUrlsInheritedTest extends test.Test {
+    func client(): gebweb.TestClient {
+        let app = gebweb.app([SignedLeaf, RemoteSignedLeaf, PlainController], {"docs": false});
+        gebweb.useSignedUrls(app, {"keys": signingKey});
+        return gebweb.TestClient(app);
+    }
+
+    @test
+    func subclassRoutesRefuseUnsignedLinks(): void {
+        let client = this.client();
+
+        let unsigned = [
+            client.get("/local/inherited").status,
+            client.get("/local/own").status,
+            client.get("/remote/link").status,
+        ];
+        let open = client.get("/plain/open").status;
+
+        this.assertEquals([403, 403, 403], unsigned);
+        this.assertEquals(200, open);
+    }
+
+    @test
+    func subclassRoutesAcceptSignedLinks(): void {
+        let app = gebweb.app([SignedLeaf, RemoteSignedLeaf], {"docs": false});
+        gebweb.useSignedUrls(app, {"keys": signingKey});
+        let client = gebweb.TestClient(app);
+
+        let inherited = client.get(
+            gebweb.signedUrl(app, "/local/inherited", {}, 60, {"absolute": false})
+        );
+        let remote = client.get(gebweb.signedUrl(app, "/remote/link", {}, 60, {"absolute": false}));
+
+        this.assertEquals([200, 200], [inherited.status, remote.status]);
+        this.assertContains(remote.text(), "remote link");
+    }
+}

@@ -35,7 +35,7 @@ class AuthCompositionTest extends test.Test {
     func makeApp(): gebweb.GebwebApp {
         let app = gebweb.app([CompositionController()], {"docs": true});
         gebweb.useAuth(app, CompositionUser, [
-            gebweb.jwtAuthenticator("secret", func(dict<string, any> claims): ?CompositionUser {
+            gebweb.jwtAuthenticator("test-only-hmac-secret-0123456789abcdef", func(dict<string, any> claims): ?CompositionUser {
                 return claims["sub"] == "disabled" ? null : CompositionUser(claims["sub"] as string);
             }, {"allowedAlgs": ["HS256"], "issuer": "test", "audience": "api"}),
             gebweb.apiKeyAuthenticator(func(string key): ?CompositionUser {
@@ -66,7 +66,10 @@ class AuthCompositionTest extends test.Test {
     func rejectedJwtFallsBackToValidApiKey(): void {
         let client = gebweb.TestClient(this.makeApp());
         for (header in ["Bearer broken", "Basic abc", "Bearer "]) {
-            let response = client.request("GET", "/identity", null, {"Authorization": header, "X-API-Key": "valid-key"});
+            let response = client.request("GET", "/identity", null, {
+                "Authorization": header,
+                "X-API-Key": "valid-key",
+            });
             response.assertStatus(200);
             this.assertEquals("service", response.json()["id"]);
         }
@@ -80,7 +83,9 @@ class AuthCompositionTest extends test.Test {
             seen.push((event.payload["result"] as auth.AuthResult).authenticator);
         });
         let client = gebweb.TestClient(app);
-        client.request("GET", "/identity", null, {"Authorization": "Bearer broken", "X-API-Key": "wrong"}).assertStatus(401);
+        client.request("GET", "/identity", null, {"Authorization": "Bearer broken", "X-API-Key": "wrong"}).assertStatus(
+            401
+        );
         client.request("GET", "/identity", null, {"X-API-Key": "wrong"}).assertStatus(401);
         client.request("GET", "/identity", null, {"Authorization": "Basic abc"}).assertStatus(401);
         this.assertEquals("jwt,apiKey", seen.join(","));
@@ -90,7 +95,7 @@ class AuthCompositionTest extends test.Test {
     func bearerApiKeyAndJwtShareTheAuthorizationHeader(): void {
         let app = gebweb.app([CompositionController()], {"docs": true});
         gebweb.useAuth(app, CompositionUser, [
-            gebweb.jwtAuthenticator("secret", func(dict<string, any> claims): ?CompositionUser {
+            gebweb.jwtAuthenticator("test-only-hmac-secret-0123456789abcdef", func(dict<string, any> claims): ?CompositionUser {
                 return CompositionUser(claims["sub"] as string);
             }, {"allowedAlgs": ["HS256"]}),
             gebweb.apiKeyAuthenticator(func(string key): ?CompositionUser {
@@ -98,17 +103,26 @@ class AuthCompositionTest extends test.Test {
             }, {"bearer": true}),
         ]);
         let client = gebweb.TestClient(app);
-        let token = gebweb.jwtIssue("secret", {"sub": "ada"}, 60);
-        this.assertEquals("ada", client.request("GET", "/identity", null, {"Authorization": "Bearer " + token}).json()["id"]);
-        this.assertEquals("service", client.request("GET", "/identity", null, {"Authorization": "Bearer opaque-key"}).json()["id"]);
-        client.request("GET", "/identity", null, {"Authorization": "Bearer neither"}).assertStatus(401);
+        let token = gebweb.jwtIssue("test-only-hmac-secret-0123456789abcdef", {"sub": "ada"}, 60);
+        this.assertEquals(
+            "ada",
+            client.request("GET", "/identity", null, {"Authorization": "Bearer " + token}).json()["id"]
+        );
+        this.assertEquals(
+            "service",
+            client.request("GET", "/identity", null, {"Authorization": "Bearer opaque-key"}).json()["id"]
+        );
+        client.request("GET", "/identity", null, {"Authorization": "Bearer neither"}).assertStatus(
+            401
+        );
     }
 
     @test
     func apiKeyBearerTreatsOtherSchemesAsAbsent(): void {
-        let key = gebweb.apiKeyAuthenticator(func(string key): ?CompositionUser {
-            return CompositionUser("service");
-        }, {"bearer": true});
+        let key = gebweb.apiKeyAuthenticator(
+            func(string key): ?CompositionUser { return CompositionUser("service"); },
+            {"bearer": true}
+        );
         let result = func(dict<string, any> headers): string {
             return key.authenticate(reqmod.Request({"headers": headers})).status;
         };
@@ -121,7 +135,11 @@ class AuthCompositionTest extends test.Test {
 
     @test
     func validJwtAuthenticatesButCannotGrantAdmin(): void {
-        let token = gebweb.jwtIssue("secret", {"sub": "ada", "iss": "test", "aud": "api"}, 60);
+        let token = gebweb.jwtIssue(
+            "test-only-hmac-secret-0123456789abcdef",
+            {"sub": "ada", "iss": "test", "aud": "api"},
+            60
+        );
         let client = gebweb.TestClient(this.makeApp());
         let response = client.request("GET", "/identity", null, {
             "authorization": "bEaReR " + token,
@@ -181,16 +199,25 @@ class AuthCompositionTest extends test.Test {
             {"sub": 42, "iss": "test", "aud": "api", "exp": 200},
             {"sub": "ada", "iss": "test", "aud": [42], "exp": 200},
         ]) {
-            this.assertNull(jwt.verifyAt("secret", crypt.jwtSign(claims, "secret"), 100, policy));
+            this.assertNull(
+                jwt.verifyAt(
+                    "test-only-hmac-secret-0123456789abcdef",
+                    crypt.jwtSign(claims, "test-only-hmac-secret-0123456789abcdef"),
+                    100,
+                    policy
+                )
+            );
         }
         let token = crypt.jwtSign(
             {"sub": "ada", "iss": "test", "aud": ["api", "other"], "exp": 100},
-            "secret"
+            "test-only-hmac-secret-0123456789abcdef"
         );
-        this.assertNull(jwt.verifyAt("secret", token, 100, policy));
+        this.assertNull(jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 100, policy));
         policy["leewaySeconds"] = 1;
-        this.assertNotNull(jwt.verifyAt("secret", token, 100, policy));
-        this.assertNull(jwt.verifyAt("secret", token, 101, policy));
+        this.assertNotNull(
+            jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 100, policy)
+        );
+        this.assertNull(jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 101, policy));
     }
 
     @test
@@ -221,8 +248,13 @@ class AuthCompositionTest extends test.Test {
                 ),
             ]);
             let client = gebweb.TestClient(app);
-            this.assertEquals("service", client.request("GET", "/identity", null, {"Cookie": "geb_sid=invalid", "X-API-Key": "valid-key"}).json()["id"]);
-            client.request("GET", "/identity", null, {"Cookie": "geb_sid=invalid"}).assertStatus(401);
+            this.assertEquals(
+                "service",
+                client.request("GET", "/identity", null, {"Cookie": "geb_sid=invalid", "X-API-Key": "valid-key"}).json()["id"]
+            );
+            client.request("GET", "/identity", null, {"Cookie": "geb_sid=invalid"}).assertStatus(
+                401
+            );
             let saved = sessions.save({}, {"id": "browser"}, {"path": "/", "maxAge": 60}) as dict<string, any>;
             string cookie = ((saved["headers"] as dict<string, any>)["Set-Cookie"] as string).split(";")[0] as string;
 
@@ -259,16 +291,25 @@ class AuthCompositionTest extends test.Test {
     }
     @test
     func tokenAgeAndNotBeforeRespectExplicitClockTolerance(): void {
-        let token = crypt.jwtSign({"sub": "ada", "iat": 100, "nbf": 100, "exp": 200}, "secret");
+        let token = crypt.jwtSign(
+            {"sub": "ada", "iat": 100, "nbf": 100, "exp": 200},
+            "test-only-hmac-secret-0123456789abcdef"
+        );
         let policy = {"maxAgeSeconds": 10};
 
-        this.assertNotNull(jwt.verifyAt("secret", token, 100, policy));
-        this.assertNull(jwt.verifyAt("secret", token, 99, policy));
-        this.assertNull(jwt.verifyAt("secret", token, 110, policy));
+        this.assertNotNull(
+            jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 100, policy)
+        );
+        this.assertNull(jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 99, policy));
+        this.assertNull(jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 110, policy));
         policy["leewaySeconds"] = 1;
-        this.assertNotNull(jwt.verifyAt("secret", token, 99, policy));
-        this.assertNotNull(jwt.verifyAt("secret", token, 110, policy));
-        this.assertNull(jwt.verifyAt("secret", token, 111, policy));
+        this.assertNotNull(
+            jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 99, policy)
+        );
+        this.assertNotNull(
+            jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 110, policy)
+        );
+        this.assertNull(jwt.verifyAt("test-only-hmac-secret-0123456789abcdef", token, 111, policy));
     }
 
     @test
@@ -281,7 +322,7 @@ class AuthCompositionTest extends test.Test {
         ]) {
             this.assertThrows(func(): void {
                 gebweb.jwtAuthenticator(
-                    "secret",
+                    "test-only-hmac-secret-0123456789abcdef",
                     func(dict<string, any> claims): ?CompositionUser { return null; },
                     policy
                 );

@@ -402,6 +402,7 @@ import gebweb;
 import io;
 
 @Entity("products")
+@Public
 @ApiResource("/products")
 class Product {
     @Groups("read")

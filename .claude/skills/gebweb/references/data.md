@@ -310,7 +310,9 @@ Manual: [factories-and-seeders](https://geblang.com/gebweb/docs/factories-and-se
 
 `@ApiResource("/path", opts)` on an entity class generates LIST, CREATE, READ,
 REPLACE, PATCH and DELETE routes with validation, paging, filtering and
-OpenAPI. The class must declare `static func repositoryClass(): any`;
+OpenAPI. Outside `dev` and `test` the class needs an auth gate (`@Auth`,
+`@RequiresRole`, ...) or `@Public`, its own or a parent class's (the nearest
+class with either decides), or the app fails to start. The class must declare `static func repositoryClass(): any`;
 returning `gebweb.SqlRepository` uses the app's repository for the entity:
 
 <!-- doctest:run -->
@@ -320,6 +322,7 @@ import io;
 
 @Entity("products")
 @ApiResource("/products")
+@Public
 class Product {
     @Groups("read")
     @Id

@@ -1,0 +1,347 @@
+/**
+ * @title Inherited controller policy decorators
+ * @summary A controller subclass takes `@RateLimit`, `@AuthRateLimit`,
+ * `@MaxBody`, `@Waf` and `@Cors` from the nearest class it extends that
+ * carries them, in the same module or another; its own instance replaces the
+ * parent's and a method decorator still wins. An `@ApiResource` subclass
+ * takes them only from its own class.
+ */
+import http;
+import sys;
+import test;
+import gebweb;
+import gebweb.repository as repository;
+import fixtures.policy_base as policy;
+
+@RateLimit(1, 1)
+class RateBase {
+    @Get("/inherited")
+    func inherited(): string {
+        return "inherited";
+    }
+}
+
+class RateMiddle extends RateBase {}
+
+@Controller("/rate")
+class RateLeaf extends RateMiddle {
+    @Get("/own")
+    func own(): string {
+        return "own";
+    }
+
+    @Get("/method")
+    @RateLimit(5, 5)
+    func method(): string {
+        return "method";
+    }
+}
+
+@Controller("/rate-own")
+@RateLimit(5, 5)
+class RateOverride extends RateBase {}
+
+@MaxBody(8)
+class SmallBodies {
+    @Post("/echo")
+    func echo(): string {
+        return "ok";
+    }
+}
+
+@Controller("/small")
+class SmallLeaf extends SmallBodies {}
+
+@Controller("/large")
+@MaxBody(1000)
+class LargeLeaf extends SmallBodies {}
+
+@AuthRateLimit
+class SensitiveBase {
+    @Post("/submit")
+    func submit(): string {
+        return "ok";
+    }
+}
+
+@Controller("/sensitive")
+class SensitiveLeaf extends SensitiveBase {}
+
+@Waf({"actions": {"xss": "log"}})
+class LenientBase {
+    @Get("/page")
+    func page(): string {
+        return "page";
+    }
+}
+
+@Controller("/lenient")
+class LenientLeaf extends LenientBase {}
+
+@Controller("/strict")
+@Waf({"actions": {"sqli": "log"}})
+class StrictLeaf extends LenientBase {}
+
+@Controller("/checked")
+class CheckedLeaf extends LenientBase {
+    @Get("/form")
+    @Waf({"actions": {"sqli": "log"}})
+    func form(): string {
+        return "form";
+    }
+}
+
+@Controller("/remote")
+class RemoteLeaf extends policy.LimitedBase {
+    @Get("/own")
+    func own(): string {
+        return "own";
+    }
+}
+
+@Controller("/remote-cors")
+@Cors({"origin": "https://leaf.example"})
+class RemoteCorsLeaf extends policy.LimitedBase {}
+
+@RateLimit(1, 1)
+@AuthRateLimit
+@Cors({"origin": "https://base.example"})
+class GuardedNote {
+    @Groups("read", "write")
+    string id = "";
+    @Groups("read", "write")
+    string body = "";
+}
+
+@MaxBody(8)
+@Waf({"actions": {"xss": "log"}})
+class ScreenedNote extends GuardedNote {}
+
+class NoteRepo implements repository.Repository<GuardedNote> {
+    func find(string id): ?GuardedNote {
+        let n = GuardedNote();
+        n.id = id;
+        return n;
+    }
+
+    func list(repository.Page page): list<GuardedNote> {
+        return [];
+    }
+
+    func save(GuardedNote entity): GuardedNote {
+        return entity;
+    }
+
+    func delete(string id): void {}
+}
+
+@Public
+@ApiResource("/notes")
+class NoteResource extends GuardedNote {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+@Public
+@ApiResource("/screened-notes")
+class ScreenedNoteResource extends ScreenedNote {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+@Public
+@ApiResource("/limited-notes")
+@RateLimit(1, 1)
+class LimitedNoteResource extends GuardedNote {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+class PolicyInheritedTest extends test.Test {
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    func twice(gebweb.TestClient c, string path): list<int> {
+        return [c.get(path).status, c.get(path).status];
+    }
+
+    @test
+    func aRateLimitIsInheritedAcrossLevels(): void {
+        let c = gebweb.TestClient(gebweb.app([RateLeaf, RateOverride], {"docs": false}));
+
+        let own = this.twice(c, "/rate/own");
+        let inherited = this.twice(c, "/rate/inherited");
+        let method = this.twice(c, "/rate/method");
+        let overridden = this.twice(c, "/rate-own/inherited");
+
+        this.assertEquals([200, 429], own);
+        this.assertEquals([200, 429], inherited);
+        this.assertEquals([200, 200], method);
+        this.assertEquals([200, 200], overridden);
+    }
+
+    @test
+    func aMaxBodyIsInheritedAndTheNearestWins(): void {
+        let c = gebweb.TestClient(gebweb.app([SmallLeaf, LargeLeaf], {"docs": false}));
+
+        int small = c.request("POST", "/small/echo", "0123456789abcdef", {"Content-Type": "text/plain"}).status;
+        int large = c.request("POST", "/large/echo", "0123456789abcdef", {"Content-Type": "text/plain"}).status;
+
+        this.assertEquals([413, 200], [small, large]);
+    }
+
+    @test
+    func anAuthRateLimitIsInherited(): void {
+        let c = gebweb.TestClient(gebweb.app([SensitiveLeaf], {"docs": false}));
+        int limitedAt = 0;
+
+        for (i in 1..12) {
+            if (limitedAt == 0 && c.post("/sensitive/submit", {}).status == 429) {
+                limitedAt = i;
+            }
+        }
+
+        this.assertEquals(11, limitedAt);
+    }
+
+    @test
+    func aWafPolicyIsInheritedAndTheNearestWins(): void {
+        let app = gebweb.app([LenientLeaf, StrictLeaf], {"docs": false});
+        gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+        let c = gebweb.TestClient(app);
+        string xss = "?q=%3Cscript%3Ex%3C%2Fscript%3E";
+
+        int lenient = c.get("/lenient/page" + xss).status;
+        int strict = c.get("/strict/page" + xss).status;
+        int strictSqli = c.get("/strict/page?q=1+OR+1%3D1").status;
+
+        this.assertEquals([200, 403, 200], [lenient, strict, strictSqli]);
+    }
+
+    @test
+    func aHandlerWafReplacesTheInheritedClassWaf(): void {
+        let app = gebweb.app([CheckedLeaf], {"docs": false});
+        gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+        let c = gebweb.TestClient(app);
+
+        int inherited = c.get("/checked/page?q=%3Cscript%3Ex%3C%2Fscript%3E").status;
+        int replacedXss = c.get("/checked/form?q=%3Cscript%3Ex%3C%2Fscript%3E").status;
+        int replacedSqli = c.get("/checked/form?q=1+OR+1%3D1").status;
+
+        this.assertEquals([200, 403, 200], [inherited, replacedXss, replacedSqli]);
+    }
+
+    @test
+    func aServedHandlerWafReplacesTheClassWaf(): void {
+        let app = gebweb.app([CheckedLeaf], {"docs": false});
+        gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let page = http.get(base + "/checked/page?q=%3Cscript%3Ex%3C%2Fscript%3E");
+            let form = http.get(base + "/checked/form?q=%3Cscript%3Ex%3C%2Fscript%3E");
+
+            this.assertEquals([200, 403], [page.status(), form.status()]);
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func policiesAreInheritedFromAnotherModule(): void {
+        let c = gebweb.TestClient(gebweb.app([RemoteLeaf, RemoteCorsLeaf], {"docs": false}));
+        dict<string, any> origin = {"Origin": "https://base.example"};
+
+        let own = this.twice(c, "/remote/own");
+        let cors = c.request("GET", "/remote/inherited", null, origin);
+        let leafCors = c.request("GET", "/remote-cors/inherited", null, {
+            "Origin": "https://leaf.example",
+        });
+
+        this.assertEquals([200, 429], own);
+        this.assertEquals("https://base.example", cors.header("Access-Control-Allow-Origin"));
+        this.assertEquals("https://leaf.example", leafCors.header("Access-Control-Allow-Origin"));
+    }
+
+    @test
+    func aResourceSubclassDoesNotInheritPolicies(): void {
+        let app = gebweb.app([NoteResource, ScreenedNoteResource, LimitedNoteResource], {
+            "docs": false,
+        });
+        gebweb.before(app, gebweb.waf({"routes": app, "logger": func(string line): void {}}));
+        let c = gebweb.TestClient(app);
+
+        let reads = this.twice(c, "/notes/n1");
+        let posts = [];
+        for (i in 1..12) {
+            posts.push(
+                c.request("POST", "/notes", "{}", {"Content-Type": "application/json"}).status
+            );
+        }
+        int big = c.request("POST", "/screened-notes", "{\"id\": \"0123456789\"}", {"Content-Type": "application/json"}).status;
+        int xss = c.get("/screened-notes/n1?q=%3Cscript%3Ex%3C%2Fscript%3E").status;
+        let cors = c.request("GET", "/notes/n1", null, {"Origin": "https://base.example"});
+        let own = this.twice(c, "/limited-notes/n1");
+
+        this.assertEquals([200, 200], reads);
+        this.assertFalse(posts.contains(429));
+        this.assertNotEquals(413, big);
+        this.assertEquals(403, xss);
+        this.assertNull(cors.header("Access-Control-Allow-Origin"));
+        this.assertEquals([200, 429], own);
+    }
+
+    @test
+    func aServedResourceSubclassDoesNotInheritPolicies(): void {
+        let server = gebweb.listen(gebweb.app([NoteResource], {"docs": false}), "127.0.0.1:0");
+        try {
+            string url = "http://" + http.serverAddr(server) + "/notes/n1";
+
+            let first = http.request(url).withHeader("Origin", "https://base.example").send();
+            let second = http.get(url);
+
+            this.assertEquals([200, 200], [first.status(), second.status()]);
+            this.assertNull(first.header("Access-Control-Allow-Origin"));
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func aServedSubclassKeepsTheInheritedPolicies(): void {
+        let server = gebweb.listen(
+            gebweb.app([RemoteLeaf, SmallLeaf], {"docs": false}),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let first = http.request(base + "/remote/own").withHeader("Origin", "https://base.example").send();
+            let second = http.request(base + "/remote/own").send();
+            let big = http.request(base + "/small/echo").withMethod("POST").withBody("0123456789abcdef").send();
+
+            this.assertEquals(200, first.status());
+            this.assertEquals("https://base.example", first.header("Access-Control-Allow-Origin"));
+            this.assertEquals(429, second.status());
+            this.assertEquals(413, big.status());
+        } finally {
+            http.close(server);
+        }
+    }
+}

@@ -184,45 +184,83 @@ export func newConfig(any userClass, callable authenticator): AuthConfig {
     return AuthConfig(userClass, authenticator, defaultRoleExtractor);
 }
 
-/**
- * True when the handler or its enclosing class carries an `@Auth`
- * decorator OR a `@RequiresRole(...)` decorator (which implies
- * Auth). The class-level decorator is reachable through the
- * already-resolved class value passed in; null is tolerated for
- * cases where the route has no enclosing class (e.g. synthetic
- * resource routes).
- */
+/** True when the handler, its controller class or a class that class extends carries a gate; a `@Public` handler skips the class gates. */
 export func requiresAuth(any controllerClass, any handler): bool {
-    return hasDecorator(handler, "Auth")
-        || hasDecorator(handler, "RequiresRole")
-        || hasDecorator(handler, "RequiresPermission")
-        || hasDecorator(controllerClass, "RequiresPermission")
-        || hasDecorator(controllerClass, "Auth")
-        || hasDecorator(controllerClass, "RequiresRole")
-        || hasDecorator(handler, "Can")
-        || hasDecorator(controllerClass, "Can")
-        || hasDecorator(handler, "RequiresVerified")
-        || hasDecorator(controllerClass, "RequiresVerified");
+    let classDecorators = gateDecorators(gateClass(controllerClass, handler));
+    for (name in ["Auth", "RequiresRole", "RequiresPermission", "Can", "RequiresVerified"]) {
+        if (hasDecorator(handler, name) || hasNamed(classDecorators, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** The decorators whose gates apply from a controller class: its own and its ancestors'. */
+export func gateDecorators(any controllerClass): list<dict<string, any>> {
+    return controllerClass == null ? [] : gwdec.inheritedDecoratorsOf(controllerClass);
+}
+
+/** True when the class gates that apply to `handler` include `name`. */
+export func classGate(any controllerClass, any handler, string name): bool {
+    return hasNamed(gateDecorators(gateClass(controllerClass, handler)), name);
+}
+
+func hasNamed(list<dict<string, any>> decorators, string name): bool {
+    for (decorator in decorators) {
+        if ((decorator["name"] as string) == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** The class whose gates apply to `handler`: none when the handler is `@Public` or the class's auth decision is. */
+export func gateClass(any controllerClass, any handler): any {
+    if (hasDecorator(handler, "Public")) {
+        return null;
+    }
+    let deciding = decidingClass(controllerClass);
+    return deciding != null && hasDecorator(deciding, "Public") ? null : controllerClass;
+}
+
+/** The nearest class in the chain, starting at `cls`, with `@Public` or a gate of its own. */
+export func decidingClass(any cls): any {
+    any current = cls;
+    while (current != null) {
+        if (hasDecorator(current, "Public") || hasOwnGate(current)) {
+            return current;
+        }
+        current = reflect.parentClass(current);
+    }
+    return null;
+}
+
+/** True when the target carries a gate decorator of its own. */
+export func hasOwnGate(any target): bool {
+    return requiresAuth(null, target);
 }
 
 /**
- * Returns the union of roles named in any `@RequiresRole` on the
- * handler or its controller class. An empty list means "any
- * authenticated user is allowed" (just `@Auth`, no role gate).
+ * Returns the roles named by `@RequiresRole` on the handler and on the
+ * nearest class of the controller's chain that carries one. An empty list
+ * means "any authenticated user is allowed" (just `@Auth`, no role gate).
  */
 export func requiredRoles(any controllerClass, any handler): list<string> {
     list<string> out = [];
-    out = appendRolesFrom(out, controllerClass);
-    out = appendRolesFrom(out, handler);
+    out = appendRolesFrom(out, nearestGateDecorators(controllerClass, handler, "RequiresRole"));
+    out = appendRolesFrom(out, handler == null ? [] : gwdec.decoratorsOf(handler));
     return out;
 }
 
-func appendRolesFrom(list<string> acc, any target): list<string> {
-    if (target == null) {
-        return acc;
-    }
-    for (decoratorValue in gwdec.decoratorsOf(target)) {
-        let decorator = decoratorValue as dict<string, any>;
+/** The decorators of the nearest class in the controller's chain that declares gate `name`; none for a `@Public` handler. */
+export func nearestGateDecorators(any controllerClass, any handler, string name): list<dict<string, any>> {
+    let gated = gateClass(controllerClass, handler);
+    let source = gated == null ? null : gwdec.nearestClassWith(gated, name);
+    return source == null ? [] : gwdec.decoratorsOf(source);
+}
+
+func appendRolesFrom(list<string> acc, list<dict<string, any>> decorators): list<string> {
+    for (decorator in decorators) {
         if ((decorator["name"] as string) != "RequiresRole") {
             continue;
         }
@@ -266,19 +304,19 @@ export func anyRoleMatches(list<string> userRoles, list<string> required): bool 
     return false;
 }
 
+/** The `@RequiresPermission` groups of the handler and of the nearest class of the controller's chain that carries one. */
 export func requiredPermissions(any controllerClass, any handler): list<list<string>> {
     list<list<string>> out = [];
-    out = appendPermissionsFrom(out, controllerClass);
-    out = appendPermissionsFrom(out, handler);
+    out = appendPermissionsFrom(
+        out,
+        nearestGateDecorators(controllerClass, handler, "RequiresPermission")
+    );
+    out = appendPermissionsFrom(out, handler == null ? [] : gwdec.decoratorsOf(handler));
     return out;
 }
 
-func appendPermissionsFrom(list<list<string>> acc, any target): list<list<string>> {
-    if (target == null) {
-        return acc;
-    }
-    for (decoratorValue in gwdec.decoratorsOf(target)) {
-        let decorator = decoratorValue as dict<string, any>;
+func appendPermissionsFrom(list<list<string>> acc, list<dict<string, any>> decorators): list<list<string>> {
+    for (decorator in decorators) {
         if ((decorator["name"] as string) != "RequiresPermission") {
             continue;
         }

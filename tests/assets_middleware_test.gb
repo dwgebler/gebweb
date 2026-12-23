@@ -85,10 +85,22 @@ class AssetsMiddlewareTest extends test.Test {
     @test
     func middlewareRunsOnceInRouterOrder(): void {
         let app = assetApp({});
-        gebweb.before(app, func(any req): any { calls.set("order", calls.get("order") + "b1,"); return null; });
-        gebweb.before(app, func(any req): any { calls.set("order", calls.get("order") + "b2,"); return null; });
-        gebweb.use(app, func(gebweb.Request req, any res): any { calls.set("order", calls.get("order") + "a1,"); return res; });
-        gebweb.use(app, func(gebweb.Request req, any res): any { calls.set("order", calls.get("order") + "a2,"); return res; });
+        gebweb.before(app, func(any req): any {
+            calls.set("order", calls.get("order") + "b1,");
+            return null;
+        });
+        gebweb.before(app, func(any req): any {
+            calls.set("order", calls.get("order") + "b2,");
+            return null;
+        });
+        gebweb.use(app, func(gebweb.Request req, any res): any {
+            calls.set("order", calls.get("order") + "a1,");
+            return res;
+        });
+        gebweb.use(app, func(gebweb.Request req, any res): any {
+            calls.set("order", calls.get("order") + "a2,");
+            return res;
+        });
         let client = gebweb.TestClient(app);
         client.get("/page").assertStatus(200);
         string routed = calls.get("order") as string;
@@ -102,7 +114,10 @@ class AssetsMiddlewareTest extends test.Test {
     func shortCircuitStillRunsAfterMiddleware(): void {
         let app = assetApp({});
         gebweb.before(app, func(any req): any { return {"status": 403, "body": "blocked"}; });
-        gebweb.before(app, func(any req): any { calls.incr("before"); return null; });
+        gebweb.before(app, func(any req): any {
+            calls.incr("before");
+            return null;
+        });
         gebweb.use(app, mw.securityHeaders({}));
         let r = gebweb.TestClient(app).get("/assets/app.css");
         this.assertEquals(403, r.status);
@@ -146,7 +161,9 @@ class AssetsMiddlewareTest extends test.Test {
         let app = gebweb.app([], {"docs": false});
         gebweb.useStaticAssets(app, dir, {"fingerprint": false, "precompressed": true});
         gebweb.use(app, mw.securityHeaders({}));
-        let r = gebweb.TestClient(app).request("GET", "/assets/app.js", null, {"Accept-Encoding": "gzip"});
+        let r = gebweb.TestClient(app).request("GET", "/assets/app.js", null, {
+            "Accept-Encoding": "gzip",
+        });
         this.assertEquals(200, r.status);
         this.assertEquals("gzip", r.headers["Content-Encoding"]);
         this.assertEquals("nosniff", r.headers["X-Content-Type-Options"]);
@@ -157,7 +174,9 @@ class AssetsMiddlewareTest extends test.Test {
     func requestCleanupRunsOncePerAssetRequest(): void {
         let app = assetApp({});
         gebweb.before(app, denyAnonymousAssets);
-        gebweb.onRequestEnd(app, func(any req): void { calls.incr("after"); });
+        gebweb.onRequestEnd(app, func(any req): void {
+            calls.incr("after");
+        });
         let client = gebweb.TestClient(app);
         client.get("/assets/app.css");
         client.request("GET", "/assets/app.css", null, {"X-User": "ann"});

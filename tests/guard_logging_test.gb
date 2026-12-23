@@ -48,13 +48,17 @@ class GuardLoggingTest extends test.Test {
     }
 
     func collector(Lines lines): callable {
-        return func(string line): void { lines.all.push(line); };
+        return func(string line): void {
+            lines.all.push(line);
+        };
     }
 
     @test
     func abuseGuardLogsOnceWhenTheBanStarts(): void {
         let lines = Lines();
-        let client = gebweb.TestClient(this.appWith(gebweb.abuseGuard({"threshold": 2, "logger": this.collector(lines)})));
+        let client = gebweb.TestClient(
+            this.appWith(gebweb.abuseGuard({"threshold": 2, "logger": this.collector(lines)}))
+        );
 
         let first = client.get("/.env").status;
         int beforeBan = lines.all.length();
@@ -65,18 +69,26 @@ class GuardLoggingTest extends test.Test {
         this.assertEquals(0, beforeBan);
         this.assertEquals(403, second);
         this.assertEquals(403, after);
-        this.assertEquals(["[abuseGuard] ban ip=127.0.0.1 path=/.env probes=2 seconds=3600"], lines.all);
+        this.assertEquals(
+            ["[abuseGuard] ban ip=127.0.0.1 path=/.env probes=2 seconds=3600"],
+            lines.all
+        );
     }
 
     @test
     func abuseGuardQuotesUnsafePaths(): void {
         let lines = Lines();
-        let client = gebweb.TestClient(this.appWith(gebweb.abuseGuard({"threshold": 1, "logger": this.collector(lines)})));
+        let client = gebweb.TestClient(
+            this.appWith(gebweb.abuseGuard({"threshold": 1, "logger": this.collector(lines)}))
+        );
 
         let status = client.get("/wp-admin/a%20b").status;
 
         this.assertEquals(403, status);
-        this.assertEquals(["[abuseGuard] ban ip=127.0.0.1 path=\"/wp-admin/a b\" probes=1 seconds=3600"], lines.all);
+        this.assertEquals(
+            ["[abuseGuard] ban ip=127.0.0.1 path=\"/wp-admin/a b\" probes=1 seconds=3600"],
+            lines.all
+        );
     }
 
     @test
@@ -94,10 +106,14 @@ class GuardLoggingTest extends test.Test {
     @test
     func wafLogsTheBanAfterTheMatch(): void {
         let lines = Lines();
-        let client = gebweb.TestClient(this.appWith(gebweb.waf({
-            "logger": this.collector(lines),
-            "ban": {"threshold": 2, "windowSeconds": 60, "banSeconds": 60},
-        })));
+        let client = gebweb.TestClient(
+            this.appWith(
+                gebweb.waf({
+                    "logger": this.collector(lines),
+                    "ban": {"threshold": 2, "windowSeconds": 60, "banSeconds": 60},
+                })
+            )
+        );
 
         client.get(SQLI);
         client.get(SQLI);
@@ -111,9 +127,13 @@ class GuardLoggingTest extends test.Test {
 
     @test
     func failingLoggersDoNotFailRequests(): void {
-        let broken = func(string line): void { throw RuntimeError("log sink down"); };
+        let broken = func(string line): void {
+            throw RuntimeError("log sink down");
+        };
         let waf = gebweb.TestClient(this.appWith(gebweb.waf({"mode": "log", "logger": broken})));
-        let guard = gebweb.TestClient(this.appWith(gebweb.abuseGuard({"threshold": 1, "logger": broken})));
+        let guard = gebweb.TestClient(
+            this.appWith(gebweb.abuseGuard({"threshold": 1, "logger": broken}))
+        );
 
         let logged = waf.get(SQLI).status;
         let banned = guard.get("/.env").status;
@@ -137,6 +157,10 @@ class GuardLoggingTest extends test.Test {
         io.remove(dir);
 
         this.assertEquals(403, status);
-        this.assertTrue(lines.all.contains("warn [abuseGuard] ban ip=127.0.0.1 path=/.env probes=1 seconds=3600"));
+        this.assertTrue(
+            lines.all.contains(
+                "warn [abuseGuard] ban ip=127.0.0.1 path=/.env probes=1 seconds=3600"
+            )
+        );
     }
 }

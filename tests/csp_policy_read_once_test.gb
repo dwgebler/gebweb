@@ -1,0 +1,43 @@
+/**
+ * @title CSP policy is read when the app is set up
+ * @summary Changing the `csp` dict, or one of its lists, after
+ * `useSecurity` does not change the header sent.
+ */
+import test;
+import gebweb;
+
+class ReadOncePageController {
+    @Get("/")
+    func page(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+class CspPolicyReadOnceTest extends test.Test {
+    @test
+    func mutatingThePolicyAfterSetupHasNoEffect(): void {
+        dict<string, any> policy = {"defaultSrc": ["'self'"], "imgSrc": ["'self'"]};
+        let app = gebweb.app([ReadOncePageController()]);
+        gebweb.useSecurity(app, {"csp": policy});
+
+        (policy["imgSrc"] as list<any>).push("https://cdn.example");
+        policy["scriptSrc"] = ["https://evil.example"];
+        policy.delete("defaultSrc");
+        let header = gebweb.TestClient(app).get("/").headers["Content-Security-Policy"];
+
+        this.assertEquals("default-src 'self'; img-src 'self'", header);
+    }
+
+    @test
+    func mutatingANoncePolicyAfterSetupKeepsTheNonce(): void {
+        dict<string, any> policy = {"scriptSrc": ["'self'", "'nonce'"]};
+        let app = gebweb.app([ReadOncePageController()]);
+        gebweb.useSecurity(app, {"csp": policy});
+
+        policy["scriptSrc"] = ["'self'"];
+        let header = gebweb.TestClient(app).get("/").headers["Content-Security-Policy"] as string;
+
+        this.assertTrue(header.startsWith("script-src 'self' 'nonce-"));
+        this.assertTrue(header.endsWith("'"));
+    }
+}

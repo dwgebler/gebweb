@@ -1,0 +1,246 @@
+/**
+ * @title CORS answers only real preflights
+ * @summary `@Cors` on a route, a controller or an `@ApiResource`, the `cors`
+ * middleware and `useCors` answer an OPTIONS request with the preflight 204
+ * only when it carries both `Origin` and `Access-Control-Request-Method`; any
+ * other OPTIONS request is handled as if CORS were not configured.
+ */
+import test;
+import gebweb;
+import gebweb.repository as repository;
+import gebweb.testclient as testclient;
+
+@Public
+@Controller("/cors")
+class CorsRoutes {
+    @Get("/a")
+    @Cors({"origin": "https://app.test"})
+    func a(): string {
+        return "a";
+    }
+
+    @Options("/own")
+    @Cors({"origin": "https://app.test"})
+    func own(): dict<string, any> {
+        return {"own": true};
+    }
+}
+
+@Public
+@Controller("/plain")
+class PlainRoutes {
+    @Get("/a")
+    func a(): string {
+        return "a";
+    }
+
+    @Options("/own")
+    func own(): dict<string, any> {
+        return {"own": true};
+    }
+}
+
+@Public
+@Controller("/cors-class")
+@Cors({"origin": "https://app.test"})
+class CorsClass {
+    @Get("/b")
+    func b(): string {
+        return "b";
+    }
+
+    @Post("/b")
+    func create(): string {
+        return "made";
+    }
+}
+
+@Public
+@Controller("/plain-class")
+class PlainClass {
+    @Get("/b")
+    func b(): string {
+        return "b";
+    }
+
+    @Post("/b")
+    func create(): string {
+        return "made";
+    }
+}
+
+class Note {
+    string id = "";
+}
+
+class NoteRepo implements repository.Repository<Note> {
+    func find(string id): ?Note {
+        return null;
+    }
+
+    func list(repository.Page page): list<Note> {
+        return [];
+    }
+
+    func save(Note entity): Note {
+        return entity;
+    }
+
+    func delete(string id): void {}
+}
+
+@Public
+@Cors({"origin": "https://app.test"})
+@ApiResource("/cors-notes", {"operations": ["LIST", "READ"]})
+class CorsNote extends Note {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+@Public
+@ApiResource("/plain-notes", {"operations": ["LIST", "READ"]})
+class PlainNote extends Note {
+    static func repositoryClass(): any {
+        return NoteRepo;
+    }
+}
+
+func client(bool autoOptions): gebweb.TestClient {
+    let app = gebweb.app([CorsRoutes, PlainRoutes, CorsClass, PlainClass, CorsNote, PlainNote], {
+        "docs": false,
+    });
+    gebweb.useAutoOptions(app, autoOptions);
+    return gebweb.TestClient(app);
+}
+
+func outcome(testclient.TestResponse response): string {
+    return "${response.status} allow=${response.header("Allow")} body=${response.text()}";
+}
+
+class CorsPreflightOnlyTest extends test.Test {
+    @test
+    func otherOptionsRequestsAreHandledAsIfCorsWereAbsent(): void {
+        list<dict<string, string>> headerSets = [
+            {},
+            {"Origin": "https://app.test"},
+            {"Access-Control-Request-Method": "GET"},
+        ];
+        list<list<string>> pairs = [
+            ["/cors/a", "/plain/a"],
+            ["/cors/own", "/plain/own"],
+            ["/cors-class/b", "/plain-class/b"],
+            ["/cors-notes", "/plain-notes"],
+            ["/cors-notes/n1", "/plain-notes/n1"],
+        ];
+        list<string> mismatches = [];
+
+        for (autoOptions in [true, false]) {
+            let c = client(autoOptions as bool);
+            for (pair in pairs) {
+                for (headers in headerSets) {
+                    let withCors = c.request(
+                        "OPTIONS",
+                        pair[0],
+                        null,
+                        headers as dict<string, string>
+                    );
+                    let without = c.request(
+                        "OPTIONS",
+                        pair[1],
+                        null,
+                        headers as dict<string, string>
+                    );
+                    if (outcome(withCors) != outcome(without)) {
+                        mismatches.push(
+                            "auto=${autoOptions} ${pair[0]} ${headers}: ${outcome(withCors)} vs ${outcome(without)}"
+                        );
+                    }
+                }
+            }
+        }
+
+        this.assertEquals([] as list<string>, mismatches);
+    }
+
+    @test
+    func anOptionsHandlerWithCorsAnswersLikeOtherCorsRoutes(): void {
+        let c = client(true);
+        dict<string, string> headers = {"Origin": "https://app.test"};
+
+        let own = c.request("OPTIONS", "/cors/own", null, headers);
+        let get = c.request("GET", "/cors/a", null, headers);
+
+        this.assertEquals("{\"own\":true}", own.text());
+        this.assertEquals(
+            get.header("Access-Control-Allow-Origin"),
+            own.header("Access-Control-Allow-Origin")
+        );
+        this.assertEquals("https://app.test", own.header("Access-Control-Allow-Origin"));
+        this.assertEquals(
+            get.header("Access-Control-Allow-Methods"),
+            own.header("Access-Control-Allow-Methods")
+        );
+    }
+
+    @test
+    func realPreflightsGetThe204Answer(): void {
+        dict<string, string> preflight = {
+            "Origin": "https://app.test",
+            "Access-Control-Request-Method": "GET",
+        };
+        list<string> outcomes = [];
+
+        for (autoOptions in [true, false]) {
+            let c = client(autoOptions as bool);
+            for (path in ["/cors/a", "/cors/own", "/cors-class/b", "/cors-notes", "/cors-notes/n1"]) {
+                let response = c.request("OPTIONS", path as string, null, preflight);
+                outcomes.push(
+                    "${response.status} ${response.header("Access-Control-Allow-Origin")} ${response.header("Access-Control-Allow-Methods") != null} ${response.text()}"
+                );
+            }
+        }
+
+        for (o in outcomes) {
+            this.assertEquals("204 https://app.test true ", o);
+        }
+    }
+
+    @test
+    func corsMiddlewareAndUseCorsAnswerOnlyRealPreflights(): void {
+        let viaUse = gebweb.app([PlainRoutes], {"docs": false});
+        gebweb.useCors(viaUse, {"origin": "https://app.test"});
+        let viaMiddleware = gebweb.app([PlainRoutes], {"docs": false});
+        gebweb.use(viaMiddleware, gebweb.cors({"origin": "https://app.test"}));
+        list<string> outcomes = [];
+
+        for (app in [viaUse, viaMiddleware]) {
+            let c = gebweb.TestClient(app);
+            outcomes.push(
+                c.request("OPTIONS", "/plain/own", null, {"Access-Control-Request-Method": "GET"}).text()
+            );
+            outcomes.push(
+                c.request("OPTIONS", "/plain/own", null, {"Origin": "https://app.test"}).text()
+            );
+            let preflight = c.request("OPTIONS", "/plain/own", null, {
+                "Origin": "https://app.test",
+                "Access-Control-Request-Method": "GET",
+            });
+            outcomes.push(
+                "${preflight.status} ${preflight.header("Access-Control-Allow-Origin")} ${preflight.text()}"
+            );
+        }
+
+        this.assertEquals(
+            [
+                "{\"own\":true}",
+                "{\"own\":true}",
+                "204 https://app.test ",
+                "{\"own\":true}",
+                "{\"own\":true}",
+                "204 https://app.test ",
+            ],
+            outcomes
+        );
+    }
+}

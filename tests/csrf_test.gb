@@ -36,7 +36,7 @@ class FormController {
 class CsrfTest extends test.Test {
     func makeApp(): any {
         let app = gebweb.app([FormController()]);
-        return gebweb.useCsrf(app, {"secret": "test-secret-32bytes-AAAAAAAAAA"});
+        return gebweb.useCsrf(app, {"secret": "test-secret-32bytes-AAAAAAAAAAAA"});
     }
 
     @test
@@ -109,7 +109,7 @@ class CsrfTest extends test.Test {
            "geb_csrf", so a custom name made every unsafe request 403. */
         let app = gebweb.app([FormController()]);
         app = gebweb.useCsrf(app, {
-            "secret": "test-secret-32bytes-AAAAAAAAAA",
+            "secret": "test-secret-32bytes-AAAAAAAAAAAA",
             "cookieName": "my_csrf",
         });
         let client = gebweb.TestClient(app);
@@ -198,5 +198,49 @@ class CsrfTest extends test.Test {
 
         options.assertStatus(200);
         traced.assertStatus(200);
+    }
+
+    @test
+    func rejectsSecretShorterThan32Characters(): void {
+        let app = gebweb.app([FormController()]);
+        string message = "";
+
+        try {
+            gebweb.useCsrf(app, {"secret": "a".repeat(31)});
+        } catch (ValueError e) {
+            message = e.message;
+        }
+
+        this.assertEqual(message, "gebweb.useCsrf: secret must be at least 32 characters");
+    }
+
+    @test
+    func acceptsSecretOf32Characters(): void {
+        let app = gebweb.app([FormController()]);
+
+        gebweb.useCsrf(app, {"secret": "abcdefgh".repeat(4)});
+
+        gebweb.TestClient(app).get("/form").assertStatus(200);
+    }
+
+    @test
+    func rejectsLongSecretsWithFewDifferentCharacters(): void {
+        list<string> rejected = [];
+
+        for (secret in [" ".repeat(40), "a".repeat(64), "abcdefg".repeat(6)]) {
+            try {
+                gebweb.useCsrf(gebweb.app([FormController()]), {"secret": secret});
+            } catch (ValueError e) {
+                rejected.push(e.message);
+            }
+        }
+
+        this.assertEqual(rejected.length(), 3);
+        for (message in rejected) {
+            this.assertEqual(
+                message,
+                "gebweb.useCsrf: secret must contain at least 8 different characters"
+            );
+        }
     }
 }

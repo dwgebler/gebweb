@@ -1,0 +1,338 @@
+/**
+ * @title Security headers over response data
+ * @summary A nosniff, framing, HSTS or CSP header in a plain response dict
+ * is replaced by the security configuration, so a dict built from client
+ * data cannot switch them off; an `http.Response` and the app's own
+ * middleware keep the value they set.
+ */
+import http;
+import io;
+import sys;
+import test;
+import gebweb;
+import web.cache as stores;
+
+let hostile = {
+    "status": 200,
+    "headers": {
+        "Content-Type": "text/html",
+        "Content-Security-Policy": "script-src 'unsafe-inline'",
+        "X-Frame-Options": "ALLOWALL",
+        "X-Content-Type-Options": "sniff",
+        "Strict-Transport-Security": "max-age=0",
+        "Referrer-Policy": "no-referrer",
+    },
+    "body": "<script>alert(1)</script>",
+};
+
+@Controller("/")
+class Relay {
+    @Post("echo")
+    func echo(@Body dict<string, any> body): any {
+        return body.copy();
+    }
+
+    @Get("cached")
+    @Cache(ttl: 60)
+    func cached(): dict<string, any> {
+        return hostile.copy();
+    }
+
+    @Get("chosen")
+    func chosen(): http.Response {
+        return http.response("<p>embeddable</p>", 200)
+            .withHeader("Content-Type", "text/html")
+            .withHeader("X-Frame-Options", "SAMEORIGIN")
+            .withHeader("Content-Security-Policy", "frame-ancestors 'self'")
+            .withHeader("Referrer-Policy", "no-referrer");
+    }
+
+    @Get("hsts")
+    func hsts(): http.Response {
+        return http.response("x", 200).withHeader("Strict-Transport-Security", "max-age=60");
+    }
+
+    @Get("plain")
+    func plain(): dict<string, any> {
+        return {"status": 200, "headers": {"X-Frame-Options": "ALLOWALL"}, "body": "x"};
+    }
+}
+
+class SecurityDataHeadersTest extends test.Test {
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV") as ?string;
+        sys.setenv("GEBWEB_ENV", "");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    func strictApp(): gebweb.GebwebApp {
+        let app = gebweb.app([Relay], {"docs": false});
+        gebweb.useSecurity(app, {
+            "csp": {"defaultSrc": ["'self'"], "scriptSrc": ["'self'"]},
+            "hsts": {"maxAge": 600},
+        });
+        return app;
+    }
+
+    @test
+    func configuredHeadersReplaceThoseInAnEchoedDict(): void {
+        let client = gebweb.TestClient(this.strictApp());
+
+        let r = client.post("/echo", hostile);
+
+        this.assertEquals(200, r.status);
+        this.assertEquals(
+            "default-src 'self'; script-src 'self'",
+            r.header("Content-Security-Policy")
+        );
+        this.assertEquals("DENY", r.header("X-Frame-Options"));
+        this.assertEquals("nosniff", r.header("X-Content-Type-Options"));
+        this.assertEquals("max-age=600", r.header("Strict-Transport-Security"));
+        this.assertEquals("strict-origin-when-cross-origin", r.header("Referrer-Policy"));
+        this.assertFalse(r.body.contains("__dataHeaders"));
+    }
+
+    @test
+    func baselineCspReplacesTheOneInAnEchoedDict(): void {
+        let client = gebweb.TestClient(gebweb.app([Relay], {"docs": false}));
+
+        let r = client.post("/echo", hostile);
+
+        string policy = r.header("Content-Security-Policy") ?? "";
+        this.assertTrue(policy.startsWith("default-src 'self'; script-src 'self' 'nonce-"));
+        this.assertEquals("DENY", r.header("X-Frame-Options"));
+    }
+
+    @test
+    func aCachedReplayStillGetsTheConfiguredHeaders(): void {
+        string dir = io.tempDir("gebweb-data-headers-*");
+        let app = this.strictApp();
+        gebweb.useCacheStore(app, stores.fileCacheStore(dir, 60));
+        let client = gebweb.TestClient(app);
+
+        let first = client.get("/cached");
+        let replay = client.get("/cached");
+
+        this.assertEquals("DENY", first.header("X-Frame-Options"));
+        this.assertEquals("DENY", replay.header("X-Frame-Options"));
+        this.assertEquals(
+            "default-src 'self'; script-src 'self'",
+            replay.header("Content-Security-Policy")
+        );
+        io.remove(dir);
+    }
+
+    @test
+    func aRichResponseKeepsTheHeadersItSets(): void {
+        let client = gebweb.TestClient(this.strictApp());
+
+        let r = client.get("/chosen");
+
+        this.assertEquals("SAMEORIGIN", r.header("X-Frame-Options"));
+        this.assertEquals("frame-ancestors 'self'", r.header("Content-Security-Policy"));
+        this.assertEquals("no-referrer", r.header("Referrer-Policy"));
+    }
+
+    @test
+    func anEchoedUnsafeUrlReferrerPolicyIsReplaced(): void {
+        let tuned = gebweb.app([Relay], {"docs": false});
+        gebweb.useSecurity(tuned, {"referrerPolicy": "same-origin"});
+        dict<string, any> body = {
+            "status": 200,
+            "headers": {"referrer-policy": "unsafe-url"},
+            "body": "x",
+        };
+
+        let byDefault = gebweb.TestClient(gebweb.app([Relay], {"docs": false})).post("/echo", body);
+        let configured = gebweb.TestClient(tuned).post("/echo", body);
+
+        this.assertEquals("strict-origin-when-cross-origin", byDefault.header("Referrer-Policy"));
+        this.assertEquals("same-origin", configured.header("Referrer-Policy"));
+    }
+
+    @test
+    func aServedEchoedUnsafeUrlIsReplaced(): void {
+        let server = gebweb.listen(gebweb.app([Relay], {"docs": false}), "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let r = http.postJson(base + "/echo", {
+                "status": 200,
+                "headers": {"Referrer-Policy": "unsafe-url"},
+                "body": "x",
+            });
+
+            this.assertEquals("strict-origin-when-cross-origin", r.header("Referrer-Policy"));
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func aHeaderTheAppMiddlewareSetsIsKept(): void {
+        let app = this.strictApp();
+        gebweb.use(app, func(gebweb.Request request, http.Response response): http.Response {
+            return response.withHeader("X-Frame-Options", "SAMEORIGIN");
+        });
+        let client = gebweb.TestClient(app);
+
+        let r = client.get("/plain");
+
+        this.assertEquals("SAMEORIGIN", r.header("X-Frame-Options"));
+    }
+
+    @test
+    func withSecurityOffAPlainDictKeepsItsHeaders(): void {
+        let app = gebweb.app([Relay], {"docs": false});
+        gebweb.useSecurity(app, {"enabled": false});
+
+        let r = gebweb.TestClient(app).post("/echo", hostile);
+
+        this.assertEquals("ALLOWALL", r.header("X-Frame-Options"));
+        this.assertEquals("script-src 'unsafe-inline'", r.header("Content-Security-Policy"));
+    }
+
+    @test
+    func aServedEchoGetsTheConfiguredHeaders(): void {
+        let server = gebweb.listen(this.strictApp(), "127.0.0.1:0");
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let r = http.postJson(base + "/echo", hostile);
+
+            this.assertEquals(200, r.status());
+            this.assertEquals(
+                "default-src 'self'; script-src 'self'",
+                r.header("Content-Security-Policy")
+            );
+            this.assertEquals("DENY", r.header("X-Frame-Options"));
+            this.assertEquals("<script>alert(1)</script>", r.text());
+        } finally {
+            http.close(server);
+        }
+    }
+    @test
+    func anEchoedHstsIsDroppedOnPlainHttp(): void {
+        let app = gebweb.app([Relay], {"docs": false});
+        dict<string, any> body = {
+            "status": 200,
+            "headers": {"strict-transport-security": "max-age=0"},
+            "body": "x",
+        };
+
+        let plain = gebweb.TestClient(app).post("/echo", body);
+        let secure = gebweb.TestClient(app, {"baseUrl": "https://example.test/"}).post(
+            "/echo",
+            body
+        );
+
+        this.assertEquals(null, plain.header("Strict-Transport-Security"));
+        this.assertEquals("max-age=31536000", secure.header("Strict-Transport-Security"));
+    }
+
+    @test
+    func anEchoedHstsIsDroppedOnPlainHttpWithHstsOff(): void {
+        let app = gebweb.app([Relay], {"docs": false});
+        gebweb.useSecurity(app, {"hsts": false});
+
+        let r = gebweb.TestClient(app).post("/echo", hostile);
+
+        this.assertEquals(null, r.header("Strict-Transport-Security"));
+        this.assertEquals("DENY", r.header("X-Frame-Options"));
+    }
+
+    @test
+    func aRichResponseKeepsItsHstsOnPlainHttp(): void {
+        let app = gebweb.app([Relay], {"docs": false});
+
+        let r = gebweb.TestClient(app).get("/hsts");
+
+        this.assertEquals("max-age=60", r.header("Strict-Transport-Security"));
+    }
+
+    @test
+    func aServedEchoedHstsIsDroppedUnlessATrustedProxySaysHttps(): void {
+        let server = gebweb.listen(
+            gebweb.app([Relay], {"docs": false}),
+            "127.0.0.1:0",
+            {"trustedProxies": ["127.0.0.1/32"]}
+        );
+        try {
+            let req = http.request("http://" + http.serverAddr(server) + "/echo").withMethod("POST").withJson({
+                "status": 200,
+                "headers": {"Strict-Transport-Security": "max-age=0"},
+                "body": "x",
+            });
+
+            let plain = req.send();
+            let proxied = req.withHeader("X-Forwarded-Proto", "https").send();
+
+            this.assertEquals(null, plain.header("Strict-Transport-Security"));
+            this.assertEquals("max-age=31536000", proxied.header("Strict-Transport-Security"));
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func anEchoedHstsIsDroppedOnHttpsWithHstsOff(): void {
+        let app = gebweb.app([Relay], {"docs": false});
+        gebweb.useSecurity(app, {"hsts": false});
+
+        let r = gebweb.TestClient(app, {"baseUrl": "https://example.test/"}).post("/echo", hostile);
+
+        this.assertEquals(null, r.header("Strict-Transport-Security"));
+        this.assertEquals("DENY", r.header("X-Frame-Options"));
+    }
+
+    @test
+    func anEchoedHstsIsDroppedOnHttpsInDev(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = gebweb.app([Relay], {"docs": false});
+
+        let r = gebweb.TestClient(app, {"baseUrl": "https://example.test/"}).post("/echo", hostile);
+
+        this.assertEquals(null, r.header("Strict-Transport-Security"));
+    }
+
+    @test
+    func aRichResponseKeepsItsHstsOnHttpsWithHstsOff(): void {
+        let app = gebweb.app([Relay], {"docs": false});
+        gebweb.useSecurity(app, {"hsts": false});
+
+        let r = gebweb.TestClient(app, {"baseUrl": "https://example.test/"}).get("/hsts");
+
+        this.assertEquals("max-age=60", r.header("Strict-Transport-Security"));
+    }
+
+    @test
+    func aServedEchoedHstsIsDroppedBehindAnHttpsProxyWithHstsOff(): void {
+        let app = gebweb.app([Relay], {"docs": false});
+        gebweb.useSecurity(app, {"hsts": false});
+        let server = gebweb.listen(app, "127.0.0.1:0", {"trustedProxies": ["127.0.0.1/32"]});
+        try {
+            let proxied = http.request("http://" + http.serverAddr(server) + "/echo")
+                .withMethod("POST")
+                .withHeader("X-Forwarded-Proto", "https")
+                .withJson({"status": 200, "headers": {"Strict-Transport-Security": "max-age=0"}, "body": "x"})
+                .send();
+            let rich = http.request("http://" + http.serverAddr(server) + "/hsts")
+                .withHeader("X-Forwarded-Proto", "https")
+                .send();
+
+            this.assertEquals(null, proxied.header("Strict-Transport-Security"));
+            this.assertEquals("max-age=60", rich.header("Strict-Transport-Security"));
+        } finally {
+            http.close(server);
+        }
+    }
+}

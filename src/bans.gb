@@ -4,7 +4,6 @@
  * with listing, manual bans, unbans and connection-blocklist upkeep.
  */
 module gebweb.bans;
-
 import net;
 import store;
 import time;
@@ -14,11 +13,14 @@ export interface BanStore {
     /** Counts an offence by guard and returns the ban it starts once threshold offences fall within windowMs, else null. */
     func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any>;
     func ban(string key, dict<string, any> entry, int banMs): void;
+
     /** The active ban for key, with `expiresIn` seconds, or null. */
     func get(string key): ?dict<string, any>;
+
     /** Lifts the ban and clears the key's offences; false when the key was not banned. */
     func unban(string key): bool;
     func list(): list<dict<string, any>>;
+
     /** True when other processes share the store, so local blocklists need resyncing. */
     func shared(): bool;
 }
@@ -199,7 +201,14 @@ export class BanRegistry {
 
     /** Counts an offence for a guard; returns the ban entry when this offence starts one. */
     func offend(string key, string guard, string rule, int threshold, int windowSeconds, int banSeconds): ?dict<string, any> {
-        let entry = this.banStore.offend(key, guard, rule, threshold, windowSeconds * 1000, banSeconds * 1000);
+        let entry = this.banStore.offend(
+            key,
+            guard,
+            rule,
+            threshold,
+            windowSeconds * 1000,
+            banSeconds * 1000
+        );
         if (entry != null) {
             this.applied(key, entry as dict<string, any>, banSeconds);
         }
@@ -215,7 +224,11 @@ export class BanRegistry {
             throw ValueError("bans: seconds must be positive");
         }
         string k = normalizeKey(key);
-        this.banStore.ban(k, {"guard": "manual", "rule": "", "reason": reason, "hits": 0}, seconds * 1000);
+        this.banStore.ban(
+            k,
+            {"guard": "manual", "rule": "", "reason": reason, "hits": 0},
+            seconds * 1000
+        );
         dict<string, any> entry = this.banStore.get(k) ?? describe(k, {"guard": "manual", "reason": reason}, seconds * 1000);
         this.applied(k, entry, seconds);
         return entry;
@@ -237,7 +250,12 @@ export class BanRegistry {
         this.unblock(k);
         if (lifted) {
             dict<string, any> e = entry == null ? {} : entry as dict<string, any>;
-            this.publish("gebweb.unban", {"key": k, "guard": e["guard"] ?? "", "rule": e["rule"] ?? "", "reason": e["reason"] ?? ""});
+            this.publish("gebweb.unban", {
+                "key": k,
+                "guard": e["guard"] ?? "",
+                "rule": e["rule"] ?? "",
+                "reason": e["reason"] ?? "",
+            });
         }
         return lifted;
     }

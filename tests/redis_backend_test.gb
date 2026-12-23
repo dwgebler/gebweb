@@ -58,7 +58,10 @@ class RedisCacheStoreLiveTest extends test.Test {
 
     @test
     func getRoundTrip(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let key = "gbtest:cache:rt";
         this.store.delete(key);
         let before = this.store.get(key);
@@ -71,7 +74,10 @@ class RedisCacheStoreLiveTest extends test.Test {
 
     @test
     func deleteRemovesKey(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let key = "gbtest:cache:del";
         this.store.set(key, "to-delete");
         this.store.delete(key);
@@ -81,7 +87,10 @@ class RedisCacheStoreLiveTest extends test.Test {
 
     @test
     func setRespectsTtl(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         /* Verify key is present immediately after set with configured TTL. */
         let key = "gbtest:cache:ttl";
         this.store.set(key, "ttlval");
@@ -102,11 +111,14 @@ class RedisRateLimitFailOpenTest extends test.Test {
     @test
     func failOpenTrueAllowsOnDeadAddress(): void {
         let app = gebweb.app([_RedisCachedController()]);
-        gebweb.before(app, redisbk.redisRateLimit({
-            "address": "127.0.0.1:6390",
-            "failOpen": true,
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": "127.0.0.1:6390",
+                "failOpen": true,
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         let client = gebweb.TestClient(app);
         let r = client.request("GET", "/rc", null, {"X-Client-Ip": "10.0.0.1"});
         this.assertEquals(200, r.status);
@@ -115,11 +127,14 @@ class RedisRateLimitFailOpenTest extends test.Test {
     @test
     func failOpenFalseReturns503OnDeadAddress(): void {
         let app = gebweb.app([_RedisCachedController()]);
-        gebweb.before(app, redisbk.redisRateLimit({
-            "address": "127.0.0.1:6390",
-            "failOpen": false,
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": "127.0.0.1:6390",
+                "failOpen": false,
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         let client = gebweb.TestClient(app);
         let r = client.request("GET", "/rc", null, {"X-Client-Ip": "10.0.0.2"});
         this.assertEquals(503, r.status);
@@ -136,16 +151,22 @@ class RedisRateLimitLiveTest extends test.Test {
 
     @test
     func allowsUpToBurstThen429(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let app = gebweb.app([_RedisCachedController()]);
         string keyPrefix = "gbtest:rl:burst:";
-        gebweb.before(app, redisbk.redisRateLimit({
-            "address": this.addr,
-            "perSecond": 10,
-            "burst": 3,
-            "prefix": keyPrefix,
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": this.addr,
+                "perSecond": 10,
+                "burst": 3,
+                "prefix": keyPrefix,
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         let client = gebweb.TestClient(app);
         dict<string, string> hdrs = {"X-Client-Ip": "20.0.0.1"};
         /* Exhaust the burst of 3. */
@@ -163,16 +184,22 @@ class RedisRateLimitLiveTest extends test.Test {
 
     @test
     func refillsAfterWait(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let app = gebweb.app([_RedisCachedController()]);
         string keyPrefix = "gbtest:rl:refill:";
-        gebweb.before(app, redisbk.redisRateLimit({
-            "address": this.addr,
-            "perSecond": 20,
-            "burst": 2,
-            "prefix": keyPrefix,
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": this.addr,
+                "perSecond": 20,
+                "burst": 2,
+                "prefix": keyPrefix,
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         let client = gebweb.TestClient(app);
         dict<string, string> hdrs = {"X-Client-Ip": "20.0.0.2"};
         /* Exhaust burst. */
@@ -188,16 +215,22 @@ class RedisRateLimitLiveTest extends test.Test {
 
     @test
     func differentKeysAreIndependent(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let app = gebweb.app([_RedisCachedController()]);
         string keyPrefix = "gbtest:rl:keys:";
-        gebweb.before(app, redisbk.redisRateLimit({
-            "address": this.addr,
-            "perSecond": 10,
-            "burst": 1,
-            "prefix": keyPrefix,
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": this.addr,
+                "perSecond": 10,
+                "burst": 1,
+                "prefix": keyPrefix,
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         let client = gebweb.TestClient(app);
         /* Exhaust key A. */
         let a1 = client.request("GET", "/rc", null, {"X-Client-Ip": "30.0.0.1"});
@@ -219,15 +252,21 @@ class RedisRetryAfterHeaderTest extends test.Test {
 
     @test
     func retryAfterPresentOn429(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let app = gebweb.app([_RedisCachedController()]);
-        gebweb.before(app, redisbk.redisRateLimit({
-            "address": this.addr,
-            "perSecond": 10,
-            "burst": 1,
-            "prefix": "gbtest:rl:hdr429:",
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": this.addr,
+                "perSecond": 10,
+                "burst": 1,
+                "prefix": "gbtest:rl:hdr429:",
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         let client = gebweb.TestClient(app);
         dict<string, string> hdrs = {"X-Client-Ip": "40.0.0.1"};
         client.request("GET", "/rc", null, hdrs);
@@ -239,11 +278,14 @@ class RedisRetryAfterHeaderTest extends test.Test {
     @test
     func retryAfterAbsentOn503(): void {
         let app = gebweb.app([_RedisCachedController()]);
-        gebweb.before(app, redisbk.redisRateLimit({
-            "address": "127.0.0.1:6390",
-            "failOpen": false,
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": "127.0.0.1:6390",
+                "failOpen": false,
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         let client = gebweb.TestClient(app);
         let r = client.request("GET", "/rc", null, {"X-Client-Ip": "40.0.0.2"});
         this.assertEquals(503, r.status);
@@ -260,7 +302,10 @@ class RedisSharedPoolTest extends test.Test {
 
     @test
     func sharedPoolCacheAndRateLimitWork(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let pool = gebweb.redisPool({"address": this.addr, "poolSize": 4});
 
         /* Cache round-trip via shared pool. */
@@ -274,13 +319,16 @@ class RedisSharedPoolTest extends test.Test {
 
         /* Rate limiter 429s past burst via shared pool. */
         let app = gebweb.app([_RedisCachedController()]);
-        gebweb.before(app, gebweb.redisRateLimit({
-            "pool": pool,
-            "perSecond": 10,
-            "burst": 1,
-            "prefix": "gbtest:rl:shared:",
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            gebweb.redisRateLimit({
+                "pool": pool,
+                "perSecond": 10,
+                "burst": 1,
+                "prefix": "gbtest:rl:shared:",
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         let client = gebweb.TestClient(app);
         dict<string, string> hdrs = {"X-Client-Ip": "50.0.0.1"};
         let ok = client.request("GET", "/rc", null, hdrs);
@@ -292,25 +340,33 @@ class RedisSharedPoolTest extends test.Test {
 
     @test
     func pooledConnectionOutlivesTheClientTimeout(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         /* One slot, so the cache and the limiter reuse the connection opened before the idle gap. */
         let pool = gebweb.redisPool({"address": this.addr, "poolSize": 1});
         list<string> warnings = [];
-        let store = gebweb.redisCacheStore({"pool": pool, "ttl": 30, "logger": func(string m): void { warnings.push(m); }});
+        let store = gebweb.redisCacheStore({"pool": pool, "ttl": 30, "logger": func(string m): void {
+            warnings.push(m);
+        }});
         string ckey = "gbtest:idle:cache";
         store.set(ckey, "before");
         time.sleep(5500);
         this.assertEquals("before", store.get(ckey) as string);
         store.delete(ckey);
         let app = gebweb.app([_RedisCachedController()]);
-        gebweb.before(app, gebweb.redisRateLimit({
-            "pool": pool,
-            "perSecond": 10,
-            "burst": 5,
-            "prefix": "gbtest:rl:idle:",
-            "failOpen": false,
-            "keyFn": rlHeaderKeyFn,
-        }));
+        gebweb.before(
+            app,
+            gebweb.redisRateLimit({
+                "pool": pool,
+                "perSecond": 10,
+                "burst": 5,
+                "prefix": "gbtest:rl:idle:",
+                "failOpen": false,
+                "keyFn": rlHeaderKeyFn,
+            })
+        );
         time.sleep(5500);
         let client = gebweb.TestClient(app);
         let ok = client.request("GET", "/rc", null, {"X-Client-Ip": "60.0.0.1"});
@@ -329,7 +385,10 @@ class RedisCacheStoreIntegrationTest extends test.Test {
 
     @test
     func cacheRouteViaTestClient(): void {
-        if (this.addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (this.addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
 
         let app = gebweb.app([_RedisCachedController()]);
         let store = gebweb.redisCacheStore({"address": this.addr, "ttl": 30});
@@ -357,9 +416,18 @@ class RedisRateLimitServerClockLiveTest extends test.Test {
     @test
     func separateInstancesShareOneBucketOnServerClock(): void {
         string addr = sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
-        if (addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         string prefix = "gbtest:rl:clock:${time.now()}:";
-        dict<string, any> opts = {"address": addr, "perSecond": 1, "burst": 2, "prefix": prefix, "keyFn": rlHeaderKeyFn};
+        dict<string, any> opts = {
+            "address": addr,
+            "perSecond": 1,
+            "burst": 2,
+            "prefix": prefix,
+            "keyFn": rlHeaderKeyFn,
+        };
         let appA = gebweb.app([_RedisCachedController()]);
         gebweb.before(appA, redisbk.redisRateLimit(opts));
         let appB = gebweb.app([_RedisCachedController()]);
@@ -374,7 +442,11 @@ class RedisRateLimitServerClockLiveTest extends test.Test {
 
         let pool = redisbk.RedisPool({"address": addr, "poolSize": 1});
         let stamps = pool.withClient(func(any c): any {
-            return c.eval("local t=redis.call('TIME')\nreturn {redis.call('HGET',KEYS[1],'ts'), tostring(tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000))}", [prefix + "60.0.0.1"], []);
+            return c.eval(
+                "local t=redis.call('TIME')\nreturn {redis.call('HGET',KEYS[1],'ts'), tostring(tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000))}",
+                [prefix + "60.0.0.1"],
+                []
+            );
         }) as list<any>;
         int stored = stamps[0] as string as int;
         int server = stamps[1] as string as int;
@@ -387,14 +459,20 @@ class RedisRateLimitNetworkKeyLiveTest extends test.Test {
     @test
     func defaultKeyGroupsIpv6BySlash64(): void {
         string addr = sys.getenv("GEBLANG_REDIS_TEST_ADDR") ?? "";
-        if (addr == "") { this.skip("GEBLANG_REDIS_TEST_ADDR unset"); return; }
+        if (addr == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
         let app = gebweb.app([_RedisCachedController()]);
-        gebweb.before(app, redisbk.redisRateLimit({
-            "address": addr,
-            "perSecond": 1,
-            "burst": 1,
-            "prefix": "gbtest:rl:v6:${time.now()}:",
-        }));
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": addr,
+                "perSecond": 1,
+                "burst": 1,
+                "prefix": "gbtest:rl:v6:${time.now()}:",
+            })
+        );
         let server = gebweb.listen(app, "127.0.0.1:0", {"trustedProxies": ["127.0.0.1/32"]});
         let get = func(string ip): int {
             return http.requestWithOptions({"url": "http://${http.serverAddr(server)}/rc", "headers": {"X-Forwarded-For": ip}, "timeoutMs": 2000})["status"] as int;

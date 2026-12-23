@@ -1,0 +1,167 @@
+/**
+ * @title Write groups for a __deserialize class
+ * @summary A class with a static `__deserialize` receives the request's keys
+ * as sent, minus the declared fields the active write groups exclude, under
+ * their wire or field name, at the top of the body, nested in a class, in
+ * lists and dicts, inside the hook class itself, and from a form. Keys that
+ * are not declared fields still reach the hook.
+ */
+import json;
+import test;
+import gebweb;
+
+class Member {
+    @Groups("profile:write")
+    string name = "";
+
+    @SerializedName("is_admin")
+    @Groups("admin")
+    bool isAdmin = false;
+
+    @Groups("admin")
+    string role = "member";
+
+    @Groups("profile:write")
+    ?Member mentor = null;
+
+    string extras = "";
+
+    /* Copies every key it receives, as a careless hook would. */
+    static func __deserialize(dict<string, any> data): Member {
+        let member = Member();
+        list<string> extra = [];
+        for (key, value in data) {
+            if (key == "name") {
+                member.name = value as string;
+            } else if (key == "role") {
+                member.role = value as string;
+            } else if (key == "is_admin" || key == "isAdmin") {
+                member.isAdmin = value == true || value == "true";
+            } else if (key == "mentor") {
+                member.mentor = Member.__deserialize(value as dict<string, any>);
+            } else {
+                extra.push(key as string);
+            }
+        }
+        member.extras = extra.sorted().join(",");
+        return member;
+    }
+}
+
+class Team {
+    @Groups("profile:write")
+    ?Member lead = null;
+
+    @Groups("profile:write")
+    list<Member> members = [];
+
+    @Groups("profile:write")
+    dict<string, Member> byDesk = {};
+}
+
+func describe(Member member): string {
+    string mentor = member.mentor == null ? "-" : describe(member.mentor as Member);
+    return "${member.name}/${member.role}/${member.isAdmin}/${member.extras}/${mentor}";
+}
+
+@Controller("/")
+@WriteGroups("profile:write")
+class HookGroupsController {
+    @Post("member")
+    func member(@Body Member body): string {
+        return describe(body);
+    }
+
+    @Post("team")
+    func team(@Body Team body): list<string> {
+        return [
+            describe(body.lead as Member),
+            describe(body.members[0]),
+            describe(body.byDesk["front"]),
+        ];
+    }
+
+    @Post("members")
+    func members(@Body list<Member> body): string {
+        return describe(body[0]);
+    }
+
+    @Post("open")
+    @WriteGroups(["profile:write", "admin"])
+    func open(@Body Member body): string {
+        return describe(body);
+    }
+}
+
+class BodyDeserializeWriteGroupsTest extends test.Test {
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.client = gebweb.TestClient(gebweb.app([HookGroupsController], {"docs": false}));
+    }
+
+    func post(string path, string body, string contentType = "application/json"): any {
+        let response = this.client.request("POST", path, body, {"Content-Type": contentType});
+        this.assertEquals([200, ""], [response.status, response.status == 200 ? "" : response.body]);
+        return json.parse(response.body);
+    }
+
+    @test
+    func aHookCannotSetAFieldOutsideTheWriteGroups(): void {
+        string body = "{\"name\": \"ada\", \"role\": \"owner\", \"is_admin\": true, \"isAdmin\": true, \"nickname\": \"al\"}";
+
+        let result = this.post("/member", body);
+
+        this.assertEquals("ada/member/false/nickname/-", result);
+    }
+
+    @test
+    func aHookNestedInsideAHookIsFilteredToo(): void {
+        string body = "{\"name\": \"ada\", \"mentor\": {\"name\": \"cb\", \"role\": \"owner\", \"note\": \"x\"}}";
+
+        let result = this.post("/member", body);
+
+        this.assertEquals("ada/member/false//cb/member/false/note/-", result);
+    }
+
+    @test
+    func hookClassesInFieldsListsAndDictValuesAreFiltered(): void {
+        string member = "{\"name\": \"ada\", \"role\": \"owner\", \"is_admin\": true, \"tag\": 1}";
+        string body = "{\"lead\": ${member}, \"members\": [${member}], \"byDesk\": {\"front\": ${member}}}";
+
+        let result = this.post("/team", body);
+
+        this.assertEquals(
+            ["ada/member/false/tag/-", "ada/member/false/tag/-", "ada/member/false/tag/-"],
+            result
+        );
+    }
+
+    @test
+    func aListBodyOfHookClassesIsFiltered(): void {
+        let result = this.post("/members", "[{\"name\": \"ada\", \"role\": \"owner\"}]");
+
+        this.assertEquals("ada/member/false//-", result);
+    }
+
+    @test
+    func aFormBodyIsFilteredBeforeTheHook(): void {
+        let result = this.post(
+            "/member",
+            "name=ada&role=owner&is_admin=true&nickname=al",
+            "application/x-www-form-urlencoded"
+        );
+
+        this.assertEquals("ada/member/false/nickname/-", result);
+    }
+
+    @test
+    func fieldsInTheActiveGroupsStillReachTheHook(): void {
+        let result = this.post(
+            "/open",
+            "{\"name\": \"ada\", \"role\": \"owner\", \"is_admin\": true}"
+        );
+
+        this.assertEquals("ada/owner/true//-", result);
+    }
+}

@@ -1,0 +1,102 @@
+/**
+ * @title Webhook deliveries refuse private networks outside dev and test
+ * @summary The default webhook client refuses loopback, private and
+ * link-local receivers unless GEBWEB_ENV is dev or test;
+ * allowPrivateNetworks, in code or the webhooks section, overrides the
+ * default either way.
+ */
+import gebweb;
+import gebweb.webhooks as webhooks;
+import http;
+import io;
+import sys;
+import test;
+
+class WebhookPrivateNetworksTest extends test.Test {
+    ?http.ServerHandle server = null;
+    string url;
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        this.server = http.listen("127.0.0.1:0", func(dict<string, any> request): dict<string, any> {
+            return {"status": 202, "body": "received"};
+        });
+        this.url = "http://" + http.serverAddr(this.server) + "/hook";
+    }
+
+    func tearDown(): void {
+        http.shutdown(this.server, 1000);
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    func status(string env, dict<string, any> opts): string {
+        if (env.isEmpty()) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", env);
+        }
+        let cfg = webhooks.newConfig(opts);
+        let sub = webhooks.WebhookSubscription("created", this.url);
+        try {
+            return webhooks.deliverNow(cfg, sub, "created", {}).status() as string;
+        } catch (IOError e) {
+            return e.message.contains("non-public address") ? "refused" : e.message;
+        }
+    }
+
+    @test
+    func productionAndUnsetEnvironmentsRefuseALoopbackReceiver(): void {
+        this.assertEquals("refused", this.status("prod", {}));
+        this.assertEquals("refused", this.status("staging", {}));
+        this.assertEquals("refused", this.status("", {}));
+    }
+
+    @test
+    func devAndTestEnvironmentsDeliverToALoopbackReceiver(): void {
+        this.assertEquals("202", this.status("dev", {}));
+        this.assertEquals("202", this.status("test", {}));
+    }
+
+    @test
+    func allowPrivateNetworksOverridesTheEnvironmentDefault(): void {
+        this.assertEquals("202", this.status("prod", {"allowPrivateNetworks": true}));
+        this.assertEquals("refused", this.status("dev", {"allowPrivateNetworks": false}));
+    }
+
+    @test
+    func allowPrivateNetworksMustBeABool(): void {
+        this.assertThrows(func(): void {
+            webhooks.newConfig({"allowPrivateNetworks": "yes"});
+        }, "allowPrivateNetworks must be a bool");
+    }
+
+    @test
+    func theWebhooksSectionCanAllowPrivateNetworks(): void {
+        sys.setenv("GEBWEB_ENV", "prod");
+        string dir = io.tempDir("webhook-section-");
+        defer io.remove(dir);
+        string file = dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"sqlite::memory:\"\njobs: {}\nwebhooks:\n  allowPrivateNetworks: true\n"
+        );
+        let app = gebweb.app([], {"docs": false});
+        gebweb.loadConfig(app, file);
+        let sub = gebweb.subscribeWebhook(app, "created", this.url);
+
+        let response = webhooks.deliverNow(
+            app.webhookConfig as webhooks.WebhookConfig,
+            sub,
+            "created",
+            {}
+        );
+
+        this.assertEquals(202, response.status());
+        gebweb.shutdown(app);
+    }
+}

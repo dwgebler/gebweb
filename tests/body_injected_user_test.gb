@@ -1,0 +1,146 @@
+/**
+ * @title Injected user beside an @Body
+ * @summary A parameter of the auth user type is injected, not bound from
+ * the body, so the unbindable @Body check leaves it alone even when the
+ * user type is an interface configured after gebweb.app; the same
+ * interface with no matching auth user still stops the app at startup.
+ */
+import test;
+import gebweb;
+import gebweb.testclient as testclient;
+import fixtures.auth_extension as ext;
+
+interface Member {
+    func label(): string;
+}
+
+class MemberUser implements Member {
+    func label(): string {
+        return "member";
+    }
+}
+
+class Note {
+    string text;
+}
+
+class LocalController {
+    @Post("/local")
+    @Auth
+    func local(@Body Note note, Member member): string {
+        return member.label() + ":" + note.text;
+    }
+
+    @Get("/local")
+    @Auth
+    func plain(Member member): string {
+        return member.label();
+    }
+}
+
+class ImportedController {
+    @Post("/imported")
+    @Auth
+    func imported(@Body Note note, ext.Principal principal): string {
+        return principal.label() + ":" + note.text;
+    }
+
+    @Get("/imported")
+    @Auth
+    func plain(ext.Principal principal): string {
+        return principal.label();
+    }
+}
+
+class ClassUserController {
+    @Post("/class")
+    @Auth
+    func create(@Body Note note, ext.ExtensionUser user): string {
+        return user.id + ":" + note.text;
+    }
+}
+
+class UnauthedController {
+    @Post("/member")
+    func take(Member member): string {
+        return "taken";
+    }
+}
+
+class BodyInjectedUserTest extends test.Test {
+    func post(gebweb.TestClient client, string path): testclient.TestResponse {
+        return client.request("POST", path, "{\"text\": \"hi\"}", {
+            "Content-Type": "application/json",
+        });
+    }
+
+    @test
+    func interfaceUserInTheSameModuleIsInjectedBesideTheBody(): void {
+        let app = gebweb.app([LocalController()], {"docs": false});
+        gebweb.useAuthenticator(
+            app,
+            Member,
+            func(gebweb.Request request): ?any { return MemberUser(); }
+        );
+        let client = gebweb.TestClient(app);
+
+        let posted = this.post(client, "/local");
+        let fetched = client.get("/local");
+
+        posted.assertStatus(200);
+        this.assertEquals("member:hi", posted.json());
+        fetched.assertStatus(200);
+        this.assertEquals("member", fetched.json());
+    }
+
+    @test
+    func interfaceUserFromAnotherModuleIsInjectedBesideTheBody(): void {
+        let app = gebweb.app([ImportedController()], {"docs": false});
+        gebweb.useAuthenticator(
+            app,
+            ext.Principal,
+            func(gebweb.Request request): ?any { return ext.PrincipalUser("cross"); }
+        );
+        let client = gebweb.TestClient(app);
+
+        let posted = this.post(client, "/imported");
+        let fetched = client.get("/imported");
+
+        posted.assertStatus(200);
+        this.assertEquals("cross:hi", posted.json());
+        fetched.assertStatus(200);
+        this.assertEquals("cross", fetched.json());
+    }
+
+    @test
+    func classUserIsInjectedBesideTheBody(): void {
+        let app = gebweb.app([ClassUserController()], {"docs": false});
+        gebweb.useAuthenticator(
+            app,
+            ext.ExtensionUser,
+            func(gebweb.Request request): ?any { return ext.ExtensionUser("ada"); }
+        );
+
+        let posted = this.post(gebweb.TestClient(app), "/class");
+
+        posted.assertStatus(200);
+        this.assertEquals("ada:hi", posted.json());
+    }
+
+    @test
+    func interfaceThatIsNotTheUserTypeStopsTheApp(): void {
+        string message = "started";
+        let app = gebweb.app([UnauthedController()], {"docs": false});
+
+        try {
+            gebweb.TestClient(app);
+        } catch (Error e) {
+            message = e.message;
+        }
+
+        this.assertEquals(
+            "@Body parameter 'member' of UnauthedController.take has type Member, which a request body cannot bind",
+            message
+        );
+    }
+}

@@ -11,11 +11,14 @@ banner, `--help`, `--version`, and a graceful drain on SIGINT / SIGTERM.
 ## Start with a server
 
 Turn on the health, readiness and metrics endpoints in
-`config/services.yaml`:
+`config/services.yaml`. Outside `dev` and `test`, metrics need a `token` or an
+`allowIps` list; see
+[Health checks](32-health-checks.md#who-may-read-metrics):
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
-ops: {}
+ops:
+  allowIps: [127.0.0.1]
 ```
 
 Put this complete entry point in `src/main.gb`. It has one route and no
@@ -217,7 +220,8 @@ overrides the `url`:
 ```yaml
 database:
   url: "sqlite:myapp.db"
-ops: {}
+ops:
+  allowIps: [127.0.0.1]
 ```
 
 The default connection injects as `db.Connection`, so this replacement
@@ -360,10 +364,14 @@ the connection. The minimal server above needs no factory.
 
 `--dev`, or `GEBWEB_ENV=dev` / `GEBWEB_ENV=development` (any case), sets
 `dev: true` in the resolved configuration and adds `(development mode)` to the
-serving banner. When `cli.checkArgs` sees `--dev` it also switches the process
+serving banner. Unless `--host`, `GEBWEB_HOST` or the `host` option gives an
+address, development mode listens on `127.0.0.1` only; other environments
+listen on all interfaces. Under WSL, a browser on Windows may not reach a
+server that listens only on the WSL side's `127.0.0.1`, depending on the
+WSL networking setup; pass `--host 0.0.0.0` there. When `cli.checkArgs` sees `--dev` it also switches the process
 environment to `dev`, so everything that reads `gebweb.currentEnv()` agrees:
-the [profiler bar](36-profiler-bar.md) mounts, `services_dev.yaml` overlays
-load, and 500 responses carry error details (see
+a [profiler](36-profiler-bar.md#when-it-runs) section without `enabled` mounts, `services_dev.yaml` overlays
+load, and 500 responses carry error details, as an HTML page for browsers (see
 [Responses](04-responses.md#server-error-details)). Call `checkArgs` before
 building the app so those setup-time decisions see it. Beyond that, the app
 decides what dev mode relaxes. A typical use is accepting a built-in development secret so a built
@@ -379,7 +387,7 @@ if (secret.isEmpty()) {
         io.stderrPrintln("myapp: APP_SECRET must be set");
         return 2;
     }
-    secret = "development-only-secret";
+    secret = "development-only-secret-not-for-production";
 }
 let app = gebweb.app();
 gebweb.parameter(app, "app.secret", secret);
@@ -398,7 +406,7 @@ takes a value accepts `--option value` or `--option=value`.
 |------|-------------|-----------|---------|---------|
 | `--port N` | `GEBWEB_PORT` (or `GEBWEB_HTTP_PORT`) | `port` | `8080` | plain-HTTP port |
 | `--tls-port N` | `GEBWEB_TLS_PORT` | `tlsPort` | `443` | TLS port |
-| `--host ADDR` | `GEBWEB_HOST` | `host` | all interfaces | bind address |
+| `--host ADDR` | `GEBWEB_HOST` | `host` | all interfaces; `127.0.0.1` in development mode | bind address |
 | `--domain HOST` | `GEBWEB_DOMAIN` | `domain` | - | LetsEncrypt autocert host |
 | `--self-signed` | `GEBWEB_SELF_SIGNED` | `selfSigned` | off | local HTTPS, generated cert |
 | `--no-tls` | `GEBWEB_NO_TLS` | `noTls` | off | force plain HTTP |
@@ -420,7 +428,7 @@ off a mode another source turned on.
 `opts.server` is a dict of `http.listen` options applied to every
 listener the entrypoint starts (the main listener, the TLS listener and
 the plain-HTTP sidecar), for example `maxConcurrent`, `queueSize`, `onOverload`, `maxBodyBytes`,
-`trustedProxies`, the read and write timeouts (`readHeaderTimeoutMs`,
+`maxConnections`, `maxStreams`, `maxBodyValues`, `trustedProxies`, the read and write timeouts (`readHeaderTimeoutMs`,
 `readBodyTimeoutMs`, `idleTimeoutMs`, `writeTimeoutMs`), the WebSocket
 timeouts (`webSocketPingIntervalMs`, `webSocketIdleTimeoutMs`,
 `webSocketWriteTimeoutMs`) or `webSocketAllowedOrigins`:
@@ -437,7 +445,12 @@ gebweb.cli(app, {
 The `server` section of `config/services.yaml` holds the same listener
 options that YAML can express: `trustedProxies` (addresses, CIDRs or
 `private`), `maxConcurrent`, `queueSize`, `onOverload` (`reject`, `wait` or
-`drop`), the four read and write timeouts, the three WebSocket timeouts and
+`drop`), `maxConnections` (open TCP connections; a client over the cap waits
+to be accepted until one closes), `maxStreams` (open WebSockets and streams;
+one more gets 503), `maxBodyValues` (the most values a request body parsed as
+JSON may hold, 1000000 by default, `0` for no limit; a program running
+`gebweb.dispatcher(app, n)` under its own `http.listen` passes it as `n`), the
+four read and write timeouts, the three WebSocket timeouts and
 `webSocketAllowedOrigins` (see
 [WebSockets](11-websockets-and-sse.md#allowed-origins)).
 It also holds `autoOptions`, which answers `OPTIONS` on routed paths (see
@@ -452,6 +465,7 @@ server:
   trustedProxies: ["10.0.0.0/8"]
   maxConcurrent: 512
   queueSize: 1024
+  maxConnections: 4096
   idleTimeoutMs: 60000
 ```
 
@@ -508,7 +522,10 @@ plain-HTTP port does while TLS is serving:
 - `off` - no HTTP listener (the self-signed default).
 - `redirect` - a 301 redirect to the TLS host, preserving path and
   query (the LetsEncrypt default; the redirect targets the autocert
-  domain, or the request's own Host header in self-signed mode).
+  domain, or the request's own Host header in self-signed mode, where it
+  carries `Cache-Control: no-store`). In self-signed mode a Host header
+  that is not a host name, IPv4 address or bracketed IPv6 address, with an
+  optional port 1-65535, gets `400` and no redirect.
 - `serve` - the full app on both ports at once (plain HTTP for
   internal callers, TLS for external ones).
 
@@ -547,8 +564,8 @@ myapp: stopped cleanly in 160ms
 Readiness flips to 503 `{"status": "draining"}` so load balancers stop
 routing new traffic, the app's shared broadcast hub closes (ending
 `gebweb.sseHub` feeds and hub-joined WebSockets), the listeners stop accepting
-connections, in-flight requests and the in-process job worker drain, then the
-shutdown hooks run. The last quarter of the 10-second budget is kept for the
+connections, in-flight requests and the in-process job worker drain, pending
+password-reset mail is delivered, then the shutdown hooks run. The last quarter of the 10-second budget is kept for the
 hooks, so the drain gets at most 7.5 seconds; a request still running then is
 logged as a problem rather than raised, and the hooks still run. Change the
 reserve with `hooksMs` (`0` to `timeoutMs`); the whole shutdown stays within
@@ -690,6 +707,100 @@ log.info(gebweb.logger(app), "cache warmed", {"entries": 120});
 In the dev environment every request is logged as one line
 (`GET /docs/ 200 (4ms)`). An app that installs the `requestLog`
 middleware keeps its own access log instead, without the extra line.
+
+## Serving with `geblang serve`
+
+`geblang serve`, available in Geblang 1.54.0 or later, runs a file that exports
+`handle`. It opens the listeners and handles HTTPS, `--dev` reloading and
+signals itself, so the entry has no `main` and does not call `gebweb.cli`. This is the entry point from
+[Start with a server](#start-with-a-server), written for `geblang serve`:
+
+<!-- doctest:file serve_entry.gb -->
+```gb
+import gebweb;
+
+@Controller("/")
+class HomeController {
+    @Get("")
+    func index(): dict<string, any> {
+        return {"status": "running"};
+    }
+}
+
+let app = gebweb.app([HomeController]);
+
+export let handle = gebweb.serveHandler(app);
+
+export func serverOptions(): dict<string, any> {
+    return gebweb.serveOptions(app);
+}
+
+export func shutdown(): void {
+    gebweb.stopServing(app);
+}
+```
+
+```sh
+geblang serve --dev src/serve_entry.gb
+```
+
+Three functions adapt the app:
+
+- `gebweb.serveHandler(app)` starts the app, wires discovery as
+  `gebweb.cli` does, emits `app.start`, starts the in-process job worker
+  when the `jobs` section enables it, and returns the dispatcher. Every
+  request shares the one app, its controllers, its singleton services and its
+  database connections, as under `gebweb.cli`; see
+  [Coming from Laravel or Symfony](35-concurrency.md#coming-from-laravel-or-symfony)
+  for where per-request state belongs. When startup or an `app.start` listener fails, it
+  shuts the app down and throws, so `geblang serve` exits with status 1
+  without listening. The in-process job worker starts when `geblang serve`
+  imports the entry, before it binds its listener.
+- `gebweb.serveOptions(app)` returns the listen options: the `server` section
+  of `config/services.yaml` and the security configuration, with the handler
+  shared. `GEBWEB_TRUSTED_PROXIES` (comma-separated) sets the trusted proxies.
+- `gebweb.stopServing(app)` runs the shutdown phases and hooks once, as
+  [Shutdown and drain](#shutdown-and-drain) describes, and closes the
+  configured database connections. When a phase times out or a hook fails it
+  throws, so `geblang serve` exits with status 1, as `gebweb.cli` does.
+
+[Getting started](01-getting-started.md#with-geblang-serve) serves its
+database-backed notes app this way.
+
+### Options and flags
+
+Listener options such as `maxConcurrent`, `queueSize`, `onOverload`, the
+timeouts and `trustedProxies` go in the `server` section of
+`config/services.yaml`, as for `gebweb.cli` (see
+[Options and precedence](#options-and-precedence)). The address and HTTPS come
+from `geblang serve` flags instead of the `gebweb.cli` ones:
+
+| `gebweb.cli` | `geblang serve` |
+|---|---|
+| `--host`, `--port` | `--host`, `--port` |
+| `--tls-port` | `--https-port`, with `--tls-cert` and `--tls-key`, `--self-signed` or `--autocert` |
+| `--self-signed` | `--self-signed` |
+| `--domain`, `--acme-email`, `--acme-cache` | `--autocert`, `--autocert-email`, `--autocert-cache` |
+| `--trusted-proxies` | `trustedProxies` in the `server` section, or `GEBWEB_TRUSTED_PROXIES` |
+| `--dev` | `GEBWEB_ENV=dev` |
+
+`geblang serve --dev` reloads the app when a file changes and sends stack
+traces in 500 responses; it does not turn on Gebweb's development mode, so set
+`GEBWEB_ENV=dev` as well for that. `GEBWEB_HOST`, `GEBWEB_PORT` and the other
+`GEBWEB_*` listener variables are ignored, and the app logs a warning naming
+any that are set.
+
+### Stopping
+
+On SIGINT or SIGTERM, `geblang serve` stops accepting connections and gives
+in-flight requests up to five seconds to finish. It then calls the entry's
+`shutdown()`, so `gebweb.stopServing` drains the job worker and runs the
+shutdown hooks. Readiness does not report draining first, because the
+listeners have already stopped.
+
+Build a server binary with `geblang build --serve`. `gebweb new --type serve`
+generates a project laid out this way; see
+[Project types](15-cli.md#project-types).
 
 ## Operational notes
 

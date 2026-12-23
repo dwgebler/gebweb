@@ -1,0 +1,387 @@
+/**
+ * @title Class decorators on @ApiResource routes
+ * @summary Every class-level decorator a controller honours applies to each
+ * route @ApiResource generates: rate limits, body caps, CORS, WAF,
+ * middleware, @RequiresVerified, @Cache, @Deprecated, @ApiVersion and @Tag.
+ */
+import test;
+import gebweb;
+import web.cache as webcache;
+import gebweb.repository as repository;
+import gebweb.metrics as metricsmod;
+import resource_class_decorators_donor as donor;
+
+class Member {
+    string id;
+    bool verified;
+
+    func Member(string id, bool verified) {
+        this.id = id;
+        this.verified = verified;
+    }
+}
+
+func memberAuth(any request): ?any {
+    let headers = (request["headers"] ?? {}) as dict<string, any>;
+    string raw = (headers["X-Member"] ?? "") as string;
+    if (raw.isEmpty()) {
+        return null;
+    }
+    return Member(raw, raw.startsWith("verified-"));
+}
+
+class StampMiddleware implements gebweb.ResponseMiddleware {
+    func handle(gebweb.Request request, gebweb.Response response): gebweb.Response {
+        return response.withHeader("X-Stamp", "resource");
+    }
+}
+
+class Item {
+    @Groups("read")
+    string id;
+    @Groups("read", "write")
+    string name;
+}
+
+class ItemRepo implements repository.Repository<Item> {
+    int reads;
+
+    func ItemRepo() {
+        this.reads = 0;
+    }
+
+    func find(string id): ?Item {
+        this.reads += 1;
+        let item = Item();
+        item.id = id;
+        item.name = "read ${this.reads}";
+        return item;
+    }
+
+    func list(repository.Page page): list<Item> {
+        return [];
+    }
+
+    func save(Item item): Item {
+        item.id = "gen";
+        return item;
+    }
+
+    func delete(string id): void {}
+}
+
+@Cors({"origin": "https://only.example.com"})
+@Public
+@ApiResource("/shared", {"operations": ["GET_ONE"]})
+class Shared {
+    @Groups("read")
+    string id;
+
+    static func repositoryClass(): any {
+        return SharedRepo;
+    }
+}
+
+class SharedRepo implements repository.Repository<Shared> {
+    func find(string id): ?Shared {
+        let row = Shared();
+        row.id = id;
+        return row;
+    }
+
+    func list(repository.Page page): list<Shared> {
+        return [];
+    }
+
+    func save(Shared row): Shared {
+        return row;
+    }
+
+    func delete(string id): void {}
+}
+
+@Middleware(StampMiddleware)
+@Waf({"skip": ["xss"]})
+@Public
+@ApiResource("/stamped", {"operations": ["GET_ONE"]})
+class Stamped {
+    @Groups("read")
+    string id;
+
+    static func repositoryClass(): any {
+        return StampedRepo;
+    }
+}
+
+class StampedRepo implements repository.Repository<Stamped> {
+    func find(string id): ?Stamped {
+        let row = Stamped();
+        row.id = id;
+        return row;
+    }
+
+    func list(repository.Page page): list<Stamped> {
+        return [];
+    }
+
+    func save(Stamped row): Stamped {
+        return row;
+    }
+
+    func delete(string id): void {}
+}
+
+@RequiresVerified
+@ApiResource("/private", {"operations": ["GET_ONE"]})
+class Private {
+    @Groups("read")
+    string id;
+
+    static func repositoryClass(): any {
+        return PrivateRepo;
+    }
+}
+
+class PrivateRepo implements repository.Repository<Private> {
+    func find(string id): ?Private {
+        let row = Private();
+        row.id = id;
+        return row;
+    }
+
+    func list(repository.Page page): list<Private> {
+        return [];
+    }
+
+    func save(Private row): Private {
+        return row;
+    }
+
+    func delete(string id): void {}
+}
+
+@Cache(ttl: 60)
+@ApiVersion("v2")
+@Tag("Catalogue")
+@Public
+@ApiResource("/items", {"operations": ["GET_ONE", "CREATE"]})
+class CachedItem {
+    @Groups("read")
+    string id;
+    @Groups("read", "write")
+    string name;
+
+    static func repositoryClass(): any {
+        return CachedItemRepo;
+    }
+}
+
+class CachedItemRepo implements repository.Repository<CachedItem> {
+    int reads;
+    int saves;
+
+    func CachedItemRepo() {
+        this.reads = 0;
+        this.saves = 0;
+    }
+
+    func find(string id): ?CachedItem {
+        this.reads += 1;
+        let row = CachedItem();
+        row.id = id;
+        row.name = "read ${this.reads}";
+        return row;
+    }
+
+    func list(repository.Page page): list<CachedItem> {
+        return [];
+    }
+
+    func save(CachedItem row): CachedItem {
+        this.saves += 1;
+        row.id = "saved ${this.saves}";
+        return row;
+    }
+
+    func delete(string id): void {}
+}
+
+let XSS = "q=%3Cscript%3Ealert(1)%3C%2Fscript%3E";
+
+class ResourceClassDecoratorsTest extends test.Test {
+    func appWith(list<any> entries): gebweb.GebwebApp {
+        let app = gebweb.app(entries, {"docs": false});
+        gebweb.register(
+            app,
+            donor.LimitedRepo,
+            func(): donor.LimitedRepo { return donor.LimitedRepo(); }
+        );
+        gebweb.register(app, SharedRepo, func(): SharedRepo { return SharedRepo(); });
+        gebweb.register(app, StampedRepo, func(): StampedRepo { return StampedRepo(); });
+        gebweb.register(app, PrivateRepo, func(): PrivateRepo { return PrivateRepo(); });
+        return app;
+    }
+
+    @test
+    func rateLimitOnAResourceClassAppliesToItsRoutes(): void {
+        let client = gebweb.TestClient(this.appWith([donor.Limited]));
+
+        let first = client.get("/limited/1").status;
+        let second = client.get("/limited/1").status;
+
+        this.assertEquals([200, 429], [first, second]);
+    }
+
+    @test
+    func maxBodyOnAResourceClassCapsItsWrites(): void {
+        let client = gebweb.TestClient(this.appWith([donor.Limited]));
+
+        let r = client.request(
+            "POST",
+            "/limited",
+            "{\"name\": \"a name longer than sixteen bytes\"}",
+            {"Content-Type": "application/json"}
+        );
+
+        this.assertEquals(413, r.status);
+    }
+
+    @test
+    func deprecatedOnAResourceClassSendsTheHeadersAndMarksTheSpec(): void {
+        let app = this.appWith([donor.Limited]);
+        let client = gebweb.TestClient(app);
+
+        let r = client.get("/limited/1");
+
+        this.assertEquals("true", r.headers.get("Deprecation"));
+        this.assertEquals("2030-01-01", r.headers.get("Sunset"));
+        bool marked = false;
+        for (route in gebweb.routes(app)) {
+            if (route["path"] == "/limited/{id}") {
+                marked = route["deprecated"] as bool;
+            }
+        }
+        this.assertTrue(marked);
+    }
+
+    @test
+    func corsOnAResourceClassAnswersRequestsAndPreflights(): void {
+        let client = gebweb.TestClient(this.appWith([Shared]));
+
+        let r = client.request("GET", "/shared/1", null, {"Origin": "https://only.example.com"});
+        let preflight = client.request("OPTIONS", "/shared/1", null, {
+            "Origin": "https://only.example.com",
+            "Access-Control-Request-Method": "GET",
+        });
+
+        this.assertEquals("https://only.example.com", r.headers.get("Access-Control-Allow-Origin"));
+        this.assertEquals(
+            "https://only.example.com",
+            preflight.headers.get("Access-Control-Allow-Origin")
+        );
+    }
+
+    @test
+    func middlewareOnAResourceClassRunsForItsRoutes(): void {
+        let client = gebweb.TestClient(this.appWith([Stamped]));
+
+        let r = client.get("/stamped/1");
+
+        this.assertEquals(200, r.status);
+        this.assertEquals("resource", r.headers.get("X-Stamp"));
+    }
+
+    @test
+    func wafOnAResourceClassNarrowsTheWafForItsRoutes(): void {
+        let app = this.appWith([Stamped, Shared]);
+        gebweb.useWaf(app, {"logger": func(string line): void {}});
+        let client = gebweb.TestClient(app);
+
+        let skipped = client.get("/stamped/1?" + XSS).status;
+        let blocked = client.get("/shared/1?" + XSS).status;
+
+        this.assertEquals([200, 403], [skipped, blocked]);
+    }
+
+    @test
+    func requiresVerifiedOnAResourceClassRejectsUnverifiedMembers(): void {
+        let app = this.appWith([Private]);
+        gebweb.useAuthenticator(app, Member, memberAuth);
+        app.verifiedCheck = func(any user): bool { return (user as Member).verified; };
+        let client = gebweb.TestClient(app);
+
+        let anonymous = client.get("/private/1").status;
+        let unverified = client.request("GET", "/private/1", null, {"X-Member": "u1"}).status;
+        let verified = client.request("GET", "/private/1", null, {"X-Member": "verified-u2"}).status;
+
+        this.assertEquals([401, 403, 200], [anonymous, unverified, verified]);
+    }
+
+    @test
+    func requiresVerifiedOnAResourceClassNeedsAccountFlows(): void {
+        let app = this.appWith([Private]);
+        gebweb.useAuthenticator(app, Member, memberAuth);
+        let client = gebweb.TestClient(app);
+        string message = "";
+
+        try {
+            client.request("GET", "/private/1", null, {"X-Member": "u1"});
+        } catch (RuntimeError e) {
+            message = e.message;
+        }
+
+        this.assertTrue(message.contains("@RequiresVerified on Private."));
+    }
+
+    @test
+    func cacheOnAResourceClassCachesReadsButNotWrites(): void {
+        let app = gebweb.app([CachedItem], {"docs": false});
+        let repo = CachedItemRepo();
+        gebweb.registerInstance(app, CachedItemRepo, repo);
+        gebweb.useCacheStore(app, webcache.memoryCacheStore(60));
+        let client = gebweb.TestClient(app);
+
+        let first = client.get("/v2/items/1").json() as dict<string, any>;
+        let second = client.get("/v2/items/1").json() as dict<string, any>;
+        let created = client.post("/v2/items", {"name": "x"}).json() as dict<string, any>;
+        let again = client.post("/v2/items", {"name": "x"}).json() as dict<string, any>;
+
+        this.assertEquals("read 1", first["name"]);
+        this.assertEquals("read 1", second["name"]);
+        this.assertEquals("saved 1", created["id"]);
+        this.assertEquals("saved 2", again["id"]);
+    }
+
+    @test
+    func apiVersionAndTagOnAResourceClassShapeItsRoutes(): void {
+        let app = gebweb.app([CachedItem], {"docs": false});
+        gebweb.registerInstance(app, CachedItemRepo, CachedItemRepo());
+        let client = gebweb.TestClient(app);
+
+        let versioned = client.get("/v2/items/1").status;
+        let bare = client.get("/items/1").status;
+
+        this.assertEquals([200, 404], [versioned, bare]);
+        for (route in gebweb.routes(app)) {
+            this.assertEquals("Catalogue", route["tag"]);
+            this.assertEquals("v2", route["version"]);
+        }
+    }
+
+    @test
+    func generatedResourceRoutesReportToMetrics(): void {
+        let app = gebweb.app([CachedItem], {"docs": false});
+        gebweb.registerInstance(app, CachedItemRepo, CachedItemRepo());
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
+        let client = gebweb.TestClient(app);
+
+        client.get("/v2/items/1");
+        let text = metricsmod.renderPrometheus(app.metricsConfig as metricsmod.MetricsConfig);
+
+        this.assertTrue(
+            text.contains(
+                "gebweb_http_requests_total{method=\"GET\",route=\"/v2/items/{id}\",status=\"200\"} 1"
+            )
+        );
+    }
+}

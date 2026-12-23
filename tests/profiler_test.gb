@@ -1,0 +1,935 @@
+/**
+ * @title Request profiler (1.19.0)
+ * @summary The profiler section and useProfiler collect one bounded profile
+ * per request, mask secrets, keep a ring of `keep` profiles, serve them at
+ * /_profiler to loopback, allowIps or the token, inject a bar that loads its
+ * code from files, and refuse to start in prod.
+ */
+import test;
+import io;
+import sys;
+import re;
+import json;
+import http;
+import async;
+import gebweb;
+import gebweb.testclient as testclient;
+import web.session as session;
+import fixtures.profiler_pages as pages;
+
+const PAGE = "<html><body><h1>Hi</h1></body></html>";
+
+class ProfPages extends gebweb.Controller {
+    @Get("/page")
+    func page(): dict<string, any> {
+        return gebweb.html(PAGE);
+    }
+
+    @Get("/items/{id}")
+    func item(int id, dict<string, any> request): dict<string, any> {
+        gebweb.recordTiming(request, "item.load", 3);
+        return gebweb.html("<html><body>item ${id}</body></html>");
+    }
+
+    @Post("/submit")
+    func submit(dict<string, any> request): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/data")
+    func data(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/boom")
+    func boom(): dict<string, any> {
+        throw ValueError("profiled failure");
+    }
+
+    @Get("/missing")
+    func missing(): dict<string, any> {
+        throw gebweb.notFound("no such item");
+    }
+
+    @Get("/cookie")
+    func cookie(): http.Response {
+        return http.response(PAGE, 200)
+            .withHeader("Content-Type", "text/html; charset=utf-8")
+            .withHeader("Set-Cookie", "remember=abc123; Path=/; HttpOnly");
+    }
+
+    @Get("/strict")
+    @Security({"csp": {"defaultSrc": ["'self'"], "scriptSrc": ["'self'"], "styleSrc": ["'self'"]}})
+    func strict(): dict<string, any> {
+        return gebweb.html(PAGE);
+    }
+}
+
+class SessionPages extends gebweb.Controller {
+    any sessions;
+
+    func SessionPages(any sessions) {
+        parent();
+        this.sessions = sessions;
+    }
+
+    @Get("/login")
+    func login(gebweb.Request request): dict<string, any> {
+        let response = gebweb.html(PAGE);
+        return this.sessions.save(response, {"userName": "ada", "apiToken": "s3cret-value"}, {});
+    }
+
+    @Get("/notice")
+    func notice(gebweb.Request request): dict<string, any> {
+        return this.flash(request, gebweb.html(PAGE), "success", "Welcome back");
+    }
+}
+
+/* Sets GEBWEB_ENV for each test and restores the caller's value. */
+class EnvTest extends test.Test {
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "test");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    func profiled(dict<string, any> opts = {}): gebweb.GebwebApp {
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        dict<string, any> settings = opts.copy();
+        settings["enabled"] = true;
+        gebweb.useProfiler(app, settings);
+        return app;
+    }
+
+    func errorOf(callable fn): string {
+        try {
+            fn();
+        } catch (Error error) {
+            return error.message;
+        }
+        return "";
+    }
+}
+
+class ProfilerConfigTest extends EnvTest {
+    string dir = "";
+
+    func setUp(): void {
+        parent.setUp();
+        this.dir = io.tempDir("gebweb-profiler-config-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir + "/services.yaml");
+        io.remove(this.dir);
+        parent.tearDown();
+    }
+
+    func configured(string yaml): gebweb.GebwebApp {
+        io.writeText(this.dir + "/services.yaml", yaml);
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        return app;
+    }
+
+    @test
+    func sectionKeysAreValidatedAtLoad(): void {
+        string file = this.dir + "/services.yaml";
+        this.assertContains(
+            this.errorOf(func(): void {
+                this.configured("profiler:\n  bogus: 1\n");
+            }),
+            "unknown key 'bogus' in section profiler of " + file
+        );
+        for (wrong in ["keep: many", "bar: 1", "allowIps: 127.0.0.1", "token: [a]", "mask: secret", "enabled: 1"]) {
+            string key = (wrong as string).split(":")[0];
+            this.assertContains(
+                this.errorOf(func(): void {
+                    this.configured("profiler:\n  " + (wrong as string) + "\n");
+                }),
+                "key '" + key + "' in section profiler of " + file + " must be"
+            );
+        }
+    }
+
+    @test
+    func oldProfilerBarSectionIsUnknown(): void {
+        this.assertContains(
+            this.errorOf(func(): void {
+                this.configured("profilerBar:\n  enabled: true\n");
+            }),
+            "profilerBar"
+        );
+    }
+
+    @test
+    func codeOptionsAreValidated(): void {
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        this.assertContains(this.errorOf(func(): void {
+            gebweb.useProfiler(app, {"bogus": 1});
+        }), "unknown option \"bogus\"");
+        this.assertContains(this.errorOf(func(): void {
+            gebweb.useProfiler(app, {"keep": 0});
+        }), "keep must be an int of at least 1");
+        this.assertContains(this.errorOf(func(): void {
+            gebweb.useProfiler(app, {"token": ""});
+        }), "token must be a non-empty string");
+        this.assertContains(this.errorOf(func(): void {
+            gebweb.useProfiler(app, {"allowIps": ["nope"]});
+        }), "allowIps entry \"nope\"");
+        this.assertContains(this.errorOf(func(): void {
+            gebweb.useProfiler(app, {"mask": [1]});
+        }), "mask must be a list of strings");
+        this.assertContains(this.errorOf(func(): void {
+            gebweb.useProfiler(app, {"bar": "yes"});
+        }), "bar must be a bool");
+    }
+
+    @test
+    func enabledProfilerRefusesToStartInProd(): void {
+        for (env in ["prod", "production", "PROD", ""]) {
+            sys.setenv("GEBWEB_ENV", env as string);
+            let app = gebweb.app([ProfPages()], {"docs": false});
+            this.assertContains(
+                this.errorOf(func(): void {
+                    gebweb.useProfiler(app, {"enabled": true});
+                }),
+                "the profiler is enabled but GEBWEB_ENV is unset or prod"
+            );
+            this.assertContains(
+                this.errorOf(func(): void {
+                    gebweb.TestClient(this.configured("profiler:\n  enabled: true\n"));
+                }),
+                "the profiler is enabled but GEBWEB_ENV is unset or prod"
+            );
+        }
+    }
+
+    @test
+    func sectionWithoutEnabledStaysOffInProd(): void {
+        sys.setenv("GEBWEB_ENV", "prod");
+        let r = gebweb.TestClient(this.configured("profiler: {}\n")).get("/page");
+        this.assertEquals(PAGE, r.text());
+        this.assertNull(r.header("X-Debug-Token"));
+    }
+
+    @test
+    func sectionEnablesTheProfilerWithItsOptions(): void {
+        let app = this.configured("profiler:\n  enabled: true\n  keep: 2\n  bar: false\n");
+        let client = gebweb.TestClient(app);
+        for (i in 0..<3) {
+            client.get("/page");
+        }
+        let r = client.get("/page");
+        this.assertEquals(PAGE, r.text());
+        this.assertNotNull(r.profile());
+        this.assertEquals("section", app.featureOwners["profiler"]);
+        this.assertEquals(2, client.get("/_profiler").text().split("<tr><td><a href=").length() - 1);
+    }
+
+    @test
+    func enabledFalseAndCodeOptionsOverrideTheSection(): void {
+        let off = gebweb.TestClient(this.configured("profiler:\n  enabled: false\n")).get("/page");
+        this.assertNull(off.header("X-Debug-Token"));
+        let app = this.configured("profiler:\n  enabled: true\n");
+        gebweb.useProfiler(app, {"enabled": false});
+        let client = gebweb.TestClient(app);
+        this.assertNull(client.get("/page").header("X-Debug-Token"));
+        this.assertEquals("code", app.featureOwners["profiler"]);
+        this.assertEquals(404, client.get("/_profiler").status);
+    }
+}
+
+class ProfilerOffPathTest extends EnvTest {
+    @test
+    func unmountedAppIsUntouched(): void {
+        let client = gebweb.TestClient(gebweb.app([ProfPages()], {"docs": false}));
+        let r = client.get("/page");
+        this.assertEquals(PAGE, r.text());
+        this.assertNull(r.header("X-Debug-Token"));
+        this.assertNull(r.header("X-Debug-Token-Link"));
+        this.assertNull(r.profile());
+        this.assertEquals(404, client.get("/_profiler").status);
+        this.assertEquals(404, client.get("/_profiler/_assets/profiler.js").status);
+    }
+
+    @test
+    func disabledMountIsUntouched(): void {
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.useProfiler(app, {"enabled": false});
+        let client = gebweb.TestClient(app);
+        let r = client.get("/page");
+        this.assertEquals(PAGE, r.text());
+        this.assertNull(r.header("X-Debug-Token"));
+        this.assertEquals(404, client.get("/_profiler").status);
+    }
+
+    @test
+    func defaultMountFollowsTheDevEnvironment(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.useProfiler(app);
+        this.assertNotNull(gebweb.TestClient(app).get("/page").header("X-Debug-Token"));
+        sys.setenv("GEBWEB_ENV", "test");
+        let quiet = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.useProfiler(quiet);
+        this.assertNull(gebweb.TestClient(quiet).get("/page").header("X-Debug-Token"));
+    }
+}
+
+class ProfilerContentsTest extends EnvTest {
+    @test
+    func everyProfiledResponseCarriesItsToken(): void {
+        let client = gebweb.TestClient(this.profiled());
+        for (path in ["/page", "/data"]) {
+            let r = client.get(path as string);
+            string token = r.header("X-Debug-Token") ?? "";
+            this.assertFalse(token.isEmpty());
+            this.assertEquals("/_profiler/" + token, r.header("X-Debug-Token-Link"));
+            this.assertEquals(token, (r.profile() as dict<string, any>)["token"]);
+        }
+    }
+
+    @test
+    func requestAndResponsePanels(): void {
+        let r = gebweb.TestClient(this.profiled()).request("GET", "/page?q=hello&x=1", null, {
+            "Accept": "text/html",
+            "Cookie": "theme=dark",
+        });
+        let p = r.profile() as dict<string, any>;
+        let request = p["request"] as dict<string, any>;
+        this.assertEquals("GET", request["method"]);
+        this.assertEquals("/page", request["path"]);
+        this.assertEquals(
+            [{"name": "q", "value": "hello"}, {"name": "x", "value": "1"}],
+            request["query"]
+        );
+        this.assertEquals("text/html", (request["headers"] as dict<string, any>)["Accept"]);
+        this.assertEquals([{"name": "theme", "value": "dark"}], request["cookies"]);
+        let response = p["response"] as dict<string, any>;
+        this.assertEquals(200, response["status"]);
+        this.assertEquals("text/html; charset=utf-8", response["contentType"]);
+        this.assertContains(json.stringify(response["headers"]), "Content-Security-Policy");
+        this.assertEquals(200, p["status"]);
+        this.assertTrue((p["durationUs"] as int) >= 0);
+        let perf = p["performance"] as dict<string, any>;
+        for (key in ["durationUs", "heapDelta", "peakHeap", "cpuMs", "gcCount"]) {
+            this.assertTrue(perf.contains(key as string));
+        }
+    }
+
+    @test
+    func bodyIsCappedAndMasked(): void {
+        let client = gebweb.TestClient(this.profiled());
+        let jsonBody = client.post("/submit", {"user": "ada", "password": "hunter2", "nested": {"apiKey": "k1", "note": "keep"}}).profile() as dict<string, any>;
+        string text = ((jsonBody["request"] as dict<string, any>)["body"] as dict<string, any>)["text"] as string;
+        this.assertContains(text, "\"user\": \"ada\"");
+        this.assertContains(text, "\"note\": \"keep\"");
+        this.assertFalse(text.contains("hunter2"));
+        this.assertFalse(text.contains("k1"));
+        let form = client.form("/submit", {"name": "ada", "card_number": "4111"}).profile() as dict<string, any>;
+        string formText = ((form["request"] as dict<string, any>)["body"] as dict<string, any>)["text"] as string;
+        this.assertContains(formText, "name=ada");
+        this.assertContains(formText, "card_number=******");
+        string big = "a".repeat(70000);
+        let large = client.request("POST", "/submit", big, {"Content-Type": "text/plain"}).profile() as dict<string, any>;
+        let body = (large["request"] as dict<string, any>)["body"] as dict<string, any>;
+        this.assertTrue(body["truncated"] as bool);
+        this.assertEquals(70000, body["size"]);
+        this.assertEquals(65536, (body["text"] as string).length());
+    }
+
+    @test
+    func secretsAreMaskedEverywhere(): void {
+        let client = gebweb.TestClient(this.profiled({"mask": ["X-Tenant", "nickname"]}));
+        let p = client.request("GET", "/page?password=pw1&api_key=ak1&nickname=nick1&q=ok", null, {
+            "Authorization": "Bearer t1",
+            "Proxy-Authorization": "Basic p1",
+            "Cookie": "sessionid=s1; csrftoken=c1; theme=dark",
+            "X-Api-Key": "x1",
+            "X-Csrf-Token": "x2",
+            "X-Tenant": "acme",
+            "Accept": "text/html",
+        }).profile() as dict<string, any>;
+        string dumped = json.stringify(p["request"]);
+        for (secret in ["pw1", "ak1", "nick1", "t1", "p1", "s1", "c1", "x1", "x2", "acme"]) {
+            this.assertFalse(
+                dumped.contains("\"" + (secret as string) + "\"") || dumped.contains("Bearer " + (secret as string)) || dumped.contains("Basic " + (secret as string))
+            );
+        }
+        let headers = (p["request"] as dict<string, any>)["headers"] as dict<string, any>;
+        for (name in ["Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-Csrf-Token", "X-Tenant"]) {
+            this.assertEquals("******", headers[name as string]);
+        }
+        this.assertEquals("text/html", headers["Accept"]);
+        this.assertContains(dumped, "{\"name\":\"q\",\"value\":\"ok\"}");
+        this.assertContains(dumped, "{\"name\":\"theme\",\"value\":\"dark\"}");
+        let setCookie = (((client.get("/cookie").profile() as dict<string, any>)["response"] as dict<string, any>)["headers"] as dict<string, any>)["Set-Cookie"];
+        this.assertEquals("remember=******; Path=/; HttpOnly", setCookie);
+    }
+
+    @test
+    func routePanelAndTimeline(): void {
+        let app = this.profiled();
+        gebweb.before(app, func(gebweb.Request request): any { return null; }, {"name": "stamp"});
+        let p = gebweb.TestClient(app).get("/items/42").profile() as dict<string, any>;
+        let route = p["route"] as dict<string, any>;
+        this.assertEquals("GET", route["method"]);
+        this.assertEquals("/items/{id}", route["route"]);
+        this.assertEquals("ProfPages", route["controller"]);
+        this.assertEquals("ProfPages.item", route["handler"]);
+        this.assertEquals({"id": "42"}, route["params"]);
+        list<string> labels = [];
+        for (event in p["timeline"] as list<any>) {
+            labels.push((event as dict<string, any>)["label"] as string);
+        }
+        this.assertTrue(labels.contains("before stamp"));
+        this.assertTrue(labels.contains("ProfPages.item"));
+        this.assertEquals([{"label": "item.load", "duration": 3}], p["timings"]);
+    }
+
+    @test
+    func crossModuleControllerRoute(): void {
+        let app = gebweb.app([pages.RemotePages()], {"docs": false});
+        gebweb.useProfiler(app, {"enabled": true});
+        let r = gebweb.TestClient(app).get("/remote/hello/ada");
+        this.assertContains(r.text(), "hello ada");
+        let route = (r.profile() as dict<string, any>)["route"] as dict<string, any>;
+        this.assertEquals("RemotePages", route["controller"]);
+        this.assertEquals("/remote/hello/{name}", route["route"]);
+        this.assertEquals({"name": "ada"}, route["params"]);
+    }
+
+    @test
+    func exceptionsKeepTheirTrace(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let devApp = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.useProfiler(devApp);
+        let r = gebweb.TestClient(devApp).get("/boom");
+        this.assertEquals(500, r.status);
+        let p = r.profile() as dict<string, any>;
+        this.assertEquals(500, p["status"]);
+        let exceptions = p["exceptions"] as list<any>;
+        this.assertEquals(1, exceptions.length());
+        let e = exceptions[0] as dict<string, any>;
+        this.assertEquals("ValueError", e["class"]);
+        this.assertEquals("profiled failure", e["message"]);
+        this.assertFalse(e["handled"] as bool);
+        this.assertFalse((e["trace"] as list<any>).isEmpty());
+    }
+
+    @test
+    func handledHttpExceptionIsRecorded(): void {
+        let r = gebweb.TestClient(this.profiled()).get("/missing");
+        this.assertEquals(404, r.status);
+        let e = ((r.profile() as dict<string, any>)["exceptions"] as list<any>)[0] as dict<string, any>;
+        this.assertEquals("NotFoundError", e["class"]);
+        this.assertContains(e["message"] as string, "no such item");
+        this.assertTrue(e["handled"] as bool);
+    }
+
+    @test
+    func middlewareFailureIsRecorded(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.before(app, func(gebweb.Request request): any {
+            throw RuntimeError("middleware broke");
+        });
+        gebweb.useProfiler(app);
+        let r = gebweb.TestClient(app).get("/page");
+        this.assertEquals(500, r.status);
+        let e = ((r.profile() as dict<string, any>)["exceptions"] as list<any>)[0] as dict<string, any>;
+        this.assertEquals("RuntimeError", e["class"]);
+        this.assertEquals("middleware broke", e["message"]);
+        this.assertFalse(e["handled"] as bool);
+    }
+
+    @test
+    func uncaughtFailureIsStillStored(): void {
+        let client = gebweb.TestClient(this.profiled());
+        this.assertContains(this.errorOf(func(): void {
+            client.get("/boom");
+        }), "profiled failure");
+        string history = client.get("/_profiler?path=boom").text();
+        let found = re.match("href=\"/_profiler/([0-9a-f]+-[0-9]+)\"", history) as dict<string, any>;
+        let stored = json.parse(client.get("/_profiler/" + (found["groups"][1] as string) + ".json").text()) as dict<string, any>;
+        this.assertEquals(500, stored["status"]);
+        this.assertEquals(
+            "ValueError",
+            ((stored["exceptions"] as list<any>)[0] as dict<string, any>)["class"]
+        );
+    }
+
+    @test
+    func sessionPanelShowsMaskedDataAndFlashes(): void {
+        let sessions = session.memorySessionStore(3600);
+        let app = gebweb.app([SessionPages(sessions)], {"docs": false});
+        gebweb.useSession(app, sessions);
+        gebweb.useProfiler(app, {"enabled": true});
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        let login = client.get("/login").profile() as dict<string, any>;
+        let first = login["session"] as dict<string, any>;
+        this.assertTrue(first["active"] as bool);
+        this.assertEquals("ada", (first["data"] as dict<string, any>)["userName"]);
+        this.assertEquals("******", (first["data"] as dict<string, any>)["apiToken"]);
+        let notice = client.get("/notice").profile() as dict<string, any>;
+        let second = notice["session"] as dict<string, any>;
+        this.assertEquals({"success": ["Welcome back"]}, second["flashes"]);
+        string cookieName = second["cookie"] as string;
+        for (pair in (notice["request"] as dict<string, any>)["cookies"] as list<any>) {
+            if ((pair as dict<string, any>)["name"] == cookieName) {
+                this.assertEquals("******", (pair as dict<string, any>)["value"]);
+            }
+        }
+        this.assertFalse(json.stringify(notice).contains("s3cret-value"));
+    }
+}
+
+class ProfilerStorageTest extends EnvTest {
+    @test
+    func ringKeepsTheNewestProfilesOnly(): void {
+        let client = gebweb.TestClient(this.profiled({"keep": 3}));
+        list<string> tokens = [];
+        for (i in 0..<5) {
+            tokens.push(client.get("/items/${i}").header("X-Debug-Token") as string);
+        }
+        string history = client.get("/_profiler").text();
+        this.assertEquals(3, history.split("<tr><td><a href=").length() - 1);
+        for (i in 0..<2) {
+            this.assertFalse(history.contains(tokens[i]));
+            this.assertEquals(404, client.get("/_profiler/" + tokens[i]).status);
+        }
+        for (i in 2..<5) {
+            this.assertTrue(history.contains(tokens[i]));
+            this.assertEquals(200, client.get("/_profiler/" + tokens[i] + ".json").status);
+        }
+        this.assertTrue(history.indexOf(tokens[4]) < history.indexOf(tokens[2]));
+    }
+}
+
+class ProfilerAccessTest extends EnvTest {
+    func token(gebweb.GebwebApp app): string {
+        return gebweb.TestClient(app).get("/page").header("X-Debug-Token") as string;
+    }
+
+    @test
+    func historyDetailAndJsonRoutes(): void {
+        let client = gebweb.TestClient(this.profiled());
+        string page = client.get("/page").header("X-Debug-Token") as string;
+        client.post("/submit", {"a": 1});
+        let history = client.get("/_profiler");
+        this.assertEquals(200, history.status);
+        this.assertEquals("text/html; charset=utf-8", history.header("Content-Type"));
+        this.assertContains(history.text(), page);
+        this.assertFalse(client.get("/_profiler?method=post").text().contains(page));
+        this.assertTrue(client.get("/_profiler?status=2xx&path=/pa").text().contains(page));
+        this.assertFalse(client.get("/_profiler?status=404").text().contains(page));
+        let detail = client.get("/_profiler/" + page + "?panel=route");
+        this.assertEquals(200, detail.status);
+        this.assertContains(detail.text(), "ProfPages.page");
+        this.assertContains(detail.text(), "class=\"gpp-active\">route</a>");
+        let asJson = client.get("/_profiler/" + page + ".json");
+        this.assertEquals("application/json", asJson.header("Content-Type"));
+        this.assertEquals(page, (asJson.json() as dict<string, any>)["token"]);
+        this.assertEquals(404, client.get("/_profiler/ffffff-999").status);
+        this.assertEquals(404, client.get("/_profiler/not-a-token").status);
+        this.assertNull(history.header("X-Debug-Token"));
+        this.assertFalse(client.get("/_profiler").text().contains("/_profiler</td>"));
+    }
+
+    @test
+    func nonLoopbackClientsGetNotFound(): void {
+        let app = this.profiled();
+        string token = this.token(app);
+        let remote = gebweb.TestClient(app, {"clientIp": "10.1.2.3"});
+        for (path in ["/_profiler", "/_profiler/" + token, "/_profiler/" + token + ".json"]) {
+            this.assertEquals(404, remote.get(path as string).status);
+        }
+        this.assertEquals(200, gebweb.TestClient(app, {"clientIp": "::1"}).get("/_profiler").status);
+        this.assertEquals(200, remote.get("/_profiler/_assets/profiler.css").status);
+    }
+
+    @test
+    func allowIpsWidensAccess(): void {
+        let app = this.profiled({"allowIps": ["10.1.0.0/16"]});
+        this.assertEquals(
+            200,
+            gebweb.TestClient(app, {"clientIp": "10.1.2.3"}).get("/_profiler").status
+        );
+        this.assertEquals(
+            404,
+            gebweb.TestClient(app, {"clientIp": "10.2.0.1"}).get("/_profiler").status
+        );
+    }
+
+    @test
+    func tokenWidensAccessByHeaderOrQuery(): void {
+        let app = this.profiled({"token": "let-me-in"});
+        string token = this.token(app);
+        let remote = gebweb.TestClient(app, {"clientIp": "10.1.2.3"});
+        this.assertEquals(
+            200,
+            remote.request("GET", "/_profiler", null, {"X-Profiler-Token": "let-me-in"}).status
+        );
+        this.assertEquals(
+            404,
+            remote.request("GET", "/_profiler", null, {"X-Profiler-Token": "wrong"}).status
+        );
+        let viaQuery = remote.get("/_profiler?token=let-me-in");
+        this.assertEquals(200, viaQuery.status);
+        this.assertContains(viaQuery.text(), "/_profiler/" + token + "?token=let-me-in");
+        this.assertEquals(200, remote.get("/_profiler/" + token + ".json?token=let-me-in").status);
+        this.assertEquals(404, remote.get("/_profiler?token=nope").status);
+    }
+}
+
+class ProfilerCspTest extends EnvTest {
+    func barMarkup(string body): string {
+        int start = body.indexOf(
+            "<link rel=\"stylesheet\" href=\"/_profiler/_assets/profiler.css\""
+        );
+        this.assertTrue(start >= 0);
+        string rest = body.substring(start);
+        int end = rest.indexOf("</script>");
+        this.assertTrue(end > 0);
+        return rest.substring(0, end + 9);
+    }
+
+    func assertNoInlineCode(string markup): void {
+        this.assertFalse(markup.contains("<style"));
+        for (tag in re.findAll("<script[^>]*>", markup)) {
+            this.assertContains(tag as string, " src=");
+        }
+        this.assertFalse(re.test("\\sstyle=", markup));
+        this.assertFalse(re.test("\\son[a-z]+=", markup));
+    }
+
+    func nonce(testclient.TestResponse r): string {
+        let found = re.match("'nonce-([^']+)'", r.header("Content-Security-Policy") ?? "");
+        return found == null ? "" : (found as dict<string, any>)["groups"][1] as string;
+    }
+
+    @test
+    func barUsesTheBaselineNonceOnItsFiles(): void {
+        let r = gebweb.TestClient(this.profiled()).get("/page");
+        string nonce = this.nonce(r);
+        this.assertFalse(nonce.isEmpty());
+        string markup = this.barMarkup(r.text());
+        this.assertContains(
+            markup,
+            "<link rel=\"stylesheet\" href=\"/_profiler/_assets/profiler.css\" nonce=\"" + nonce + "\">"
+        );
+        this.assertContains(
+            markup,
+            "<script src=\"/_profiler/_assets/profiler.js\" defer nonce=\"" + nonce + "\"></script>"
+        );
+        this.assertNoInlineCode(markup);
+    }
+
+    @test
+    func barWorksOnANonceLessSecurityRoute(): void {
+        let r = gebweb.TestClient(this.profiled()).get("/strict");
+        this.assertEquals("", this.nonce(r));
+        this.assertContains(r.header("Content-Security-Policy") ?? "", "script-src 'self'");
+        string markup = this.barMarkup(r.text());
+        this.assertFalse(markup.contains("nonce="));
+        this.assertNoInlineCode(markup);
+    }
+
+    @test
+    func barWorksUnderANonceLessCustomCsp(): void {
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.useSecurity(app, {"csp": {"defaultSrc": ["'self'"]}});
+        gebweb.useProfiler(app, {"enabled": true});
+        let r = gebweb.TestClient(app).get("/page");
+        this.assertEquals("", this.nonce(r));
+        string markup = this.barMarkup(r.text());
+        this.assertFalse(markup.contains("nonce="));
+        this.assertNoInlineCode(markup);
+    }
+
+    @test
+    func assetRoutesServeTheBarCode(): void {
+        let client = gebweb.TestClient(this.profiled());
+        let css = client.get("/_profiler/_assets/profiler.css");
+        let js = client.get("/_profiler/_assets/profiler.js");
+        this.assertEquals(200, css.status);
+        this.assertEquals("text/css; charset=utf-8", css.header("Content-Type"));
+        this.assertContains(css.text(), "#gebweb-profiler-bar");
+        this.assertEquals(200, js.status);
+        this.assertEquals("text/javascript; charset=utf-8", js.header("Content-Type"));
+        this.assertContains(js.text(), "X-Debug-Token");
+        this.assertContains(js.text(), "htmx:afterRequest");
+        this.assertEquals(404, client.get("/_profiler/_assets/other.js").status);
+    }
+
+    @test
+    func barSkipsNonHtmlAndHtmxFragments(): void {
+        let client = gebweb.TestClient(this.profiled());
+        let data = client.get("/data");
+        this.assertEquals("{\"ok\":true}", data.text());
+        this.assertNotNull(data.header("X-Debug-Token"));
+        let fragment = client.request("GET", "/page", null, {"HX-Request": "true"});
+        this.assertEquals(PAGE, fragment.text());
+        this.assertNotNull(fragment.header("X-Debug-Token"));
+        let boosted = client.request("GET", "/page", null, {
+            "HX-Request": "true",
+            "HX-Boosted": "true",
+        });
+        this.assertContains(boosted.text(), "gebweb-profiler-bar");
+        this.assertFalse(
+            client.request("HEAD", "/page", null, {}).text().contains("gebweb-profiler-bar")
+        );
+    }
+
+    @test
+    func barOptionFalseKeepsPagesUnchanged(): void {
+        let r = gebweb.TestClient(this.profiled({"bar": false})).get("/page");
+        this.assertEquals(PAGE, r.text());
+        this.assertNotNull(r.profile());
+    }
+}
+
+class ProfilerConcurrencyTest extends EnvTest {
+    @tag("integration")
+    @test
+    func parallelRequestsKeepTheirOwnProfiles(): void {
+        let server = gebweb.listen(this.profiled(), "127.0.0.1:0", {});
+        let base = "http://${http.serverAddr(server)}";
+        list<any> tasks = [];
+        for (let int i = 0; i < 20; i++) {
+            let n = i;
+            tasks.push(async.run(func(): dict<string, any> {
+                let r = http.get(base + "/items/${n}?n=${n}");
+                let headers = r["headers"] as dict<string, any>;
+                string token = "";
+                for (name, value in headers) {
+                    if ((name as string).lower() == "x-debug-token") {
+                        token = value instanceof list ? (value as list<any>)[0] as string : value as string;
+                    }
+                }
+                return {"n": n, "token": token};
+            }));
+        }
+        list<dict<string, any>> results = [];
+        for (t in tasks) {
+            results.push(async.await(t) as dict<string, any>);
+        }
+        for (result in results) {
+            int n = result["n"] as int;
+            let fetched = http.get(base + "/_profiler/" + (result["token"] as string) + ".json");
+            let p = json.parse(fetched["body"] as string) as dict<string, any>;
+            this.assertEquals("/items/${n}", p["path"]);
+            this.assertEquals({"id": "${n}"}, (p["route"] as dict<string, any>)["params"]);
+            this.assertEquals(
+                [{"name": "n", "value": "${n}"}],
+                (p["request"] as dict<string, any>)["query"]
+            );
+            this.assertEquals([{"label": "item.load", "duration": 3}], p["timings"]);
+        }
+        http.close(server);
+    }
+}
+
+class ProfilerCapabilityTest extends EnvTest {
+    func devApp(dict<string, any> opts = {}): gebweb.GebwebApp {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.useProfiler(app, opts);
+        return app;
+    }
+
+    func otherSeq(string token): string {
+        int dash = token.lastIndexOf("-");
+        return token.substring(0, dash + 1) + (((token.substring(dash + 1) as int) + 1) as string);
+    }
+
+    @test
+    func tokenRandomPartIs32HexCharacters(): void {
+        string token = gebweb.TestClient(this.devApp()).get("/page").header("X-Debug-Token") ?? "";
+
+        this.assertTrue(re.test("^[0-9a-f]{32}-[0-9]+$", token));
+    }
+
+    @test
+    func devCapabilityOpensItsOwnProfileFromAnyAddress(): void {
+        let remote = gebweb.TestClient(this.devApp(), {"clientIp": "172.24.208.1"});
+        let page = remote.get("/page");
+        string link = page.header("X-Debug-Token-Link") ?? "";
+
+        let detail = remote.get(link);
+        let asJson = remote.get(link + ".json");
+        let panel = remote.get(link + "?panel=route");
+
+        this.assertEquals("/_profiler/" + (page.header("X-Debug-Token") ?? ""), link);
+        this.assertContains(page.text(), "gebweb-profiler-bar");
+        this.assertEquals(200, detail.status);
+        this.assertFalse(detail.text().contains("href=\"/_profiler\""));
+        this.assertContains(detail.text(), "<span>Gebweb profiler</span>");
+        this.assertEquals(200, asJson.status);
+        this.assertEquals("/page", (asJson.json() as dict<string, any>)["path"]);
+        this.assertEquals(200, panel.status);
+        this.assertContains(panel.text(), "ProfPages.page");
+    }
+
+    @test
+    func devCapabilityDoesNotOpenTheListOrUnheldProfiles(): void {
+        let app = this.devApp();
+        let remote = gebweb.TestClient(app, {"clientIp": "172.24.208.1"});
+        string token = remote.get("/page").header("X-Debug-Token") ?? "";
+        gebweb.TestClient(app).get("/data");
+        string tampered = (token.startsWith("0") ? "1" : "0") + token.substring(1);
+
+        let list = remote.get("/_profiler");
+        let neighbour = remote.get("/_profiler/" + this.otherSeq(token));
+        let forged = remote.get("/_profiler/" + tampered);
+        let forgedJson = remote.get("/_profiler/" + tampered + ".json");
+
+        this.assertEquals(404, list.status);
+        this.assertEquals(404, neighbour.status);
+        this.assertEquals(404, forged.status);
+        this.assertEquals(404, forgedJson.status);
+    }
+
+    @test
+    func loopbackDetailPageKeepsTheListLink(): void {
+        let client = gebweb.TestClient(this.devApp());
+        string link = client.get("/page").header("X-Debug-Token-Link") ?? "";
+
+        let detail = client.get(link);
+
+        this.assertContains(detail.text(), "<a href=\"/_profiler\">Gebweb profiler</a>");
+    }
+
+    @test
+    func barAssetsLoadForAnyAddress(): void {
+        let remote = gebweb.TestClient(this.devApp(), {"clientIp": "172.24.208.1"});
+
+        let css = remote.get("/_profiler/_assets/profiler.css");
+        let js = remote.get("/_profiler/_assets/profiler.js");
+
+        this.assertEquals(200, css.status);
+        this.assertEquals(200, js.status);
+    }
+}
+
+class ProfilerBarAccessOutsideDevTest extends EnvTest {
+    @test
+    func clientsThatCannotOpenProfilesGetNoBarOrLink(): void {
+        let remote = gebweb.TestClient(this.profiled(), {"clientIp": "172.24.208.1"});
+
+        let r = remote.get("/page");
+
+        this.assertEquals(PAGE, r.text());
+        this.assertNull(r.header("X-Debug-Token-Link"));
+        this.assertNotNull(r.header("X-Debug-Token"));
+        this.assertEquals(404, remote.get("/_profiler/" + (r.header("X-Debug-Token") ?? "")).status);
+    }
+
+    @test
+    func allowedClientsGetTheBarAndLink(): void {
+        let app = this.profiled({"allowIps": ["10.1.0.0/16"], "token": "let-me-in"});
+        let loopback = gebweb.TestClient(app);
+        let listed = gebweb.TestClient(app, {"clientIp": "10.1.2.3"});
+        let remote = gebweb.TestClient(app, {"clientIp": "172.24.208.1"});
+
+        list<testclient.TestResponse> responses = [
+            loopback.get("/page"),
+            listed.get("/page"),
+            remote.request("GET", "/page", null, {"X-Profiler-Token": "let-me-in"}),
+        ];
+
+        for (r in responses) {
+            let response = r as testclient.TestResponse;
+            this.assertContains(response.text(), "gebweb-profiler-bar");
+            this.assertEquals(
+                "/_profiler/" + (response.header("X-Debug-Token") ?? ""),
+                response.header("X-Debug-Token-Link")
+            );
+        }
+    }
+
+    @test
+    func aQueryTokenIsCarriedOnTheBarLinks(): void {
+        let remote = gebweb.TestClient(this.profiled({"token": "let-me-in"}), {
+            "clientIp": "172.24.208.1",
+        });
+
+        let r = remote.get("/page?token=let-me-in");
+        string token = r.header("X-Debug-Token") ?? "";
+
+        this.assertContains(r.text(), "href=\"/_profiler/" + token + "?token=let-me-in\"");
+        this.assertEquals(200, remote.get("/_profiler/" + token + "?token=let-me-in").status);
+    }
+}
+
+class ProfilerStaticFilesTest extends EnvTest {
+    func withFiles(): gebweb.GebwebApp {
+        let app = gebweb.app([ProfPages()], {"docs": false});
+        gebweb.useStaticAssets(app, "tests/fixtures/assets", {"dev": true});
+        gebweb.before(app, func(gebweb.Request request): any {
+            return request.path() == "/favicon.ico" ? gebweb.file("tests/fixtures/assets/app.css") : null;
+        });
+        gebweb.useProfiler(app, {"enabled": true});
+        return app;
+    }
+
+    @test
+    func staticAndPublicFilesAreNotProfiled(): void {
+        let client = gebweb.TestClient(this.withFiles());
+
+        let asset = client.get("/assets/app.css");
+        let missingAsset = client.get("/assets/none.css");
+        let favicon = client.get("/favicon.ico");
+        string history = client.get("/_profiler").text();
+
+        this.assertEquals(200, asset.status);
+        this.assertNull(asset.header("X-Debug-Token"));
+        this.assertNull(missingAsset.header("X-Debug-Token"));
+        this.assertEquals(200, favicon.status);
+        this.assertNull(favicon.header("X-Debug-Token"));
+        this.assertNull(favicon.profile());
+        this.assertFalse(history.contains("/assets/"));
+        this.assertFalse(history.contains("/favicon.ico"));
+        this.assertContains(history, "No profiles match.");
+    }
+
+    @test
+    func routeAndUnmatchedNotFoundsAreStillProfiled(): void {
+        let client = gebweb.TestClient(this.withFiles());
+
+        let routed = client.get("/missing");
+        let unmatched = client.get("/nowhere");
+        string history = client.get("/_profiler").text();
+
+        this.assertEquals(404, routed.status);
+        this.assertNotNull(routed.header("X-Debug-Token"));
+        this.assertEquals(404, unmatched.status);
+        this.assertNotNull(unmatched.header("X-Debug-Token"));
+        this.assertContains(history, "<td>/missing</td>");
+        this.assertContains(history, "<td>/nowhere</td>");
+    }
+
+    @test
+    func profilerPagesAreNotProfiled(): void {
+        let client = gebweb.TestClient(this.withFiles());
+        string link = client.get("/page").header("X-Debug-Token-Link") ?? "";
+
+        let detail = client.get(link);
+        let asset = client.get("/_profiler/_assets/profiler.js");
+        string history = client.get("/_profiler").text();
+
+        this.assertNull(detail.header("X-Debug-Token"));
+        this.assertNull(asset.header("X-Debug-Token"));
+        this.assertFalse(history.contains("<td>/_profiler"));
+    }
+}

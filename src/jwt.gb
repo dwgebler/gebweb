@@ -2,6 +2,7 @@ module gebweb.jwt;
 import crypt;
 import math;
 import time;
+import gebweb.csrf as csrfmod;
 
 func unixSeconds(): int {
     return math.floor(time.now() / 1000) as int;
@@ -20,6 +21,7 @@ export func issue(any key, dict<string, any> claims, int ttlSeconds, dict<string
     if (!supportedAlgorithm(alg)) {
         throw ValueError("jwt.issue: unsupported signing algorithm");
     }
+    requireStrongHmacKey("jwt.issue: key", key, [alg]);
     return crypt.jwtSign(body, key, opts);
 }
 
@@ -29,9 +31,15 @@ export func verify(any key, string token, dict<string, any> opts = {}): ?dict<st
 
 export func verifyAt(any key, string token, int nowSec, dict<string, any> opts = {}): ?dict<string, any> {
     validateOptions(opts);
+    requireStrongHmacKey("jwt.verify: key", key, (opts["allowedAlgs"] ?? []) as list<string>);
     int leeway = (opts["leewaySeconds"] ?? 0) as int;
-    dict<string, any> verifyOpts = opts.copy();
-    verifyOpts["now"] = nowSec;
+    /* The engine rejects unknown keys; the claim policy below stays in Gebweb. */
+    dict<string, any> verifyOpts = {"now": nowSec};
+    for (name in ["allowedAlgs", "leewaySeconds"]) {
+        if (opts.contains(name)) {
+            verifyOpts[name] = opts[name];
+        }
+    }
     let payload = crypt.jwtVerify(token, key, verifyOpts);
     if (!(payload instanceof dict)) {
         return null;
@@ -103,6 +111,20 @@ export func verifyAt(any key, string token, int nowSec, dict<string, any> opts =
 }
 
 export func validateOptions(dict<string, any> opts): void {
+    let accepted = [
+        "allowedAlgs",
+        "leewaySeconds",
+        "issuer",
+        "audience",
+        "requireExp",
+        "requiredClaims",
+        "maxAgeSeconds",
+    ];
+    for (name in opts.keys()) {
+        if (!accepted.contains(name)) {
+            throw ValueError('jwt.verify: unknown option "' + (name as string) + '"');
+        }
+    }
     int leeway = (opts["leewaySeconds"] ?? 0) as int;
     if (leeway < 0) {
         throw ValueError("jwt.verify: leewaySeconds must be nonnegative");
@@ -133,6 +155,40 @@ export func validateOptions(dict<string, any> opts): void {
         if (name.isEmpty()) {
             throw ValueError("jwt.verify: required claim names must not be empty");
         }
+    }
+}
+
+/**
+ * Applies the CSRF secret rule to a string key, and its byte form (32 bytes,
+ * 8 different values) to a bytes key, used for HS algorithms. A string in PEM form is an RS/ES/EdDSA
+ * key; an empty `algs` accepts any.
+ */
+export func requireStrongHmacKey(string subject, any key, list<string> algs): void {
+    bool hmac = algs.isEmpty();
+    for (alg in algs) {
+        if (alg.startsWith("HS")) {
+            hmac = true;
+        }
+    }
+    if (!hmac) {
+        return;
+    }
+    if (key instanceof bytes) {
+        bytes raw = key as bytes;
+        if (raw.length() < 32) {
+            throw ValueError("${subject} must be at least 32 bytes");
+        }
+        set<int> distinct = {};
+        for (int i = 0; i < raw.length() && distinct.length() < 8; i = i + 1) {
+            distinct.add(raw.get(i) as int);
+        }
+        if (distinct.length() < 8) {
+            throw ValueError("${subject} must contain at least 8 different byte values");
+        }
+        return;
+    }
+    if (key instanceof string && !(key as string).trim().startsWith("-----BEGIN")) {
+        csrfmod.requireStrongSecret(subject, key as string);
     }
 }
 

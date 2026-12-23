@@ -250,8 +250,8 @@ objects you intend to handle.
 ## Names and path safety
 
 Use forward-slash-separated relative names that the application controls.
-Built-in `put` and `get` reject an empty name, a leading `/`, a backslash, and
-any slash segment exactly `.` or `..`:
+Built-in `put` and `get` reject an empty name, a leading `/`, a backslash,
+and any slash segment exactly `.` or `..`:
 
 <!-- doctest:run -->
 ```gb
@@ -270,12 +270,24 @@ try {
 storage: name segment '..' is not allowed: ../outside.txt
 ```
 
-Local and S3 existence/delete operations perform the same validation. Memory
-existence/delete are direct key operations, and URL builders concatenate names
-without applying those path checks or URL-encoding the generated location.
-Validate keys at the application boundary instead of treating a successful
-`storageUrl` call as a path-validation check. Prefer simple URL-safe object
-names when exposing generated locations.
+Local storage `put` also rejects, on every operating system, names that a
+Windows host would misread: a control character, a colon, any of
+`< > | ? * "`, a segment ending in
+`.` or a space, and a segment that is a Windows device name (`CON`, `PRN`,
+`AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0` to `COM9`, `LPT0` to `LPT9`, and
+`COM` or `LPT` followed by a superscript 1, 2 or 3, in any case, with or
+without an extension, so `con.txt` is rejected too). Local `get`, `exists`
+and `delete` still reach a file already stored under such a name, and the
+memory and S3 backends accept these names, so a key such as
+`reports/2026-12-01T10:00:00.csv` works there.
+
+Local, S3 and memory existence/delete operations perform the same validation
+as `put` and `get` above. URL builders do not apply those path checks. Local storage URLs percent-encode each name segment, so
+`my docs/a#1.txt` becomes `/uploads/my%20docs/a%231.txt`; the memory and S3
+builders concatenate names as given. Validate keys at the application
+boundary instead of treating a successful `storageUrl` call as a
+path-validation check. Prefer simple URL-safe object names when exposing
+generated locations.
 
 Local storage also resolves symbolic links. A read, existence check or delete
 whose path resolves outside the root, and a write whose directory or existing

@@ -169,7 +169,7 @@ func TestLegacySecretsStdinRmAndGitignore(t *testing.T) {
 func TestGitignoreKeyAppendsOnlyWhenUncovered(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".gitignore")
-	if added, err := gitignoreKey(path, "config/secrets.key"); added || err != nil || fileExists(path) {
+	if added, err := gitignoreKey(path, "config/secrets.key"); !added || err != nil || readFile(t, path) != "config/secrets.key\n" {
 		t.Fatalf("no .gitignore: %v %v", added, err)
 	}
 	for _, tc := range []struct{ content, key string }{

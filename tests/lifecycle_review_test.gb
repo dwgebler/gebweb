@@ -78,9 +78,7 @@ class ResponseMarkerTest extends test.Test {
         gebweb.on(app, "request.response", func(events.Event event): void {
             let response = event.payload["response"] as http.Response;
             seen.push(response.status as string);
-            event.payload["response"] = replace
-                ? http.response({"status": 503, "headers": {}, "body": "replaced"})
-                : response.withHeader("X-Seen", "yes");
+            event.payload["response"] = replace ? http.response({"status": 503, "headers": {}, "body": "replaced"}) : response.withHeader("X-Seen", "yes");
         });
         return app;
     }
@@ -142,7 +140,9 @@ class LifecycleOnceTest extends test.Test {
                 throw RuntimeError("not yet");
             }
         });
-        this.assertThrows(func(): void { gebweb.listen(app, "127.0.0.1:0"); });
+        this.assertThrows(func(): void {
+            gebweb.listen(app, "127.0.0.1:0");
+        });
         gebweb.listen(app, "127.0.0.1:0");
         gebweb.shutdown(app, {"timeoutMs": 500});
         this.assertEquals(2, attempts);
@@ -220,7 +220,9 @@ class AuthObserverTest extends test.Test {
         gebweb.on(app, "auth.authenticated", func(events.Event event): void {
             throw gebweb.forbidden("observer");
         });
-        gebweb.TestClient(app).request("GET", "/me", null, {"X-Identity": "trusted"}).assertStatus(200);
+        gebweb.TestClient(app).request("GET", "/me", null, {"X-Identity": "trusted"}).assertStatus(
+            200
+        );
     }
 }
 
@@ -231,9 +233,15 @@ class ListenerFreezeTest extends test.Test {
         int id = gebweb.on(app, "custom", func(events.Event event): void {});
         gebweb.listen(app, "127.0.0.1:0");
         try {
-            this.assertThrows(func(): void { gebweb.on(app, "custom", func(events.Event event): void {}); });
-            this.assertThrows(func(): void { gebweb.off(app, id); });
-            this.assertThrows(func(): void { gebweb.registerEventSubscribers(app, []); });
+            this.assertThrows(func(): void {
+                gebweb.on(app, "custom", func(events.Event event): void {});
+            });
+            this.assertThrows(func(): void {
+                gebweb.off(app, id);
+            });
+            this.assertThrows(func(): void {
+                gebweb.registerEventSubscribers(app, []);
+            });
             gebweb.publish(app, "custom", {});
         } finally {
             gebweb.shutdown(app, {"timeoutMs": 500});
@@ -245,7 +253,9 @@ class ListenerFreezeTest extends test.Test {
         let app = gebweb.app([], {"docs": true});
         gebweb.listen(app, "127.0.0.1:0");
         try {
-            this.assertThrows(func(): void { gebweb.on(app, "late", func(events.Event event): void {}); });
+            this.assertThrows(func(): void {
+                gebweb.on(app, "late", func(events.Event event): void {});
+            });
         } finally {
             gebweb.shutdown(app, {"timeoutMs": 500});
         }
@@ -259,18 +269,21 @@ class IdentityEdgeTest extends test.Test {
         try {
             let store = session.fileSessionStore(directory, 60, "app_sid");
             let app = gebweb.app([SecureController()], {"docs": true});
-            gebweb.useAuth(app, ext.ExtensionUser, [
-                gebweb.sessionAuthenticator(store, func(dict<string, any> data): ?ext.ExtensionUser {
-                    return ext.ExtensionUser(data["id"] as string);
-                }),
-            ]);
+            gebweb.useAuth(app, ext.ExtensionUser, [gebweb.sessionAuthenticator(store, func(dict<string, any> data): ?ext.ExtensionUser {
+                return ext.ExtensionUser(data["id"] as string);
+            })]);
             let saved = store.save({}, {"id": "browser"}, {"path": "/"}) as dict<string, any>;
             string cookie = ((saved["headers"] as dict<string, any>)["Set-Cookie"] as string).split(";")[0] as string;
             let client = gebweb.TestClient(app);
             client.request("GET", "/me", null, {"Cookie": cookie}).assertStatus(200);
-            client.request("GET", "/me", null, {"Cookie": "geb_sid=" + cookie.split("=")[1]}).assertStatus(401);
+            client.request("GET", "/me", null, {"Cookie": "geb_sid=" + cookie.split("=")[1]}).assertStatus(
+                401
+            );
             let spec = client.get("/openapi.json").json() as dict<string, any>;
-            this.assertEquals("app_sid", spec["components"]["securitySchemes"]["cookieAuth"]["name"]);
+            this.assertEquals(
+                "app_sid",
+                spec["components"]["securitySchemes"]["cookieAuth"]["name"]
+            );
         } finally {
             io.remove(directory);
         }
@@ -281,11 +294,17 @@ class IdentityEdgeTest extends test.Test {
         string directory = io.tempDir("gebweb-cookie-doc-*");
         try {
             let app = gebweb.app([SecureController()], {"docs": true});
-            gebweb.useSessionAuth(app, session.fileSessionStore(directory, 60, "app_sid"), ext.ExtensionUser, func(dict<string, any> data): ?ext.ExtensionUser {
-                return null;
-            });
+            gebweb.useSessionAuth(
+                app,
+                session.fileSessionStore(directory, 60, "app_sid"),
+                ext.ExtensionUser,
+                func(dict<string, any> data): ?ext.ExtensionUser { return null; }
+            );
             let spec = gebweb.TestClient(app).get("/openapi.json").json() as dict<string, any>;
-            this.assertEquals("app_sid", spec["components"]["securitySchemes"]["cookieAuth"]["name"]);
+            this.assertEquals(
+                "app_sid",
+                spec["components"]["securitySchemes"]["cookieAuth"]["name"]
+            );
         } finally {
             io.remove(directory);
         }
@@ -312,9 +331,11 @@ class IdentityEdgeTest extends test.Test {
     @test
     func interfaceUserTypeIsInjectedAcrossModules(): void {
         let app = gebweb.app([PrincipalController()], {"docs": true});
-        gebweb.useAuthenticator(app, ext.Principal, func(gebweb.Request request): ?any {
-            return ext.PrincipalUser("cross");
-        });
+        gebweb.useAuthenticator(
+            app,
+            ext.Principal,
+            func(gebweb.Request request): ?any { return ext.PrincipalUser("cross"); }
+        );
         let response = gebweb.TestClient(app).get("/imported");
         response.assertStatus(200);
         this.assertEquals("cross", response.json());
@@ -323,9 +344,11 @@ class IdentityEdgeTest extends test.Test {
     @test
     func interfaceUserTypeIsInjectedInTheSameModule(): void {
         let app = gebweb.app([LocalPrincipalController()], {"docs": true});
-        gebweb.useAuthenticator(app, LocalPrincipal, func(gebweb.Request request): ?any {
-            return LocalPrincipalUser();
-        });
+        gebweb.useAuthenticator(
+            app,
+            LocalPrincipal,
+            func(gebweb.Request request): ?any { return LocalPrincipalUser(); }
+        );
         let response = gebweb.TestClient(app).get("/local");
         response.assertStatus(200);
         this.assertEquals("local", response.json());

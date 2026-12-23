@@ -64,8 +64,7 @@ func waitFor(callable condition, int timeoutMs = 5000): bool {
 }
 
 class QuietSink implements log.LogInterface {
-    func handle(string level, string message, dict<string, any> fields): void {
-    }
+    func handle(string level, string message, dict<string, any> fields): void {}
 }
 
 func quiet(gebweb.GebwebApp app): void {
@@ -221,7 +220,10 @@ class BroadcastBackplaneTest extends test.Test {
         peer.join(inbox);
         hub.broadcast("one");
         this.assertEquals(1, recording.published.get("news"));
-        this.assertEquals(["one"], (func(): list<string> { peer.close(); return inbox.messages(); })());
+        this.assertEquals(["one"], (func(): list<string> {
+            peer.close();
+            return inbox.messages();
+        })());
 
         let logged = store.Store();
         let failing = gebweb.newHub({
@@ -240,12 +242,22 @@ class BroadcastBackplaneTest extends test.Test {
 
     @test
     func newHubValidatesBackplaneOptions(): void {
-        this.assertThrows(func(): void { gebweb.newHub({"backplane": "redis"}); });
-        this.assertThrows(func(): void { gebweb.newHub({"channel": ""}); });
-        this.assertThrows(func(): void { gebweb.newHub({"instanceId": ""}); });
-        this.assertThrows(func(): void { gebweb.messagingBackplane("not a topic"); });
+        this.assertThrows(func(): void {
+            gebweb.newHub({"backplane": "redis"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.newHub({"channel": ""});
+        });
+        this.assertThrows(func(): void {
+            gebweb.newHub({"instanceId": ""});
+        });
+        this.assertThrows(func(): void {
+            gebweb.messagingBackplane("not a topic");
+        });
         let broker = donor.LoopbackBroker();
-        this.assertThrows(func(): void { gebweb.messagingBackplane(broker.topic(), {"restartDelayMs": 0}); });
+        this.assertThrows(func(): void {
+            gebweb.messagingBackplane(broker.topic(), {"restartDelayMs": 0});
+        });
     }
 
     @test
@@ -277,7 +289,13 @@ class BroadcastBackplaneTest extends test.Test {
 
         a.broadcast("hello");
         a.withChannel("room").broadcast("room only");
-        this.assertTrue(waitFor(func(): bool { return onB.messages().length() == 1 && onRoom.messages().length() == 1; }));
+        this.assertTrue(
+            waitFor(
+                func(): bool {
+                    return onB.messages().length() == 1 && onRoom.messages().length() == 1;
+                }
+            )
+        );
         b.broadcast("back");
         this.assertTrue(waitFor(func(): bool { return onA.messages().length() == 2; }));
 
@@ -294,7 +312,9 @@ class BroadcastBackplaneTest extends test.Test {
             this.assertEquals(true, topicA.state.get("managed"));
         }
         this.assertEquals(true, topicA.state.get("closed"));
-        this.assertThrows(func(): void { bpA.publish("x", "y"); });
+        this.assertThrows(func(): void {
+            bpA.publish("x", "y");
+        });
     }
 
     @tag("integration")
@@ -305,7 +325,12 @@ class BroadcastBackplaneTest extends test.Test {
             this.skip("set GEBLANG_JOBS_AMQP_URL to run against RabbitMQ");
             return;
         }
-        dict<string, any> topic = {"driver": "rabbitmq", "url": url, "topic": "gebweb-bp-" + secrets.randomHex(6), "durable": false};
+        dict<string, any> topic = {
+            "driver": "rabbitmq",
+            "url": url,
+            "topic": "gebweb-bp-" + secrets.randomHex(6),
+            "durable": false,
+        };
         let bpA = gebweb.messagingBackplane(topic);
         let bpB = gebweb.messagingBackplane(topic);
         let a = gebweb.newHub({"backplane": bpA, "instanceId": "a"});
@@ -340,14 +365,21 @@ class UseBroadcastTest extends test.Test {
         this.assertTrue(hub == gebweb.broadcastHub(app));
         this.assertNull(hub.backplane);
         this.assertEquals("gebweb.broadcast", hub.channel);
-        this.assertThrows(func(): void { gebweb.useBroadcast(app); });
+        this.assertThrows(func(): void {
+            gebweb.useBroadcast(app);
+        });
     }
 
     @test
     func codeOptionsConfigureTheSharedHub(): void {
         let bp = gebweb.memoryBackplane();
         let app = gebweb.app([], {"docs": false});
-        gebweb.useBroadcast(app, {"backplane": bp, "channel": "chat", "instanceId": "web-1", "queueSize": 8});
+        gebweb.useBroadcast(app, {
+            "backplane": bp,
+            "channel": "chat",
+            "instanceId": "web-1",
+            "queueSize": 8,
+        });
         let hub = gebweb.broadcastHub(app);
         this.assertTrue(hub.backplane == bp);
         this.assertEquals("chat", hub.channel);
@@ -364,16 +396,16 @@ class UseBroadcastTest extends test.Test {
 
     @test
     func servicesYamlConfiguresTheHubAndOptionsReplaceIt(): void {
-        string yaml = "parameters:\n" +
-            "  node.name: node-7\n" +
-            "services:\n" +
-            "  app.backplane:\n" +
-            "    class: RecordingBackplane\n" +
-            "broadcast:\n" +
-            "  backplane: \"@app.backplane\"\n" +
-            "  channel: events\n" +
-            "  instanceId: \"%node.name%\"\n" +
-            "  queueSize: 4\n";
+        string yaml = "parameters:\n"
+            + "  node.name: node-7\n"
+            + "services:\n"
+            + "  app.backplane:\n"
+            + "    class: RecordingBackplane\n"
+            + "broadcast:\n"
+            + "  backplane: \"@app.backplane\"\n"
+            + "  channel: events\n"
+            + "  instanceId: \"%node.name%\"\n"
+            + "  queueSize: 4\n";
         let app = appWithYaml(yaml);
         gebweb.useBroadcast(app);
         let hub = gebweb.broadcastHub(app);
@@ -397,15 +429,13 @@ class UseBroadcastTest extends test.Test {
         gebweb.useBroadcast(memoryApp);
         this.assertTrue(gebweb.broadcastHub(memoryApp).backplane instanceof gebweb.MemoryBackplane);
 
-        let messagingApp = appWithYaml(
-            "services:\n" +
-            "  app.topic:\n" +
-            "    class: LoopbackTopic\n" +
-            "broadcast:\n" +
-            "  backplane: messaging\n" +
-            "  topic: \"@app.topic\"\n" +
-            "  restartDelayMs: 5\n"
-        );
+        let messagingApp = appWithYaml("services:\n"
+            + "  app.topic:\n"
+            + "    class: LoopbackTopic\n"
+            + "broadcast:\n"
+            + "  backplane: messaging\n"
+            + "  topic: \"@app.topic\"\n"
+            + "  restartDelayMs: 5\n");
         quiet(messagingApp);
         gebweb.useBroadcast(messagingApp);
         let hub = gebweb.broadcastHub(messagingApp);
@@ -418,11 +448,21 @@ class UseBroadcastTest extends test.Test {
 
     @test
     func invalidConfigurationIsRejected(): void {
-        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "redis"}); });
-        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "messaging"}); });
-        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "@missing"}); });
-        this.assertThrows(func(): void { gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"chanel": "typo"}); });
-        this.assertThrows(func(): void { appWithYaml("broadcast: memory\n"); });
+        this.assertThrows(func(): void {
+            gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "redis"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "messaging"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"backplane": "@missing"});
+        });
+        this.assertThrows(func(): void {
+            gebweb.useBroadcast(gebweb.app([], {"docs": false}), {"chanel": "typo"});
+        });
+        this.assertThrows(func(): void {
+            appWithYaml("broadcast: memory\n");
+        });
     }
 
     @test

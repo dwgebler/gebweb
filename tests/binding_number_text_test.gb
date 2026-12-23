@@ -1,0 +1,176 @@
+/**
+ * @title Path, query, header and form numbers are plain decimal text
+ * @summary `int` takes an optional sign and digits; `float` and `decimal` also
+ * take a fraction and an exponent. Hex, `_` separators, `inf` and `NaN` are a
+ * 400 naming the value, as is an int longer than the engine allows.
+ */
+import test;
+import http;
+import gebweb;
+
+enum Level: int {
+    Low = 1,
+    High = 2
+}
+
+class Reading {
+    int count;
+    float ratio;
+}
+
+class NumberTextController {
+    @Get("/int/{n}")
+    func whole(int n): string {
+        return "${n}";
+    }
+
+    @Get("/float")
+    func real(float x): string {
+        return "${x}";
+    }
+
+    @Get("/decimal")
+    func exact(@Header("X-Amount") decimal amount): string {
+        return "${amount}";
+    }
+
+    @Get("/level")
+    func level(Level level): string {
+        return "${level}";
+    }
+
+    @Post("/reading")
+    func reading(Reading r): string {
+        return "${r.count} ${r.ratio}";
+    }
+
+    @Get("/raw")
+    func raw(gebweb.Request req): string {
+        return "${req.queryInt("n")}";
+    }
+}
+
+func client(): gebweb.TestClient {
+    return gebweb.TestClient(gebweb.app([NumberTextController()], {"docs": false}));
+}
+
+func outcome(any response): string {
+    return response.status == 200 ? "${response.json()}" : "${response.status} ${response.json()["detail"]}";
+}
+
+class BindingNumberTextTest extends test.Test {
+    @test
+    func intAcceptsSignAndDigitsOnly(): void {
+        let c = client();
+        list<string> seen = [];
+
+        for (text in ["42", "-42", "+42", "007", "0x1f", "1_000", "0o7", "0b1", "1e3", "4.0"]) {
+            seen.push(outcome(c.get("/int/" + text)));
+        }
+
+        this.assertEquals(
+            [
+                "42",
+                "-42",
+                "42",
+                "7",
+                "400 path parameter 'n' expects int, got '0x1f'",
+                "400 path parameter 'n' expects int, got '1_000'",
+                "400 path parameter 'n' expects int, got '0o7'",
+                "400 path parameter 'n' expects int, got '0b1'",
+                "400 path parameter 'n' expects int, got '1e3'",
+                "400 path parameter 'n' expects int, got '4.0'",
+            ],
+            seen
+        );
+    }
+
+    @test
+    func intLongerThanTheEngineAllowsIsA400(): void {
+        string digits = "9".repeat(10001);
+
+        let r = client().get("/int/" + digits);
+
+        this.assertEquals(400, r.status);
+        this.assertEquals("path parameter 'n' expects int, got '${digits}'", r.json()["detail"]);
+    }
+
+    @test
+    func floatAcceptsDecimalTextAndExponents(): void {
+        let c = client();
+        list<string> seen = [];
+
+        for (text in ["2.5", "-2.5e3", ".5", "5.", "1E2", "inf", "-Infinity", "NaN", "0x1p3", "1_0.5", "1e400"]) {
+            seen.push(outcome(c.get("/float?x=" + text)));
+        }
+
+        this.assertEquals(
+            [
+                "2.5",
+                "-2500",
+                "0.5",
+                "5",
+                "100",
+                "400 query parameter 'x' expects float, got 'inf'",
+                "400 query parameter 'x' expects float, got '-Infinity'",
+                "400 query parameter 'x' expects float, got 'NaN'",
+                "400 query parameter 'x' expects float, got '0x1p3'",
+                "400 query parameter 'x' expects float, got '1_0.5'",
+                "400 query parameter 'x' expects float, got '1e400'",
+            ],
+            seen
+        );
+    }
+
+    @test
+    func decimalRefusesSeparators(): void {
+        let c = client();
+
+        let plain = c.request("GET", "/decimal", null, {"X-Amount": "19.99"});
+        let separated = c.request("GET", "/decimal", null, {"X-Amount": "1_9.99"});
+
+        this.assertEquals("19.99", plain.json());
+        this.assertEquals(400, separated.status);
+        this.assertEquals(
+            "header 'X-Amount' expects decimal, got '1_9.99'",
+            separated.json()["detail"]
+        );
+    }
+
+    @test
+    func intEnumFormFieldAndQueryIntUseTheSameRule(): void {
+        let c = client();
+
+        let level = c.get("/level?level=0x2");
+        let form = c.form("/reading", {"count": "1_0", "ratio": "0.5"});
+        let raw = c.get("/raw?n=0x10");
+        let rawOk = c.get("/raw?n=16");
+
+        this.assertEquals(
+            "400 query parameter 'level' expects one of 1, 2, got '0x2'",
+            outcome(level)
+        );
+        this.assertEquals("400 form field 'count' expects int, got '1_0'", outcome(form));
+        this.assertEquals("400 query parameter 'n' expects int, got '0x10'", outcome(raw));
+        this.assertEquals("16", rawOk.json());
+    }
+
+    @test
+    func servedHexPathValueIsA400(): void {
+        let server = gebweb.listen(
+            gebweb.app([NumberTextController()], {"docs": false}),
+            "127.0.0.1:0"
+        );
+        try {
+            string base = "http://" + http.serverAddr(server);
+
+            let hex = http.request(base + "/int/0x10").send();
+            let plain = http.request(base + "/int/16").send();
+
+            this.assertEquals(400, hex.status());
+            this.assertEquals("\"16\"", plain.text());
+        } finally {
+            http.close(server);
+        }
+    }
+}

@@ -1,0 +1,164 @@
+/**
+ * @title Health probe messages by environment
+ * @summary Outside dev and test, /healthz and /readyz report each check's
+ * name, status and duration but no message or details; failing messages and
+ * details go to the log.
+ */
+import test;
+import gebweb;
+import json;
+import sys;
+import fixtures.log_capture as logcap;
+import gebweb.testclient as tc;
+
+class LeakyProbes {
+    @HealthCheck(name: "db", kind: "readiness")
+    func db(): gebweb.ProbeResult {
+        throw RuntimeError("dial postgres://admin:hunter2@db.internal/app refused");
+    }
+
+    @HealthCheck(name: "cache", kind: "readiness")
+    func cache(): gebweb.ProbeResult {
+        return gebweb.failing("redis://:s3cret@cache.internal refused");
+    }
+
+    @HealthCheck(name: "version", kind: "readiness")
+    func version(): gebweb.ProbeResult {
+        return gebweb.passing("pg 16.1");
+    }
+
+    @HealthCheck(name: "replica", kind: "readiness")
+    func replica(): gebweb.ProbeResult {
+        return gebweb.ProbeResult(false, "", {"dsn": "postgres://ro:replpass@replica/app"});
+    }
+
+    @HealthCheck(name: "queue", kind: "readiness")
+    func queue(): gebweb.ProbeResult {
+        return gebweb.ProbeResult(true, "", {"broker": "amqp://guest:brokerpass@mq"});
+    }
+
+    @HealthCheck(name: "memory", kind: "liveness")
+    func memory(): gebweb.ProbeResult {
+        return gebweb.failing("token=abc123 heap exhausted");
+    }
+}
+
+func appIn(string env, logcap.Capture capture): gebweb.GebwebApp {
+    sys.setenv("GEBWEB_ENV", env);
+    let app = gebweb.app([], {"docs": false});
+    gebweb.useLogger(app, capture.handle);
+    gebweb.useHealth(app, [LeakyProbes()]);
+    sys.setenv("GEBWEB_ENV", "");
+    return app;
+}
+
+func checksOf(tc.TestResponse r): dict<string, any> {
+    return (json.parse(r.body as string) as dict<string, any>)["checks"] as dict<string, any>;
+}
+
+class HealthMessageTest extends test.Test {
+    @test
+    func productionReadinessHidesMessagesAndKeepsNameStatusAndDuration(): void {
+        for (env in ["", "prod", "staging"]) {
+            let capture = logcap.Capture();
+            let client = gebweb.TestClient(appIn(env as string, capture));
+
+            let r = client.get("/readyz");
+
+            this.assertEquals(503, r.status);
+            this.assertFalse((r.body as string).contains("hunter2"));
+            this.assertFalse((r.body as string).contains("s3cret"));
+            this.assertFalse((r.body as string).contains("pg 16.1"));
+            let checks = checksOf(r);
+            for (name in ["db", "cache", "version"]) {
+                let entry = checks[name as string] as dict<string, any>;
+                this.assertFalse(entry.contains("message"));
+                this.assertTrue(entry.contains("duration_ms"));
+            }
+            this.assertEquals("fail", (checks["db"] as dict<string, any>)["status"]);
+            this.assertEquals("ok", (checks["version"] as dict<string, any>)["status"]);
+        }
+    }
+
+    @test
+    func productionLivenessHidesMessages(): void {
+        let capture = logcap.Capture();
+        let client = gebweb.TestClient(appIn("prod", capture));
+
+        let r = client.get("/healthz");
+
+        this.assertEquals(503, r.status);
+        this.assertFalse((r.body as string).contains("abc123"));
+        this.assertFalse((checksOf(r)["memory"] as dict<string, any>).contains("message"));
+    }
+
+    @test
+    func hiddenFailureMessagesAreLoggedAtWarn(): void {
+        let capture = logcap.Capture();
+        let client = gebweb.TestClient(appIn("prod", capture));
+
+        client.get("/readyz");
+
+        string db = "health check db failed: dial postgres://admin:hunter2@db.internal/app refused";
+        string cache = "health check cache failed: redis://:s3cret@cache.internal refused";
+        this.assertEquals("warn", capture.levelOf(db));
+        this.assertEquals("warn", capture.levelOf(cache));
+        this.assertFalse(capture.messages().contains("health check version failed: pg 16.1"));
+    }
+
+    @test
+    func productionHidesDetails(): void {
+        for (env in ["", "prod"]) {
+            let capture = logcap.Capture();
+            let client = gebweb.TestClient(appIn(env as string, capture));
+
+            let r = client.get("/readyz");
+
+            this.assertFalse((r.body as string).contains("replpass"));
+            this.assertFalse((r.body as string).contains("brokerpass"));
+            let checks = checksOf(r);
+            this.assertFalse((checks["replica"] as dict<string, any>).contains("details"));
+            this.assertFalse((checks["queue"] as dict<string, any>).contains("details"));
+            this.assertEquals("fail", (checks["replica"] as dict<string, any>)["status"]);
+            this.assertEquals("ok", (checks["queue"] as dict<string, any>)["status"]);
+        }
+    }
+
+    @test
+    func hiddenFailureDetailsAreLoggedWithTheMessage(): void {
+        let capture = logcap.Capture();
+        let client = gebweb.TestClient(appIn("prod", capture));
+
+        client.get("/readyz");
+
+        dict<string, any> found = {};
+        for (entry in capture.entries()) {
+            if (entry["message"] == "health check replica failed") {
+                found = entry;
+            }
+        }
+        this.assertEquals("warn", found["level"]);
+        this.assertTrue(json.stringify(found).contains("replpass"));
+        this.assertFalse(json.stringify(capture.entries()).contains("brokerpass"));
+    }
+
+    @test
+    func devAndTestKeepMessages(): void {
+        for (env in ["dev", "development", "test"]) {
+            let capture = logcap.Capture();
+            let client = gebweb.TestClient(appIn(env as string, capture));
+
+            let checks = checksOf(client.get("/readyz"));
+
+            this.assertTrue(
+                ((checks["db"] as dict<string, any>)["message"] as string).contains("hunter2")
+            );
+            this.assertEquals("pg 16.1", (checks["version"] as dict<string, any>)["message"]);
+            this.assertEquals(
+                "postgres://ro:replpass@replica/app",
+                ((checks["replica"] as dict<string, any>)["details"] as dict<string, any>)["dsn"]
+            );
+            this.assertEquals(0, capture.messages().length());
+        }
+    }
+}

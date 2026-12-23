@@ -245,7 +245,7 @@ func isRegistered(list<dict<string, any>> existing, string method, string path):
 
 export func buildRoutes(any app, ResourceInfo info, callable repoLookup, validation.AssertionRegistry assertions, list<dict<string, any>> existing): list<dict<string, any>> {
     string base = info.path;
-    string idPath = base + "/{id}";
+    string idPath = deco.joinRoutePath([base, "/{id}"]);
     list<dict<string, any>> routes = [];
 
     if (operationEnabled(info.operations, "LIST") && !isRegistered(existing, "GET", base)) {
@@ -269,11 +269,7 @@ export func buildRoutes(any app, ResourceInfo info, callable repoLookup, validat
     return routes;
 }
 
-/* Default group lists when the @ApiResource options don't override
- * them. Writes accept a narrower input set ("write") than reads
- * expose ("read"). Fields with no `@Groups` decorator are always
- * visible (no filter applied), so resource classes opt in to
- * filtering by adding the decorator on the sensitive fields. */
+/* Default group lists when the @ApiResource options don't override them. */
 let defaultReadGroups = ["read"];
 let defaultWriteGroups = ["write"];
 
@@ -384,7 +380,7 @@ func visibleFieldNames(ResourceInfo info): list<string> {
     let reads = resourceReadGroups(info);
     list<string> out = [];
     for (field in serialization.fields(info.entityClass)) {
-        if (serialization.fieldVisible(field, reads)) {
+        if (serialization.fieldVisible(field, reads, info.entityClass)) {
             out.push(field["name"] as string);
         }
     }
@@ -642,15 +638,6 @@ func readIdParam(dict<string, any> request): string {
     return params["id"] as string;
 }
 
-func readEntity(dict<string, any> request, any entityClass): any {
-    let body = readJsonBody(request);
-    try {
-        return json.parseAs(body, entityClass);
-    } catch (Error e) {
-        throw errors.BadRequestError("invalid JSON body: " + e.message);
-    }
-}
-
 func readJsonBody(dict<string, any> request): string {
     let raw = request["body"] ?? "";
     if (raw instanceof string) {
@@ -672,7 +659,7 @@ func readJsonBodyAsDict(dict<string, any> request): dict<string, any> {
     if (raw instanceof dict) {
         return raw as dict<string, any>;
     }
-    let parsed = json.parse(readJsonBody(request));
+    let parsed = reqmod.parseBodyJson(request, readJsonBody(request));
     if (parsed instanceof dict) {
         return parsed as dict<string, any>;
     }

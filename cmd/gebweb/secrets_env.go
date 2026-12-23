@@ -151,7 +151,7 @@ func environValues() map[string]string {
 	return values
 }
 
-// reportGitignore adds keyPath to the project's .gitignore unless a pattern already covers it.
+// reportGitignore adds keyPath to the project's .gitignore, creating it, unless a pattern already covers it.
 func reportGitignore(keyPath string) {
 	added, err := gitignoreKey(".gitignore", keyPath)
 	switch {
@@ -165,16 +165,13 @@ func reportGitignore(keyPath string) {
 }
 
 func gitignoreKey(gitignore, keyPath string) (bool, error) {
-	raw, err := os.ReadFile(gitignore)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
 	target := filepath.ToSlash(filepath.Clean(keyPath))
 	if filepath.IsAbs(keyPath) || strings.HasPrefix(target, "../") {
 		return false, nil
+	}
+	raw, err := os.ReadFile(gitignore)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
 	}
 	text := string(raw)
 	if gitignoreCovers(text, target) {

@@ -1,0 +1,119 @@
+/**
+ * @title @Body classes that construct themselves
+ * @summary When a constructor or a static `__deserialize` rejects part of an
+ * `@Body` collection, the 400 detail names the deepest element that fails,
+ * not the outermost element.
+ */
+import json;
+import test;
+import gebweb;
+
+class Holder {
+    string name;
+
+    func Holder(string name) {
+        if (name.isEmpty()) {
+            throw ValueError("name is required");
+        }
+        this.name = name;
+    }
+}
+
+class Span {
+    int lo = 0;
+    int hi = 0;
+
+    static func __deserialize(dict<string, any> data): Span {
+        let span = Span();
+        span.lo = data["lo"] as int;
+        span.hi = data["hi"] as int;
+        if (span.lo > span.hi) {
+            throw ValueError("lo must not exceed hi");
+        }
+        return span;
+    }
+}
+
+class Wrap {
+    string label = "";
+    ?Holder holder = null;
+    list<Holder> holders = [];
+    dict<string, Holder> named = {};
+    ?Span span = null;
+    ?Wrap child = null;
+}
+
+@Controller("/")
+class ConstructionController {
+    @Post("wraps")
+    func wraps(@Body list<Wrap> body): int {
+        return body.length();
+    }
+
+    @Post("spans")
+    func spans(@Body list<Span> body): int {
+        return body.length();
+    }
+}
+
+class BodyCustomConstructionTest extends test.Test {
+    func detail(string path, string body): string {
+        let client = gebweb.TestClient(gebweb.app([ConstructionController], {"docs": false}));
+        let response = client.request("POST", path, body, {"Content-Type": "application/json"});
+        if (response.status != 400) {
+            throw ValueError("expected 400, got ${response.status}: ${response.body}");
+        }
+        return (json.parse(response.body) as dict<string, any>)["detail"] as string;
+    }
+
+    @test
+    func aThrowingConstructorIsNamedAtItsOwnElement(): void {
+        list<string> details = [
+            this.detail("/wraps", "[{\"holder\": {\"name\": \"\"}}]"),
+            this.detail("/wraps", "[{\"holders\": [{\"name\": \"a\"}, {\"name\": \"\"}]}]"),
+            this.detail("/wraps", "[{\"named\": {\"x\": {\"name\": \"\"}}}]"),
+            this.detail("/wraps", "[{}, {\"child\": {\"child\": {\"holder\": {\"name\": \"\"}}}}]"),
+        ];
+
+        this.assertEquals(
+            [
+                "request body must be list<Wrap>: [0].holder is invalid: name is required",
+                "request body must be list<Wrap>: [0].holders[1] is invalid: name is required",
+                "request body must be list<Wrap>: [0].named.x is invalid: name is required",
+                "request body must be list<Wrap>: [1].child.child.holder is invalid: name is required",
+            ],
+            details
+        );
+    }
+
+    @test
+    func aDeserializeHookIsNamedAtItsOwnElement(): void {
+        list<string> details = [
+            this.detail("/wraps", "[{\"span\": {\"lo\": 5, \"hi\": 1}}]"),
+            this.detail("/wraps", "[{\"child\": {\"span\": {\"lo\": 5, \"hi\": 1}}}]"),
+            this.detail("/spans", "[{\"lo\": 1, \"hi\": 2}, {\"lo\": 5, \"hi\": 1}]"),
+        ];
+
+        this.assertEquals(
+            [
+                "request body must be list<Wrap>: [0].span is invalid: lo must not exceed hi",
+                "request body must be list<Wrap>: [0].child.span is invalid: lo must not exceed hi",
+                "request body must be list<Span>: [1] is invalid: lo must not exceed hi",
+            ],
+            details
+        );
+    }
+
+    @test
+    func aFieldErrorBesideAConstructedElementIsStillNamed(): void {
+        string detail = this.detail(
+            "/wraps",
+            "[{\"holder\": {\"name\": \"a\"}, \"child\": {\"label\": 3}}]"
+        );
+
+        this.assertEquals(
+            "request body must be list<Wrap>: [0].child.label is not a string",
+            detail
+        );
+    }
+}

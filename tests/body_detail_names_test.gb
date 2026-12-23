@@ -1,0 +1,114 @@
+/**
+ * @title @Body details name inputs only
+ * @summary The engine's part of a JSON or form `@Body` 400 detail names fields
+ * by their input names and leaves out Geblang class and enum names.
+ */
+import json;
+import test;
+import gebweb;
+
+enum Hue {
+    Red,
+    Blue
+}
+
+enum Code: int {
+    A = 1
+}
+
+class Inner {
+    int n;
+    ?Hue hue = null;
+}
+
+class Outer {
+    string name = "";
+    ?Inner inner = null;
+    list<Hue> hues = [];
+    ?Code code = null;
+    list<Inner> inners = [];
+}
+
+class Built {
+    string name;
+
+    func Built(string name) {
+        this.name = name;
+    }
+}
+
+@Controller("/")
+class DetailController {
+    @Post("one")
+    func one(@Body Outer body): string {
+        return body.name;
+    }
+
+    @Post("many")
+    func many(@Body list<Outer> body): int {
+        return body.length();
+    }
+
+    @Post("built")
+    func built(@Body list<Built> body): int {
+        return body.length();
+    }
+}
+
+class BodyDetailNamesTest extends test.Test {
+    func detail(string path, string body, string contentType): string {
+        let client = gebweb.TestClient(gebweb.app([DetailController], {"docs": false}));
+        let response = client.request("POST", path, body, {"Content-Type": contentType});
+        if (response.status != 400) {
+            throw ValueError("expected 400, got ${response.status}: ${response.body}");
+        }
+        return (json.parse(response.body) as dict<string, any>)["detail"] as string;
+    }
+
+    @test
+    func jsonDetailsLeaveOutClassAndEnumNames(): void {
+        list<string> details = [
+            this.detail("/one", "{\"inner\": 5}", "application/json"),
+            this.detail("/one", "{\"hues\": 3}", "application/json"),
+            this.detail("/one", "{\"inner\": {\"n\": 1, \"hue\": 3}}", "application/json"),
+            this.detail("/one", "{\"hues\": [\"Green\"]}", "application/json"),
+            this.detail("/one", "{\"code\": \"z\"}", "application/json"),
+            this.detail("/one", "{\"inners\": [{\"n\": 1, \"hue\": 7}]}", "application/json"),
+            this.detail("/many", "[{\"code\": 9}]", "application/json"),
+            this.detail("/built", "[{}]", "application/json"),
+        ];
+
+        this.assertEquals(
+            [
+                "invalid JSON body: cannot assign int to field inner",
+                "invalid JSON body: cannot assign int to field hues",
+                "invalid JSON body: field \"hue\": expects a case name string, got 3",
+                "invalid JSON body: field \"hues\": has no case for \"Green\"",
+                "invalid JSON body: field \"code\": expects an int backing value, got \"z\"",
+                "invalid JSON body: field \"hue\": expects a case name string, got 7",
+                "request body must be list<Outer>: [0].code is invalid: field \"code\": has no case for 9",
+                "request body must be list<Built>: [0] is invalid: missing field \"name\"",
+            ],
+            details
+        );
+    }
+
+    @test
+    func formDetailsLeaveOutClassAndEnumNames(): void {
+        string form = "application/x-www-form-urlencoded";
+        list<string> details = [
+            this.detail("/one", "inner=5", form),
+            this.detail("/one", "hues=3", form),
+            this.detail("/one", "code=9", form),
+        ];
+
+        this.assertEquals(
+            [
+                "invalid form body: cannot assign string to field inner",
+                "invalid form body: cannot assign string to field hues",
+                "invalid form body: field \"code\": has no case for 9",
+            ],
+            details
+        );
+    }
+}

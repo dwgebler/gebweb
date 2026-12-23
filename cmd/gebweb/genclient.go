@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -201,6 +202,7 @@ type emitter struct {
 	apiKeyName string          // first encountered apiKey header/query/cookie name
 	apiKeyIn   string
 	dtoNames   map[string]bool // tracks generated DTO class names so we can reference + dedupe
+	plans      []*opPlan
 	out        *strings.Builder
 }
 
@@ -216,13 +218,33 @@ func emitClient(spec *apiSpec, name, module string) (string, error) {
 	if len(spec.Servers) > 0 {
 		e.baseURL = spec.Servers[0].URL
 	}
+	if err := checkPathKeys(spec); err != nil {
+		return "", err
+	}
 	e.analyseAuth()
+	e.collectPlans()
 	e.writeHeader()
 	e.writeImports()
 	e.writeTrimHelper()
+	e.writeSegmentHelper()
 	e.writeDTOs()
 	e.writeClientClass()
 	return e.out.String(), nil
+}
+
+// checkPathKeys refuses a path that could change the host when appended to the base URL.
+func checkPathKeys(spec *apiSpec) error {
+	paths := make([]string, 0, len(spec.Paths))
+	for p := range spec.Paths {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		if !strings.HasPrefix(p, "/") {
+			return fmt.Errorf("spec path %q does not start with \"/\"", p)
+		}
+	}
+	return nil
 }
 
 func (e *emitter) writeHeader() {
@@ -232,22 +254,48 @@ func (e *emitter) writeHeader() {
 	if e.spec.Info.Title != "" || e.spec.Info.Version != "" {
 		fmt.Fprintf(e.out, " *\n")
 		if e.spec.Info.Title != "" {
-			fmt.Fprintf(e.out, " * Source: %s\n", e.spec.Info.Title)
+			fmt.Fprintf(e.out, " * Source: %s\n", docText(e.spec.Info.Title))
 		}
 		if e.spec.Info.Version != "" {
-			fmt.Fprintf(e.out, " * Version: %s\n", e.spec.Info.Version)
+			fmt.Fprintf(e.out, " * Version: %s\n", docText(e.spec.Info.Version))
 		}
 	}
 	fmt.Fprintf(e.out, " */\nmodule %s;\n", e.module)
 }
 
+// writeImports emits only the modules the generated code uses, so the client passes check --strict.
 func (e *emitter) writeImports() {
-	fmt.Fprintf(e.out, "import http;\n")
-	fmt.Fprintf(e.out, "import json;\n")
+	if len(e.plans) > 0 {
+		fmt.Fprintf(e.out, "import http;\n")
+	}
+	if e.anyPlan(func(p *opPlan) bool { return p.bodyJSON || p.returnType != "string" }) {
+		fmt.Fprintf(e.out, "import json;\n")
+	}
 	if e.authNeeds["basic"] {
 		fmt.Fprintf(e.out, "import encoding;\n")
 	}
+	if e.anyPlan(func(p *opPlan) bool {
+		return len(p.pathParams) > 0 || len(p.queryParams) > 0 || e.authNeeds["apiKey-query"]
+	}) {
+		fmt.Fprintf(e.out, "import url as %s;\n", urlAlias)
+	}
 	fmt.Fprintf(e.out, "\n")
+}
+
+// Generated names end in "__", which paramName never emits, so no parameter shadows them.
+const (
+	urlAlias      = "gebweb_url__"
+	segmentHelper = "gebweb_segment__"
+	dotsHelper    = "gebweb_dots__"
+)
+
+func (e *emitter) anyPlan(pred func(*opPlan) bool) bool {
+	for _, p := range e.plans {
+		if pred(p) {
+			return true
+		}
+	}
+	return false
 }
 
 /* -- Auth analysis -------------------------------------------------- */
@@ -330,7 +378,7 @@ func (e *emitter) writeDTOs() {
 
 func (e *emitter) writeDTO(className string, sch *apiSchema) {
 	if sch.Description != "" {
-		fmt.Fprintf(e.out, "/** %s */\n", oneLine(sch.Description))
+		fmt.Fprintf(e.out, "/** %s */\n", docText(sch.Description))
 	}
 	fmt.Fprintf(e.out, "export class %s {\n", className)
 	required := map[string]bool{}
@@ -437,11 +485,32 @@ func (e *emitter) writeTrimHelper() {
 	fmt.Fprintf(e.out, "}\n\n")
 }
 
+func (e *emitter) writeSegmentHelper() {
+	if !e.anyPlan(func(p *opPlan) bool { return len(p.pathParams) > 0 }) {
+		return
+	}
+	fmt.Fprintf(e.out, "/* A value of . or .. is percent-encoded so it cannot act as a dot segment. */\n")
+	fmt.Fprintf(e.out, "func %s(string value): string {\n", segmentHelper)
+	fmt.Fprintf(e.out, "    if (value == \".\" || value == \"..\") {\n")
+	fmt.Fprintf(e.out, "        return value.replace(\".\", \"%%2E\");\n")
+	fmt.Fprintf(e.out, "    }\n")
+	fmt.Fprintf(e.out, "    return %s.encode(value).replace(\"+\", \"%%20\");\n", urlAlias)
+	fmt.Fprintf(e.out, "}\n\n")
+	fmt.Fprintf(e.out, "/* A segment built from template text and values that reads as . or .. is sent with its dots encoded. */\n")
+	fmt.Fprintf(e.out, "func %s(string segment): string {\n", dotsHelper)
+	fmt.Fprintf(e.out, "    string plain = segment.replace(\"%%2E\", \".\").replace(\"%%2e\", \".\");\n")
+	fmt.Fprintf(e.out, "    if (plain == \".\" || plain == \"..\") {\n")
+	fmt.Fprintf(e.out, "        return plain.replace(\".\", \"%%2E\");\n")
+	fmt.Fprintf(e.out, "    }\n")
+	fmt.Fprintf(e.out, "    return segment;\n")
+	fmt.Fprintf(e.out, "}\n\n")
+}
+
 func (e *emitter) writeClientClass() {
 	fmt.Fprintf(e.out, "/**\n")
-	fmt.Fprintf(e.out, " * HTTP client for %s.\n", e.spec.Info.Title)
+	fmt.Fprintf(e.out, " * HTTP client for %s.\n", docText(e.spec.Info.Title))
 	if e.baseURL != "" {
-		fmt.Fprintf(e.out, " * Default base URL: %s\n", e.baseURL)
+		fmt.Fprintf(e.out, " * Default base URL: %s\n", docText(e.baseURL))
 	}
 	fmt.Fprintf(e.out, " *\n")
 	fmt.Fprintf(e.out, " * Construct with the base URL plus an optional auth config dict.\n")
@@ -478,13 +547,13 @@ func (e *emitter) writeAuthDocs() {
 		fmt.Fprintf(e.out, " *   basicUser + basicPassword: string -> Authorization: Basic <base64>\n")
 	}
 	if e.authNeeds["apiKey-header"] {
-		fmt.Fprintf(e.out, " *   apiKey: string -> %s header\n", e.apiKeyName)
+		fmt.Fprintf(e.out, " *   apiKey: string -> %s header\n", docText(e.apiKeyName))
 	}
 	if e.authNeeds["apiKey-query"] {
-		fmt.Fprintf(e.out, " *   apiKey: string -> ?%s=... query parameter\n", e.apiKeyName)
+		fmt.Fprintf(e.out, " *   apiKey: string -> ?%s=... query parameter\n", docText(e.apiKeyName))
 	}
 	if e.authNeeds["apiKey-cookie"] {
-		fmt.Fprintf(e.out, " *   apiKey: string -> Cookie %s=...\n", e.apiKeyName)
+		fmt.Fprintf(e.out, " *   apiKey: string -> Cookie %s=...\n", docText(e.apiKeyName))
 	}
 }
 
@@ -521,12 +590,12 @@ func (e *emitter) writeHeaderHelper() {
 	}
 	if e.authNeeds["apiKey-header"] {
 		fmt.Fprintf(e.out, "        if (this.apiKey != null) {\n")
-		fmt.Fprintf(e.out, "            h[%q] = this.apiKey as string;\n", e.apiKeyName)
+		fmt.Fprintf(e.out, "            h[%s] = this.apiKey as string;\n", gbString(e.apiKeyName))
 		fmt.Fprintf(e.out, "        }\n")
 	}
 	if e.authNeeds["apiKey-cookie"] {
 		fmt.Fprintf(e.out, "        if (this.apiKey != null) {\n")
-		fmt.Fprintf(e.out, "            h[\"Cookie\"] = %q + \"=\" + (this.apiKey as string);\n", e.apiKeyName)
+		fmt.Fprintf(e.out, "            h[\"Cookie\"] = %s + \"=\" + (this.apiKey as string);\n", gbString(e.apiKeyName))
 		fmt.Fprintf(e.out, "        }\n")
 	}
 	fmt.Fprintf(e.out, "        for (k in extra.keys()) { h[k] = extra[k]; }\n")
@@ -547,9 +616,17 @@ type opPlan struct {
 	bodyType     string // Geblang type for the request body, "" if none
 	bodyJSON     bool   // whether content-type is application/json
 	returnType   string // Geblang type for the response
+	idents       map[*apiParam]string
 }
 
 func (e *emitter) writeMethods() {
+	for _, plan := range e.plans {
+		e.writeMethod(plan)
+	}
+}
+
+func (e *emitter) collectPlans() {
+	taken := e.generatedNames()
 	// Stable iteration order: sort paths, then by HTTP verb within each.
 	paths := make([]string, 0, len(e.spec.Paths))
 	for p := range e.spec.Paths {
@@ -569,8 +646,43 @@ func (e *emitter) writeMethods() {
 			}
 			plan := e.buildPlan(p, verb, op, item.Parameters)
 			plan.methodName = e.uniqueMethodName(plan, usedNames)
-			e.writeMethod(plan)
+			plan.assignIdents(taken)
+			e.plans = append(e.plans, plan)
 		}
+	}
+}
+
+// generatedNames lists identifiers a generated method declares or refers to, which a parameter must not shadow.
+func (e *emitter) generatedNames() map[string]bool {
+	names := map[string]bool{e.name + "Client": true}
+	for _, n := range []string{"path", "query", "qs", "requestUrl", "extra", "headers", "bodyStr", "r", "body",
+		"http", "json", "encoding", "RuntimeError", "trimTrailingSlash"} {
+		names[n] = true
+	}
+	for n := range e.spec.Components.Schemas {
+		names[pascal(n)] = true
+	}
+	return names
+}
+
+func (plan *opPlan) assignIdents(taken map[string]bool) {
+	params := append(append(append([]*apiParam{}, plan.pathParams...), plan.queryParams...), plan.headerParams...)
+	bases := map[string]bool{}
+	for _, p := range params {
+		bases[paramName(p.Name)] = true
+	}
+	used := map[string]bool{}
+	free := func(s string) bool { return !taken[s] && !used[s] && !isReserved(s) }
+	plan.idents = map[*apiParam]string{}
+	for _, p := range params {
+		id := paramName(p.Name)
+		for n := 2; !free(id); n++ {
+			if c := fmt.Sprintf("%s%d", paramName(p.Name), n); !bases[c] {
+				id = c
+			}
+		}
+		used[id] = true
+		plan.idents[p] = id
 	}
 }
 
@@ -705,13 +817,13 @@ func (e *emitter) writeMethod(plan *opPlan) {
 	// Docstring
 	fmt.Fprintf(e.out, "    /**\n")
 	if op.Summary != "" {
-		fmt.Fprintf(e.out, "     * %s\n", oneLine(op.Summary))
+		fmt.Fprintf(e.out, "     * %s\n", docText(op.Summary))
 	}
 	if op.Description != "" {
-		fmt.Fprintf(e.out, "     * %s\n", oneLine(op.Description))
+		fmt.Fprintf(e.out, "     * %s\n", docText(op.Description))
 	}
 	if op.Summary == "" && op.Description == "" {
-		fmt.Fprintf(e.out, "     * %s %s\n", plan.method, plan.path)
+		fmt.Fprintf(e.out, "     * %s %s\n", plan.method, docText(plan.path))
 	}
 	if op.Deprecated {
 		fmt.Fprintf(e.out, "     * @deprecated\n")
@@ -725,7 +837,7 @@ func (e *emitter) writeMethod(plan *opPlan) {
 	// URL construction
 	fmt.Fprintf(e.out, "        string path = %s;\n", e.pathExpr(plan))
 	e.writeQueryString(plan)
-	fmt.Fprintf(e.out, "        string url = this.baseUrl + path%s;\n", queryAppend(plan))
+	fmt.Fprintf(e.out, "        string requestUrl = this.baseUrl + path%s;\n", queryAppend(plan))
 
 	// Header construction
 	e.writeMethodHeaders(plan)
@@ -742,14 +854,14 @@ func (e *emitter) writeMethod(plan *opPlan) {
 
 	// HTTP call
 	if plan.bodyType != "" {
-		fmt.Fprintf(e.out, "        let r = http.requestWithOptions({\"method\": %q, \"url\": url, \"body\": bodyStr, \"headers\": headers});\n", plan.method)
+		fmt.Fprintf(e.out, "        let r = http.requestWithOptions({\"method\": %s, \"url\": requestUrl, \"body\": bodyStr, \"headers\": headers});\n", gbString(plan.method))
 	} else {
-		fmt.Fprintf(e.out, "        let r = http.requestWithOptions({\"method\": %q, \"url\": url, \"headers\": headers});\n", plan.method)
+		fmt.Fprintf(e.out, "        let r = http.requestWithOptions({\"method\": %s, \"url\": requestUrl, \"headers\": headers});\n", gbString(plan.method))
 	}
 
 	// Status check + response decoding
 	fmt.Fprintf(e.out, "        if (!r.isSuccessful()) {\n")
-	fmt.Fprintf(e.out, "            throw RuntimeError(%q + \" failed with \" + (r.status() as string) + \": \" + r.text());\n", plan.method+" "+plan.path)
+	fmt.Fprintf(e.out, "            throw RuntimeError(%s + \" failed with \" + (r.status() as string) + \": \" + r.text());\n", gbString(plan.method+" "+plan.path))
 	fmt.Fprintf(e.out, "        }\n")
 	e.writeReturn(plan)
 
@@ -762,16 +874,16 @@ func (e *emitter) buildParamList(plan *opPlan) string {
 	var required []string
 	var optional []string
 	for _, p := range plan.pathParams {
-		required = append(required, fmt.Sprintf("%s %s", e.geblangType(p.Schema, false), paramName(p.Name)))
+		required = append(required, fmt.Sprintf("%s %s", e.geblangType(p.Schema, false), plan.idents[p]))
 	}
 	all := append([]*apiParam{}, plan.queryParams...)
 	all = append(all, plan.headerParams...)
 	for _, p := range all {
 		t := e.geblangType(p.Schema, !p.Required)
 		if p.Required {
-			required = append(required, fmt.Sprintf("%s %s", t, paramName(p.Name)))
+			required = append(required, fmt.Sprintf("%s %s", t, plan.idents[p]))
 		} else {
-			optional = append(optional, fmt.Sprintf("%s %s = null", t, paramName(p.Name)))
+			optional = append(optional, fmt.Sprintf("%s %s = null", t, plan.idents[p]))
 		}
 	}
 	if plan.bodyType != "" {
@@ -787,31 +899,69 @@ func (e *emitter) buildParamList(plan *opPlan) string {
 
 func (e *emitter) pathExpr(plan *opPlan) string {
 	if len(plan.pathParams) == 0 {
-		return fmt.Sprintf("%q", plan.path)
+		return gbString(plan.path)
 	}
-	// Replace {name} segments with concatenated path-param values.
-	// We split the path into literal chunks and interpolation slots.
-	remaining := plan.path
-	parts := []string{}
-	for {
-		i := strings.Index(remaining, "{")
-		if i < 0 {
-			parts = append(parts, fmt.Sprintf("%q", remaining))
-			break
-		}
+	idents := map[string]string{}
+	for _, p := range plan.pathParams {
+		idents[p.Name] = plan.idents[p]
+	}
+	var parts []string
+	literal := ""
+	for i, seg := range strings.Split(plan.path, "/") {
 		if i > 0 {
-			parts = append(parts, fmt.Sprintf("%q", remaining[:i]))
+			literal += "/"
 		}
-		j := strings.Index(remaining, "}")
-		if j < 0 || j < i {
-			parts = append(parts, fmt.Sprintf("%q", remaining))
+		pieces, values := segmentPieces(seg, idents)
+		switch {
+		case values == 0:
+			literal += seg
+			continue
+		case len(pieces) == 1:
+			parts = append(parts, gbString(literal), pieces[0])
+		default:
+			parts = append(parts, gbString(literal), fmt.Sprintf("%s(%s)", dotsHelper, strings.Join(pieces, " + ")))
+		}
+		literal = ""
+	}
+	if literal != "" || len(parts) == 0 {
+		parts = append(parts, gbString(literal))
+	}
+	kept := parts[:0]
+	for _, p := range parts {
+		if p != `""` {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, " + ")
+}
+
+func segmentPieces(seg string, idents map[string]string) ([]string, int) {
+	var pieces []string
+	values := 0
+	for seg != "" {
+		i := strings.Index(seg, "{")
+		j := -1
+		if i >= 0 {
+			j = strings.Index(seg[i:], "}")
+		}
+		if i < 0 || j < 0 {
+			pieces = append(pieces, gbString(seg))
 			break
 		}
-		name := remaining[i+1 : j]
-		parts = append(parts, fmt.Sprintf("(%s as string)", paramName(name)))
-		remaining = remaining[j+1:]
+		j += i
+		id, ok := idents[seg[i+1:j]]
+		if !ok {
+			pieces = append(pieces, gbString(seg[:j+1]))
+		} else {
+			if i > 0 {
+				pieces = append(pieces, gbString(seg[:i]))
+			}
+			pieces = append(pieces, fmt.Sprintf("%s(%s as string)", segmentHelper, id))
+			values++
+		}
+		seg = seg[j+1:]
 	}
-	return strings.Join(parts, " + ")
+	return pieces, values
 }
 
 func (e *emitter) writeQueryString(plan *opPlan) {
@@ -822,15 +972,15 @@ func (e *emitter) writeQueryString(plan *opPlan) {
 	fmt.Fprintf(e.out, "        list<string> qs = [];\n")
 	if e.authNeeds["apiKey-query"] {
 		fmt.Fprintf(e.out, "        if (this.apiKey != null) {\n")
-		fmt.Fprintf(e.out, "            qs = qs.push(%q + \"=\" + (this.apiKey as string));\n", e.apiKeyName)
+		fmt.Fprintf(e.out, "            qs = qs.push(%s + \"=\" + %s.encode(this.apiKey as string));\n", gbString(neturl.QueryEscape(e.apiKeyName)), urlAlias)
 		fmt.Fprintf(e.out, "        }\n")
 	}
 	for _, p := range plan.queryParams {
-		varName := paramName(p.Name)
+		varName := plan.idents[p]
 		// Always check for null first because Geblang's `+ as string` on
 		// a nullable would throw; required params still need value rendering.
 		fmt.Fprintf(e.out, "        if (%s != null) {\n", varName)
-		fmt.Fprintf(e.out, "            qs = qs.push(%q + \"=\" + (%s as string));\n", p.Name, varName)
+		fmt.Fprintf(e.out, "            qs = qs.push(%s + \"=\" + %s.encode(%s as string));\n", gbString(neturl.QueryEscape(p.Name)), urlAlias, varName)
 		fmt.Fprintf(e.out, "        }\n")
 	}
 	fmt.Fprintf(e.out, "        string query = qs.length() > 0 ? \"?\" + qs.join(\"&\") : \"\";\n")
@@ -846,9 +996,9 @@ func queryAppend(plan *opPlan) string {
 func (e *emitter) writeMethodHeaders(plan *opPlan) {
 	fmt.Fprintf(e.out, "        dict<string, any> extra = {};\n")
 	for _, p := range plan.headerParams {
-		varName := paramName(p.Name)
+		varName := plan.idents[p]
 		fmt.Fprintf(e.out, "        if (%s != null) {\n", varName)
-		fmt.Fprintf(e.out, "            extra[%q] = %s as string;\n", p.Name, varName)
+		fmt.Fprintf(e.out, "            extra[%s] = %s as string;\n", gbString(p.Name), varName)
 		fmt.Fprintf(e.out, "        }\n")
 	}
 	fmt.Fprintf(e.out, "        dict<string, any> headers = this.buildHeaders(extra);\n")
@@ -948,7 +1098,7 @@ func paramName(s string) string {
 	if s == "" {
 		return "arg"
 	}
-	if isValidIdent(s) {
+	if isValidIdent(s) && !strings.HasSuffix(s, "__") {
 		return s
 	}
 	return camelCase(s)
@@ -977,10 +1127,52 @@ func isReserved(s string) bool {
 		"true", "false", "null", "this", "parent", "import", "module",
 		"export", "throw", "try", "catch", "finally", "as", "instanceof",
 		"new", "static", "any", "void", "string", "int", "float", "decimal",
-		"bool", "list", "set", "dict", "bytes", "callable":
+		"bool", "list", "set", "dict", "bytes", "callable",
+		"async", "await", "by", "case", "const", "default", "defer", "elseif", "init", "is",
+		"match", "not", "type", "xor", "yield", "enum", "with", "del":
 		return true
 	}
 	return false
+}
+
+// gbString renders s as a double-quoted Geblang literal with no live interpolation.
+func gbString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '$':
+			b.WriteString(`\$`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f || r == 0x2028 || r == 0x2029 {
+				fmt.Fprintf(&b, `\u{%X}`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func docText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x2028 || r == 0x2029 || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.ReplaceAll(oneLine(s), "*/", "* /")
 }
 
 func oneLine(s string) string {

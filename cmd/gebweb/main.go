@@ -240,6 +240,8 @@ func printNewHelp(w io.Writer) {
 	fmt.Fprintln(w, "             metrics on a private ops address [none, token]")
 	fmt.Fprintln(w, "  mcp-stdio  a plain Geblang MCP server over stdio; takes only --namespace,")
 	fmt.Fprintln(w, "             --docker and --ci")
+	fmt.Fprintln(w, "  serve      a minimal app for `geblang serve`, which needs Geblang 1.54.0")
+	fmt.Fprintln(w, "             or later; takes only --namespace, --docker and --ci")
 	fmt.Fprintln(w, "Options that do not apply to a type are refused. worker takes no")
 	fmt.Fprintln(w, "--security or --trusted-proxies, and its --with is limited to redis, jobs,")
 	fmt.Fprintln(w, "scheduler, broker, logging and secrets; with none of jobs, scheduler or")
@@ -288,7 +290,8 @@ func printNewHelp(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Security profiles (interactive mode asks about each item):")
 	fmt.Fprintln(w, "  minimal    security headers only")
-	fmt.Fprintln(w, "  standard   + abuse guard, WAF in log mode, rate limit 20/s, CORS for api")
+	fmt.Fprintln(w, "  standard   + abuse guard, WAF blocking (log in dev/test), rate limit 20/s,")
+	fmt.Fprintln(w, "             CORS for api switched on by CORS_ENABLED")
 	fmt.Fprintln(w, "  strict     + WAF blocking with bans, abuse guard threshold 2, both")
 	fmt.Fprintln(w, "             banning into the connection blocklist, rate limit 10/s")
 	fmt.Fprintln(w, "")
@@ -894,6 +897,19 @@ func runBuild(args []string) int {
 		return 1
 	}
 
+	conflicts, err := manifestSecretsConflicts("geblang.yaml")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
+		return 1
+	}
+	if len(conflicts) > 0 {
+		for _, conflict := range conflicts {
+			fmt.Fprintf(os.Stderr, "gebweb build: geblang.yaml %s\n", conflict)
+		}
+		fmt.Fprintln(os.Stderr, "gebweb build: refusing to embed secrets keys or the vault; list the specific files or subfolders the app needs under resources: instead (gebweb build embeds config/ without its secrets files by itself)")
+		return 1
+	}
+
 	cfg, err := readAssetsConfig("geblang.yaml")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
@@ -907,6 +923,18 @@ func runBuild(args []string) int {
 	configResource, skipped, err := stageConfig(filepath.Join(stageDir, configDir))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
+		return 1
+	}
+	embedded, err := resourceSecretsConflicts(resources)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
+		return 1
+	}
+	if len(embedded) > 0 {
+		for _, conflict := range embedded {
+			fmt.Fprintf(os.Stderr, "gebweb build: %s\n", conflict)
+		}
+		fmt.Fprintln(os.Stderr, "gebweb build: refusing to embed secrets keys or the vault; remove the link or file that points at them")
 		return 1
 	}
 	if configResource != "" {
@@ -930,15 +958,6 @@ func runBuild(args []string) int {
 			fmt.Fprintf(os.Stderr, "gebweb build: warning: %s\n", warning)
 		}
 	}
-	embedded, err := manifestSecretWarnings("geblang.yaml")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb build: %v\n", err)
-		return 1
-	}
-	for _, file := range embedded {
-		fmt.Fprintf(os.Stderr, "gebweb build: warning: geblang.yaml embeds the secrets file %s\n", file)
-	}
-
 	if !noSwagger {
 		swaggerDir, err := vendorSwaggerUI(httpDownload)
 		if err != nil {

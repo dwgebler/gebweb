@@ -1,13 +1,14 @@
 /**
  * @title gebweb dev profiler bar (1.4.0)
- * @summary `useProfilerBar(app, opts)` injects a dev toolbar into HTML
- * responses, gated on env (or opts.enabled). JSON and disabled responses
- * are left untouched.
+ * @summary `useProfiler(app, opts)` injects a dev toolbar into full HTML
+ * pages, gated on env (or opts.enabled). JSON, fragments and disabled
+ * responses are left untouched.
  */
 import test;
 import gebweb;
 import sys;
 import re;
+import bytes;
 
 class BarController {
     @Get("/page")
@@ -25,6 +26,15 @@ class BarController {
         return gebweb.html("<p>fragment</p>");
     }
 
+    @Get("/latin1")
+    func latin1(): dict<string, any> {
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "text/html; charset=iso-8859-1"},
+            "body": bytes.fromHex("3c68746d6c3e3c626f64793e6361668e3c2f626f64793e3c2f68746d6c3e"),
+        };
+    }
+
     @Get("/timed")
     func timed(dict<string, any> request): dict<string, any> {
         gebweb.recordTiming(request, "db.query", 12);
@@ -33,11 +43,18 @@ class BarController {
 }
 
 class ProfilerBarTest extends test.Test {
+    func setUp(): void {
+        sys.setenv("GEBWEB_ENV", "test");
+    }
+
+    func tearDown(): void {
+        sys.setenv("GEBWEB_ENV", "");
+    }
 
     func mountedWithEnv(string env): string {
         sys.setenv("GEBWEB_ENV", env);
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app);
+        gebweb.useProfiler(app);
         sys.setenv("GEBWEB_ENV", "");
         return gebweb.TestClient(app).get("/page").text();
     }
@@ -55,7 +72,7 @@ class ProfilerBarTest extends test.Test {
     @test
     func injectsBarIntoHtmlWhenEnabled(): void {
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app, {"enabled": true});
+        gebweb.useProfiler(app, {"enabled": true});
         let client = gebweb.TestClient(app);
         let r = client.get("/page");
         this.assertEquals(200, r.status);
@@ -64,9 +81,21 @@ class ProfilerBarTest extends test.Test {
     }
 
     @test
+    func htmlBodyThatIsNotUtf8IsSentWithoutTheBar(): void {
+        let app = gebweb.app([BarController()]);
+        gebweb.useProfiler(app, {"enabled": true});
+
+        let r = gebweb.TestClient(app).get("/latin1");
+
+        this.assertEquals(200, r.status);
+        this.assertEquals(bytes.fromHex("3c68746d6c3e3c626f64793e6361668e3c2f626f64793e3c2f68746d6c3e"), r.body);
+        this.assertFalse((r.header("X-Debug-Token") ?? "").isEmpty());
+    }
+
+    @test
     func leavesHtmlUntouchedWhenDisabled(): void {
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app, {"enabled": false});
+        gebweb.useProfiler(app, {"enabled": false});
         let client = gebweb.TestClient(app);
         let r = client.get("/page");
         this.assertFalse(r.text().contains("gebweb-profiler-bar"));
@@ -75,26 +104,24 @@ class ProfilerBarTest extends test.Test {
     @test
     func leavesJsonUntouched(): void {
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app, {"enabled": true});
+        gebweb.useProfiler(app, {"enabled": true});
         let client = gebweb.TestClient(app);
         let r = client.get("/data");
         this.assertFalse(r.text().contains("gebweb-profiler-bar"));
     }
 
     @test
-    func appendsBarWhenNoBodyTag(): void {
+    func leavesFragmentWithoutBodyTagUntouched(): void {
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app, {"enabled": true});
+        gebweb.useProfiler(app, {"enabled": true});
         let client = gebweb.TestClient(app);
-        let body = client.get("/frag").text();
-        this.assertTrue(body.contains("gebweb-profiler-bar"));
-        this.assertTrue(body.indexOf("gebweb-profiler-bar") > body.indexOf("<p>fragment</p>"));
+        this.assertEquals("<p>fragment</p>", client.get("/frag").text());
     }
 
     @test
     func showsMemoryAndStatusAndTimeline(): void {
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app, {"enabled": true});
+        gebweb.useProfiler(app, {"enabled": true});
         let client = gebweb.TestClient(app);
         let body = client.get("/timed").text();
         this.assertTrue(body.contains("gpb-panel-memory"));
@@ -105,22 +132,29 @@ class ProfilerBarTest extends test.Test {
     }
 
     @test
-    func wiresSegmentToPanelWithStyleAndScript(): void {
+    func wiresSegmentToPanelWithStylesheetAndScriptFiles(): void {
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app, {"enabled": true});
+        gebweb.useSecurity(app, {"csp": false});
+        gebweb.useProfiler(app, {"enabled": true});
         let client = gebweb.TestClient(app);
         let body = client.get("/timed").text();
         /* the segment data-gpb and its panel data-gpb-panel must share an id, else the toggle targets nothing */
         this.assertTrue(body.contains("data-gpb=\"time\""));
         this.assertTrue(body.contains("data-gpb-panel=\"time\""));
-        this.assertTrue(body.contains("<style>"));
-        this.assertTrue(body.contains("<script>"));
+        this.assertTrue(
+            body.contains("<link rel=\"stylesheet\" href=\"/_profiler/_assets/profiler.css\">")
+        );
+        this.assertTrue(
+            body.contains("<script src=\"/_profiler/_assets/profiler.js\" defer></script>")
+        );
+        this.assertFalse(body.contains("<style"));
+        this.assertFalse(body.contains("<script>"));
     }
 
     @test
     func rendersTimePanelWithEmptyTimeline(): void {
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app, {"enabled": true});
+        gebweb.useProfiler(app, {"enabled": true});
         let client = gebweb.TestClient(app);
         let body = client.get("/page").text();
         this.assertTrue(body.contains("gpb-panel-time"));
@@ -137,28 +171,51 @@ class ProfilerBarTest extends test.Test {
         for (profilerFirst in [true, false]) {
             let app = gebweb.app([BarController()]);
             if (profilerFirst) {
-                gebweb.useProfilerBar(app, {"enabled": true});
+                gebweb.useProfiler(app, {"enabled": true});
             }
-            gebweb.useSecurity(app, {"csp": {"defaultSrc": ["'self'"], "scriptSrc": ["'self'", "'nonce'"], "styleSrc": ["'self'", "'nonce'"]}});
+            gebweb.useSecurity(app, {
+                "csp": {
+                    "defaultSrc": ["'self'"],
+                    "scriptSrc": ["'self'", "'nonce'"],
+                    "styleSrc": ["'self'", "'nonce'"],
+                },
+            });
             if (!profilerFirst) {
-                gebweb.useProfilerBar(app, {"enabled": true});
+                gebweb.useProfiler(app, {"enabled": true});
             }
             let response = gebweb.TestClient(app).get("/page");
             string header = response.headers["Content-Security-Policy"] as string;
             string expected = this.nonceOf(header, "'nonce-([^']+)'");
             this.assertFalse(expected.isEmpty());
             string body = response.text();
-            this.assertEquals(expected, this.nonceOf(body, "<script nonce=\"([^\"]+)\">\\(function"));
-            this.assertEquals(expected, this.nonceOf(body, "<style nonce=\"([^\"]+)\">#gebweb-profiler-bar"));
+            this.assertEquals(
+                expected,
+                this.nonceOf(
+                    body,
+                    "<script src=\"/_profiler/_assets/profiler.js\" defer nonce=\"([^\"]+)\">"
+                )
+            );
+            this.assertEquals(
+                expected,
+                this.nonceOf(
+                    body,
+                    "<link rel=\"stylesheet\" href=\"/_profiler/_assets/profiler.css\" nonce=\"([^\"]+)\">"
+                )
+            );
         }
     }
 
     @test
     func barTagsHaveNoNonceWithoutACsp(): void {
         let app = gebweb.app([BarController()]);
-        gebweb.useProfilerBar(app, {"enabled": true});
+        gebweb.useSecurity(app, {"csp": false});
+        gebweb.useProfiler(app, {"enabled": true});
         string body = gebweb.TestClient(app).get("/page").text();
-        this.assertTrue(body.contains("<script>(function"));
-        this.assertTrue(body.contains("<style>#gebweb-profiler-bar"));
+        this.assertTrue(
+            body.contains("<script src=\"/_profiler/_assets/profiler.js\" defer></script>")
+        );
+        this.assertTrue(
+            body.contains("<link rel=\"stylesheet\" href=\"/_profiler/_assets/profiler.css\">")
+        );
     }
 }

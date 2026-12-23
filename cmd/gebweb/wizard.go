@@ -393,6 +393,9 @@ func promptYesNo(r *bufio.Reader, label string, def bool) bool {
 }
 
 func scaffoldProject(opts newOptions) error {
+	if opts.typ == "serve" {
+		return scaffoldServeProject(opts)
+	}
 	if !opts.kind().gebweb {
 		return scaffoldStdioProject(opts)
 	}
@@ -588,7 +591,9 @@ func envExampleContent(opts newOptions, vars []envVar) string {
 		b.WriteString("# GEBWEB_TRUSTED_PROXIES=private\n")
 	}
 	if opts.security.cors {
-		b.WriteString("# The browser origin allowed to call the API; unset allows any.\n")
+		b.WriteString("# CORS is off. To let a browser on another origin call the API, uncomment\n")
+		b.WriteString("# both lines and set CORS_ORIGIN to that origin.\n")
+		b.WriteString("# CORS_ENABLED=true\n")
 		b.WriteString("# CORS_ORIGIN=https://app.example.com\n")
 	}
 	writeEnvVars(&b, vars, func(v envVar) string { return v.example }, true)
@@ -800,7 +805,9 @@ func guardSections(sec securityOptions, redis bool) string {
 	var b strings.Builder
 	b.WriteString("\n## Request guards (" + sec.profile + " profile); see the WAF chapter of the manual.\n")
 	if sec.cors {
-		b.WriteString("cors:\n  origin: \"%env(CORS_ORIGIN:-*)%\"\n")
+		b.WriteString("## CORS is off until CORS_ENABLED=true; no Access-Control-* headers are sent.\n")
+		b.WriteString("## Turned on, it needs CORS_ORIGIN, the browser origin allowed to call the API.\n")
+		b.WriteString("cors:\n  enabled: \"%env(bool:CORS_ENABLED:-false)%\"\n  origin: \"%env(CORS_ORIGIN)%\"\n")
 	}
 	if sec.abuseGuard {
 		if strict {
@@ -823,13 +830,21 @@ func guardSections(sec securityOptions, redis bool) string {
 		if strict {
 			b.WriteString("waf:\n  mode: block\n  ban:\n    threshold: 5\n    windowSeconds: 600\n    banSeconds: 900\n  blocklist: true\n")
 		} else {
-			b.WriteString("waf:\n  mode: log                          # block once the logs show no false matches\n")
+			b.WriteString("waf:\n  mode: block                        # the dev and test overlays log instead\n")
 		}
 	}
 	if redis && (sec.abuseGuard || sec.waf) {
 		b.WriteString("bans:\n  driver: redis\n")
 	}
 	return b.String()
+}
+
+// wafLogOverlay keeps the WAF in log mode where false matches should not block development.
+func wafLogOverlay(sec securityOptions) string {
+	if !sec.waf {
+		return ""
+	}
+	return "waf:\n  mode: log\n"
 }
 
 func appContent(opts newOptions) string {

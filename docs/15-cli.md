@@ -112,21 +112,21 @@ HTTP flags and graceful shutdown; see [Deployment](37-deployment.md).
 
 ## Install
 
-Gebweb 1.18.0 requires Geblang 1.53.2 or later. Install the Geblang toolchain
+Gebweb 1.19.0 requires Geblang 1.54.0 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.18.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.19.0
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.18.0`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.19.0`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
@@ -170,6 +170,7 @@ non-interactively.
 | `agent` | An LLM agent API with tools and streaming; see [Agent projects](#agent-projects). | `none`, `accounts`, `apikey` |
 | `worker` | Jobs, scheduled tasks and message handlers, with health and metrics on a private ops address; see [Worker projects](#worker-projects). | `none`, `token` |
 | `mcp-stdio` | A plain Geblang MCP server over stdio; see [Stdio MCP servers](#stdio-mcp-servers). | |
+| `serve` | A minimal app for `geblang serve` (Geblang 1.54.0 or later); see [Serve projects](#serve-projects). | |
 
 `--auth accounts` is the `auth` service below, and `--with auth` stays a
 spelling of it on `app`, `api` and `agent`. `--auth apikey` on `api` and `agent` checks
@@ -178,22 +179,36 @@ resolver compares digests, `@Auth` gates the generated API controllers, and
 production reads the key with `%secret(API_KEY)%`. An option that does not apply to the type
 is refused with a message naming the type, and interactive mode asks only the
 questions that apply: a `worker` takes no `--security` or
-`--trusted-proxies`, and `mcp-stdio` takes only `--namespace`, `--docker` and
-`--ci`.
+`--trusted-proxies`, and `mcp-stdio` and `serve` take only `--namespace`,
+`--docker` and `--ci`.
 
 The security profile chooses the request guards:
 
 | Profile | Generates |
 |---------|-----------|
 | `minimal` | Security headers only. |
-| `standard` | Security headers, the [abuse guard](27a-waf.md#the-abuse-guard) with its defaults, the [WAF](27a-waf.md) in `log` mode, a rate limit of 20 requests a second (burst 40) per client and, for an `api` or `agent` project, CORS. |
+| `standard` | Security headers, the [abuse guard](27a-waf.md#the-abuse-guard) with its defaults, the [WAF](27a-waf.md) in `block` mode (`log` in the `dev` and `test` environments), a rate limit of 20 requests a second (burst 40) per client and, for an `api` or `agent` project, a CORS section that is off until `CORS_ENABLED=true`. |
 | `strict` | As `standard`, but the WAF blocks and bans a client after 5 matches in 10 minutes for 15 minutes, the abuse guard bans after 2 probes, both ban into the [connection blocklist](09-middleware.md#connection-blocklist), and the rate limit is 10 a second (burst 20). |
 
-The profile writes the `cors`, `abuseGuard`, `rateLimit` and `waf` sections of
-`config/services.yaml`; CORS takes its origin from `CORS_ORIGIN` and allows any
-origin when it is unset. Start a new
-WAF in `log` mode and switch it to `block` once the logs show no false
-matches; see [Actions](27a-waf.md#actions-block-log-and-count).
+The profile writes the `abuseGuard`, `rateLimit` and `waf` sections of
+`config/services.yaml`. For an `api` or `agent` project it also writes a `cors`
+section switched by the environment, unless you answer no to the CORS prompt
+(`minimal` writes none of these sections):
+
+```yaml
+cors:
+  enabled: "%env(bool:CORS_ENABLED:-false)%"
+  origin: "%env(CORS_ORIGIN)%"
+```
+
+With nothing set, CORS is off and the app sends no CORS headers. To let a
+browser on another origin call the API, set `CORS_ENABLED=true` and set
+`CORS_ORIGIN` to that origin, for example in `.env`; `.env.example` lists
+both. With `CORS_ENABLED=true` and no `CORS_ORIGIN`, the app does not start.
+With the WAF, `config/services_dev.yaml` and
+`config/services_test.yaml` set `waf: {mode: log}`, so a false match during
+development or in the tests is logged, not blocked; see
+[Actions](27a-waf.md#actions-block-log-and-count).
 
 Behind a reverse proxy or load balancer, the app sees the proxy's address
 unless it trusts the proxy's `X-Forwarded-*` headers. The answer becomes the
@@ -308,7 +323,7 @@ rateLimit:
   perSecond: 20
   burst: 40
 waf:
-  mode: log                          # block once the logs show no false matches
+  mode: block                        # the dev and test overlays log instead
 
 ## More features: uncomment a section to turn it on.
 # jobs:
@@ -420,7 +435,7 @@ first variant is the default:
 | `storage` | `file`, `s3` | A `storage` section and POST `/uploads`. |
 | `llm` | `anthropic`, `openai`, `bedrock` | An `llm` section, a client module and POST `/summary`. |
 | `secrets` | | `config/services_prod.yaml`, which reads production values with `%secret()%`. |
-| `metrics` | | Prometheus text at GET `/metrics`. |
+| `metrics` | | Prometheus text at GET `/metrics`. The section has `allowIps: ["127.0.0.1"]`, so outside `dev` and `test` only the same host may read it; add your Prometheus host or a `token` ([Health checks](32-health-checks.md#who-may-read-metrics)). |
 | `i18n` | | `messages/en.yaml` and `messages/fr.yaml`, and GET `/greeting`. |
 | `auth` | | `app`: sign-up, sign-in and an account page that sends signed-out browsers to the sign-in page (`loginPath`), and selects `mailer`. `api`: POST `/auth/register`, POST `/auth/token` (a JWT signed with `JWT_SECRET`) and GET `/me`. Both add a `users` migration. |
 
@@ -532,6 +547,19 @@ binary. `--docker` adds a `Dockerfile` for that binary, run by clients with
 `docker run -i --rm`, and no `compose.yaml`. `--db`, `--with`, `--auth`,
 `--port`, `--security` and `--trusted-proxies` do not apply.
 
+### Serve projects
+
+`--type serve` generates an app for `geblang serve`, which needs Geblang 1.54.0
+or later: `src/main.gb` exports `handle`, `serverOptions` and `shutdown`
+through the adapter in
+[Serving with `geblang serve`](37-deployment.md#serving-with-geblang-serve),
+`src/web/hello_controller.gb` holds the routes and `tests/` tests them with
+the `TestClient`. Run it with `geblang serve --dev src/main.gb` and build it
+with `geblang build --serve --entry <namespace>.main --out build/app`.
+`--docker` adds a `Dockerfile` that runs that binary on `0.0.0.0:8080`. There
+is no `config/`, database or `compose.yaml`; `--db`, `--with`, `--auth`,
+`--port`, `--security` and `--trusted-proxies` do not apply.
+
 ### Worker projects
 
 `--type worker` generates a project that serves no public HTTP. `--with` takes
@@ -553,8 +581,13 @@ gebweb worker --entry myapp.worker
 
 `--auth token` adds `src/ops/metrics_token.gb`, an `@Middleware` class that
 answers `/metrics` with 401 unless the request carries
-`Authorization: Bearer` and the `OPS_TOKEN` value; the probes stay open for
-the orchestrator. `.env` gets a random token, and with `secrets`
+`Authorization: Bearer` and the `OPS_TOKEN` value, and sets the `metrics`
+section's `token` to the same value; the probes stay open for the
+orchestrator. Without `--auth token`, the `metrics` section has
+`allowIps: ["127.0.0.1"]`, so outside `dev` and `test` only the same host may
+read `/metrics`; add your Prometheus host or a `token`. With a reverse proxy
+on the same host, set `server.trustedProxies`, as the comment above it says,
+or every client the proxy forwards counts as 127.0.0.1. `.env` gets a random token, and with `secrets`
 `config/services_prod.yaml` reads it with `%secret(OPS_TOKEN)%`. With
 `--docker`, the Dockerfile runs `build/worker`, and `compose.yaml` binds the
 ops listener to all interfaces inside the container and publishes it on
@@ -641,13 +674,17 @@ and waits for a correction; it does not start a child using stale output.
 The watcher includes root `.env` files, `geblang.yaml`, `config/`, `src/`,
 templates, assets and public files, including directories created after launch.
 Generated `build/`, dependency and VCS directories are excluded. Arguments such
-as `gebweb dev --port 9000` are forwarded to the app. View-template reload
+as `gebweb dev --port 9000` are forwarded to the app. The app runs in the `dev`
+environment and listens on `127.0.0.1` only; pass `--host 0.0.0.0` (or set
+`GEBWEB_HOST` or the `host` option) to accept connections from other machines,
+or from a browser on Windows when the app runs under WSL. View-template reload
 outside the dev process remains a separate policy; see [Templates](04a-views.md).
 
 `gebweb dev` runs the app with `GEBWEB_ENV=dev` unless `GEBWEB_ENV` is already
 set to a non-blank value, and prints the value it uses in its start line. So
 locally the API docs (`/openapi.json`, `/docs`), development error details, the
-request log and a mounted [profiler bar](36-profiler-bar.md) are on. Set
+request log and the [profiler](36-profiler-bar.md#when-it-runs) (from a
+`profiler` section without `enabled`) are on. Set
 `GEBWEB_ENV=prod` (or `test`) before `gebweb dev` to run another environment.
 A deployed app is not started through `gebweb dev`, so an unset `GEBWEB_ENV`
 there still counts as production and keeps those off.
@@ -692,8 +729,20 @@ legacy secrets vault and every key file are left out: `config/secrets.enc`,
 the `secrets` section names as `file` or `keyFile`. Per-environment secret
 files (`config/secrets/<env>/NAME.enc`) are embedded; they are encrypted and
 the binary still needs the key at run time. The build prints each file it
-leaves out, and warns when a `resources:` entry in `geblang.yaml` embeds one
-anyway.
+leaves out.
+
+Before compiling, the build refuses a `resources:` entry in `geblang.yaml`
+that would include one of those vault or key files: a folder that contains
+one (such as `.`, `config` or `config/secrets`), a glob that matches one
+(such as `config/*.key`), or the file itself. Entries are compared by real
+path, so a symbolic link to one of those files, a folder that holds such a
+link, and a `../` or absolute spelling of a project path count the same, and
+an entry that resolves outside the project is refused. The templates and
+`public/` folders the build embeds are checked the same way, and a link in
+`config/` to a secrets file is left out like the file. The error names each
+entry and file. List the specific files or subfolders the app needs instead, such as
+`config/services.yaml` or `config/secrets/prod`; `gebweb build` embeds
+`config/` without its secrets files by itself.
 
 Anything else in `config/` can be extracted from the binary. The build warns
 on stderr, naming the file and key path but never the value, when it embeds:
@@ -815,10 +864,24 @@ a marker carries it as a comment, and each section names the file it came from.
     cors:
       origin: https://example.com
 
-Passwords in URLs, every value under a key whose name looks like a credential
-(`password`, `secret`, `token`, `apiKey` and the like), and every
-`%secret(...)%` value print as `xxxxx`. A marker that does not resolve prints
-as `null`, with the reason in its comment. `--env NAME` loads as
+Passwords in URLs, every value under a key whose name contains `key`,
+`secret`, `token`, `password`, `passwd`, `passcode`, `passphrase`,
+`credential` or `authorization` (ignoring case, `_` and `-`, at any depth, so
+`signingKey`, `credentials` and an `Authorization` header all count), every
+value under a key with `pass` or `pwd` as a whole word of its name (such as
+`smtpPass`, `SMTP_PASS` or `db.pwd`, but not `bypass`), every value that
+starts with `-----BEGIN` and contains `PRIVATE KEY` under any name, the names
+`gebweb build` warns about, and every `%secret(...)%` value print as `xxxxx`.
+A connection string without `://` is masked the same way: one with a
+`user:password@` part, such as `app:pass@tcp(db:3306)/shop`, prints as
+`xxxxx@tcp(db:3306)/shop`, and one containing `password=` or a `pwd=` key
+prints as `xxxxx`. A `pwd` query parameter in a URL prints as `pwd=xxxxx`,
+like `password`.
+A webhook URL prints as its scheme and host followed by `/xxxxx`, since its
+path or query carries the secret. A URL counts as a webhook URL when its key
+name contains `webhook` (ignoring case), at any depth, or when its host starts
+with `hooks.` or its path contains `webhook`. A marker that does not resolve
+prints as `null`, with the reason in its comment. `--env NAME` loads as
 `GEBWEB_ENV=NAME` (default: `GEBWEB_ENV`, else `prod`), `--section NAME` prints
 one top-level section and `--json` prints the values as JSON, without comments.
 It runs the entry with `GEBWEB_CONFIG_DUMP` set; the app does not start.
@@ -869,7 +932,7 @@ straight into `src/` with short module names and tests sit beside them. See
 | `factory` | `src/storage/<name>_factory.gb` | `<Name>Factory` extending `gebweb.Factory` for the `generate entity <Name>` class. |
 | `seeder` | `src/storage/<name>_seeder.gb` | `<Name>Seeder` extending `gebweb.Seeder`. |
 | `migration` | `migrations/<timestamp>_<name>.sql` | The same up/down file as `gebweb migrate create <name>`. |
-| `resource` | `src/web/<name>.gb`, `tests/<name>_test.gb` | `@ApiResource` class with an in-memory repository and a `TestClient` test. |
+| `resource` | `src/web/<name>.gb`, `tests/<name>_test.gb` | `@ApiResource` class marked `@Public` (replace it with an auth gate to restrict the routes), with an in-memory repository and a `TestClient` test. |
 | `job` | `src/background/<name>_job.gb` | `@Tag("job.handler")` `<Name>Job` with a `@Job("<name>")` handler. |
 | `listener` | `src/background/<name>_listener.gb` | `@Tag("event.subscriber")` `<Name>Listener`; `InvoicePaid` listens for `invoice.paid`. |
 | `scheduled` | `src/background/<name>_task.gb` | `@Tag("scheduled")` `<Name>Task` with an hourly `@Scheduled` method, id `"<name>"`. |
@@ -1095,8 +1158,11 @@ namespace and `src/<name>_client.gb` with `module <name>_client;` otherwise.
   becomes `?type`).
 - A `<Name>Client` class wrapping the stdlib `http` module. The
   constructor takes a base URL plus an optional `auth` config dict.
-  One method per operation; each builds the URL (path interpolation
-  from path params, query string from query params), the headers
+  One method per operation; each builds the URL (percent-encoded path
+  parameter values, with a value of `.` or `..` sent as `%2E` or `%2E%2E`,
+  and a segment whose template text and values together read as `.` or `..`
+  sent with every dot as `%2E`; query string from percent-encoded query
+  parameters), the headers
   (configured auth and declared header parameters), and the body (`json.stringify`
   of typed DTOs), calls `http.requestWithOptions`, and decodes the
   response into the schema-declared return type via `json.parse`
@@ -1134,6 +1200,32 @@ and DTO fields depend on the spec, so inspect that output before writing calls.
 The client exposes the supplied schemes through shared request-building helpers.
 Do not assume it selects credentials per operation or implements OAuth login.
 Use a client instance configured for its intended API and trust boundary.
+
+Text from the spec is emitted as plain string literals and comment text: a
+`${...}` in a path, parameter or key name is sent as literal characters, and a
+`*/` in a title or description is written as `* /`. Control characters, line
+and paragraph separators and bidirectional formatting characters in comment
+text become spaces. A `{name}` placeholder with no matching path parameter
+stays literal text in the path. The command fails, naming the path, when a
+spec path does not start with `/`. A parameter name ending in `__` becomes a
+camelCase name, because generated names such as the `url` module alias
+`gebweb_url__` use that suffix.
+
+A method's parameter names come from the spec names, unchanged when they are
+valid identifiers and camelCase otherwise (`a-b` becomes `aB`). A name that is
+a Geblang keyword, a data class name, a module the client uses (`http`,
+`json`, `encoding`), `RuntimeError`, `trimTrailingSlash`, the client class name,
+one of the method's own variables (`path`, `query`, `qs`, `requestUrl`,
+`extra`, `headers`, `bodyStr`, `r`, `body`) or a name an earlier parameter
+of the same method already has, gets the lowest number from 2 that gives a
+name no other parameter of the method uses: `type` becomes `type2`, and with
+`a-b`, `aB` and `aB2` in that order the parameters are `aB`, `aB3` and `aB2`.
+Path parameters come first, then query, then header parameters. The query
+key, header name and path placeholder stay the spec's names. The request
+body parameter is always `body`.
+
+The client imports only the modules its code uses, so `geblang check
+--strict` passes on the generated file.
 
 Regenerate from the source spec; the generated file carries a "do
 not edit" header. The CLI refuses to overwrite an existing file,
@@ -1229,10 +1321,11 @@ gebweb secrets rm STRIPE_KEY --env prod
 
 `init` writes a fresh 32-byte key (base64, mode 0600) and refuses to replace
 an existing key without `--force`; re-keying makes the secrets encrypted with
-the old key unreadable. When the project has a `.gitignore` that does not
-already cover the key path, `init` appends it. `set` replaces an existing
-secret. A name uses letters, digits, `_`, `.` and `-`; anything else, such as
-a path separator, is rejected. Each file holds one line of base64, the nonce
+the old key unreadable. When the project's `.gitignore` does not already
+cover the key path, `init` appends it; without a `.gitignore`, `init` creates
+one listing the key. A key path outside the project is left out. `set`
+replaces an existing secret. A name uses letters, digits, `_`, `.` and `-`;
+anything else, such as a path separator, is rejected. Each file holds one line of base64, the nonce
 followed by the AES-256-GCM ciphertext, and the secret's name is bound in as
 additional data, so a renamed or swapped file fails to decrypt instead of
 supplying the wrong value. Commit the `.enc` files; never commit a key.
@@ -1249,8 +1342,14 @@ supplying the wrong value. Commit the `.enc` files; never commit a key.
 The legacy vault takes the same `init`, `set`, `get`, `list` and `rm`
 commands without `--env`, plus `edit`, which decrypts the vault to a temporary
 JSON file, opens it in `$VISUAL` or `$EDITOR` and re-encrypts it on save. The
-edited file must remain a JSON object of name and value strings. `edit` does
-not apply to the per-environment store; use `set` and `rm`.
+edited file must remain a JSON object of name and value strings. The
+temporary file has mode 0600 in a new directory with mode 0700 under the
+system temporary directory; both are removed when `edit` ends, whether the
+edit is saved, the editor fails, the JSON is invalid, or `gebweb` gets
+`SIGINT` or `SIGTERM`. On a signal `edit` stops the editor, leaves the vault
+unchanged and exits with 130 or 143. The editor's own swap or backup files are
+its own to clean up. `edit` does not apply to the per-environment store; use
+`set` and `rm`.
 
 ```sh
 gebweb secrets init                    # config/secrets.key and an empty config/secrets.enc

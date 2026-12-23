@@ -1,0 +1,539 @@
+/**
+ * @title Why a request was refused
+ * @summary Every built-in guard records a source and code that after-middleware
+ * and request.finish listeners read with request.rejection(), without changing
+ * the response.
+ */
+import crypt;
+import gebweb;
+import gebweb.redisbackend as redisbk;
+import gebweb.testclient as testclient;
+import http;
+import sys;
+import test;
+import time;
+import authflows_donor as flows;
+import rejection_donor as donor;
+
+const CSRF_SECRET = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+func memberFrom(gebweb.Request request): ?donor.Member {
+    string name = request.header("X-User") ?? "";
+    if (name == "blocked") {
+        throw gebweb.unauthorized("account blocked");
+    }
+    return name.isEmpty() ? null : donor.Member(name);
+}
+
+func describe(?gebweb.Rejection found): string {
+    if (found == null) {
+        return "none";
+    }
+    let r = found as gebweb.Rejection;
+    return "${r.source}/${r.code} ${r.status} [${r.detail}]";
+}
+
+/** An app whose after-middleware logs each request's rejection. */
+class Probe {
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+    list<string> seen;
+
+    func Probe(gebweb.GebwebApp app) {
+        this.app = app;
+        this.seen = [];
+        let seen = this.seen;
+        gebweb.use(app, func(gebweb.Request request, http.Response response): any {
+            seen.push(describe(request.rejection()));
+            return response;
+        });
+        this.client = gebweb.TestClient(app);
+    }
+
+    func last(): string {
+        return this.seen[this.seen.length() - 1];
+    }
+}
+
+func newApp(): gebweb.GebwebApp {
+    return gebweb.app([donor.GuardedController], {"docs": false});
+}
+
+func problem(testclient.TestResponse response): string {
+    return (response.json() as dict<string, any>)["detail"] as string;
+}
+
+class RejectionTest extends test.Test {
+    @test
+    func acceptedRequestHasNoRejection(): void {
+        let probe = Probe(newApp());
+        probe.client.get("/guarded/open").assertStatus(200);
+        this.assertEquals("none", probe.last());
+    }
+
+    @test
+    func nothingCarriesOverToTheNextRequest(): void {
+        let probe = Probe(newApp());
+        probe.client.get("/guarded/forbidden").assertStatus(403);
+        probe.client.get("/guarded/open").assertStatus(200);
+        this.assertEquals(["handler/forbidden 403 [not your book]", "none"], probe.seen);
+    }
+
+    @test
+    func aReusedRequestDictStartsClean(): void {
+        let probe = Probe(newApp());
+        let dispatch = gebweb.dispatcher(probe.app);
+        dict<string, any> request = {
+            "method": "GET",
+            "path": "/guarded/forbidden",
+            "headers": {},
+            "body": "",
+        };
+        dispatch(request);
+        request["path"] = "/guarded/open";
+        dispatch(request);
+        this.assertEquals("none", probe.last());
+    }
+
+    @test
+    func thrownUnauthorizedAndForbiddenAreHandlerRejections(): void {
+        let probe = Probe(newApp());
+        probe.client.get("/guarded/unauthorized").assertStatus(401);
+        this.assertEquals("handler/unauthenticated 401 [sign in first]", probe.last());
+        probe.client.get("/guarded/missing").assertStatus(404);
+        this.assertEquals("none", probe.last());
+    }
+
+    @test
+    func anAppsOwnRecordIsKeptWhenItThenThrows(): void {
+        let probe = Probe(newApp());
+        let response = probe.client.get("/guarded/own");
+        response.assertStatus(403);
+        this.assertEquals("closed today", problem(response));
+        this.assertEquals("shop/closed 403 [holiday]", probe.last());
+    }
+
+    @test
+    func theLastRecordWins(): void {
+        let app = newApp();
+        gebweb.before(app, func(gebweb.Request request): any {
+            gebweb.reject(request, "shop", "first", 403);
+            gebweb.reject(request, "shop", "second", 451, "why");
+            return http.response("no", 451);
+        });
+        let probe = Probe(app);
+        let response = probe.client.get("/guarded/open");
+        this.assertEquals(451, response.status);
+        this.assertEquals("no", response.body);
+        this.assertEquals("shop/second 451 [why]", probe.last());
+    }
+
+    @test
+    func aRequestBuiltByHandAcceptsARecord(): void {
+        let request = gebweb.Request({"method": "GET", "path": "/"});
+        this.assertNull(request.rejection());
+        gebweb.reject(request, "shop", "closed", 503);
+        this.assertEquals("shop/closed 503 []", describe(request.rejection()));
+    }
+}
+
+class CsrfRejectionTest extends test.Test {
+    func probe(dict<string, any> opts = {}, bool session = false): Probe {
+        let app = newApp();
+        if (session) {
+            gebweb.useSession(app);
+        }
+        opts["secret"] = CSRF_SECRET;
+        gebweb.useCsrf(app, opts);
+        return Probe(app);
+    }
+
+    func token(dict<string, any> claims = {}): string {
+        dict<string, any> all = {"csrf": "nonce", "sid": "", "exp": time.now() // 1000 + 600};
+        for (key, value in claims) {
+            all[key] = value;
+        }
+        return crypt.jwtSign(all, CSRF_SECRET);
+    }
+
+    func post(Probe probe, string cookie, string token): testclient.TestResponse {
+        dict<string, string> headers = {};
+        if (!cookie.isEmpty()) {
+            headers["Cookie"] = "geb_csrf=" + cookie;
+        }
+        if (!token.isEmpty()) {
+            headers["X-CSRF-Token"] = token;
+        }
+        return probe.client.request("POST", "/guarded/form", null, headers);
+    }
+
+    func refused(Probe probe, string code, string cookie, string token): void {
+        let response = this.post(probe, cookie, token);
+        this.assertEquals(403, response.status);
+        this.assertEquals("CSRF token invalid", response.body);
+        this.assertEquals("csrf/${code} 403 []", probe.last());
+    }
+
+    @test
+    func eachCookieFailureHasItsOwnCode(): void {
+        let probe = this.probe();
+        let good = this.token();
+        this.refused(probe, "cookie_missing", "", good);
+        this.refused(probe, "cookie_invalid", "rubbish", good);
+        this.refused(
+            probe,
+            "cookie_invalid",
+            crypt.jwtSign(
+                {"csrf": "nonce", "sid": "", "exp": time.now() // 1000 + 600},
+                CSRF_SECRET + "x"
+            ),
+            good
+        );
+        this.refused(probe, "cookie_invalid", this.token({"csrf": 1}), good);
+        this.refused(probe, "cookie_expired", this.token({"exp": 1000}), good);
+        this.refused(probe, "session_mismatch", this.token({"sid": "other"}), good);
+    }
+
+    @test
+    func eachSubmittedTokenFailureHasItsOwnCode(): void {
+        let probe = this.probe();
+        let good = this.token();
+        this.refused(probe, "token_missing", good, "");
+        this.refused(probe, "token_invalid", good, "rubbish");
+        this.refused(probe, "token_expired", good, this.token({"exp": 1000}));
+        this.refused(probe, "token_mismatch", good, this.token({"csrf": "another"}));
+        this.post(probe, good, good).assertStatus(200);
+        this.assertEquals("none", probe.last());
+    }
+
+    @test
+    func aSafeRequestWithoutACookieIsNotARejection(): void {
+        let probe = this.probe();
+        probe.client.get("/guarded/open").assertStatus(200);
+        this.assertEquals("none", probe.last());
+    }
+}
+
+class GuardRejectionTest extends test.Test {
+    @test
+    func rateLimitsReportExceeded(): void {
+        let app = newApp();
+        gebweb.before(app, gebweb.rateLimit({"perSecond": 1, "burst": 1}));
+        let probe = Probe(app);
+        probe.client.get("/guarded/open").assertStatus(200);
+        let response = probe.client.get("/guarded/open");
+        this.assertEquals(429, response.status);
+        this.assertEquals("1", response.headers["Retry-After"]);
+        this.assertEquals(["none", "rateLimit/exceeded 429 []"], probe.seen);
+    }
+
+    @test
+    func routeRateLimitReportsExceeded(): void {
+        let probe = Probe(newApp());
+        probe.client.get("/guarded/limited").assertStatus(200);
+        this.assertEquals(429, probe.client.get("/guarded/limited").status);
+        this.assertEquals(["none", "rateLimit/exceeded 429 []"], probe.seen);
+    }
+
+    @test
+    func anUnreachableRedisLimiterReportsItsBackend(): void {
+        let app = newApp();
+        gebweb.before(
+            app,
+            redisbk.redisRateLimit({
+                "address": "127.0.0.1:1",
+                "failOpen": false,
+                "logger": func(string line): void {},
+            })
+        );
+        let probe = Probe(app);
+        this.assertEquals(503, probe.client.get("/guarded/open").status);
+        this.assertEquals("rateLimit/backend_unavailable 503 []", probe.last());
+    }
+
+    @test
+    func routeBodyLimitReportsTooLarge(): void {
+        let probe = Probe(newApp());
+        this.assertEquals(413, probe.client.post("/guarded/small", "123456789").status);
+        this.assertEquals("maxBody/too_large 413 []", probe.last());
+    }
+
+    @test
+    func wafReportsTheRuleThenTheBan(): void {
+        let app = newApp();
+        gebweb.before(
+            app,
+            gebweb.waf({
+                "rules": ["sqli"],
+                "logger": func(string line): void {},
+                "ban": {"threshold": 1, "windowSeconds": 60, "banSeconds": 60},
+            })
+        );
+        let probe = Probe(app);
+        let attack = "/guarded/open?q=1%27+UNION+SELECT+password+FROM+users--";
+        this.assertEquals(403, probe.client.get(attack).status);
+        this.assertEquals("waf/blocked 403 [sqli]", probe.last());
+        let banned = probe.client.get("/guarded/open");
+        this.assertEquals(403, banned.status);
+        this.assertFalse(banned.body.contains("banned"));
+        this.assertEquals("waf/banned 403 []", probe.last());
+    }
+
+    @test
+    func aWafRuleThatOnlyCountsIsNotARejection(): void {
+        let app = newApp();
+        gebweb.before(app, gebweb.waf({"rules": ["sqli"], "mode": "count"}));
+        let probe = Probe(app);
+        probe.client.get("/guarded/open?q=1%27+UNION+SELECT+password+FROM+users--").assertStatus(
+            200
+        );
+        this.assertEquals("none", probe.last());
+    }
+
+    @test
+    func abuseGuardReportsTheProbeThatStartsABanAndLaterRequests(): void {
+        let app = newApp();
+        gebweb.before(app, gebweb.abuseGuard({"threshold": 2, "badPaths": ["/wp-admin"]}));
+        let probe = Probe(app);
+        probe.client.get("/wp-admin");
+        this.assertEquals("none", probe.last());
+        this.assertEquals(403, probe.client.get("/wp-admin").status);
+        this.assertEquals("abuseGuard/ban_started 403 []", probe.last());
+        this.assertEquals(403, probe.client.get("/guarded/open").status);
+        this.assertEquals("abuseGuard/banned 403 []", probe.last());
+    }
+
+    @test
+    func signedLinksReportMissingInvalidAndExpired(): void {
+        let app = newApp();
+        list<int> now = [1000000];
+        gebweb.useSignedUrls(app, {
+            "keys": ["signed-url-key-for-rejection-tests-0123456789"],
+            "clock": func(): int { return now[0]; },
+        });
+        let probe = Probe(app);
+        this.assertEquals(403, probe.client.get("/guarded/signed").status);
+        this.assertEquals("signedUrl/missing 403 []", probe.last());
+        string url = gebweb.signedUrl(app, "/guarded/signed", {}, 60);
+        probe.client.get(url).assertStatus(200);
+        this.assertEquals("none", probe.last());
+        let forged = probe.client.get(url + "0");
+        this.assertEquals("This link is not valid.", problem(forged));
+        this.assertEquals("signedUrl/invalid 403 []", probe.last());
+        now[0] = now[0] + 61000;
+        this.assertEquals("This link has expired.", problem(probe.client.get(url)));
+        this.assertEquals("signedUrl/expired 403 []", probe.last());
+    }
+}
+
+class AuthRejectionTest extends test.Test {
+    func probe(): Probe {
+        let app = newApp();
+        gebweb.useAuthenticator(app, donor.Member, memberFrom);
+        gebweb.usePermissions(
+            app,
+            func(any user): list<string> { return (user as donor.Member).permissions; }
+        );
+        gebweb.registerPolicies(app, [donor.BookPolicy()]);
+        return Probe(app);
+    }
+
+    @test
+    func eachGateHasItsOwnCode(): void {
+        let probe = this.probe();
+        dict<string, string> guest = {"X-User": "bob"};
+        dict<string, string> expected = {
+            "/guarded/role": "auth/role 403 [any of: admin]",
+            "/guarded/permission": "auth/permission 403 [all of: books.edit]",
+            "/guarded/policy": "auth/policy 403 [publish Book]",
+        };
+        for (path, record in expected) {
+            this.assertEquals(401, probe.client.get(path).status);
+            this.assertEquals("auth/unauthenticated 401 [absent]", probe.last());
+            this.assertEquals(403, probe.client.request("GET", path, null, guest).status);
+            this.assertEquals(record, probe.last());
+            probe.client.request("GET", path, null, {"X-User": "ada"}).assertStatus(200);
+            this.assertEquals("none", probe.last());
+        }
+    }
+
+    @test
+    func anAuthenticatorThatThrowsIsUnauthenticated(): void {
+        let probe = this.probe();
+        let response = probe.client.request("GET", "/guarded/auth", null, {"X-User": "blocked"});
+        this.assertEquals(401, response.status);
+        this.assertEquals("auth/unauthenticated 401 []", probe.last());
+    }
+
+    @test
+    func anUnverifiedAccountIsReported(): void {
+        let h = flows.Harness();
+        h.addAccount("ada@example.test", "correct horse");
+        let signedIn = h.client.post(
+            "/auth/login",
+            {"email": "ada@example.test", "password": "correct horse"}
+        );
+        string cookie = flows.cookieHeader(flows.setCookies(signedIn));
+        let probe = Probe(h.app);
+        let response = probe.client.request("GET", "/verified-only", null, {"Cookie": cookie});
+        this.assertEquals("Email address is not verified.", problem(response));
+        this.assertEquals("auth/email_unverified 403 []", probe.last());
+        h.close();
+    }
+}
+
+class EarlyRejectionTest extends test.Test {
+    func finished(gebweb.GebwebApp app): list<string> {
+        list<string> seen = [];
+        gebweb.on(app, "request.finish", func(gebweb.Event event): void {
+            seen.push(describe((event.payload["request"] as gebweb.Request).rejection()));
+        });
+        return seen;
+    }
+
+    @test
+    func theAppBodyLimitIsReadAtRequestFinish(): void {
+        let app = newApp();
+        gebweb.useMaxBodyBytes(app, 4);
+        let seen = this.finished(app);
+        let probe = Probe(app);
+        this.assertEquals(413, probe.client.post("/guarded/form", "123456789").status);
+        this.assertEquals(["maxBody/too_large 413 []"], seen);
+        this.assertEquals([], probe.seen);
+    }
+
+    @test
+    func admissionControlIsReadAtRequestFinish(): void {
+        let app = newApp();
+        gebweb.useAdmissionControl(app, {"maxConcurrent": 1});
+        let seen = this.finished(app);
+        list<int> inner = [];
+        gebweb.before(app, func(gebweb.Request request): any {
+            inner.push(gebweb.TestClient(app).get("/guarded/open").status);
+            return null;
+        });
+        gebweb.TestClient(app).get("/guarded/open").assertStatus(200);
+        this.assertEquals([503], inner);
+        this.assertEquals(["admission/overloaded 503 []", "none"], seen);
+    }
+
+    @test
+    func routeGuardsAreAlsoReadAtRequestFinish(): void {
+        let app = newApp();
+        gebweb.useCsrf(app, {"secret": CSRF_SECRET});
+        let seen = this.finished(app);
+        this.assertEquals(403, gebweb.TestClient(app).post("/guarded/form", "").status);
+        this.assertEquals(["csrf/cookie_missing 403 []"], seen);
+    }
+}
+
+class RejectionMetricsTest extends test.Test {
+    func lines(gebweb.TestClient client): list<string> {
+        return client.get("/metrics").body.split("\n").filter(
+            (string line) => line.startsWith("gebweb_rejections_total")
+        );
+    }
+
+    @test
+    func refusalsAreCountedOncePerRequest(): void {
+        let app = newApp();
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
+        gebweb.before(app, func(gebweb.Request request): any {
+            if (request.path() != "/guarded/auth") {
+                return null;
+            }
+            gebweb.reject(request, "shop", "first", 403);
+            gebweb.reject(request, "a\"b|c", "second", 403);
+            return http.response("no", 403);
+        });
+        let client = gebweb.TestClient(app);
+        client.get("/guarded/open").assertStatus(200);
+        this.assertEquals([], this.lines(client));
+        client.get("/guarded/forbidden");
+        client.get("/guarded/forbidden");
+        client.get("/guarded/auth");
+        this.assertEquals(
+            [
+                "gebweb_rejections_total{source=\"a\\\"b_c\",code=\"second\"} 1",
+                "gebweb_rejections_total{source=\"handler\",code=\"forbidden\"} 2",
+            ],
+            this.lines(client)
+        );
+    }
+
+    @test
+    func distinctLabelsAreCapped(): void {
+        let app = newApp();
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
+        gebweb.before(app, func(gebweb.Request request): any {
+            string code = request.query("code") ?? "";
+            if (code.isEmpty()) {
+                return null;
+            }
+            gebweb.reject(request, "shop", code, 403);
+            return http.response("no", 403);
+        });
+        let client = gebweb.TestClient(app);
+        for (i in range(0, 204)) {
+            client.get("/guarded/open?code=c${i}");
+        }
+        client.get("/guarded/open?code=c0");
+        let lines = this.lines(client);
+        this.assertEquals(201, lines.length());
+        this.assertTrue(
+            lines.contains("gebweb_rejections_total{source=\"other\",code=\"other\"} 5")
+        );
+        this.assertTrue(lines.contains("gebweb_rejections_total{source=\"shop\",code=\"c0\"} 2"));
+    }
+}
+
+class RejectionProfilerTest extends test.Test {
+    func setUp(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+    }
+
+    func tearDown(): void {
+        sys.unsetenv("GEBWEB_ENV");
+    }
+
+    func outcomes(testclient.TestResponse response): any {
+        return ((response.profile() as dict<string, any>)["security"] as dict<string, any>)["outcomes"];
+    }
+
+    @test
+    func middlewareRefusalsAreListedOnceWithTheirCode(): void {
+        let app = newApp();
+        gebweb.useProfiler(app);
+        gebweb.before(
+            app,
+            gebweb.rateLimit({"perSecond": 1, "burst": 1}),
+            {"name": "limiter"}
+        );
+        let client = gebweb.TestClient(app);
+        this.assertEquals([], this.outcomes(client.get("/guarded/open")));
+        this.assertEquals(
+            [{"source": "before limiter", "status": 429, "code": "exceeded"}],
+            this.outcomes(client.get("/guarded/open"))
+        );
+    }
+
+    @test
+    func routeAndHandlerRefusalsAreListedWithTheirCode(): void {
+        let app = newApp();
+        gebweb.useProfiler(app);
+        let client = gebweb.TestClient(app);
+        this.assertEquals(
+            [{"source": "maxBody", "code": "too_large", "status": 413}],
+            this.outcomes(client.post("/guarded/small", "123456789"))
+        );
+        let refused = client.get("/guarded/forbidden");
+        this.assertEquals(
+            [{"source": "handler", "code": "forbidden", "status": 403}],
+            this.outcomes(refused)
+        );
+        string token = (refused.profile() as dict<string, any>)["token"] as string;
+        string page = client.get("/_profiler/${token}?panel=security").body;
+        this.assertTrue(page.contains("Refused or answered early"));
+        this.assertTrue(page.contains("forbidden"));
+    }
+}

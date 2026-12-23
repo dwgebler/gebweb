@@ -3,16 +3,17 @@
  * @summary With `publicBaseUrl` set, the OIDC redirect_uri is built from it
  * instead of the request's Host and scheme, so a spoofed Host header cannot
  * steer the provider callback; a trailing slash is dropped and a relative
- * value is rejected.
+ * value is rejected. Without it, only dev and test fall back to the Host.
  */
 import gebweb;
+import sys;
 import test;
 
 func oidcApp(dict<string, any> extra): gebweb.GebwebApp {
     let app = gebweb.app([], {"docs": false});
     dict<string, any> opts = {
         "providers": [gebweb.oidcGithub("example-client", "example-secret")],
-        "stateSecret": "example-state-secret",
+        "stateSecret": "test-only-oidc-state-secret-0123456789",
         "userResolver": func(dict<string, any> claims, gebweb.OidcProvider provider): dict<string, any> {
             return {"id": claims["sub"]};
         },
@@ -25,25 +26,104 @@ func oidcApp(dict<string, any> extra): gebweb.GebwebApp {
 }
 
 class OidcPublicBaseUrlTest extends test.Test {
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
     @test
     func publicBaseUrlWinsOverTheHostHeader(): void {
         let app = oidcApp({"publicBaseUrl": "https://app.example.test/"});
-        let request = {"scheme": "http", "host": "evil.example.test", "headers": {"Host": "evil.example.test"}};
+        let request = {
+            "scheme": "http",
+            "host": "evil.example.test",
+            "headers": {"Host": "evil.example.test"},
+        };
         string url = gebweb.oidcLoginUrl(app, "github", request)["url"] as string;
-        this.assertContains(url, "redirect_uri=https%3A%2F%2Fapp.example.test%2Fauth%2Fgithub%2Fcallback");
+        this.assertContains(
+            url,
+            "redirect_uri=https%3A%2F%2Fapp.example.test%2Fauth%2Fgithub%2Fcallback"
+        );
         this.assertFalse(url.contains("evil"));
     }
 
     @test
-    func withoutPublicBaseUrlTheRequestHostIsUsed(): void {
+    func withoutPublicBaseUrlTheRequestHostIsUsedInTest(): void {
+        sys.setenv("GEBWEB_ENV", "test");
         let app = oidcApp({});
         let request = {"scheme": "https", "host": "app.example.test", "headers": {}};
         string url = gebweb.oidcLoginUrl(app, "github", request)["url"] as string;
-        this.assertContains(url, "redirect_uri=https%3A%2F%2Fapp.example.test%2Fauth%2Fgithub%2Fcallback");
+        this.assertContains(
+            url,
+            "redirect_uri=https%3A%2F%2Fapp.example.test%2Fauth%2Fgithub%2Fcallback"
+        );
+    }
+
+    @test
+    func withoutPublicBaseUrlTheRequestHostIsUsedInDev(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = oidcApp({});
+        let request = {"scheme": "http", "host": "localhost:8080", "headers": {}};
+
+        string url = gebweb.oidcLoginUrl(app, "github", request)["url"] as string;
+
+        this.assertContains(
+            url,
+            "redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fauth%2Fgithub%2Fcallback"
+        );
+    }
+
+    @test
+    func productionRefusesToStartWithoutPublicBaseUrl(): void {
+        sys.unsetenv("GEBWEB_ENV");
+        string message = "";
+
+        try {
+            oidcApp({});
+        } catch (ValueError e) {
+            message = e.message;
+        }
+
+        this.assertEquals(
+            "useOidc: publicBaseUrl is required when GEBWEB_ENV is prod; only dev and test build callback URLs from the request Host",
+            message
+        );
+    }
+
+    @test
+    func otherDeployedEnvironmentsRefuseToStartWithoutPublicBaseUrl(): void {
+        sys.setenv("GEBWEB_ENV", "staging");
+
+        this.assertThrows(func(): void {
+            oidcApp({});
+        });
+    }
+
+    @test
+    func productionAcceptsPublicBaseUrl(): void {
+        sys.setenv("GEBWEB_ENV", "prod");
+
+        let app = oidcApp({"publicBaseUrl": "https://app.example.test"});
+
+        this.assertContains(
+            gebweb.oidcLoginUrl(app, "github", {"host": "evil.example.test", "headers": {}})["url"] as string,
+            "app.example.test"
+        );
     }
 
     @test
     func relativePublicBaseUrlIsRejected(): void {
-        this.assertThrows(func(): void { oidcApp({"publicBaseUrl": "app.example.test"}); });
+        this.assertThrows(func(): void {
+            oidcApp({"publicBaseUrl": "app.example.test"});
+        });
     }
 }

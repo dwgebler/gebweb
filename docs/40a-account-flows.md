@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.53.2 or later with Gebweb 1.18.0.
+Use Geblang 1.54.0 or later with Gebweb 1.19.0.
 
 Most applications with password sign-in need the same account flows. Gebweb's
 auth flows kit supplies them as services over your own user store:
@@ -243,6 +243,7 @@ io.println(client.request("GET", "/reports", null, {"Cookie": sid}).status);
 
 io.println(client.post("/auth/password/forgot", {"email": "nobody@example.test"}).status);
 io.println(client.post("/auth/password/forgot", {"email": "ada@example.test"}).status);
+(gebweb.resolve(app, gebweb.AuthFlows) as gebweb.AuthFlows).drain();
 io.println(mailer.sent.length());
 string body = mailer.sent[0]["body"] as string;
 string link = body.substring(body.indexOf("href=\"") + 6, body.indexOf("\">")).replace("&amp;", "&");
@@ -307,7 +308,24 @@ With `gebweb.useCsrf`, every `POST` above needs a CSRF token, as for any other
 route; the built-in forms include the `_csrf` field, and JSON clients send the
 `X-CSRF-Token` header. Sign-in, the second step and sign-out rotate the session
 id and the CSRF token. Every `POST` route except sign-out and enrolment carries
-`@RateLimit(2, 10)` per client address, in addition to the lockout below.
+`@AuthRateLimit`, in addition to the lockout below: outside the `dev` and
+`test` environments each client address may make 10 requests a minute to each
+route, and the next one gets 429 with `Retry-After`. The `rateLimit` option
+changes or removes that limit:
+
+```yaml
+auth_flows:
+  provider: Accounts
+  rateLimit:
+    limit: 5
+    window: 60
+```
+
+`rateLimit: false` turns it off, and `rateLimit: true` turns the default on in
+`dev` and `test` too. The same key can sit in the `auth` section instead, for
+apps whose own sign-in or registration routes carry `@AuthRateLimit` (see
+[Authentication](40-authentication.md#configuration)); setting it in both
+places fails.
 
 The routes that need a signed-in user resolve it through the app's `useAuth`
 configuration, so a JWT or API-key authenticator in the same chain also works
@@ -344,9 +362,15 @@ request gets 401 and a signed-in, unverified user gets 403. It needs
 
 ## Password reset
 
-`flows.requestPasswordReset(email)` does nothing visible for an unknown address.
-For an account, it replaces any earlier reset token and mails a signed link to
-`/auth/password/reset` lasting `resetTtl` seconds (one hour). The token in the
+`flows.requestPasswordReset(email)` returns at once and does its work in the
+background, so the response takes the same time whether or not the address
+belongs to an account. For an unknown address nothing happens. For an account,
+it replaces any earlier reset token and mails a signed link to
+`/auth/password/reset` lasting `resetTtl` seconds (one hour). A failure in that
+work is logged at error level as `password reset request failed`.
+`flows.drain()` waits for reset requests still running; shutdown calls it
+before any `onShutdown` hook, so a hook that closes the database or mailer
+runs after the mail is sent, and tests call it before reading the mailer. The token in the
 link is a random selector and validator; only a SHA-256 hash of the validator
 is stored, and it is compared in constant time. `flows.resetPassword(token,
 password)` deletes the token as it is used, so a token works once even under
@@ -362,8 +386,12 @@ delivery is logged without the link and the response stays the same. When the
 app uses [background jobs](18-background-jobs.md), mail goes through the queue,
 and the queued payload contains the link until the job completes.
 
-`flows.changePassword(user, current, password)` is the signed-in variant; it
-returns false for a wrong current password. Both throw `ValueError` for a
+`flows.changePassword(user, current, password, clientIp = "")` is the
+signed-in variant; it returns false for a wrong current password, and while
+the account or the client address is locked out. A wrong current password
+counts toward the [lockout](#lockout) like a failed sign-in, and a right one
+clears the account counter. `POST /auth/password/change` passes the client
+address and answers 429 with `Retry-After` while locked out. Both throw `ValueError` for a
 password shorter than `passwordMinLength`; `flows.passwordProblem(password)`
 returns that message, or null, for form validation.
 
@@ -395,8 +423,8 @@ device's token, and a password change or reset revokes all of them.
 Enrolment is two steps. `flows.beginTotpEnrollment(user)` returns `secret` (base32)
 and `uri`, an `otpauth://totp/` URI to show as a QR code. The secret is stored
 encrypted with AES-GCM under a key derived from `opts.secret`. The user confirms
-with a first code: `flows.confirmTotpEnrollment(user, code)` returns ten
-recovery codes such as `k3vqa-7xh2m`, or null for a wrong code. Show the codes
+with a first code: `flows.confirmTotpEnrollment(user, code, clientIp = "")`
+returns ten recovery codes such as `k3vqa-7xh2m`, or null for a wrong code. Show the codes
 once; only keyed HMAC-SHA256 hashes are stored.
 
 After the password, an enrolled user is not signed in. Sign-in stores a pending
@@ -405,8 +433,19 @@ state in the session (for `pendingTtl` seconds, five minutes) and answers
 code completes it. A code is accepted for the current 30-second step and
 `totpWindow` steps either side (one), and each step's code works only once, so
 an observed code cannot be replayed. A recovery code works once, ignoring case
-and the hyphen. Failed second-factor attempts count towards the same lockout
-policy as passwords, per account.
+and the hyphen.
+
+Wrong codes count towards the same lockout policy as passwords: per user
+(`lockoutMaxFailures`) and per client address (`ipMaxFailures`, shared with
+sign-in). That holds for sign-in with a code or a recovery code, for
+confirming enrolment, for replacing recovery codes and for turning two-factor
+off; `flows.verifySecondFactor`, `confirmTotpEnrollment`,
+`regenerateRecoveryCodes` and `disableTwoFactor` take an optional `clientIp`
+last argument for the address count, which the routes pass. While locked out
+these return false or null even for a right code, and the routes answer 429
+with `Retry-After`. A right code clears the user's counter.
+`flows.twoFactorLockRemaining(user, clientIp = "")` and
+`flows.signInLockRemaining(user, clientIp = "")` give the seconds left.
 
 Authenticator apps expect HMAC-SHA1, six digits and 30 seconds, which are the
 `totpAlgorithm`, `totpDigits` and `totpPeriod` defaults. `"SHA256"` and
@@ -446,7 +485,12 @@ failures under two keys:
   for `lockoutSeconds` (900);
 - the client address from `request.clientIp()` (see trusted proxies in
   [deployment](37-deployment.md)): `ipMaxFailures` failures (20) in the same
-  window lock it for the same time.
+  window lock it for the same time. An IPv4 address counts on its own; an
+  IPv6 address counts with every address in its /64 network.
+
+Wrong current passwords on a password change and wrong two-factor codes
+count under the same keys; see [Password reset](#password-reset) and
+[Two-factor authentication](#two-factor-authentication).
 
 While either key is locked, even the right password is refused with 429 and a
 `Retry-After` header. A successful sign-in clears the account counter but not
@@ -455,8 +499,8 @@ two-factor counters. An unknown address still costs a password-hash
 verification, so its response time is close to that of a wrong password.
 
 The counters are stored in the database, so they hold across app instances and
-restarts. The `@RateLimit` on the routes is an in-process token bucket that
-slows bursts from one address; the lockout is the durable limit.
+restarts. The `@AuthRateLimit` limit on the routes is kept in each process
+and slows bursts from one address; the lockout is the durable limit.
 
 ## Storage
 
@@ -467,7 +511,7 @@ never proposes to drop:
 |-------|-------|
 | `gebweb_auth_tokens` | Remember-me and reset tokens: selector, purpose, user id, validator hash, expiry. |
 | `gebweb_auth_state` | Each user's session epoch. |
-| `gebweb_auth_throttle` | Failure counters and lock expiry, keyed by a SHA-256 of the address or client address. |
+| `gebweb_auth_throttle` | Failure counters and lock expiry, keyed by a SHA-256 of the address, the user id (second factor) or the client address (an IPv6 address by its /64). |
 | `gebweb_auth_totp` | The sealed TOTP secret, whether enrolment is confirmed, and the last accepted step. |
 | `gebweb_auth_recovery_codes` | Hashes of the unused recovery codes. |
 
@@ -544,13 +588,15 @@ call replaces the section's routes. See
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `connection` | the default connection | The `db.Connection`, or the name of a connection declared in the [database section](29-services-yaml.md#databases), holding the flow tables. An unknown name or a missing default fails startup. |
-| `secret` | the CSRF secret | At least 32 characters; derives the sealing and hashing keys. |
+| `secret` | the CSRF secret | At least 32 characters, with at least 8 different characters, or `ValueError`; derives the sealing and hashing keys. |
 | `clock` | system time | A callable returning Unix seconds; inject one in tests. |
 | `issuer` | the app title | The issuer shown in authenticator apps. |
 | `passwordMinLength` | `8` | Minimum length for reset and change. |
 | `verifyTtl`, `resetTtl`, `rememberTtl`, `pendingTtl` | `86400`, `3600`, `2592000`, `300` | Lifetimes in seconds. |
 | `rememberCookie` | `"geb_remember"` | The remember-me cookie name. |
 | `lockoutMaxFailures`, `lockoutWindow`, `lockoutSeconds`, `ipMaxFailures` | `5`, `900`, `900`, `20` | Lockout policy. |
+| `rateLimit` | `{limit: 10, window: 60}` outside `dev` and `test`, off in them | Requests per client address per route in `window` seconds on the `POST` routes; `false` turns it off, `true` turns the default on in every environment. |
+| `maxPendingResets` | `8` | Password-reset requests still running in the background at once. Beyond it a forgot-password request gets the usual answer, but no reset is sent and `password reset dropped: too many pending` is logged as a warning. |
 | `totpAlgorithm`, `totpDigits`, `totpPeriod`, `totpWindow` | `"SHA1"`, `6`, `30`, `1` | TOTP parameters: algorithm `SHA1`, `SHA256` or `SHA512`. |
 | `recoveryCodeCount` | `10` | Codes issued per enrolment or regeneration. |
 | `mailFrom` | the mailer's default | Sender address for flow mail. |
@@ -580,10 +626,12 @@ yourself; see [testing](14-testing.md).
 | `flows.attempt`, `completeLogin`, `beginTwoFactor`, `logout` | Sign-in building blocks for custom routes. |
 | `flows.sendVerification`, `verifyEmail` | Email verification. |
 | `flows.requestPasswordReset`, `resetPassword`, `changePassword`, `passwordProblem` | Passwords. |
+| `flows.drain()` | Wait for password-reset requests still running in the background. |
 | `flows.invalidateSessions`, `revokeRememberTokens` | End a user's sessions or remember-me tokens. |
 | `flows.beginTotpEnrollment`, `confirmTotpEnrollment`, `verifySecondFactor`, `regenerateRecoveryCodes`, `disableTwoFactor`, `hasTwoFactor` | Two-factor. |
 | `gebweb.totpCode`, `gebweb.totpUri` | TOTP helpers. |
 | `@RequiresVerified` | Route gate for verified addresses. |
+| `@AuthRateLimit` | Per-client limit on sign-in style routes, set by `rateLimit`. |
 
 Related chapters: [Building authentication](40-authentication.md),
 [Authentication and roles](08-auth.md), [Session stores](24a-session-stores.md),

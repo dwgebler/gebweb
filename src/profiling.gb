@@ -1,0 +1,1334 @@
+module gebweb.profiling;
+import profiler;
+import time;
+import store;
+import sys;
+import net;
+import json;
+import errors;
+import reflect;
+import secrets;
+import url;
+import re;
+import log;
+import http;
+import async.sync as sync;
+import gebweb.profilerbar as barmod;
+
+export const DEFAULT_KEEP = 50;
+export const MAX_BODY_BYTES = 65536;
+export const MAX_TIMELINE = 500;
+export const MAX_EXCEPTIONS = 20;
+export const MAX_FRAMES = 100;
+export const MAX_FIELDS = 200;
+export const MAX_VALUE_CHARS = 4096;
+export const MAX_QUERIES = 500;
+export const MAX_LOGS = 500;
+export const MAX_RECORDS = 200;
+export const MAX_GROUPS = 50;
+export const DUMP_DEPTH = 3;
+export const N_PLUS_ONE_MIN = 3;
+export const MASK = "******";
+export const OPTION_NAMES = ["enabled", "bar", "keep", "allowIps", "token", "mask"];
+
+const MASKED_HEADERS = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-csrf-token",
+];
+const SECRET_FRAGMENTS = [
+    "pass",
+    "secret",
+    "token",
+    "key",
+    "auth",
+    "credential",
+    "cookie",
+    "session",
+    "csrf",
+    "card",
+    "cvv",
+    "ssn",
+    "otp",
+];
+
+/** One request's collected data, mutated only by the request's own goroutine. */
+export class Profile {
+    string token;
+    int seq;
+    int startedAt;
+    int startNs;
+    any snapshot;
+    list<any> timings;
+    list<dict<string, any>> timeline;
+    int timelineDropped;
+    ?dict<string, any> route;
+    list<dict<string, any>> exceptions;
+    int exceptionsDropped;
+    dict<string, list<dict<string, any>>> records;
+    dict<string, int> dropped;
+    list<any> calls;
+    string captureNote;
+    ?dict<string, any> user;
+    ?dict<string, any> config;
+    ?string answerCode;
+
+    func Profile(string token, int seq) {
+        this.token = token;
+        this.seq = seq;
+        this.startedAt = time.now();
+        this.startNs = time.monotonicNs();
+        this.snapshot = profiler.snapshot();
+        this.timings = [];
+        this.timeline = [];
+        this.timelineDropped = 0;
+        this.route = null;
+        this.exceptions = [];
+        this.exceptionsDropped = 0;
+        this.records = {};
+        this.dropped = {};
+        this.calls = [];
+        this.captureNote = "";
+        this.user = null;
+        this.config = null;
+        this.answerCode = null;
+    }
+
+    func record(string panel, dict<string, any> entry, int cap = MAX_RECORDS): void {
+        list<dict<string, any>> entries = this.records.contains(panel) ? this.records[panel] : [];
+        if (entries.length() >= cap) {
+            this.dropped[panel] = (this.dropped[panel] ?? 0) + 1;
+            return;
+        }
+        entries.push(entry);
+        this.records[panel] = entries;
+    }
+
+    func recorded(string panel): list<dict<string, any>> {
+        return this.records.contains(panel) ? this.records[panel] : [];
+    }
+
+    func droppedFrom(string panel): int {
+        return this.dropped[panel] ?? 0;
+    }
+
+    func offsetUs(int ns): int {
+        return (ns - this.startNs) // 1000;
+    }
+
+    func event(string kind, string label, int startNs, int endNs): void {
+        if (this.timeline.length() >= MAX_TIMELINE) {
+            this.timelineDropped += 1;
+            return;
+        }
+        this.timeline.push({
+            "kind": kind,
+            "label": bounded(label),
+            "startUs": (startNs - this.startNs) // 1000,
+            "durationUs": (endNs - startNs) // 1000,
+            "_startNs": startNs,
+            "_endNs": endNs,
+        });
+    }
+
+    func exception(Error error, bool handled): void {
+        string className = reflect.className(error) as string;
+        list<any> frames = errors.hasStackTrace(error) ? errors.frames(error) as list<any> : [];
+        if (frames.length() > MAX_FRAMES) {
+            frames = frames.slice(0, MAX_FRAMES);
+        }
+        string message = bounded(error.message);
+        /* A rethrown error is caught again further out with a longer trace; keep one entry with the fuller trace. */
+        for (seen in this.exceptions) {
+            let seenTrace = seen["trace"] as list<any>;
+            bool sameOrigin = seenTrace.isEmpty() || frames.isEmpty() ? seenTrace.length() == frames.length() : json.stringify(seenTrace[0]) == json.stringify(frames[0]);
+            if (seen["class"] == className && seen["message"] == message && sameOrigin) {
+                if (frames.length() > seenTrace.length()) {
+                    seen["trace"] = frames;
+                }
+                seen["handled"] = (seen["handled"] as bool) || handled;
+                return;
+            }
+        }
+        if (this.exceptions.length() >= MAX_EXCEPTIONS) {
+            this.exceptionsDropped += 1;
+            return;
+        }
+        this.exceptions.push({
+            "class": className,
+            "message": message,
+            "trace": frames,
+            "handled": handled,
+        });
+    }
+}
+
+/** A mounted profiler: options, the shared profile ring and the per-goroutine current profile. */
+export class ProfilerConfig {
+    bool bar;
+    int keep;
+    string token;
+    net.IpSet allow;
+    list<string> mask;
+    bool capabilityLinks;
+    store.Store profiles;
+    sync.Mutex lock;
+    dict<int, list<Profile>> active;
+    any logBase;
+    any logTee;
+    ?dict<string, any> configView;
+
+    func ProfilerConfig(dict<string, any> opts) {
+        this.bar = (opts["bar"] ?? true) as bool;
+        this.keep = (opts["keep"] ?? DEFAULT_KEEP) as int;
+        this.token = (opts["token"] ?? "") as string;
+        this.allow = net.ipSet();
+        this.allow.add("127.0.0.1");
+        this.allow.add("::1");
+        for (entry in (opts["allowIps"] ?? []) as list<any>) {
+            this.allow.add(entry as string);
+        }
+        this.mask = [];
+        for (name in (opts["mask"] ?? []) as list<any>) {
+            this.mask.push((name as string).lower());
+        }
+        this.capabilityLinks = false;
+        this.profiles = store.Store();
+        this.lock = sync.Mutex();
+        this.active = {};
+        this.logBase = null;
+        this.logTee = null;
+        this.configView = null;
+    }
+
+    /** The profile of the request running on this goroutine, or null. */
+    func current(): ?Profile {
+        int gid = sys.goroutineId();
+        this.lock.lock();
+        ?Profile found = null;
+        if (this.active.contains(gid)) {
+            let stack = this.active[gid];
+            found = stack[stack.length() - 1];
+        }
+        this.lock.unlock();
+        return found;
+    }
+
+    func enter(Profile profile): void {
+        int gid = sys.goroutineId();
+        this.lock.lock();
+        list<Profile> stack = this.active.contains(gid) ? this.active[gid] : [];
+        stack.push(profile);
+        this.active[gid] = stack;
+        this.lock.unlock();
+    }
+
+    func leave(): void {
+        int gid = sys.goroutineId();
+        this.lock.lock();
+        if (this.active.contains(gid)) {
+            let stack = this.active[gid];
+            stack.pop();
+            if (stack.isEmpty()) {
+                this.active.delete(gid);
+            }
+        }
+        this.lock.unlock();
+    }
+}
+
+export func validateOptions(dict<string, any> opts): void {
+    for (key, value in opts) {
+        string name = key as string;
+        if (!OPTION_NAMES.contains(name)) {
+            throw ValueError("gebweb profiler: unknown option \"${name}\" (known: " + OPTION_NAMES.join(", ") + ")");
+        }
+        if ((name == "enabled" || name == "bar") && !(value instanceof bool)) {
+            throw ValueError("gebweb profiler: ${name} must be a bool");
+        }
+        if (name == "keep" && (!(value instanceof int) || (value as int) < 1)) {
+            throw ValueError("gebweb profiler: keep must be an int of at least 1");
+        }
+        if (name == "token" && (!(value instanceof string) || (value as string).isEmpty())) {
+            throw ValueError("gebweb profiler: token must be a non-empty string");
+        }
+        if (name == "allowIps" || name == "mask") {
+            if (!(value instanceof list)) {
+                throw ValueError("gebweb profiler: ${name} must be a list of strings");
+            }
+            for (entry in value as list<any>) {
+                if (!(entry instanceof string)) {
+                    throw ValueError("gebweb profiler: ${name} must be a list of strings");
+                }
+                if (name == "allowIps") {
+                    try {
+                        net.ipSet().add(entry as string);
+                    } catch (ValueError e) {
+                        throw ValueError("gebweb profiler: allowIps entry \"${entry}\" is not an IP address or CIDR");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Starts a profile and reserves its ring slot. */
+export func begin(ProfilerConfig cfg): Profile {
+    int seq = cfg.profiles.incr("seq");
+    return Profile(secrets.randomHex(16) + "-" + (seq as string), seq);
+}
+
+/** Records an error the framework turned into a response, when the request is profiled. */
+export func noteHandled(dict<string, any> request, Error error): void {
+    if (request.contains("_profile")) {
+        (request["_profile"] as Profile).exception(error, true);
+    }
+}
+
+export func isProfilerPath(string path): bool {
+    return path == "/_profiler" || path.startsWith("/_profiler/");
+}
+
+/* A before-middleware that answers ends the request; its name and status show why, as with CSRF, WAF or rate limits. */
+export func timedBefore(Profile profile, string label, callable fn): callable {
+    return func(dict<string, any> request): any {
+        int started = time.monotonicNs();
+        profile.answerCode = "";
+        try {
+            let result = fn(request);
+            if (result != null) {
+                dict<string, any> outcome = {"source": label, "status": statusOf(result)};
+                if (!(profile.answerCode as string).isEmpty()) {
+                    outcome["code"] = profile.answerCode;
+                }
+                profile.record("outcomes", outcome);
+            }
+            return result;
+        } finally {
+            profile.answerCode = null;
+            profile.event("middleware", label, started, time.monotonicNs());
+        }
+    };
+}
+
+func statusOf(any response): ?int {
+    if (response instanceof http.Response) {
+        return ((response as http.Response).toDict()["status"] ?? 200) as int;
+    }
+    if (response instanceof dict) {
+        return ((response as dict<string, any>)["status"] ?? 200) as int;
+    }
+    return null;
+}
+
+export func timedAfter(Profile profile, string label, callable fn): callable {
+    return func(dict<string, any> request, dict<string, any> response): any {
+        int started = time.monotonicNs();
+        try {
+            return fn(request, response);
+        } finally {
+            profile.event("middleware", label, started, time.monotonicNs());
+        }
+    };
+}
+
+/** Records the matched route and its controller time when the request is profiled. */
+export func wrapRoute(callable adapter, string method, string route, string controller, string handler): callable {
+    return func(dict<string, any> request): dict<string, any> {
+        if (!request.contains("_profile")) {
+            return adapter(request) as dict<string, any>;
+        }
+        let profile = request["_profile"] as Profile;
+        dict<string, any> params = {};
+        for (name, value in (request["params"] ?? {}) as dict<string, any>) {
+            params[name as string] = bounded(
+                value instanceof string ? value as string : json.stringify(value)
+            );
+        }
+        dict<string, any> info = {
+            "method": method,
+            "route": route,
+            "controller": controller,
+            "handler": handler,
+            "params": params,
+            "durationUs": 0,
+        };
+        profile.route = info;
+        int started = time.monotonicNs();
+        try {
+            return adapter(request) as dict<string, any>;
+        } finally {
+            int ended = time.monotonicNs();
+            info["durationUs"] = (ended - started) // 1000;
+            profile.event("controller", handler, started, ended);
+        }
+    };
+}
+
+/** Stores the profile and returns the response with its debug headers and, on a full HTML page, the bar. */
+export func finish(ProfilerConfig cfg, Profile profile, dict<string, any> request, dict<string, any> response, ?dict<string, any> session): dict<string, any> {
+    int durationUs = (time.monotonicNs() - profile.startNs) // 1000;
+    let delta = profiler.delta(profile.snapshot) as dict<string, any>;
+    let peak = profiler.peak() as dict<string, any>;
+    int status = (response["status"] ?? 200) as int;
+    dict<string, any> data = {
+        "token": profile.token,
+        "seq": profile.seq,
+        "time": profile.startedAt,
+        "ip": (request["clientIp"] ?? request["remoteAddr"] ?? "") as string,
+        "method": (request["method"] ?? "GET") as string,
+        "path": (request["path"] ?? "") as string,
+        "status": status,
+        "durationUs": durationUs,
+        "request": captureRequest(
+            cfg,
+            request,
+            session == null ? [] : [((session as dict<string, any>)["cookie"] as string).lower()]
+        ),
+        "response": captureResponse(cfg, response),
+        "route": profile.route,
+        "session": session == null ? null : captureSession(cfg, session as dict<string, any>),
+        "timeline": orderedTimeline(profile.timeline),
+        "timelineDropped": profile.timelineDropped,
+        "timings": boundedTimings(profile.timings),
+        "exceptions": profile.exceptions,
+        "exceptionsDropped": profile.exceptionsDropped,
+        "db": dbPanel(cfg, profile),
+        "http": httpPanel(cfg, profile),
+        "views": {"templates": profile.recorded("views"), "dropped": profile.droppedFrom("views")},
+        "logs": logsPanel(profile),
+        "events": {"entries": profile.recorded("events"), "dropped": profile.droppedFrom("events")},
+        "cache": cachePanel(profile),
+        "mail": {"messages": profile.recorded("mail"), "dropped": profile.droppedFrom("mail")},
+        "security": {
+            "user": profile.user,
+            "decisions": profile.recorded("decisions"),
+            "outcomes": profile.recorded("outcomes"),
+            "dropped": profile.droppedFrom("decisions") + profile.droppedFrom("outcomes"),
+        },
+        "config": profile.config,
+        "performance": {
+            "durationUs": durationUs,
+            "heapDelta": (delta["heap_alloc"] ?? 0) as int,
+            "peakHeap": (peak["peak_alloc"] ?? 0) as int,
+            "cpuMs": (delta["cpu_ms"] ?? 0.0f) as float,
+            "gcCount": (delta["gc_count"] ?? 0) as int,
+        },
+    };
+    save(cfg, data);
+    dict<string, any> out = response.copy();
+    dict<string, any> headers = ((response["headers"] ?? {}) as dict<string, any>).copy();
+    headers["X-Debug-Token"] = profile.token;
+    out["headers"] = headers;
+    if (!cfg.capabilityLinks && !allowed(cfg, request)) {
+        return out;
+    }
+    headers["X-Debug-Token-Link"] = "/_profiler/" + profile.token;
+    if (cfg.bar && barmod.isFullPage(request, out)) {
+        out = barmod.inject(
+            out,
+            barmod.render(data, barmod.responseNonce(headers), queryTokenAuth(cfg, request))
+        );
+    }
+    return out;
+}
+
+/* Events are pushed as they end; an enclosing event sorts before the events it contains. */
+func orderedTimeline(list<dict<string, any>> events): list<dict<string, any>> {
+    let ordered = events.sorted(func(dict<string, any> a, dict<string, any> b): bool {
+        int aStart = a["_startNs"] as int;
+        int bStart = b["_startNs"] as int;
+        if (aStart != bStart) {
+            return aStart < bStart;
+        }
+        return (a["_endNs"] as int) > (b["_endNs"] as int);
+    });
+    list<dict<string, any>> out = [];
+    for (e in ordered) {
+        out.push({
+            "kind": e["kind"],
+            "label": e["label"],
+            "startUs": e["startUs"],
+            "durationUs": e["durationUs"],
+        });
+    }
+    return out;
+}
+
+func boundedTimings(list<any> timings): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    for (entry in timings) {
+        if (out.length() >= MAX_TIMELINE) {
+            break;
+        }
+        let e = entry as dict<string, any>;
+        out.push({
+            "label": bounded((e["label"] ?? "") as string),
+            "duration": (e["duration"] ?? 0) as int,
+        });
+    }
+    return out;
+}
+
+func save(ProfilerConfig cfg, dict<string, any> data): void {
+    int seq = data["seq"] as int;
+    string slot = (seq % cfg.keep) as string;
+    let existing = cfg.profiles.get("i:" + slot);
+    /* A slow request must not overwrite a newer profile that already reused its slot. */
+    if (existing != null && ((existing as dict<string, any>)["seq"] as int) > seq) {
+        return;
+    }
+    cfg.profiles.set("p:" + slot, data);
+    cfg.profiles.set("i:" + slot, {
+        "token": data["token"],
+        "seq": seq,
+        "time": data["time"],
+        "ip": data["ip"],
+        "method": data["method"],
+        "path": data["path"],
+        "status": data["status"],
+        "durationUs": data["durationUs"],
+    });
+}
+
+/** The stored profile for `token`, or null once it has been evicted. */
+export func byToken(ProfilerConfig cfg, string token): ?dict<string, any> {
+    int dash = token.lastIndexOf("-");
+    if (dash < 0) {
+        return null;
+    }
+    string digits = token.substring(dash + 1);
+    if (digits.isEmpty() || digits.length() > 18) {
+        return null;
+    }
+    for (i in 0..<digits.length()) {
+        string ch = digits.substring(i, i + 1);
+        if (ch < "0" || ch > "9") {
+            return null;
+        }
+    }
+    int slot = (digits as int) % cfg.keep;
+    let found = cfg.profiles.get("p:" + (slot as string));
+    if (found == null || !secrets.constantTimeEqual((found as dict<string, any>)["token"] as string, token)) {
+        return null;
+    }
+    return found as dict<string, any>;
+}
+
+export func history(ProfilerConfig cfg): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    for (i in 0..<cfg.keep) {
+        let entry = cfg.profiles.get("i:" + (i as string));
+        if (entry != null) {
+            out.push(entry as dict<string, any>);
+        }
+    }
+    out.sort(func(dict<string, any> a, dict<string, any> b): bool {
+        return (a["seq"] as int) > (b["seq"] as int);
+    });
+    return out;
+}
+
+/** Loopback, an allowIps entry or the profiler token opens the profiler pages. */
+export func allowed(ProfilerConfig cfg, dict<string, any> request): bool {
+    string ip = (request["clientIp"] ?? "") as string;
+    if (!ip.isEmpty() && cfg.allow.contains(ip)) {
+        return true;
+    }
+    if (cfg.token.isEmpty()) {
+        return false;
+    }
+    string given = headerValue((request["headers"] ?? {}) as dict<string, any>, "x-profiler-token");
+    if (given.isEmpty()) {
+        given = queryValue((request["query"] ?? "") as string, "token");
+    }
+    return !given.isEmpty() && secrets.constantTimeEqual(given, cfg.token);
+}
+
+/** The `token=` query a request opened the profiler with, to carry on links, or "". */
+export func queryTokenAuth(ProfilerConfig cfg, dict<string, any> request): string {
+    string given = queryValue((request["query"] ?? "") as string, "token");
+    if (cfg.token.isEmpty() || given.isEmpty() || !secrets.constantTimeEqual(given, cfg.token)) {
+        return "";
+    }
+    return "token=" + url.encode(given);
+}
+
+export func headerValue(dict<string, any> headers, string lowerName): string {
+    return barmod.headerValue(headers, lowerName);
+}
+
+export func queryValue(string query, string name): string {
+    for (pair in parseQuery(query)) {
+        if (pair["name"] == name) {
+            return pair["value"] as string;
+        }
+    }
+    return "";
+}
+
+func parseQuery(string query): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    if (query.isEmpty()) {
+        return out;
+    }
+    for (part in query.split("&")) {
+        if ((part as string).isEmpty()) {
+            continue;
+        }
+        int eq = (part as string).indexOf("=");
+        string name = eq < 0 ? part as string : (part as string).substring(0, eq);
+        string value = eq < 0 ? "" : (part as string).substring(eq + 1);
+        out.push({"name": decodeComponent(name), "value": decodeComponent(value)});
+    }
+    return out;
+}
+
+func decodeComponent(string text): string {
+    try {
+        return url.decode(text.replace("+", " "));
+    } catch (Error e) {
+        return text;
+    }
+}
+
+export func secretKey(ProfilerConfig cfg, string name): bool {
+    string lower = name.lower();
+    if (cfg.mask.contains(lower)) {
+        return true;
+    }
+    for (fragment in SECRET_FRAGMENTS) {
+        if (lower.contains(fragment as string)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func maskedHeader(ProfilerConfig cfg, string name): bool {
+    string lower = name.lower();
+    return MASKED_HEADERS.contains(lower) || cfg.mask.contains(lower);
+}
+
+/* Keeps a cookie's name and attributes so the response panel still shows what was set. */
+func maskSetCookie(string cookie): string {
+    int eq = cookie.indexOf("=");
+    if (eq < 0) {
+        return MASK;
+    }
+    int semi = cookie.indexOf(";");
+    return cookie.substring(0, eq + 1) + MASK + (semi < 0 ? "" : cookie.substring(semi));
+}
+
+func bounded(string text): string {
+    return text.length() > MAX_VALUE_CHARS ? text.substring(0, MAX_VALUE_CHARS) + "..." : text;
+}
+
+func textOf(any value): string {
+    if (value == null) {
+        return "";
+    }
+    return value instanceof string ? value as string : json.stringify(value);
+}
+
+func captureHeaders(ProfilerConfig cfg, dict<string, any> headers): dict<string, any> {
+    dict<string, any> out = {};
+    for (name, value in headers) {
+        if (out.length() >= MAX_FIELDS) {
+            break;
+        }
+        string key = name as string;
+        if (key.lower() == "set-cookie") {
+            list<string> cookies = [];
+            for (v in value instanceof list ? value as list<any> : [value]) {
+                cookies.push(maskSetCookie(textOf(v)));
+            }
+            out[key] = cookies.length() == 1 ? cookies[0] : cookies;
+        } else if (maskedHeader(cfg, key)) {
+            out[key] = MASK;
+        } else {
+            out[key] = bounded(textOf(value));
+        }
+    }
+    return out;
+}
+
+func maskPairs(ProfilerConfig cfg, list<dict<string, any>> pairs, list<string> alsoMask = []): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    for (pair in pairs) {
+        if (out.length() >= MAX_FIELDS) {
+            break;
+        }
+        string name = pair["name"] as string;
+        bool masked = secretKey(cfg, name) || alsoMask.contains(name.lower());
+        out.push({"name": bounded(name), "value": masked ? MASK : bounded(pair["value"] as string)});
+    }
+    return out;
+}
+
+export func maskData(ProfilerConfig cfg, any value): any {
+    if (value instanceof dict) {
+        dict<string, any> out = {};
+        for (k, v in value as dict<any, any>) {
+            string name = k as string;
+            out[name] = secretKey(cfg, name) ? MASK : maskData(cfg, v);
+        }
+        return out;
+    }
+    if (value instanceof list) {
+        list<any> out = [];
+        for (v in value as list<any>) {
+            out.push(maskData(cfg, v));
+        }
+        return out;
+    }
+    if (value instanceof string) {
+        return bounded(value as string);
+    }
+    if (value == null || value instanceof bool || value instanceof int || value instanceof float) {
+        return value;
+    }
+    return bounded(textOf(value));
+}
+
+func cookiePairs(dict<string, any> headers): list<dict<string, any>> {
+    list<dict<string, any>> out = [];
+    string header = headerValue(headers, "cookie");
+    for (part in header.split(";")) {
+        string item = (part as string).trim();
+        if (item.isEmpty()) {
+            continue;
+        }
+        int eq = item.indexOf("=");
+        out.push({
+            "name": eq < 0 ? item : item.substring(0, eq),
+            "value": eq < 0 ? "" : item.substring(eq + 1),
+        });
+    }
+    return out;
+}
+
+func captureBody(ProfilerConfig cfg, any raw, string contentType): dict<string, any> {
+    if (raw instanceof bytes) {
+        return {
+            "text": "",
+            "size": (raw as bytes).length(),
+            "truncated": false,
+            "note": "binary body not captured",
+        };
+    }
+    string text = textOf(raw);
+    int size = (text as bytes).length();
+    string ct = contentType.lower();
+    bool structured = ct.startsWith("application/json") || ct.contains("+json") || ct.startsWith("application/x-www-form-urlencoded");
+    if (ct.startsWith("multipart/")) {
+        return {"text": "", "size": size, "truncated": false, "note": "multipart body not captured"};
+    }
+    if (size > MAX_BODY_BYTES) {
+        if (structured) {
+            return {
+                "text": "",
+                "size": size,
+                "truncated": true,
+                "note": "body over the capture limit; structured bodies are not shown unmasked",
+            };
+        }
+        return {
+            "text": text.substring(0, MAX_BODY_BYTES),
+            "size": size,
+            "truncated": true,
+            "note": "",
+        };
+    }
+    if (ct.startsWith("application/x-www-form-urlencoded")) {
+        list<string> parts = [];
+        for (pair in maskPairs(cfg, parseQuery(text))) {
+            parts.push((pair["name"] as string) + "=" + (pair["value"] as string));
+        }
+        return {"text": parts.join("&"), "size": size, "truncated": false, "note": ""};
+    }
+    if (structured && !text.isEmpty()) {
+        try {
+            return {
+                "text": json.stringify(maskData(cfg, json.parse(text)), {"indent": 2}),
+                "size": size,
+                "truncated": false,
+                "note": "",
+            };
+        } catch (Error e) {
+            return {
+                "text": "",
+                "size": size,
+                "truncated": false,
+                "note": "invalid JSON body not captured",
+            };
+        }
+    }
+    return {"text": text, "size": size, "truncated": false, "note": ""};
+}
+
+func captureRequest(ProfilerConfig cfg, dict<string, any> request, list<string> secretCookies): dict<string, any> {
+    let headers = (request["headers"] ?? {}) as dict<string, any>;
+    string query = (request["query"] ?? "") as string;
+    return {
+        "method": (request["method"] ?? "GET") as string,
+        "path": (request["path"] ?? "") as string,
+        "query": maskPairs(cfg, parseQuery(query)),
+        "headers": captureHeaders(cfg, headers),
+        "cookies": maskPairs(cfg, cookiePairs(headers), secretCookies),
+        "body": captureBody(cfg, request["body"] ?? "", headerValue(headers, "content-type")),
+    };
+}
+
+func captureResponse(ProfilerConfig cfg, dict<string, any> response): dict<string, any> {
+    let headers = (response["headers"] ?? {}) as dict<string, any>;
+    return {
+        "status": (response["status"] ?? 200) as int,
+        "headers": captureHeaders(cfg, headers),
+        "contentType": headerValue(headers, "content-type"),
+    };
+}
+
+func captureSession(ProfilerConfig cfg, dict<string, any> session): dict<string, any> {
+    dict<string, any> out = session.copy();
+    if (session.contains("data")) {
+        out["data"] = maskData(cfg, session["data"]);
+    }
+    if (session.contains("flashes")) {
+        out["flashes"] = maskData(cfg, session["flashes"]);
+    }
+    return out;
+}
+
+/** Begins the request's capture and returns the capture depth it sits at. */
+export func startCapture(): int {
+    profiler.beginCapture({"db": true, "http": true});
+    return profiler.captureDepth();
+}
+
+/* Captures the application began and left open are ended here without keeping their calls. */
+export func stopCapture(ProfilerConfig cfg, Profile profile, int depth): void {
+    if (profiler.captureDepth() < depth) {
+        profile.captureNote = "the call capture was ended by application code; database and HTTP calls are missing";
+        return;
+    }
+    int abandoned = 0;
+    while (profiler.captureDepth() > depth) {
+        profiler.endCapture();
+        abandoned += 1;
+    }
+    profile.calls = profiler.endCapture();
+    if (abandoned > 0) {
+        profile.captureNote = "application code began a call capture and did not end it; database and HTTP calls made after that are missing";
+    }
+    for (raw in profile.calls) {
+        let ev = raw as dict<string, any>;
+        string kind = ev["kind"] as string;
+        if (kind != "db" && kind != "http") {
+            continue;
+        }
+        string label = kind == "db" ? ev["sql"] as string : "${ev["method"]} ${maskUrl(cfg, ev["url"] as string)}";
+        int started = ev["startNs"] as int;
+        profile.event(kind, label, started, started + (ev["durationNs"] as int));
+    }
+}
+
+/** Records `entry` on the request's profile, when the request is profiled. */
+export func note(any request, string panel, dict<string, any> entry): void {
+    if (request == null || !request.contains("_profile")) {
+        return;
+    }
+    (request["_profile"] as Profile).record(panel, entry);
+}
+
+/* Inside a before-middleware the code joins the row recorded when it answers. */
+export func noteRejection(any request, string source, string code, int status): void {
+    if (!request.contains("_profile")) {
+        return;
+    }
+    let profile = request["_profile"] as Profile;
+    if (profile.answerCode != null) {
+        profile.answerCode = code;
+        return;
+    }
+    profile.record("outcomes", {"source": source, "code": code, "status": status});
+}
+
+/** Records `entry` on the profile of the request running on this task, if any. */
+export func noteCurrent(ProfilerConfig cfg, string panel, dict<string, any> entry): void {
+    let profile = cfg.current();
+    if (profile != null) {
+        (profile as Profile).record(panel, entry);
+    }
+}
+
+export func noteDecision(any request, string kind, string action, string subject, bool granted, string reason = ""): void {
+    note(request, "decisions", {
+        "kind": kind,
+        "action": bounded(action),
+        "subject": bounded(subject),
+        "granted": granted,
+        "reason": reason,
+    });
+}
+
+export func noteCache(any request, string op, string key, dict<string, any> extra = {}): void {
+    if (request == null || !request.contains("_profile")) {
+        return;
+    }
+    dict<string, any> entry = {"op": op, "key": bounded(key)};
+    for (k, v in extra) {
+        entry[k as string] = v;
+    }
+    (request["_profile"] as Profile).record("cache", entry);
+}
+
+export func noteDispatched(ProfilerConfig cfg, string kind, string name, any payload, dict<string, any> extra = {}): void {
+    dict<string, any> entry = {
+        "kind": kind,
+        "name": bounded(name),
+        "payload": variableText(cfg, payload),
+    };
+    for (k, v in extra) {
+        entry[k as string] = v;
+    }
+    noteCurrent(cfg, "events", entry);
+}
+
+export func noteMail(ProfilerConfig cfg, dict<string, any> payload, bool queued): void {
+    string body = textOf(payload["body"] ?? "");
+    noteCurrent(cfg, "mail", {
+        "to": bounded(textOf(payload["to"] ?? "")),
+        "from": bounded(textOf(payload["from"] ?? "")),
+        "subject": bounded(textOf(payload["subject"] ?? "")),
+        "size": (body as bytes).length(),
+        "body": bounded(body),
+        "queued": queued,
+    });
+}
+
+/** Records each template and include a view engine renders, on the timeline and in the views panel. */
+export func viewObserver(ProfilerConfig cfg): callable {
+    return func(dict<string, any> info, int startNs, int endNs, ?dict<string, any> context): void {
+        let found = cfg.current();
+        if (found == null) {
+            return;
+        }
+        let profile = found as Profile;
+        string name = info["name"] as string;
+        profile.event("view", name, startNs, endNs);
+        dict<string, any> entry = {
+            "kind": info["kind"],
+            "name": bounded(name),
+            "extends": info["extends"] ?? [],
+            "in": info["in"] ?? null,
+            "startUs": profile.offsetUs(startNs),
+            "durationUs": (endNs - startNs) // 1000,
+            "variables": context == null ? {} : dumpVariables(cfg, context as dict<string, any>),
+        };
+        profile.record("views", entry);
+    };
+}
+
+/* Forwards every entry to the app's logger and copies it to the profile of the request that logged it. */
+class LogTee implements log.LogInterface {
+    ProfilerConfig cfg;
+    any inner;
+
+    func LogTee(ProfilerConfig cfg, any inner) {
+        this.cfg = cfg;
+        this.inner = inner;
+    }
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        let found = this.cfg.current();
+        if (found != null) {
+            let profile = found as Profile;
+            profile.record(
+                "logs",
+                {
+                    "level": level,
+                    "message": bounded(message),
+                    "context": dumpValue(this.cfg, fields),
+                    "atUs": profile.offsetUs(time.monotonicNs()),
+                },
+                MAX_LOGS
+            );
+        }
+        if (level == "debug") {
+            log.debug(this.inner, message, fields);
+        } else if (level == "info") {
+            log.info(this.inner, message, fields);
+        } else if (level == "warn") {
+            log.warn(this.inner, message, fields);
+        } else {
+            log.error(this.inner, message, fields);
+        }
+    }
+}
+
+/** The tee over `base`, built once per logger so repeated lookups return the same handle. */
+export func teeLogger(ProfilerConfig cfg, any base): any {
+    cfg.lock.lock();
+    try {
+        if (cfg.logTee == null || !(cfg.logBase is base)) {
+            string level = base instanceof log.Logger ? (base as log.Logger).level() : "debug";
+            cfg.logBase = base;
+            cfg.logTee = log.custom(LogTee(cfg, base), {"level": level});
+        }
+        return cfg.logTee;
+    } finally {
+        cfg.lock.unlock();
+    }
+}
+
+func logsPanel(Profile profile): dict<string, any> {
+    dict<string, int> counts = {"debug": 0, "info": 0, "warn": 0, "error": 0};
+    let entries = profile.recorded("logs");
+    for (entry in entries) {
+        string level = entry["level"] as string;
+        counts[level] = (counts[level] ?? 0) + 1;
+    }
+    return {"entries": entries, "dropped": profile.droppedFrom("logs"), "counts": counts};
+}
+
+func cachePanel(Profile profile): dict<string, any> {
+    dict<string, int> counts = {"hit": 0, "miss": 0, "store": 0, "skip": 0, "invalidate": 0};
+    let entries = profile.recorded("cache");
+    for (entry in entries) {
+        string op = entry["op"] as string;
+        counts[op] = (counts[op] ?? 0) + 1;
+    }
+    return {"entries": entries, "dropped": profile.droppedFrom("cache"), "counts": counts};
+}
+
+/** Literals become `?`, whitespace runs one space and a list of placeholders one `?`, so repeats of a statement group together. */
+export func normalizeSql(string sql): string {
+    string out = re.replace("'(?:[^']|'')*'", "?", sql);
+    out = re.replace('(^|[^A-Za-z0-9_$:@.?])[0-9]+(\.[0-9]+)?', '${1}?', out);
+    out = re.replace("\\s+", " ", out).trim();
+    return re.replace("\\?( ?, ?\\?)+", "?", out);
+}
+
+func paramText(any value): any {
+    if (value == null || value instanceof bool || value instanceof int || value instanceof float) {
+        return value;
+    }
+    if (value instanceof string) {
+        return bounded(value as string);
+    }
+    if (value instanceof bytes) {
+        return "<" + ((value as bytes).length() as string) + " bytes>";
+    }
+    return bounded(safeText(value));
+}
+
+/* Named parameters on the user's mask list are hidden; positional values are shown. */
+func maskParams(ProfilerConfig cfg, any params): any {
+    if (params instanceof dict) {
+        dict<string, any> out = {};
+        for (k, v in params as dict<any, any>) {
+            if (out.length() >= MAX_FIELDS) {
+                break;
+            }
+            string name = textOf(k);
+            string bare = name.startsWith(":") || name.startsWith("@") || name.startsWith("$") ? name.substring(1) : name;
+            out[name] = cfg.mask.contains(bare.lower()) ? MASK : paramText(v);
+        }
+        return out;
+    }
+    list<any> out = [];
+    if (params instanceof list) {
+        for (v in params as list<any>) {
+            if (out.length() >= MAX_FIELDS) {
+                break;
+            }
+            out.push(paramText(v));
+        }
+    }
+    return out;
+}
+
+func dbPanel(ProfilerConfig cfg, Profile profile): dict<string, any> {
+    list<dict<string, any>> queries = [];
+    int dropped = 0;
+    int unrecorded = 0;
+    int total = 0;
+    int totalUs = 0;
+    int failures = 0;
+    dict<string, dict<string, any>> groups = {};
+    dict<string, dict<string, any>> exact = {};
+    for (raw in profile.calls) {
+        let ev = raw as dict<string, any>;
+        string kind = ev["kind"] as string;
+        if (kind == "overflow") {
+            unrecorded += ev["dropped"] as int;
+            continue;
+        }
+        if (kind != "db") {
+            continue;
+        }
+        total += 1;
+        int us = (ev["durationNs"] as int) // 1000;
+        totalUs += us;
+        if (ev["error"] != null) {
+            failures += 1;
+        }
+        string sql = ev["sql"] as string;
+        let shown = maskParams(cfg, ev["params"]);
+        string normalized = normalizeSql(sql);
+        string identity = re.replace("\\s+", " ", sql).trim() + "\n" + safeText(ev["params"]);
+        dict<string, any> group = groups.contains(normalized) ? groups[normalized] : {"sql": bounded(normalized), "count": 0, "totalUs": 0, "variants": [] as set<string>};
+        group["count"] = (group["count"] as int) + 1;
+        group["totalUs"] = (group["totalUs"] as int) + us;
+        (group["variants"] as set<string>).add(identity);
+        groups[normalized] = group;
+        if (exact.contains(identity)) {
+            exact[identity]["count"] = (exact[identity]["count"] as int) + 1;
+        } else {
+            exact[identity] = {"sql": bounded(sql), "params": shown, "count": 1};
+        }
+        if (queries.length() >= MAX_QUERIES) {
+            dropped += 1;
+            continue;
+        }
+        queries.push({
+            "op": ev["op"],
+            "sql": bounded(sql),
+            "params": shown,
+            "durationUs": us,
+            "rows": ev["rows"],
+            "error": ev["error"] == null ? null : bounded(ev["error"] as string),
+        });
+    }
+    list<dict<string, any>> duplicates = [];
+    for (identity, entry in exact) {
+        if ((entry["count"] as int) > 1 && duplicates.length() < MAX_GROUPS) {
+            duplicates.push(entry);
+        }
+    }
+    list<dict<string, any>> repeated = [];
+    for (normalized, group in groups) {
+        int variants = (group["variants"] as set<string>).length();
+        if ((group["count"] as int) >= N_PLUS_ONE_MIN && variants >= 2 && repeated.length() < MAX_GROUPS) {
+            repeated.push({
+                "sql": group["sql"],
+                "count": group["count"],
+                "variants": variants,
+                "totalUs": group["totalUs"],
+            });
+        }
+    }
+    duplicates.sort(func(dict<string, any> a, dict<string, any> b): bool {
+        return (a["count"] as int) > (b["count"] as int);
+    });
+    repeated.sort(func(dict<string, any> a, dict<string, any> b): bool {
+        return (a["count"] as int) > (b["count"] as int);
+    });
+    return {
+        "queries": queries,
+        "count": total,
+        "totalUs": totalUs,
+        "errors": failures,
+        "dropped": dropped,
+        "overflow": unrecorded,
+        "duplicates": duplicates,
+        "nPlusOne": repeated,
+        "note": profile.captureNote,
+    };
+}
+
+func httpPanel(ProfilerConfig cfg, Profile profile): dict<string, any> {
+    list<dict<string, any>> calls = [];
+    int totalUs = 0;
+    int failures = 0;
+    int dropped = 0;
+    int unrecorded = 0;
+    for (raw in profile.calls) {
+        let ev = raw as dict<string, any>;
+        if (ev["kind"] == "overflow") {
+            unrecorded += ev["dropped"] as int;
+            continue;
+        }
+        if (ev["kind"] != "http") {
+            continue;
+        }
+        int us = (ev["durationNs"] as int) // 1000;
+        totalUs += us;
+        if (ev["error"] != null) {
+            failures += 1;
+        }
+        if (calls.length() >= MAX_QUERIES) {
+            dropped += 1;
+            continue;
+        }
+        calls.push({
+            "method": ev["method"],
+            "url": maskUrl(cfg, ev["url"] as string),
+            "status": ev["status"],
+            "durationUs": us,
+            "error": ev["error"] == null ? null : bounded(ev["error"] as string),
+        });
+    }
+    return {
+        "calls": calls,
+        "count": calls.length() + dropped,
+        "totalUs": totalUs,
+        "errors": failures,
+        "dropped": dropped,
+        "overflow": unrecorded,
+    };
+}
+
+/** Hides a userinfo password and the values of secret query keys. */
+export func maskUrl(ProfilerConfig cfg, string target): string {
+    string text = target;
+    string fragment = "";
+    int hash = text.indexOf("#");
+    if (hash >= 0) {
+        fragment = text.substring(hash);
+        text = text.substring(0, hash);
+    }
+    string query = "";
+    int mark = text.indexOf("?");
+    if (mark >= 0) {
+        query = text.substring(mark + 1);
+        text = text.substring(0, mark);
+    }
+    int scheme = text.indexOf("://");
+    if (scheme >= 0) {
+        string rest = text.substring(scheme + 3);
+        int slash = rest.indexOf("/");
+        string authority = slash < 0 ? rest : rest.substring(0, slash);
+        int at = authority.lastIndexOf("@");
+        int colon = at < 0 ? -1 : authority.substring(0, at).indexOf(":");
+        if (colon >= 0) {
+            text = text.substring(0, scheme + 3) + authority.substring(0, colon + 1) + MASK + rest.substring(at);
+        }
+    }
+    if (mark < 0) {
+        return bounded(text + fragment);
+    }
+    list<string> parts = [];
+    for (part in query.split("&")) {
+        string item = part as string;
+        int eq = item.indexOf("=");
+        string name = eq < 0 ? item : item.substring(0, eq);
+        parts.push(eq >= 0 && secretKey(cfg, decodeComponent(name)) ? name + "=" + MASK : item);
+    }
+    return bounded(text + "?" + parts.join("&") + fragment);
+}
+
+func safeText(any value): string {
+    try {
+        return textOf(value);
+    } catch (Error e) {
+        return "<" + (typeof(value) as string) + ">";
+    }
+}
+
+/** A plain, masked copy of `value` with containers expanded `depth` levels deep and instances shown by their fields. */
+export func dumpValue(ProfilerConfig cfg, any value, int depth = DUMP_DEPTH): any {
+    if (value == null || value instanceof bool || value instanceof int || value instanceof float) {
+        return value;
+    }
+    if (value instanceof string) {
+        return bounded(value as string);
+    }
+    if (value instanceof bytes) {
+        return "<" + ((value as bytes).length() as string) + " bytes>";
+    }
+    if (value instanceof decimal) {
+        return value as string;
+    }
+    if (value instanceof dict) {
+        if (depth <= 0) {
+            return "{...}";
+        }
+        dict<string, any> out = {};
+        for (k, v in value as dict<any, any>) {
+            if (out.length() >= MAX_FIELDS) {
+                break;
+            }
+            string name = safeText(k);
+            out[name] = secretKey(cfg, name) ? MASK : dumpValue(cfg, v, depth - 1);
+        }
+        return out;
+    }
+    if (value instanceof list || value instanceof set) {
+        if (depth <= 0) {
+            return "[...]";
+        }
+        list<any> out = [];
+        for (v in value instanceof set ? (value as set<any>).toList() : value as list<any>) {
+            if (out.length() >= MAX_FIELDS) {
+                break;
+            }
+            out.push(dumpValue(cfg, v, depth - 1));
+        }
+        return out;
+    }
+    return dumpInstance(cfg, value, depth);
+}
+
+func dumpInstance(ProfilerConfig cfg, any value, int depth): any {
+    list<any> fields = [];
+    string className = "";
+    try {
+        className = reflect.className(value) as string;
+        fields = reflect.fields(value, inherited: true) as list<any>;
+    } catch (Error e) {
+        return bounded(safeText(value));
+    }
+    if (depth <= 0) {
+        return "<" + className + ">";
+    }
+    dict<string, any> out = {"class": className};
+    for (field in fields) {
+        if (out.length() > MAX_FIELDS) {
+            break;
+        }
+        string name = (field as dict<string, any>)["name"] as string;
+        out[name] = secretKey(cfg, name) ? MASK : dumpValue(cfg, reflect.getField(value, name), depth - 1);
+    }
+    return out;
+}
+
+func variableText(ProfilerConfig cfg, any value): string {
+    return bounded(safeText(dumpValue(cfg, value)));
+}
+
+export func dumpVariables(ProfilerConfig cfg, dict<string, any> context): dict<string, any> {
+    dict<string, any> out = {};
+    for (k, v in context) {
+        if (out.length() >= MAX_FIELDS) {
+            break;
+        }
+        string name = k as string;
+        out[name] = secretKey(cfg, name) ? MASK : variableText(cfg, v);
+    }
+    return out;
+}
+
+/** Config sections with secret-named scalar keys masked; a section named like a secret (session, auth) is still shown. */
+export func maskConfig(ProfilerConfig cfg, any value): any {
+    if (value instanceof dict) {
+        dict<string, any> out = {};
+        for (k, v in value as dict<any, any>) {
+            string name = safeText(k);
+            out[name] = !(v instanceof dict) && secretKey(cfg, name) ? MASK : maskConfig(cfg, v);
+        }
+        return out;
+    }
+    if (value instanceof list) {
+        list<any> out = [];
+        for (v in value as list<any>) {
+            out.push(maskConfig(cfg, v));
+        }
+        return out;
+    }
+    return value instanceof string ? bounded(value as string) : dumpValue(cfg, value, 1);
+}

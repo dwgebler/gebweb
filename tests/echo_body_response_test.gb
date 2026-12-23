@@ -1,0 +1,167 @@
+/**
+ * @title A bound request dict returned by a handler stays data
+ * @summary A handler that returns the dict it received from the request
+ * body answers with that dict as JSON, even when the client shaped it like a
+ * response, so a client cannot choose the status, Location or Set-Cookie.
+ */
+import test;
+import gebweb;
+
+class EchoInput {
+    dict<string, any> meta = {};
+}
+
+class EchoController {
+    @Post("/echo")
+    func echo(@Body dict<string, any> body): dict<string, any> {
+        return body;
+    }
+
+    @Post("/echo-with-request")
+    func echoWithRequest(gebweb.Request request, @Body dict<string, any> body): dict<string, any> {
+        return body;
+    }
+
+    @Post("/echo-once")
+    @Idempotent
+    func echoOnce(@Body dict<string, any> body): dict<string, any> {
+        return body;
+    }
+
+    @Post("/echo-nested")
+    func echoNested(@Body dict<string, any> body): any {
+        return body["data"];
+    }
+
+    @Post("/echo-in-list")
+    func echoInList(@Body dict<string, any> body): any {
+        return (body["items"] as list<any>)[1];
+    }
+
+    @Post("/echo-nested-once")
+    @Idempotent
+    func echoNestedOnce(@Body dict<string, any> body): any {
+        return body["data"];
+    }
+
+    @Post("/cyclic")
+    func cyclic(dict<string, any> request): dict<string, any> {
+        request["self"] = request;
+        return {"status": 201, "headers": {"Location": "/items/1"}, "body": ""};
+    }
+
+    @Post("/echo-dto-field")
+    func echoDtoField(@Body EchoInput body): any {
+        return body.meta;
+    }
+
+    @Post("/built")
+    func built(@Body dict<string, any> body): dict<string, any> {
+        return {"status": 201, "headers": {"Location": "/items/1"}, "body": ""};
+    }
+}
+
+let SPOOFED = {
+    "status": 302,
+    "headers": {"Location": "https://evil.example", "Set-Cookie": "x=1"},
+    "body": "",
+};
+
+class EchoBodyResponseTest extends test.Test {
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        let app = gebweb.app([EchoController()], {"docs": false});
+        gebweb.useIdempotencyStore(app, gebweb.memoryIdempotencyStore());
+        this.client = gebweb.TestClient(app);
+    }
+
+    func assertEchoedAsData(any response): void {
+        this.assertEquals(200, response.status);
+        this.assertFalse(response.headers.contains("Location"));
+        this.assertFalse(response.headers.contains("Set-Cookie"));
+        this.assertEquals(302, response.json()["status"]);
+        this.assertEquals("https://evil.example", response.json()["headers"]["Location"]);
+    }
+
+    @test
+    func bodyBoundDictIsSerializedNotUsedAsTheResponse(): void {
+        let response = this.client.post("/echo", SPOOFED);
+
+        this.assertEchoedAsData(response);
+    }
+
+    @test
+    func bodyDictAfterOtherParametersIsSerializedNotUsedAsTheResponse(): void {
+        let response = this.client.post("/echo-with-request", SPOOFED);
+
+        this.assertEchoedAsData(response);
+    }
+
+    @test
+    func idempotentRouteSerializesTheBoundDict(): void {
+        let response = this.client.request("POST", "/echo-once", SPOOFED, {
+            "Idempotency-Key": "echo-1",
+        });
+
+        this.assertEchoedAsData(response);
+    }
+
+    @test
+    func dictNestedInTheBodyIsSerializedNotUsedAsTheResponse(): void {
+        let response = this.client.post("/echo-nested", {"data": SPOOFED});
+
+        this.assertEchoedAsData(response);
+    }
+
+    @test
+    func dictInsideABodyListIsSerializedNotUsedAsTheResponse(): void {
+        let response = this.client.post("/echo-in-list", {"items": [{"a": 1}, SPOOFED]});
+
+        this.assertEchoedAsData(response);
+    }
+
+    @test
+    func idempotentRouteSerializesANestedBoundDict(): void {
+        let response = this.client.request("POST", "/echo-nested-once", {"data": SPOOFED}, {
+            "Idempotency-Key": "echo-nested-1",
+        });
+
+        this.assertEchoedAsData(response);
+    }
+
+    @test
+    func dictInATypedBodyFieldIsSerializedNotUsedAsTheResponse(): void {
+        let response = this.client.post("/echo-dto-field", {"meta": SPOOFED});
+
+        this.assertEchoedAsData(response);
+    }
+
+    @test
+    func cyclicBoundArgumentStillLetsTheHandlerRespond(): void {
+        let response = this.client.post("/cyclic", {"a": 1});
+
+        this.assertEquals(201, response.status);
+        this.assertEquals("/items/1", response.headers["Location"]);
+    }
+
+    @test
+    func largeBodyStillLetsTheHandlerRespond(): void {
+        list<any> items = [];
+        for (i in range(0, 20000)) {
+            items.push({"n": i, "tags": [i]});
+        }
+
+        let response = this.client.post("/built", {"items": items});
+
+        this.assertEquals(201, response.status);
+    }
+
+    @test
+    func handlerBuiltResponseDictIsStillAResponse(): void {
+        let response = this.client.post("/built", SPOOFED);
+
+        this.assertEquals(201, response.status);
+        this.assertEquals("/items/1", response.headers["Location"]);
+    }
+}

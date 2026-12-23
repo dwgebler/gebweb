@@ -281,7 +281,7 @@ same bus. Register them during application or plugin setup.
 
 | Event | Payload | Timing |
 |-------|---------|--------|
-| `app.start` | `address` | Before binding the first listener; normally once per app. A listener failure prevents binding and allows a later startup attempt to emit it again. |
+| `app.start` | `address` | Before binding the first listener; normally once per app. A listener failure prevents binding and allows a later startup attempt to emit it again. Under `geblang serve`, `address` is empty, since the server binds after the entry loads. |
 | `app.stopping` | Empty | After marking the app as draining, before stopping listeners; once per app. |
 | `app.stopped` | Empty | After the shutdown drain attempt and shutdown hooks; once per app. |
 | `request.start` | `request` | After admission, before routing and middleware. |
