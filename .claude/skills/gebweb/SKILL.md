@@ -153,7 +153,8 @@ served by `src/main.gb`; see the project layout in
    module doc block `@allowUnusedImports` for imports used only for this).
    Confirm with `gebweb routes`.
 2. **Controllers and services are shared by parallel requests.** Never keep
-   per-request state in their fields or mutate a shared `dict`/`list`/object.
+   per-request state in their fields or in module variables, which Gebweb
+   shares too, or mutate a shared `dict`/`list`/object.
    Use `store.Store` atomic operations (`incr`, `update`, `compareAndSet`),
    a database, or a `registerPerRequest` service resolved during the request.
    A `get` followed by a `set` is two operations, not one.

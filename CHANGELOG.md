@@ -2,7 +2,8 @@
 
 ## 1.19.0
 
-Requires Geblang 1.54.0 or later.
+Requires Geblang 1.54.0 or later. Upgrade both together: on Geblang 1.54.0,
+earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
 
 ### Added
 
@@ -41,6 +42,10 @@ Requires Geblang 1.54.0 or later.
 - The bar's DB, HTTP, Views, Logs, Cache, Mail and Events popups list their
   first 10 entries and link to the full panel
   ([The bar](docs/36-profiler-bar.md#the-bar)).
+- `gebweb.useLogger` also takes an object implementing `log.LogInterface`. Its
+  `flush()`, if it has one, runs after the last shutdown message and from
+  `gebweb.flushLogger`, so a logger that queues entries loses none at exit
+  ([Logging](docs/37-deployment.md#logging)).
 - `request.rejection()` says why a request was refused: a `gebweb.Rejection`
   with a stable `source` and `code`, recorded by CSRF protection, the WAF,
   the abuse guard, rate limits, body limits, authentication gates, signed

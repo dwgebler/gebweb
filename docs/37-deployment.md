@@ -704,6 +704,53 @@ gebweb.useLogger(app, log.file("myapp.log"));
 log.info(gebweb.logger(app), "cache warmed", {"entries": 120});
 ```
 
+`useLogger` also takes an object that implements `log.LogInterface`. If it has
+a `flush()` method, `gebweb.shutdown` calls it once after its last message, so
+a logger that queues entries can write everything before the process exits.
+`gebweb.flushLogger(app)` calls it too:
+
+<!-- doctest:code-config a logger object can only be supplied in code -->
+<!-- doctest:run file=main.gb -->
+```gb
+module main;
+import gebweb;
+import io;
+import log;
+
+class QueuedLogger implements log.LogInterface {
+    list<string> queue = [];
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        this.queue.push(level);
+    }
+
+    func flush(): void {
+        io.println("writing ${this.queue.length()} entries");
+        this.queue.clear();
+    }
+}
+
+export func main(list<string> args): int {
+    let app = gebweb.app([]);
+    gebweb.useLogger(app, QueuedLogger());
+    log.info(gebweb.logger(app), "cache warmed");
+    gebweb.flushLogger(app);
+    gebweb.shutdown(app);
+    return 0;
+}
+```
+
+```text
+writing 1 entries
+writing 2 entries
+```
+
+`flush()` gets whatever is left of the shutdown timeout. If it throws or runs
+out of time, Gebweb reports that on stderr. Gebweb never closes a logger you
+supply, and a logger built with `log.custom(handler)` is not flushed: pass the
+handler itself. A shutdown hook is too early for a final flush, because Gebweb
+logs its last messages after the hooks have run.
+
 In the dev environment every request is logged as one line
 (`GET /docs/ 200 (4ms)`). An app that installs the `requestLog`
 middleware keeps its own access log instead, without the extra line.

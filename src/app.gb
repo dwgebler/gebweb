@@ -284,6 +284,9 @@ class GebwebApp {
     list<dict<string, any>> ownedResources;
     syncmod.Mutex resourceLock;
     ?logsinksmod.SinkSet logSinks;
+    any loggerHandler;
+    /* Not in opsStore: a Store would copy the policy objects. */
+    dict<string, any> policies;
     /* Controllers listed by class; built, and their routes mounted, at startup. */
     list<dict<string, any>> lazyControllers;
     syncmod.Mutex controllerLock;
@@ -396,6 +399,8 @@ class GebwebApp {
         this.ownedResources = [];
         this.resourceLock = syncmod.Mutex();
         this.logSinks = null;
+        this.loggerHandler = null;
+        this.policies = {};
         this.lazyControllers = [];
         this.controllerLock = syncmod.Mutex();
         this.sectionLock = syncmod.Mutex();
@@ -8238,6 +8243,7 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
         );
     }
     app.opsStore.set("shutdownClean", problems == 0);
+    flushLoggerAtShutdown(app, deadline);
     if (app.logSinks != null) {
         (app.logSinks as logsinksmod.SinkSet).close();
     }
@@ -8357,12 +8363,13 @@ export func setAppName(GebwebApp app, string name): void {
     }
 }
 
-/** Sets the framework logger to `logger`, or with no logger to one built from the `logger:` section. */
+/** Sets the framework logger to `logger` (a `log` handle, or an object implementing `log.LogInterface`), or with none to one built from the `logger:` section. An object's `flush()` runs after the last shutdown message. */
 export func useLogger(GebwebApp app, any logger = null): GebwebApp {
     dict<string, any> settings = claimFeature(app, "logger", {}, logger != null, "useLogger");
     if (logger == null) {
         app.opsStore.set("loggerOptions", settings);
         app.opsStore.set("logger", null);
+        app.loggerHandler = null;
         if (settings.contains("sinks") || settings.contains("driver")) {
             app.resourceLock.lock();
             try {
@@ -8375,7 +8382,9 @@ export func useLogger(GebwebApp app, any logger = null): GebwebApp {
         }
         return app;
     }
-    app.opsStore.set("logger", logger);
+    let custom = logger instanceof log.LogInterface;
+    app.opsStore.set("logger", custom ? log.custom(logger) : logger);
+    app.loggerHandler = custom ? logger : null;
     app.opsStore.set("loggerIsDefault", false);
     return app;
 }
@@ -8404,10 +8413,35 @@ export func logger(GebwebApp app): any {
     return app.profilerConfig == null ? created : profilingmod.teeLogger(app.profilerConfig as profilingmod.ProfilerConfig, created);
 }
 
-/** Delivers what the `logger:` section's queued sinks (database, s3, cloudwatch) hold now. */
+/** Delivers what the `logger:` section's queued sinks (database, s3, cloudwatch), or a custom logger with `flush()`, hold now. */
 export func flushLogger(GebwebApp app): void {
+    flushCustomLogger(app);
     if (app.logSinks != null) {
         (app.logSinks as logsinksmod.SinkSet).flush(false);
+    }
+}
+
+func flushCustomLogger(GebwebApp app): void {
+    let handler = app.loggerHandler;
+    if (handler != null && reflect.method(handler, "flush") != null) {
+        await handler.flush();
+    }
+}
+
+/* The logger itself may be what failed, so problems go to stderr. */
+func flushLoggerAtShutdown(GebwebApp app, int deadline): void {
+    int remaining = deadline - time.monotonic();
+    if (remaining <= 0) {
+        remaining = 1;
+    }
+    try {
+        await async.timeout(async.run(func(): void {
+            flushCustomLogger(app);
+        }), remaining);
+    } catch (TimeoutError timeout) {
+        io.stderrPrintln("gebweb: logger flush did not finish within the shutdown timeout");
+    } catch (Error error) {
+        io.stderrPrintln("gebweb: logger flush failed: " + error.message);
     }
 }
 

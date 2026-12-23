@@ -108,10 +108,16 @@ io.println(counters.count("background"));
 
 | Lifetime | Examples | Consequence |
 |----------|----------|-------------|
-| App lifetime | Controllers, default DI services, registered instances | All requests can reach the same object. |
+| App lifetime | Controllers, default DI services, registered instances, module variables, class statics | All requests use the same object or variable. |
 | Request scope | Services registered with `registerPerRequest` and resolved during dispatch | One instance per active request scope. |
 | Call lifetime | Handler locals, request wrappers, newly constructed DTOs | Private unless passed to another task or linked to shared state. |
 | External resource | Database pool, configured cache or session backend | Use the backend's own concurrency and transaction contract. |
+
+Module variables behave differently here from a plain Geblang server. A handler
+passed to `http.serve` gets its own copy of them for each request unless the
+server sets `shareHandler: true`. Gebweb sets it, so a module variable that one
+request changes is changed for every request, and needs the same care as a
+controller field.
 
 A per-request service injected into a controller at construction can remain
 captured for the controller's lifetime. Resolve request-scoped dependencies

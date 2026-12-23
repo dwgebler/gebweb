@@ -1,0 +1,111 @@
+/**
+ * @title Policies keep their object
+ * @summary A `@Policy` method runs on the registered object itself, so it sees
+ * that object's later changes and joins the request's transaction.
+ */
+import test;
+import db;
+import gebweb;
+
+class Team {
+    int id;
+
+    func Team(int id) {
+        this.id = id;
+    }
+}
+
+class TeamRepository {
+    gebweb.Database database;
+
+    func TeamRepository(gebweb.Database database) {
+        this.database = database;
+    }
+
+    func add(int id): void {
+        this.database.exec("insert into teams (id) values (?)", id);
+    }
+
+    func has(int id): bool {
+        return this.database.queryOne("select id from teams where id = ?", id) != null;
+    }
+}
+
+class TeamPolicy {
+    TeamRepository teams;
+    int calls = 0;
+
+    func TeamPolicy(TeamRepository teams) {
+        this.teams = teams;
+    }
+
+    @Policy("Team")
+    func view(any user, Team team): bool {
+        this.calls = this.calls + 1;
+        return this.teams.has(team.id);
+    }
+}
+
+@Controller("/teams")
+class TeamController extends gebweb.Controller {
+    gebweb.GebwebApp app;
+    TeamRepository teams;
+
+    func TeamController(gebweb.GebwebApp app, TeamRepository teams) {
+        parent();
+        this.app = app;
+        this.teams = teams;
+    }
+
+    @Post("")
+    @Transactional
+    func create(): dict<string, any> {
+        this.teams.add(7);
+        return {"allowed": gebweb.can(this.app, {}, "view", Team(7))};
+    }
+}
+
+class PolicySharedStateTest extends test.Test {
+    @test
+    func aPolicyJoinsTheRequestTransactionOnItsOwnObject(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        conn.exec("create table teams (id integer primary key)");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.addControllers(app, [TeamController]);
+        let client = gebweb.TestClient(app);
+        let policy = TeamPolicy(gebweb.resolve(app, TeamRepository) as TeamRepository);
+        gebweb.registerPolicies(app, [policy]);
+
+        let response = client.post("/teams", {});
+
+        response.assertStatus(200);
+        this.assertEquals("{\"allowed\":true}", response.text());
+        this.assertEquals(1, policy.calls);
+    }
+
+    @test
+    func policiesRegisteredLaterAreAdded(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.registerPolicies(app, [OpenPolicy()]);
+        gebweb.registerPolicies(app, [ExtraPolicy()]);
+
+        this.assertTrue(gebweb.can(app, {}, "read", Team(1)));
+        this.assertTrue(gebweb.can(app, {}, "edit", Team(1)));
+        this.assertFalse(gebweb.can(app, {}, "erase", Team(1)));
+    }
+}
+
+class OpenPolicy {
+    @Policy("Team")
+    func read(any user, Team team): bool {
+        return true;
+    }
+}
+
+class ExtraPolicy {
+    @Policy("Team")
+    func edit(any user, Team team): bool {
+        return true;
+    }
+}

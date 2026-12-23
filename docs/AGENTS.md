@@ -12,7 +12,7 @@ another language or framework.
 
 Gebweb provides typed routes, DI, validation, OpenAPI, views, authentication,
 repositories and background work. Controllers and singleton services are shared
-across requests. Discovery inspects decorated classes already loaded through
+across requests, as are module variables. Discovery inspects decorated classes already loaded through
 the import graph; it does not scan source directories for controllers.
 
 ## The minimum app
@@ -438,7 +438,7 @@ hooks. `shutdown` reports whether shutdown was clean. The CLI exits 1 on failure
 and 130 on a second signal. Keep a timeout budget for cleanup.
 
 Framework logs use the app logger; the `logger` section (or
-`GEBWEB_LOG_FORMAT=json`) sets level and format, its `sinks` choose destinations (stdout, stderr, file, syslog, database, s3, cloudwatch), and `useLogger` supplies a `log` handle in code. Development requests are logged by default
+`GEBWEB_LOG_FORMAT=json`) sets level and format, its `sinks` choose destinations (stdout, stderr, file, syslog, database, s3, cloudwatch), and `useLogger` supplies a `log` handle, or a `log.LogInterface` object whose `flush()` runs last at shutdown, in code. Development requests are logged by default
 unless request logging middleware is already installed.
 See [deployment](37-deployment.md) and [health/ops](32-health-checks.md).
 

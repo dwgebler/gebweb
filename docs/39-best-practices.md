@@ -211,8 +211,9 @@ directories by concern or by business area, and keep `src/main.gb` as
 
 Controllers and ordinary services are created once and shared by every
 request, and requests run in parallel. A value that belongs to one request
-must therefore never be stored in a field of a shared object, because the
-next request overwrites it while the first is still using it.
+must therefore never be stored in a field of a shared object or in a module
+variable, because the next request overwrites it while the first is still using
+it.
 
 | Value | Lifetime and owner |
 | --- | --- |

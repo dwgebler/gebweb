@@ -30,8 +30,10 @@ class PolicyEntry {
 /* Discover @Policy("Type") methods on each instance and register them in the
  * app keyed by type name then action (the method name). */
 export func registerPolicies(any app, list<any> instances): void {
-    let existing = app.opsStore.get("policies");
-    dict<string, dict<string, PolicyEntry>> policies = existing == null ? {} : (existing as dict<string, dict<string, PolicyEntry>>);
+    dict<string, any> policies = {};
+    for (tn in app.policies.keys()) {
+        policies[tn as string] = app.policies[tn].copy();
+    }
     for (instance in instances) {
         for (name in deco.instanceMethodNames(instance)) {
             let methodRef = reflect.method(instance, name as string);
@@ -41,13 +43,14 @@ export func registerPolicies(any app, list<any> instances): void {
             }
             let tn = typeName as string;
             if (!policies.contains(tn)) {
-                policies[tn] = {};
+                dict<string, PolicyEntry> empty = {};
+                policies[tn] = empty;
             }
-            let byAction = policies[tn];
+            let byAction = policies[tn] as dict<string, PolicyEntry>;
             byAction[name as string] = PolicyEntry(instance, methodRef as callable);
         }
     }
-    app.opsStore.set("policies", policies);
+    app.policies = policies;
 }
 
 /* The type-name argument of a method's @Policy decorator, or null. */
@@ -217,15 +220,11 @@ export func enforceCan(any app, any user, string action, string typeName): void 
 }
 
 func policyEntry(any app, string typeName, string action): ?PolicyEntry {
-    let registry = app.opsStore.get("policies");
-    if (registry == null) {
-        return null;
-    }
-    let policies = registry as dict<string, dict<string, PolicyEntry>>;
+    let policies = app.policies;
     if (!policies.contains(typeName)) {
         return null;
     }
-    let byAction = policies[typeName];
+    let byAction = policies[typeName] as dict<string, PolicyEntry>;
     if (!byAction.contains(action)) {
         return null;
     }

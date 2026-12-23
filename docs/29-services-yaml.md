@@ -1413,7 +1413,7 @@ The `logger` section configures the framework logger described in
 and `format: json` writes one JSON object per line, as
 `GEBWEB_LOG_FORMAT=json` does. Without `sinks` or `driver`, text lines go to
 stdout with warnings and errors on stderr, and JSON lines go to stdout.
-`gebweb.useLogger(app, handle)` replaces it.
+`gebweb.useLogger(app, logger)` replaces it.
 
 ### Logger sinks
 

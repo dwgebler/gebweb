@@ -7,6 +7,7 @@
  */
 import test;
 import async;
+import log;
 import sys;
 import time;
 import gebweb;
@@ -29,6 +30,134 @@ func captured(gebweb.GebwebApp app): logcap.Capture {
     let capture = logcap.Capture();
     gebweb.useLogger(app, capture.handle);
     return capture;
+}
+
+class QueuedLogger implements log.LogInterface {
+    list<string> queued = [];
+    list<string> written = [];
+    int flushes = 0;
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        this.queued.push(message);
+    }
+
+    func flush(): void {
+        this.flushes = this.flushes + 1;
+        for (message in this.queued) {
+            this.written.push(message);
+        }
+        this.queued.clear();
+    }
+}
+
+class InheritingLogger extends QueuedLogger {}
+
+class AsyncLogger extends PlainLogger {
+    bool flushed = false;
+
+    async func flush(): void {
+        time.sleep(50);
+        this.flushed = true;
+    }
+}
+
+class PlainLogger implements log.LogInterface {
+    list<string> messages = [];
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        this.messages.push(message);
+    }
+}
+
+class BrokenLogger extends PlainLogger {
+    func flush(): void {
+        throw RuntimeError("queue gone");
+    }
+}
+
+class StuckLogger extends PlainLogger {
+    func flush(): void {
+        time.sleep(3000);
+    }
+}
+
+class CustomLoggerFlushTest extends test.Test {
+    @test
+    func flushRunsOnceAfterTheLastMessage(): void {
+        for (logger in [QueuedLogger(), InheritingLogger()]) {
+            let app = gebweb.app([]);
+            gebweb.useLogger(app, logger);
+            gebweb.onShutdown(app, "early", func(): void {
+                logger.flush();
+            });
+            this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 2000}));
+            this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 2000}));
+            this.assertEquals(2, logger.flushes);
+            this.assertEquals(0, logger.queued.length());
+            this.assertTrue(
+                logger.written[logger.written.length() - 1].startsWith("stopped cleanly in ")
+            );
+        }
+    }
+
+    @test
+    func flushLoggerFlushesTheHandler(): void {
+        let app = gebweb.app([]);
+        let logger = QueuedLogger();
+        gebweb.useLogger(app, logger);
+        log.info(gebweb.logger(app), "cache warmed");
+        gebweb.flushLogger(app);
+        this.assertTrue(logger.written.contains("cache warmed"));
+    }
+
+    @test
+    func anAsyncFlushIsAwaited(): void {
+        let app = gebweb.app([]);
+        let logger = AsyncLogger();
+        gebweb.useLogger(app, logger);
+        gebweb.shutdown(app, {"timeoutMs": 2000});
+        this.assertTrue(logger.flushed);
+    }
+
+    @test
+    func theProfilerKeepsTheHandlerFlushed(): void {
+        let app = gebweb.app([]);
+        let logger = QueuedLogger();
+        gebweb.useLogger(app, logger);
+        gebweb.useProfiler(app);
+        gebweb.shutdown(app, {"timeoutMs": 2000});
+        this.assertEquals(1, logger.flushes);
+        this.assertEquals(0, logger.queued.length());
+    }
+
+    @test
+    func handlersWithoutFlushAndWrappedOnesStillLog(): void {
+        let plain = PlainLogger();
+        let wrapped = QueuedLogger();
+        for (logger in [plain as any, log.custom(wrapped)]) {
+            let app = gebweb.app([]);
+            gebweb.useLogger(app, logger);
+            this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 2000}));
+        }
+        this.assertTrue(
+            plain.messages[plain.messages.length() - 1].startsWith("stopped cleanly in ")
+        );
+        this.assertEquals(0, wrapped.flushes);
+        this.assertTrue(
+            wrapped.queued[wrapped.queued.length() - 1].startsWith("stopped cleanly in ")
+        );
+    }
+
+    @test
+    func aFailingOrStuckFlushDoesNotHoldUpShutdown(): void {
+        for (logger in [BrokenLogger() as any, StuckLogger()]) {
+            let app = gebweb.app([]);
+            gebweb.useLogger(app, logger);
+            int started = time.monotonic();
+            this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 500}));
+            this.assertTrue(time.monotonic() - started < 2500);
+        }
+    }
 }
 
 class ShutdownHookTest extends test.Test {
