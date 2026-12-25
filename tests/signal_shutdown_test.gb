@@ -1,0 +1,95 @@
+/**
+ * @title Shutdown on a termination signal
+ * @summary SIGTERM shuts down the program's own app: a custom logger is
+ * flushed with every entry it queued, and a job worker returns only when
+ * shutdown is complete.
+ */
+import test;
+import async;
+import db;
+import log;
+import sys;
+import time;
+import gebweb;
+import gebweb.app as appmod;
+
+class QueuedLogger implements log.LogInterface {
+    list<string> queue = [];
+    list<string> written = [];
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        this.queue.push(message);
+    }
+
+    async func flush(): void {
+        await async.sleep(5);
+        for (message in this.queue) {
+            this.written.push(message);
+        }
+        this.queue.clear();
+    }
+}
+
+class SignalShutdownTest extends test.Test {
+    func tearDown(): void {
+        sys.clearSignal("SIGTERM");
+        sys.clearSignal("SIGINT");
+    }
+
+    @test
+    func flushesTheLoggerTheProgramRegistered(): void {
+        let app = gebweb.app([]);
+        let logger = QueuedLogger();
+        gebweb.useLogger(app, logger);
+        list<string> closed = [];
+        gebweb.onShutdown(app, "store", func(): void {
+            closed.push("store");
+        });
+        appmod.shutdownOnSignal(app, "testSignal", func(string name): void {
+            app.opsStore.set("repeat", name);
+        });
+        log.info(gebweb.logger(app), "order 42 paid");
+
+        sys.raise("SIGTERM");
+        while (app.opsStore.get("shutdownComplete") != true) {
+            time.sleep(5);
+        }
+
+        this.assertEquals([], logger.queue);
+        this.assertEquals("order 42 paid", logger.written[0]);
+        this.assertTrue(logger.written[1].startsWith("received SIGTERM, shutting down"));
+        this.assertTrue(logger.written.last().startsWith("stopped cleanly"));
+        this.assertEquals(["store"], closed);
+
+        sys.raise("SIGTERM");
+        while (app.opsStore.get("repeat") == null) {
+            time.sleep(5);
+        }
+        this.assertEquals("SIGTERM", app.opsStore.get("repeat"));
+    }
+
+    @test
+    func aJobWorkerReturnsAfterShutdown(): void {
+        let app = gebweb.app([]);
+        let logger = QueuedLogger();
+        gebweb.useLogger(app, logger);
+        gebweb.useJobs(app, db.connect("sqlite", ":memory:"), {});
+        let worker = async.run(func(): void {
+            gebweb.runWorker(app, {
+                "schedulerTick": func(): void {
+                    app.opsStore.set("running", true);
+                },
+                "schedulerIntervalMs": 5,
+            });
+        });
+        while (app.opsStore.get("running") != true) {
+            time.sleep(5);
+        }
+
+        sys.raise("SIGTERM");
+        await async.timeout(worker, 5000);
+
+        this.assertTrue(app.opsStore.get("shutdownComplete") as bool);
+        this.assertTrue(logger.written.last().startsWith("stopped cleanly"));
+    }
+}

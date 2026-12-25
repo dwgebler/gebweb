@@ -7,6 +7,7 @@ module gebweb.waf;
  * block/log modes, and optional ban escalation. Sibling to abuseGuard.
  */
 
+import async;
 import bytes;
 import freeze;
 import http;
@@ -177,13 +178,14 @@ func isUtf8(string s): bool {
     return bytes.fromString(s).isUtf8();
 }
 
-func hasDotSegment(string path): bool {
+/** Whether the path has a `..` segment, with either slash. */
+export func hasDotSegment(string path): bool {
     string slashed = path.contains("\\") ? path.replace("\\", "/") : path;
     return slashed.contains("..") && ("/" + slashed + "/").contains("/../");
 }
 
 /* The server decodes and cleans the path once, so a remaining dot segment, backslash or escape means the client encoded it again. */
-func pathTraverses(string path): bool {
+export func pathTraverses(string path): bool {
     string current = path;
     for (let int layer = 0; layer < 4; layer++) {
         if (hasDotSegment(current)) {
@@ -364,7 +366,7 @@ func runCustomChecks(WafRun run, any request, dict<string, callable> checks, lis
         ?dict<string, any> hit = null;
         any result = null;
         try {
-            result = (checks[name])(request);
+            result = async.call(checks[name], request);
         } catch (Error e) {
             wafEmit(logger, "[waf] check ${name} failed: ${e.class}: " + escapeLogBytes(e.message));
             hit = {"rule": name, "target": "checkError", "value": snippet(e.message)};
@@ -404,7 +406,7 @@ func runCustomChecks(WafRun run, any request, dict<string, callable> checks, lis
 /** Writes a guard log line; a failing logger must not turn a match or a ban into an error. */
 export func guardLog(any logger, string line): void {
     try {
-        (logger as callable)(line);
+        async.call(logger as callable, line);
     } catch (Error e) {
         return;
     }
@@ -1205,7 +1207,65 @@ export func optionIpSet(string label, dict<string, any> opts, string key): net.I
     return set;
 }
 
-func wafBanOption(dict<string, any> opts): ?dict<string, any> {
+/* Rules that ordinary clients do not trigger, so a burst of them is an attack. */
+let BURST_RULES = ["pathTraversal", "encodedTraversal", "nullByte", "controlChars"];
+const int MAX_BURST_LEVELS = 10;
+
+func burstOption(any raw, list<string> known): dict<string, any> {
+    string label = "waf: ban: burst";
+    if (!(raw instanceof dict)) {
+        throw ValueError("${label} must be a dict");
+    }
+    let d = raw as dict<string, any>;
+    rejectUnknownOptions(label, d, ["banSeconds", "rules", "threshold", "windowSeconds"]);
+    list<string> rules = d.contains("rules") ? optionStrings(label, d, "rules") : BURST_RULES;
+    if (rules.isEmpty()) {
+        throw ValueError("${label}: rules must name at least one rule");
+    }
+    for (r in rules) {
+        if (!known.contains(r)) {
+            throw ValueError("${label}: unknown rule \"${r}\"");
+        }
+    }
+    list<int> seconds = [900, 3600, 86400];
+    if (d.contains("banSeconds")) {
+        let given = d["banSeconds"];
+        list<any> levels = given instanceof list ? given as list<any> : [given];
+        if (levels.isEmpty() || levels.length() > MAX_BURST_LEVELS) {
+            throw ValueError("${label}: banSeconds must have 1 to ${MAX_BURST_LEVELS} entries");
+        }
+        seconds = [];
+        for (level in levels) {
+            int next = optionInt(label, {"banSeconds": level}, "banSeconds", 1, 1, MAX_SECONDS);
+            if (!seconds.isEmpty() && next < seconds[seconds.length() - 1]) {
+                throw ValueError("${label}: banSeconds must not get shorter");
+            }
+            seconds.push(next);
+        }
+    }
+    return {
+        "threshold": optionInt(label, d, "threshold", 20, 1, MAX_COUNT),
+        "windowSeconds": optionInt(label, d, "windowSeconds", 60, 1, MAX_SECONDS),
+        "banSeconds": seconds,
+        "rules": rules,
+    };
+}
+
+/* The first burst rule a request matched, or null; a failing check is not an attack. */
+func burstRule(WafRun run, list<string> rules): ?string {
+    for (hit in run.reports) {
+        if (hit["target"] != "checkError" && rules.contains(hit["rule"])) {
+            return hit["rule"] as string;
+        }
+    }
+    let blocked = run.blocked;
+    if (blocked != null && blocked["target"] != "checkError" && rules.contains(blocked["rule"])) {
+        return blocked["rule"] as string;
+    }
+    return null;
+}
+
+func wafBanOption(dict<string, any> opts, list<string> known): ?dict<string, any> {
     if (!opts.contains("ban")) {
         return null;
     }
@@ -1213,13 +1273,18 @@ func wafBanOption(dict<string, any> opts): ?dict<string, any> {
         throw ValueError("waf: ban must be a dict with threshold and banSeconds");
     }
     let d = opts["ban"] as dict<string, any>;
-    rejectUnknownOptions("waf: ban", d, ["banSeconds", "threshold", "windowSeconds"]);
+    rejectUnknownOptions("waf: ban", d, ["banSeconds", "threshold", "windowSeconds", "burst"]);
+    ?dict<string, any> burst = d.contains("burst") ? burstOption(d["burst"], known) : null;
+    if (burst != null && d.length() == 1) {
+        return {"burst": burst};
+    }
     for (key in ["threshold", "banSeconds"]) {
         if (!d.contains(key as string)) {
             throw ValueError("waf: ban needs ${key}");
         }
     }
     return {
+        "burst": burst,
         "threshold": optionInt("waf: ban", d, "threshold", 1, 1, MAX_COUNT),
         "banSeconds": optionInt("waf: ban", d, "banSeconds", 1, 1, MAX_SECONDS),
         "windowSeconds": optionInt("waf: ban", d, "windowSeconds", 600, 1, MAX_SECONDS),
@@ -1949,7 +2014,9 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
     string message = optionString("waf", opts, "message", "forbidden");
     any onBlock = optionCallable("waf", opts, "onBlock");
     any metricsLookup = optionCallable("waf", opts, "metrics");
-    let banOpt = wafBanOption(opts);
+    let banOpt = wafBanOption(opts, known);
+    ?dict<string, any> burstOpt = banOpt == null ? null : (banOpt as dict<string, any>)["burst"] as ?dict<string, any>;
+    bool bansBlocked = banOpt != null && (banOpt as dict<string, any>).contains("threshold");
     callable keyFn = func(any req): string { return req.clientIp(); };
     bool customKey = opts.contains("keyFn");
     if (customKey) {
@@ -1998,7 +2065,7 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
     bool checksBans = banOpt != null || sharedBans != null;
     callable emit = func(any request, string ip, dict<string, any> hit): void {
         if (onBlock != null) {
-            (onBlock as callable)(request, hit);
+            async.call(onBlock as callable, request, hit);
         }
         countMatch(metricsLookup, hit);
         if (hit["action"] != "count") {
@@ -2007,7 +2074,7 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
     };
 
     return func(any request): ?http.Response {
-        string ip = keyFn(request);
+        string ip = async.call(keyFn, request);
         string banKey = (!checksBans || customKey || ip.isEmpty()) ? ip : networkKey(ip);
 
         /* allowlist bypasses all checks */
@@ -2024,14 +2091,35 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
         for (reported in run.reports) {
             emit(request, ip, reported);
         }
+        int burstSeconds = 0;
+        ?string burstHit = burstOpt == null || banKey.isEmpty() ? null : burstRule(run, burstOpt["rules"] as list<string>);
+        if (burstHit != null) {
+            burstSeconds = registry.offendBurst(
+                banKey,
+                burstHit as string,
+                burstOpt["threshold"] as int,
+                burstOpt["windowSeconds"] as int,
+                burstOpt["banSeconds"] as list<int>
+            );
+            if (burstSeconds > 0) {
+                wafEmit(
+                    logger,
+                    "[waf] ban ip=" + logValue(banKey) + " rule=" + logValue(burstHit as string) + " burst=${burstOpt["threshold"]} seconds=${burstSeconds}"
+                );
+            }
+        }
         if (run.blocked == null) {
-            return null;
+            if (burstSeconds == 0) {
+                return null;
+            }
+            rejection.reject(request, "waf", "ban_started", 403, burstHit as string);
+            return wafForbidden(message);
         }
         dict<string, any> ruleHit = run.blocked as dict<string, any>;
         emit(request, ip, ruleHit);
 
         /* A broken custom check must not ban every client it fails on. */
-        if (banOpt != null && !banKey.isEmpty() && ruleHit["target"] != "checkError") {
+        if (bansBlocked && !banKey.isEmpty() && ruleHit["target"] != "checkError" && burstSeconds <= ((banOpt as dict<string, any>)["banSeconds"] as int)) {
             let ban = banOpt as dict<string, any>;
             let started = registry.offend(
                 banKey,

@@ -39,6 +39,8 @@ module gebweb;
  *   - `gebweb.testclient`     in-process test client
  */
 
+import async;
+import gebweb.inflight as inflight;
 import db;
 import io;
 import json;
@@ -96,6 +98,7 @@ import gebweb.validation as validationmod;
 import reflect;
 import llm as llmmod;
 import sys;
+import time;
 import gebweb.rejection as rejectionmod;
 import gebweb.request as requestmod;
 import gebweb.transactions as txmod;
@@ -325,6 +328,22 @@ func ensureDiscovered(appmod.GebwebApp app, string cachePath): discoverymod.Disc
     if (cached != null) {
         return cached as discoverymod.DiscoveryReport;
     }
+    int me = sys.goroutineId();
+    if (app.opsStore.get("discovering") == me) {
+        return discoverNow(app, cachePath);
+    }
+    while (!app.opsStore.compareAndSet("discovering", null, me)) {
+        time.sleep(5);
+    }
+    try {
+        let done = app.opsStore.get("discoveryReport");
+        return done != null ? done as discoverymod.DiscoveryReport : discoverNow(app, cachePath);
+    } finally {
+        app.opsStore.delete("discovering");
+    }
+}
+
+func discoverNow(appmod.GebwebApp app, string cachePath): discoverymod.DiscoveryReport {
     bool mountControllers = app.opsStore.get("hadExplicitControllers") != true;
     let report = discoverymod.discoverCached(
         app,
@@ -531,10 +550,7 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
     }
     let openapiOut = sys.getenv("GEBWEB_OPENAPI");
     if (openapiOut != null && !(openapiOut as string).isEmpty()) {
-        /* Only the sections the spec reads, so exporting needs no database or broker. */
-        appmod.applySection(app, "auth");
-        appmod.applySection(app, "securitySchemes");
-        let spec = openapimod.build(app.info, routes(app), app.auth);
+        let spec = openapimod.build(app.info, routes(app), appmod.describeAuth(app));
         io.writeText(openapiOut as string, json.stringify(spec));
         return true;
     }
@@ -703,11 +719,19 @@ export func formatRouteTable(list<dict<string, any>> rts): string {
     if (rts.length() == 0) {
         return "No routes registered.\n";
     }
-    let out = padRouteCol("METHOD", 8) + padRouteCol("PATH", 30) + "HANDLER\n";
+    int methodWidth = 8;
+    int pathWidth = 30;
+    for (r in rts) {
+        int method = (r["method"] as string).length() + 2;
+        int path = (r["path"] as string).length() + 2;
+        methodWidth = method > methodWidth ? method : methodWidth;
+        pathWidth = path > pathWidth ? path : pathWidth;
+    }
+    let out = padRouteCol("METHOD", methodWidth) + padRouteCol("PATH", pathWidth) + "HANDLER\n";
     for (r in rts) {
         out = out
-            + padRouteCol(r["method"] as string, 8)
-            + padRouteCol(r["path"] as string, 30)
+            + padRouteCol(r["method"] as string, methodWidth)
+            + padRouteCol(r["path"] as string, pathWidth)
             + (r["controller"] as string)
             + "."
             + (r["handler"] as string)
@@ -1084,7 +1108,9 @@ export func useOps(appmod.GebwebApp app, list<any> instances = [], dict<string, 
  * in-flight requests finish within `opts.timeoutMs` (default 10000) less
  * `opts.hooksMs` (default a quarter of it, kept for the shutdown hooks),
  * then the listener closes and `gebweb.serve` returns. Safe to call
- * from a signal handler.
+ * from a signal handler. Called by a job, scheduled task or message
+ * handler, it returns after the hooks; connections and the logger close
+ * once that handler's outcome is recorded.
  */
 export func shutdown(appmod.GebwebApp app, dict<string, any> opts = {}): bool {
     return appmod.shutdown(app, opts);
@@ -1519,7 +1545,7 @@ func configureAuthFlows(appmod.GebwebApp app, authflowsmod.UserProvider provider
     appmod.onDrain(app, "password reset", func(): void {
         flows.drain();
     });
-    app.verifiedCheck = func(any user): bool { return flows.provider.isVerified(user); };
+    app.verifiedCheck = func(any user): any { return flows.users.isVerified(user); };
     registerInstance(app, authflowsmod.AuthFlows, flows);
     after(app, func(any request, any response): any {
         let raw = (request as requestmod.Request).toDict();
@@ -1688,7 +1714,7 @@ export func view(appmod.GebwebApp app, string name, dict<string, any> context = 
         for (key in injectors.keys()) {
             if (!context.contains(key as string)) {
                 let fn = injectors[key as string] as callable;
-                context[key as string] = fn(Request(request as dict<string, any>));
+                context[key as string] = async.call(fn, Request(request as dict<string, any>));
             }
         }
     }
@@ -1724,7 +1750,7 @@ export func migrateJobs(db.Connection conn, dict<string, any> opts = {}): any {
 }
 
 export func workerCli(appmod.GebwebApp app, list<string> args): int {
-    appmod.startup(app);
+    appmod.awaitStartup(app);
     ensureDiscovered(app, "");
     if (args.contains("--messaging-only")) {
         if (args.contains("--jobs-only")) {
@@ -1762,10 +1788,11 @@ export func workerCli(appmod.GebwebApp app, list<string> args): int {
     if (scheduleConfig != null) {
         scheduler = schedmod.workerScheduler(
             scheduleConfig as schedmod.ScheduleConfig,
-            config.engine
+            config.engine,
+            app
         );
     }
-    dict<string, any> opts = {"drainCheck": func(): bool { return appmod.isDraining(app); }};
+    dict<string, any> opts = {"drainCheck": drainCheck(app, {})};
     string names = sys.getenv("GEBWEB_WORKER_JOBS") ?? "";
     if (names != "") {
         opts["names"] = splitCsv(names);
@@ -1776,7 +1803,22 @@ export func workerCli(appmod.GebwebApp app, list<string> args): int {
             effective.push(arg);
         }
     }
-    return jobcore.cli(jobsmod.worker(app, config, opts), scheduler, effective);
+    bool stoppedBefore = appmod.isDraining(app);
+    int code = inflight.worker(app, "job", func(): int { return jobcore.cli(jobsmod.worker(app, config, opts), scheduler, effective); }) as int;
+    /* The entry returns next, and the process would end before the shutdown hooks do. */
+    if (!stoppedBefore) {
+        appmod.awaitShutdown(app);
+        appmod.requireClosed(app);
+    }
+    return code;
+}
+
+/* A worker given its own check still stops when the app shuts down. */
+func drainCheck(appmod.GebwebApp app, dict<string, any> opts): callable {
+    let own = opts["drainCheck"] as ?callable;
+    return func(): bool {
+        return appmod.isDraining(app) || (own != null && (async.call(own as callable) as bool));
+    };
 }
 
 /** Register a set of @Job handler instances. */
@@ -1841,7 +1883,7 @@ export func enqueueIn(appmod.GebwebApp app, db.Transaction tx, string name, dict
  * polls so cron-style tasks fire on the same process.
  */
 export func runWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
-    appmod.startup(app);
+    appmod.awaitStartup(app);
     ensureDiscovered(app, "");
     let cfg = appmod.jobs(app);
     if (cfg == null) {
@@ -1870,28 +1912,56 @@ export func runWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     }
     /* Let the worker loop stop gracefully once gebweb.shutdown(app) is
      * called; jobs.gb can't read the app-level drain flag itself. */
-    if (!effective.contains("drainCheck")) {
-        effective = mergeDict(effective, {
-            "drainCheck": func(): bool { return appmod.isDraining(app); },
-        });
-    }
+    effective = mergeDict(effective, {"drainCheck": drainCheck(app, opts)});
     /* In the long-running production mode (no finite cap), trap termination
      * signals so in-flight work drains before the process exits. */
-    if (!opts.contains("drainOnce") && !opts.contains("maxJobs")) {
-        let stop = func(string name): void {
-            appmod.shutdown(app, {"timeoutMs": 10000});
-        };
-        sys.onSignal("SIGTERM", stop);
-        sys.onSignal("SIGINT", stop);
-    }
+    bool signals = !opts.contains("drainOnce") && !opts.contains("maxJobs");
+    bool stoppedBefore = appmod.isDraining(app);
+    let received = signals ? appmod.shutdownOnSignal(app, "workerSignal") : null;
     try {
-        jobsmod.runWorker(app, cfg as jobsmod.JobConfig, effective);
+        let loop = func(): void {
+            inflight.worker(app, "job", func(): void {
+                jobsmod.runWorker(app, cfg as jobsmod.JobConfig, effective);
+            });
+        };
+        if (signals && !stoppedBefore) {
+            untilShutDown(app, async.run(loop));
+        } else {
+            loop();
+        }
     } finally {
-        if (!opts.contains("drainOnce") && !opts.contains("maxJobs")) {
+        if (received != null) {
             sys.clearSignal("SIGTERM");
             sys.clearSignal("SIGINT");
+            if (app.opsStore.get("workerSignal") == true) {
+                while (app.opsStore.get("stopping") != true) {
+                    time.sleep(5);
+                }
+                appmod.awaitShutdown(app);
+            } else {
+                received.close();
+                if (!stoppedBefore) {
+                    appmod.awaitShutdown(app);
+                }
+            }
+        } else if (!stoppedBefore && appmod.isClosing(app)) {
+            appmod.awaitShutdown(app);
         }
     }
+    if (!stoppedBefore) {
+        appmod.requireClosed(app);
+    }
+}
+
+/* A job that outlives the shutdown budget would otherwise keep the process alive for ever. */
+func untilShutDown(appmod.GebwebApp app, Task<any> loop): void {
+    while (!async.done(loop)) {
+        if (app.opsStore.get("shutdownComplete") == true) {
+            return;
+        }
+        async.waitAny([loop], 20);
+    }
+    await loop;
 }
 
 /**
@@ -2048,7 +2118,7 @@ export func publishMessage(appmod.GebwebApp app, string name, any payload): void
         string declared = cfg == null ? "none" : (cfg as messagingmod.MessagingConfig).handles.keys().sorted().join(", ");
         throw RuntimeError("gebweb: unknown messaging handle '" + name + "' (declared: " + (declared.isEmpty() ? "none" : declared) + ")");
     }
-    handle.publish(payload);
+    async.call(handle.publish, payload);
     if (app.profilerConfig != null) {
         appmod.profileDispatched(app, "message", name, payload);
     }
@@ -2075,7 +2145,7 @@ export func registerMessageHandlers(appmod.GebwebApp app, list<any> instances): 
  * message whose handler throws.
  */
 export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
-    appmod.startup(app);
+    appmod.awaitStartup(app);
     ensureDiscovered(app, "");
     let cfg = appmod.messaging(app);
     if (cfg == null) {
@@ -2091,10 +2161,9 @@ export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}):
             effective = mergeDict(effective, {"handles": splitCsv(envHandles as string)});
         }
     }
-    if (!effective.contains("drainCheck")) {
-        effective["drainCheck"] = func(): bool { return appmod.isDraining(app); };
-    }
+    effective["drainCheck"] = drainCheck(app, opts);
     bool signals = (opts["signals"] ?? false) as bool;
+    bool stoppedBefore = appmod.isDraining(app);
     if (signals) {
         let stop = func(string name): void {
             app.opsStore.set("draining", true);
@@ -2109,6 +2178,12 @@ export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}):
             sys.clearSignal("SIGTERM");
             sys.clearSignal("SIGINT");
         }
+        if (!stoppedBefore) {
+            appmod.awaitShutdown(app);
+        }
+    }
+    if (!stoppedBefore) {
+        appmod.requireClosed(app);
     }
 }
 
@@ -2323,7 +2398,7 @@ export func put(appmod.GebwebApp app, string name, any content): void {
     if (store == null) {
         throw errorsmod.InternalServerError("no storage registered; add a storage section to config/services.yaml or call gebweb.useStorage(app, backend)");
     }
-    (store as storagemod.StorageContract).put(name, content);
+    storagemod.AwaitedStorage(store as storagemod.StorageContract).put(name, content);
 }
 
 /** Read `name`; returns null when missing. */
@@ -2332,7 +2407,7 @@ export func get(appmod.GebwebApp app, string name): ?bytes {
     if (store == null) {
         throw errorsmod.InternalServerError("no storage registered; add a storage section to config/services.yaml or call gebweb.useStorage(app, backend)");
     }
-    return (store as storagemod.StorageContract).get(name);
+    return storagemod.AwaitedStorage(store as storagemod.StorageContract).get(name);
 }
 
 /** Check whether `name` exists. */
@@ -2341,7 +2416,7 @@ export func storageExists(appmod.GebwebApp app, string name): bool {
     if (store == null) {
         return false;
     }
-    return (store as storagemod.StorageContract).exists(name);
+    return storagemod.AwaitedStorage(store as storagemod.StorageContract).exists(name);
 }
 
 /** Delete `name` (no-op if it doesn't exist). */
@@ -2350,7 +2425,7 @@ export func storageDelete(appmod.GebwebApp app, string name): void {
     if (store == null) {
         throw errorsmod.InternalServerError("no storage registered; add a storage section to config/services.yaml or call gebweb.useStorage(app, backend)");
     }
-    (store as storagemod.StorageContract).delete_(name);
+    storagemod.AwaitedStorage(store as storagemod.StorageContract).delete_(name);
 }
 
 /** Public URL for `name`. The shape depends on the backend
@@ -2361,7 +2436,7 @@ export func storageUrl(appmod.GebwebApp app, string name): string {
     if (store == null) {
         throw errorsmod.InternalServerError("no storage registered; add a storage section to config/services.yaml or call gebweb.useStorage(app, backend)");
     }
-    return (store as storagemod.StorageContract).url(name);
+    return storagemod.AwaitedStorage(store as storagemod.StorageContract).url(name);
 }
 
 /** Register a custom filter on the app's view engine. */

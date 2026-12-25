@@ -36,9 +36,11 @@ module gebweb.scheduler;
  * to Sunday for parity with extended cron flavours.
  */
 
+import async;
 import datetime;
 import db;
 import gebweb.decorators as gwdec;
+import gebweb.inflight as inflight;
 import gebweb.logging as loggingmod;
 import reflect;
 import sys;
@@ -204,7 +206,7 @@ export func registerTasks(ScheduleConfig config, list<any> instances): void {
                 jobs.handlers[jobName] = {
                     "instance": instance,
                     "method": func(jobsmod.Job job): void {
-                        dispatch();
+                        async.call(dispatch);
                     },
                     "priority": named["priority"] ?? "default",
                     "unique": null,
@@ -260,7 +262,7 @@ func withoutOverlapping(ScheduleConfig config, string id, any lockTtl, callable 
             return;
         }
         try {
-            run();
+            async.call(run);
         } finally {
             (lock as locksmod.Lock).release();
         }
@@ -345,7 +347,7 @@ export func tick(ScheduleConfig config): void {
         }
         let dispatch = task["method"] as callable;
         try {
-            dispatch();
+            async.call(dispatch);
         } catch (Error e) {
             /* Scheduled tasks are fire-and-forget; log + continue. */
             (config.logSink)(
@@ -491,11 +493,13 @@ class CallbackScheduler extends core.Scheduler {
     }
 }
 
-export func workerScheduler(ScheduleConfig config, core.Queue queue): core.Scheduler {
+export func workerScheduler(ScheduleConfig config, core.Queue queue, any app = null): core.Scheduler {
     if (config.publisher != null) {
         return config.publisher as core.Scheduler;
     }
     return CallbackScheduler(queue, config.tickIntervalMs, func(): void {
-        tick(config);
+        inflight.handler(app, func(): void {
+            tick(config);
+        });
     });
 }

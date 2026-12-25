@@ -9,6 +9,7 @@ module gebweb.transactions;
  * routes statements to the current transaction when one is open.
  */
 
+import async;
 import db;
 import async.sync as sync;
 import sys;
@@ -192,7 +193,7 @@ export class StoreConnection {
 
     /** Runs `work(this)` for writes that outlive the request's outcome: a rolled-back request transaction runs it again. */
     func durable(callable work): any {
-        let result = work(this);
+        let result = async.call(work, this);
         this.redoOnRollback(work);
         return result;
     }
@@ -205,7 +206,7 @@ export class StoreConnection {
         }
         let store = this;
         (found["redo"] as list<any>).push(func(): void {
-            work(store);
+            async.call(work, store);
         });
     }
 }
@@ -305,7 +306,7 @@ export func runInTransaction(TransactionConfig cfg, callable run): dict<string, 
 
 func redo(dict<string, any> frame): void {
     for (work in frame["redo"] as list<any>) {
-        (work as callable)();
+        async.call(work as callable);
     }
 }
 
@@ -344,13 +345,13 @@ func runInSavepoint(TransactionConfig cfg, db.Transaction tx, callable run): dic
 /** Runs `work()` in one transaction that commits unless it throws; inside an open transaction it joins it. */
 export func runWork(TransactionConfig cfg, callable work): void {
     if (cfg.context.current() != null) {
-        work();
+        async.call(work);
         return;
     }
     let tx = cfg.begin();
     let pushed = cfg.context.push(tx, "request");
     try {
-        work();
+        async.call(work);
     } catch (Error e) {
         cfg.context.pop();
         tx.rollback();

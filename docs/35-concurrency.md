@@ -349,8 +349,10 @@ shared backend for durable or cross-instance state. A cache or session store's
 safe individual operations do not automatically make an application-level
 read-modify-write atomic. Check the selected backend's contract.
 
-Bound background work and observe its result or failure. Request completion
-does not make unobserved tasks finish successfully. Use the framework's
+An `async` action is waited for before the response is sent
+([Async actions](02-routing.md#async-actions)); a task it starts and does not
+await is not. Bound background work and observe its result or failure. Request
+completion does not make unobserved tasks finish successfully. Use the framework's
 [background jobs](18-background-jobs.md) for durable work, and coordinate task
 ownership and shutdown for in-process work. Size request concurrency and the
 database pool together; see [database connections](06b-database-connections.md).

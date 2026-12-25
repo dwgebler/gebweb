@@ -399,6 +399,58 @@ Output:
 Sunset=2026-12-31T23:59:59Z
 ```
 
+## Async actions
+
+An action can be an `async func`. Gebweb waits for it and sends its result, and
+an error it throws is handled as in any other action:
+
+<!-- doctest:run -->
+```gb
+import async;
+import gebweb;
+import io;
+
+@Controller("/reports")
+class ReportController extends gebweb.Controller {
+    async func count(string source): int {
+        await async.sleep(5);   # stands in for a slow lookup
+        return source.length();
+    }
+
+    @Get("/{name}")
+    async func show(string name): dict<string, any> {
+        let own = this.count(name);
+        let shared = this.count("everyone");
+        return {"own": await own, "shared": await shared};
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app());
+io.println(client.get("/reports/sales").json());
+```
+
+Output:
+
+```text
+{"own": 5, "shared": 8}
+```
+
+The action runs as part of the request, so `@Transactional`, per-request
+services and the profiler work as they do for a plain action. Tasks it starts,
+such as the two `count` calls above, run beside the request and do not share its
+transaction ([Concurrency](06c-transactions.md#concurrency)).
+
+The same applies wherever Gebweb calls your code: middleware, guards and
+authenticators, `@OnMessage`, `@Job`, `@Scheduled` and `@On` methods, service
+factories, and view helpers. Gebweb waits for an `async` function before it
+continues, so a message is acknowledged, a job completed or a lock released only
+once the work is done.
+
+The methods of the objects you register may be `async` too: user providers,
+resolvers, repositories, mailers, plugins, and the session, cache, ban, lock,
+flag and storage stores. Reading an object back, as with `gebweb.mailer(app)`,
+returns yours, so your own calls to an `async` method need `await`.
+
 ## OpenAPI metadata
 
 These decorators change only the generated OpenAPI document, not dispatch:

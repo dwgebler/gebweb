@@ -296,6 +296,25 @@ that tags no field for writing. A `create` policy (see
 [Policies on `@ApiResource` routes](08-auth.md#policies-on-apiresource-routes))
 can also check each new entity.
 
+## Field types
+
+A create, replace or patch converts each value to the field's declared type by
+the rules of a [`@Body` class](03-parameter-binding.md#request-bodies):
+
+| Field | JSON value |
+|-------|------------|
+| an enum with values | one of the values, such as `"live"` |
+| an enum without values | a case name, such as `"Blue"` |
+| `datetime.Instant` | an ISO 8601 string, such as `"2026-01-31T10:20:30Z"` |
+| `money.Money` | `{"amount": "1.50", "currency": "GBP"}`, always the whole value |
+| `decimal` | a number or its text |
+| `set<T>`, `list<T>`, `dict<string, T>` | an array or object whose members fit `T`; a set drops repeats |
+| a class | an object |
+
+A `bytes` field cannot be written from JSON; use an
+[upload](12-file-uploads.md). A value that does not fit is a 400 that names the
+field, such as `field "status": has no case for "gone"`, and nothing is saved.
+
 ## The repository interface
 
 `gebweb.repository.Repository<T>` has four methods:

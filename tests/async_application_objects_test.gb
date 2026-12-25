@@ -1,0 +1,461 @@
+/**
+ * @title Applications built from async objects
+ * @summary Stores, providers, mailers and plugins with `async` methods give
+ * the same responses, stored state and errors as plain ones, and the app
+ * reads back the object it registered.
+ */
+import test;
+import async;
+import bytes;
+import crypt;
+import db;
+import web.session as session;
+import gebweb;
+
+class User {
+    string id;
+    string email;
+    string hash;
+    bool verified = false;
+
+    func User(string id, string email, string hash) {
+        this.id = id;
+        this.email = email;
+        this.hash = hash;
+    }
+}
+
+class Users implements gebweb.UserProvider {
+    dict<string, User> rows = {};
+    bool readOnly = false;
+
+    async func findByEmail(string email): ?any {
+        await async.sleep(1);
+        for (user in this.rows.values()) {
+            if (user.email == email) {
+                return user;
+            }
+        }
+        return null;
+    }
+
+    async func findById(string id): ?any {
+        await async.sleep(1);
+        return this.rows.get(id);
+    }
+    async func idOf(any user): string {
+        await async.sleep(1);
+        return (user as User).id;
+    }
+    async func emailOf(any user): string {
+        await async.sleep(1);
+        return (user as User).email;
+    }
+    async func passwordHashOf(any user): string {
+        await async.sleep(1);
+        return (user as User).hash;
+    }
+    async func isVerified(any user): bool {
+        await async.sleep(1);
+        return (user as User).verified;
+    }
+
+    async func setPasswordHash(any user, string hash): void {
+        await async.sleep(3);
+        if (this.readOnly) {
+            throw RuntimeError("read-only");
+        }
+        (user as User).hash = hash;
+    }
+
+    async func markVerified(any user): void {
+        await async.sleep(3);
+        if (this.readOnly) {
+            throw RuntimeError("read-only");
+        }
+        (user as User).verified = true;
+    }
+}
+
+/* Inherits every async method. */
+class MoreUsers extends Users {}
+
+class Sessions implements session.SessionStore {
+    session.MemorySessionStore inner = session.memorySessionStore();
+    string cookieName = "geb_sid";
+
+    async func load(dict<string, any> request): dict<string, any> {
+        await async.sleep(1);
+        return this.inner.load(request);
+    }
+    async func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        await async.sleep(1);
+        return this.inner.save(response, data, options, request);
+    }
+    async func regenerate(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        await async.sleep(1);
+        return this.inner.regenerate(response, data, options, request);
+    }
+    async func clear(dict<string, any> response, dict<string, any> request): dict<string, any> {
+        await async.sleep(1);
+        return this.inner.clear(response, request);
+    }
+}
+
+class Records {
+    dict<string, any> rows = {};
+
+    async func get(string key): any {
+        await async.sleep(1);
+        return this.rows.get(key);
+    }
+    async func set(string key, any value, int ttl = 0): void {
+        await async.sleep(2);
+        this.rows[key] = value;
+    }
+    async func delete(string key): void {
+        await async.sleep(2);
+        this.rows.remove(key);
+    }
+    async func putIfAbsent(string key, any value, int ttl): bool {
+        await async.sleep(1);
+        if (this.rows.contains(key)) {
+            return false;
+        }
+        this.rows[key] = value;
+        return true;
+    }
+}
+
+class Bans implements gebweb.BanStore {
+    dict<string, any> rows = {};
+
+    async func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any> {
+        await async.sleep(1);
+        return null;
+    }
+    async func ban(string key, dict<string, any> entry, int banMs): void {
+        await async.sleep(2);
+        this.rows[key] = entry;
+    }
+    async func get(string key): ?dict<string, any> {
+        await async.sleep(1);
+        return this.rows.get(key) as ?dict<string, any>;
+    }
+    async func unban(string key): bool {
+        await async.sleep(1);
+        bool had = this.rows.contains(key);
+        this.rows.remove(key);
+        return had;
+    }
+    async func list(): list<dict<string, any>> {
+        await async.sleep(1);
+        return this.rows.values() as list<dict<string, any>>;
+    }
+    async func shared(): bool {
+        await async.sleep(1);
+        return false;
+    }
+}
+
+class Leases implements gebweb.LockStore {
+    list<string> log = [];
+    async func acquire(string key, string token, int ttlMs): bool {
+        await async.sleep(1);
+        return key != "taken";
+    }
+    async func release(string key, string token): bool {
+        await async.sleep(3);
+        this.log.push("released");
+        return true;
+    }
+    async func extend(string key, string token, int ttlMs): bool {
+        await async.sleep(1);
+        return false;
+    }
+}
+
+class Blobs implements gebweb.StorageContract {
+    dict<string, any> rows = {};
+    async func put(string name, any content): void {
+        await async.sleep(3);
+        if (name == "full") {
+            throw IOError("disk full");
+        }
+        this.rows[name] = content;
+    }
+    async func get(string name): ?bytes {
+        await async.sleep(1);
+        return this.rows.get(name) as ?bytes;
+    }
+    async func exists(string name): bool {
+        await async.sleep(1);
+        return this.rows.contains(name);
+    }
+    async func delete_(string name): void {
+        await async.sleep(2);
+        this.rows.remove(name);
+    }
+    async func url(string name): string {
+        await async.sleep(1);
+        return "/files/" + name;
+    }
+}
+
+class Post implements gebweb.MailerContract {
+    list<string> sent = [];
+    async func deliver(string to, string subject, string htmlBody, string fromOverride): void {
+        await async.sleep(3);
+        if (to == "bad@example.com") {
+            throw IOError("refused");
+        }
+        this.sent.push("${to}|${subject}|${htmlBody}");
+    }
+}
+
+class Hello extends gebweb.Mailable {
+    func Hello(string to) {
+        parent();
+        this.to = to;
+    }
+    async func subject(): string {
+        await async.sleep(1);
+        return "Hi";
+    }
+    async func html(): string {
+        await async.sleep(1);
+        return "<b>x</b>";
+    }
+}
+
+class Extension extends gebweb.Plugin {
+    bool installed = false;
+    async func name(): string {
+        await async.sleep(1);
+        return "ext";
+    }
+    async func install(any app): void {
+        await async.sleep(3);
+        this.installed = true;
+    }
+}
+
+class Vault implements gebweb.SecretsProvider {
+    async func getSecret(string name): string {
+        await async.sleep(1);
+        return name + "-value";
+    }
+    async func hasSecret(string name): bool {
+        await async.sleep(1);
+        return true;
+    }
+}
+
+class NumberVault implements gebweb.SecretsProvider {
+    async func getSecret(string name): string {
+        any wrong = 42;
+        return wrong;
+    }
+    func hasSecret(string name): bool {
+        return true;
+    }
+}
+
+class Lazy implements gebweb.Authenticator {
+    any answer;
+    func Lazy(any answer) {
+        this.answer = answer;
+    }
+    func name(): string {
+        return "lazy";
+    }
+    async func authenticate(gebweb.Request request): gebweb.AuthResult {
+        return gebweb.AuthResult("authenticated", (this.answer as callable)());
+    }
+}
+
+class Pages extends gebweb.Controller {
+    int runs = 0;
+
+    @Get("/open")
+    @Auth
+    func open(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Get("/cached")
+    @Cache(ttl: 60)
+    func cached(): dict<string, any> {
+        this.runs += 1;
+        return {"runs": this.runs};
+    }
+
+    @Post("/once")
+    @Idempotent
+    func once(): dict<string, any> {
+        this.runs += 1;
+        return {"runs": this.runs};
+    }
+}
+
+class AsyncApplicationObjectsTest extends test.Test {
+    @test
+    func accountFlowsDecideWithTheFinalUser(): void {
+        for (users in [Users(), MoreUsers()]) {
+            let conn = db.connect("sqlite", ":memory:");
+            gebweb.migrateAuthFlows(conn);
+            let app = gebweb.app([Pages]);
+            gebweb.useSession(app, Sessions());
+            gebweb.useSignedUrls(app, {"keys": ["signed-url-key-for-async-tests-0123456789"]});
+            let post = Post();
+            gebweb.useMailer(app, post);
+            let flows = gebweb.authFlows(app, users, {
+                "connection": conn,
+                "secret": "auth-flow-secret-for-tests-0123456789abcdef",
+            });
+            gebweb.useAuth(app, User, [flows.authenticator()]);
+            gebweb.useAuthFlows(app);
+            let ada = User("1", "ada@example.com", crypt.passwordHash("correct horse"));
+            users.rows["1"] = ada;
+            let client = gebweb.TestClient(app, {"cookieJar": true});
+
+            this.assertEquals(401, client.get("/open").status);
+            this.assertEquals(
+                401,
+                client.post("/auth/login", {"email": "nobody@example.com", "password": "x"}).status
+            );
+            this.assertEquals(
+                200,
+                client.post("/auth/login", {"email": "ada@example.com", "password": "correct horse", "remember": true}).status
+            );
+            this.assertEquals(200, client.get("/open").status);
+            users.readOnly = true;
+            this.assertThrows(func(): void {
+                flows.changePassword(ada, "correct horse", "a longer password");
+            });
+            users.readOnly = false;
+            users.rows.remove("1");
+            this.assertEquals(401, client.get("/open").status);
+            string remember = client.cookie("geb_remember") ?? "";
+            this.assertEquals(
+                401,
+                gebweb.TestClient(app).request("GET", "/open", null, {"Cookie": "geb_remember=" + remember}).status
+            );
+            this.assertTrue(flows.provider == users);
+        }
+    }
+
+    @test
+    func aTaskIsNeverAUser(): void {
+        async func nobody(): any {
+            await async.sleep(1);
+            return null;
+        }
+        let app = gebweb.app([Pages]);
+        gebweb.useAuth(app, User, [Lazy(nobody)]);
+        this.assertThrowsOf(func(): void {
+            gebweb.TestClient(app).get("/open");
+        }, "TypeError");
+        this.assertThrowsOf(func(): void {
+            gebweb.AuthResult("authenticated", nobody());
+        }, "TypeError");
+    }
+
+    @test
+    func bansLocksAndFlagsUseTheFinalValue(): void {
+        let app = gebweb.app([Pages]);
+        let store = Bans();
+        gebweb.useBans(app, store);
+        let bans = gebweb.bans(app);
+        this.assertFalse(bans.isBanned("10.0.0.1"));
+        bans.ban("10.0.0.1", 60, "spam");
+        this.assertTrue(bans.isBanned("10.0.0.1"));
+        this.assertEquals(1, bans.list().length());
+        this.assertTrue(bans.unban("10.0.0.1"));
+        this.assertFalse(bans.isBanned("10.0.0.1"));
+        this.assertTrue(bans.banStore == store);
+
+        let leases = Leases();
+        gebweb.useLocks(app, leases);
+        let locks = gebweb.locks(app);
+        this.assertNull(locks.acquire("taken", 5));
+        this.assertEquals(7, locks.withLock("free", 5, func(): int { return 7; }));
+        this.assertEquals(["released"], leases.log);
+        this.assertTrue(locks.store instanceof Leases);
+    }
+
+    @test
+    func storageMailAndPluginsFinishBeforeTheCallReturns(): void {
+        let app = gebweb.app([Pages]);
+        let blobs = Blobs();
+        gebweb.useStorage(app, blobs);
+        gebweb.put(app, "a", bytes.fromString("x"));
+        this.assertTrue(gebweb.storageExists(app, "a"));
+        this.assertEquals("x", bytes.toString(gebweb.get(app, "a") as bytes));
+        this.assertEquals("/files/a", gebweb.storageUrl(app, "a"));
+        gebweb.storageDelete(app, "a");
+        this.assertFalse(gebweb.storageExists(app, "a"));
+        this.assertThrowsOf(func(): void {
+            gebweb.put(app, "full", "x");
+        }, "IOError");
+        gebweb.UploadedFile("a.txt", "text/plain", bytes.fromString("up")).saveToStorage(app, "up");
+        this.assertTrue(blobs.rows.contains("up"));
+
+        let post = Post();
+        gebweb.useMailer(app, post);
+        gebweb.send(app, Hello("ada@example.com"));
+        this.assertEquals(["ada@example.com|Hi|<b>x</b>"], post.sent);
+        this.assertThrowsOf(func(): void {
+            gebweb.send(app, Hello("bad@example.com"));
+        }, "IOError");
+        this.assertTrue(gebweb.mailer(app) == post);
+
+        let extension = Extension();
+        gebweb.plugin(app, extension);
+        this.assertTrue(extension.installed);
+        this.assertTrue(gebweb.findPlugin(app, "ext") == extension);
+        this.assertNull(gebweb.findPlugin(app, "other"));
+    }
+
+    @test
+    func secretsAreStringsOrAnError(): void {
+        let app = gebweb.app([Pages]);
+        gebweb.useSecrets(app, Vault());
+        gebweb.parameter(app, "whole", "%secret(token)%");
+        gebweb.parameter(app, "dsn", "pg://%secret(db)%@h");
+        this.assertEquals("token-value", gebweb.getParameter(app, "whole"));
+        this.assertEquals("pg://db-value@h", gebweb.getParameter(app, "dsn"));
+
+        let wrong = gebweb.app([Pages]);
+        gebweb.useSecrets(wrong, NumberVault());
+        gebweb.parameter(wrong, "whole", "%secret(token)%");
+        string message = "";
+        try {
+            gebweb.getParameter(wrong, "whole");
+        } catch (TypeError e) {
+            message = e.message;
+        }
+        this.assertTrue(message.contains("'token'"));
+        this.assertFalse(message.contains("42"));
+    }
+
+    @test
+    func cacheAndIdempotencyStoresAreWaitedFor(): void {
+        let app = gebweb.app([Pages]);
+        let cache = Records();
+        let records = Records();
+        gebweb.useCacheStore(app, cache);
+        gebweb.useIdempotencyStore(app, records);
+        let client = gebweb.TestClient(app);
+        this.assertEquals({"runs": 1}, client.get("/cached").json());
+        this.assertEquals({"runs": 1}, client.get("/cached").json());
+        this.assertEquals(1, cache.rows.length());
+        for (i in 0..1) {
+            this.assertEquals(
+                {"runs": 2},
+                client.request("POST", "/once", {}, {"Idempotency-Key": "k"}).json()
+            );
+        }
+        this.assertEquals(1, records.rows.length());
+    }
+}

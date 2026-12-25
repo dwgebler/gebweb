@@ -26,6 +26,7 @@ module gebweb.di;
  * closure at registration time.
  */
 
+import async;
 import db;
 import reflect;
 import sys;
@@ -421,7 +422,7 @@ export func resolveGeneric(Container c, string typeName): any {
     if (factory == null) {
         return c.genericFallback == null ? null : (c.genericFallback as callable)(key);
     }
-    return diCachePut(c, key, (factory as callable)());
+    return diCachePut(c, key, async.call(factory as callable));
 }
 
 /**
@@ -474,7 +475,7 @@ export func resolveService(Container c, string id, callable parameterResolver): 
     if (!shared) {
         if (c.serviceFactories.contains(canonical)) {
             let factory = c.serviceFactories[canonical];
-            return factory();
+            return async.call(factory);
         }
         return buildInstanceFresh(c, c.serviceIds[canonical], parameterResolver);
     }
@@ -633,13 +634,13 @@ export func resolveWith(Container c, any classRef, callable parameterResolver): 
             if (sc.contains(classRef)) {
                 return sc[classRef];
             }
-            let instance = (c.perRequestFactories[classRef])();
+            let instance = async.call(c.perRequestFactories[classRef]);
             /* sc is this goroutine's own scope dict; no other goroutine
              * touches it, so the in-place write needs no lock. */
             sc[classRef] = instance;
             return instance;
         }
-        return (c.perRequestFactories[classRef])();
+        return async.call(c.perRequestFactories[classRef]);
     }
     let cached = diCacheGet(c, classRef);
     if (cached != null) {
@@ -662,7 +663,7 @@ export func resolveWith(Container c, any classRef, callable parameterResolver): 
         let instance;
         if (c.factories.contains(classRef)) {
             let factory = c.factories[classRef];
-            instance = factory();
+            instance = async.call(factory);
         } else {
             instance = buildByAutowire(c, classRef, parameterResolver);
         }

@@ -7,6 +7,11 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
 
 ### Added
 
+- The WAF can ban a client that sends a burst of near-certain attacks, in
+  `log` mode too: `"ban": {"burst": {}}` bans after 20 traversal, null byte or
+  control character matches in a minute, for 15 minutes, then an hour, then a
+  day. It is off by default
+  ([Burst bans](docs/27a-waf.md#burst-bans)).
 - Per-route security policies: `routes` in the `security` section maps path
   prefixes, and `@Security({...})` on a controller or handler takes the
   section's keys. Each merges over the app-wide settings, `false` (`null` in
@@ -59,6 +64,56 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
 
 ### Fixed
 
+- The abuse guard counts every `..` path segment the WAF reports. A path that
+  ended in `/..`, or was encoded more than once, was missed, and so was any
+  traversal sent with the `Sec-Fetch-*` headers of an embedded image
+  ([The abuse guard](docs/27a-waf.md#the-abuse-guard)).
+- `@Transactional` requests that arrive together on a small connection pool wait
+  for each other. Some failed with `would wait forever` and a 500.
+- An `async` function works wherever Gebweb calls application code: controller
+  actions, middleware, guards and authenticators, `@OnMessage`, `@Job`,
+  `@Scheduled` and `@On` methods, policies, role, permission and scope
+  extractors, seeders, retry delays, `cacheControl`, service factories, lock
+  bodies and view helpers. Gebweb waits for it and uses its result. An `async` action used to
+  answer with an error, and a message or job was marked done before its handler
+  finished. An `async` action uses the request's transaction, per-request
+  services and profile like a plain one
+  ([Async actions](docs/02-routing.md#async-actions)).
+- The objects an app gives Gebweb may have `async` methods: user providers,
+  authenticators, resolvers, secrets providers, plugins, mailers and
+  mailables, repositories, broker handles, and the session, cache,
+  idempotency, ban, lock, flag, storage and broadcast stores. Gebweb used to
+  take the unfinished result as the answer: an async ban store refused every
+  client, and an async `UserProvider.findById` kept a deleted account signed
+  in. An `AuthResult` whose user is a task, and a secret that is not a string,
+  are now errors. Such a method runs in the request's own task, so what it
+  writes through `gebweb.Database` joins the request's transaction.
+- Shutting down on SIGTERM or Ctrl-C uses the objects the app registered. A
+  logger that queues entries used to lose all of them, because shutdown
+  flushed a copy of it.
+- `gebweb.shutdown`, also on SIGTERM, waits within its budget for the job a
+  `runWorker` or `workerCli` worker is running, and for message handlers. The
+  database connection and the logger used to close while the job was still
+  using them ([Graceful shutdown](docs/18-background-jobs.md#graceful-shutdown-and-crash-recovery)).
+- A job, scheduled task or message handler that calls `gebweb.shutdown` itself
+  is recorded as finished, or its message acknowledged, before connections and
+  the logger close. The job used to stay `running` and run again after its
+  lease, shutting the app down again. Make the call on the handler's own task:
+  `async.call(helper, app)` rather than `await helper(app)`.
+- `runWorker` returns once a shutdown is over, even if a job never returns. The
+  process used to stay alive for as long as that job ran.
+- `gebweb openapi` works on an app whose sign-in uses the `auth_flows` or
+  `session` section, as in a new project with `--auth accounts` or
+  `--auth session`; it stopped with an error about the `auth` section. It no
+  longer opens the database for an API key or JWT resolver.
+- `gebweb routes` keeps two spaces between a long path or method and the next
+  column.
+- The `hello_ctrl.gb` and `chat` examples start again; their actions declared
+  the wrong return type.
+- Concurrent offences start one ban with the in-memory store. Two could each
+  start it, which logged it twice and used the next length of a burst ban.
+- Several job workers can start at the same time in one process. The second
+  used to fail with "register job handlers before starting workers".
 - `@Body` on a `gebweb.Request`, `gebweb.Locale`, `gebweb.Translator`,
   `gebweb.Tenant` or `dict<string, gebweb.UploadedFile>` parameter stops the
   app at startup with an error naming the parameter, instead of failing or
@@ -87,6 +142,25 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
   nonce, and under a custom `csp` without a nonce source: it loads its
   stylesheet and script from `/_profiler/_assets/` instead of inline tags
   ([Content Security Policy](docs/36-profiler-bar.md#content-security-policy)).
+
+- `@ApiResource` writes and `serialization.applyInput` accept enum,
+  `datetime.Instant`, set and `money.Money` fields, alone or in lists, sets and
+  dicts, and convert every field as a `@Body` class does. They answered 400 for
+  any such value. A refused value names its field
+  ([Field types](docs/06-repositories.md#field-types)).
+- A `money.Money` field works with write groups and output groups: its value is
+  read and written whole, as `{"amount": "1.50", "currency": "GBP"}`. Under write
+  groups it was always refused, and under output groups it showed the object's
+  internal fields.
+- `SqlRepository` stores a set field as a JSON array and reads it back; it
+  wrote text that could not be read. `gebweb migrate diff` gives such a column
+  `'[]'` as its default when it adds one.
+- The OpenAPI document describes `datetime.Instant` fields as `date-time`
+  strings instead of a reference to a schema that is not there, and
+  `money.Money` fields with the keys their JSON has.
+- The built-in account pages show flash messages, once and escaped. The
+  "Account created." message of an app made with `--auth accounts` never
+  appeared ([Account flows](docs/40a-account-flows.md#routes)).
 
 ### Changed
 

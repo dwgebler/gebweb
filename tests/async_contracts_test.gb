@@ -1,0 +1,808 @@
+/**
+ * @title Async implementations of every contract
+ * @summary Walks each interface Gebweb exports. An application may implement
+ * any method as `async`, so each interface needs an adapter or a scenario
+ * that proves Gebweb waits, or a reason why applications do not implement it.
+ */
+import test;
+import web.session as session;
+import async;
+import bytes;
+import crypt;
+import io;
+import mcp;
+import re;
+import reflect;
+import sys;
+import time;
+import gebweb;
+import gebweb.authentication as authentication;
+import gebweb.authflows as authflows;
+import gebweb.bans as bans;
+import gebweb.broadcast as broadcast;
+import gebweb.features as features;
+import gebweb.locks as locks;
+import gebweb.mailing as mailing;
+import gebweb.mcpserver as mcpserver;
+import gebweb.plugin as plugins;
+import gebweb.repository as repository;
+import gebweb.secretstore as secretstore;
+import gebweb.storage as storage;
+
+const KEY = "0123456789abcdef0123456789abcdef";
+
+/* The goroutine each async method body ran on. Transactions and request scopes are tied to it. */
+list<int> RAN = [];
+
+/* Interfaces applications have no way to hand to Gebweb. */
+const dict<string, string> INTERNAL = {
+    "Sink": "log sinks are built by Gebweb from the logger section only",
+};
+
+class User {
+    string id;
+
+    func User(string id) {
+        this.id = id;
+    }
+}
+
+class Users implements gebweb.UserProvider {
+    async func findByEmail(string email): ?any {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return null;
+    }
+    async func findById(string id): ?any {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return null;
+    }
+    async func idOf(any user): string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return "ada";
+    }
+    async func emailOf(any user): string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return "a@example.com";
+    }
+    async func passwordHashOf(any user): string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return "hash";
+    }
+    async func setPasswordHash(any user, string hash): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+    async func isVerified(any user): bool {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return false;
+    }
+    async func markVerified(any user): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+}
+
+class Bans implements bans.BanStore {
+    async func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return null;
+    }
+    async func ban(string key, dict<string, any> entry, int banMs): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+    async func get(string key): ?dict<string, any> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return null;
+    }
+    async func unban(string key): bool {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return false;
+    }
+    async func list(): list<dict<string, any>> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return [];
+    }
+    async func shared(): bool {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return false;
+    }
+}
+
+class Leases implements locks.LockStore {
+    async func acquire(string key, string token, int ttlMs): bool {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return key != "taken";
+    }
+    async func release(string key, string token): bool {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return false;
+    }
+    async func extend(string key, string token, int ttlMs): bool {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return false;
+    }
+}
+
+class Flags implements features.FlagStore {
+    async func get(string name): any {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return false;
+    }
+    async func set(string name, any definition): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+    async func delete(string name): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+    async func names(): list<string> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return ["beta"];
+    }
+}
+
+class Bus implements gebweb.Backplane {
+    async func publish(string channel, string payload): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+    async func subscribe(string channel, callable handler): int {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return 7;
+    }
+    async func unsubscribe(int id): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+    async func close(): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+}
+
+class Post implements gebweb.MailerContract {
+    async func deliver(string to, string subject, string htmlBody, string fromOverride): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+}
+
+class Vault implements gebweb.SecretsProvider {
+    async func getSecret(string name): string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return "s-" + name;
+    }
+    async func hasSecret(string name): bool {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return false;
+    }
+}
+
+class Blobs implements gebweb.StorageContract {
+    async func put(string name, any content): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+    async func get(string name): ?bytes {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return null;
+    }
+    async func exists(string name): bool {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return false;
+    }
+    async func delete_(string name): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+    async func url(string name): string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return "/" + name;
+    }
+}
+
+class Extension implements gebweb.PluginContract {
+    async func name(): string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return "ext";
+    }
+    async func install(any app): void {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+    }
+}
+
+class Tools implements gebweb.McpProvider {
+    async func server(): mcp.Server {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return mcp.server({"name": "tools"});
+    }
+}
+
+class Badge implements authentication.Authenticator {
+    async func name(): string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return "badge";
+    }
+    async func authenticate(gebweb.Request request): gebweb.AuthResult {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return gebweb.AuthResult("rejected");
+    }
+}
+
+class Keys implements gebweb.ApiKeyResolver {
+    async func findByKey(string key): ?any {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return key == "good" ? User("ada") : null;
+    }
+}
+
+class Loader implements gebweb.SessionUserLoader {
+    async func load(dict<string, any> session): ?any {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return session["user"] == "ada" ? User("ada") : null;
+    }
+}
+
+class Claims implements gebweb.JwtUserResolver {
+    async func fromClaims(dict<string, any> claims): ?any {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return claims["sub"] == "ada" ? User("ada") : null;
+    }
+}
+
+class Grants implements gebweb.PermissionExtractor {
+    async func permissions(any user): list<string> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return (user as User).id == "ada" ? ["read"] : [];
+    }
+}
+
+class Roles implements gebweb.RoleExtractor {
+    async func roles(any user): list<string> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return (user as User).id == "ada" ? ["staff"] : [];
+    }
+}
+
+class Scope implements gebweb.UserScopeExtractor {
+    async func scope(any user): ?string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return (user as User).id;
+    }
+}
+
+class Tenants implements gebweb.TenantResolver {
+    async func resolve(gebweb.Request request): ?gebweb.Tenant {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        let id = request.header("X-Tenant");
+        return id == null ? null : gebweb.Tenant(id as string);
+    }
+}
+
+class Docs implements gebweb.DocsGuard {
+    async func deny(gebweb.Request request): ?dict<string, any> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return request.header("X-Docs") == "yes" ? null : {"status": 401, "headers": {}, "body": "no"};
+    }
+}
+
+class Accounts implements gebweb.OidcUserResolver {
+    async func resolve(dict<string, any> claims, gebweb.OidcProvider provider): ?dict<string, any> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return null;
+    }
+}
+
+class AsyncCheck implements gebweb.WafCheck {
+    async func check(gebweb.Request request): any {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return request.header("X-Bad") == "yes" ? "bad" : null;
+    }
+}
+
+list<string> SEEN = [];
+
+class AsyncHit implements gebweb.WafMatchHook {
+    async func onMatch(gebweb.Request request, dict<string, any> hit): void {
+        await async.sleep(5);
+        SEEN.push("hit");
+    }
+}
+
+class AsyncBanned implements gebweb.BanHook {
+    async func onBan(string key): void {
+        await async.sleep(5);
+        SEEN.push("banned " + key);
+    }
+}
+
+class AsyncKey implements gebweb.ClientKey {
+    async func key(gebweb.Request request): string {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return "client-" + (request.header("X-Client") ?? "none");
+    }
+}
+
+@Middleware
+class Early implements gebweb.RequestMiddleware {
+    async func handle(gebweb.Request request): ?gebweb.Response {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return request.path() == "/early" ? gebweb.Response("early", 202) : null;
+    }
+}
+
+@Middleware
+class Late implements gebweb.ResponseMiddleware {
+    async func handle(gebweb.Request request, gebweb.Response response): gebweb.Response {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return response.withHeader("X-Late", "1");
+    }
+}
+
+@Public
+@ApiResource("/items", {"readGroups": "all", "writeGroups": "all"})
+class Item {
+    string id = "";
+    string label = "";
+
+    static func repositoryClass(): any {
+        return Items;
+    }
+}
+
+class Items implements repository.Repository<Item> {
+    dict<string, Item> rows = {};
+
+    async func find(string id): ?Item {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return this.rows.get(id);
+    }
+    async func list(repository.Page page): list<Item> {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return this.rows.values();
+    }
+    async func save(Item entity): Item {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        this.rows[entity.id] = entity;
+        return entity;
+    }
+    async func delete(string id): void {
+        await async.sleep(3);
+        this.rows.remove(id);
+    }
+    async func count(): int {
+        RAN.push(sys.goroutineId());
+        await async.sleep(1);
+        return this.rows.length();
+    }
+}
+
+@Controller("/p")
+class Pages extends gebweb.Controller {
+    @Get("/user")
+    @Auth
+    func user(User user): dict<string, any> {
+        return {"id": user.id};
+    }
+
+    @Get("/staff")
+    @RequiresRole("staff")
+    func staff(User user): dict<string, any> {
+        return {"id": user.id};
+    }
+
+    @Get("/reader")
+    @RequiresPermission("read")
+    func reader(User user): dict<string, any> {
+        return {"id": user.id};
+    }
+
+    @Get("/tenant")
+    func tenant(gebweb.Tenant tenant): dict<string, any> {
+        return {"id": tenant.id};
+    }
+}
+
+class AsyncContractsTest extends test.Test {
+    func app(): gebweb.GebwebApp {
+        return gebweb.app([Pages]);
+    }
+
+    func configured(string yaml): gebweb.TestClient {
+        string dir = io.tempDir("gebweb-async-contracts-");
+        defer io.remove(dir);
+        io.writeText(dir + "/services.yaml", yaml);
+        let app = this.app();
+        gebweb.loadConfig(app, dir + "/services.yaml");
+        return gebweb.TestClient(app);
+    }
+
+    func signedIn(string id): gebweb.GebwebApp {
+        let app = this.app();
+        gebweb.useAuthenticator(app, User, func(any request): any { return User(id); });
+        return app;
+    }
+
+    func through(gebweb.Authenticator authenticator, dict<string, any> request): string {
+        let app = this.app();
+        gebweb.useAuth(app, User, [authenticator]);
+        return gebweb.authenticate(app, gebweb.Request(request)).status as string;
+    }
+
+    func same(string label, any expected, any actual): void {
+        if (expected != actual) {
+            this.fail("${label}: expected ${expected}, got ${actual}");
+        }
+    }
+
+    /* interface: [an async implementation, the adapter Gebweb calls it through, arguments per method] */
+    func adapters(): dict<string, list<any>> {
+        let user = User("ada");
+        let request = gebweb.Request({"method": "GET", "path": "/", "headers": {}});
+        return {
+            "UserProvider": [
+                Users(),
+                authflows.AwaitedUserProvider(Users()),
+                {
+                    "findByEmail": ["x"],
+                    "findById": ["x"],
+                    "idOf": [user],
+                    "emailOf": [user],
+                    "passwordHashOf": [user],
+                    "setPasswordHash": [user, "h"],
+                    "isVerified": [user],
+                    "markVerified": [user],
+                },
+            ],
+            "BanStore": [
+                Bans(),
+                bans.AwaitedBanStore(Bans()),
+                {
+                    "offend": ["k", "g", "r", 1, 1, 1],
+                    "ban": ["k", {}, 1],
+                    "get": ["k"],
+                    "unban": ["k"],
+                    "list": [],
+                    "shared": [],
+                },
+            ],
+            "LockStore": [
+                Leases(),
+                locks.AwaitedLockStore(Leases()),
+                {"acquire": ["k", "t", 1], "release": ["k", "t"], "extend": ["k", "t", 1]},
+            ],
+            "FlagStore": [
+                Flags(),
+                features.AwaitedFlagStore(Flags()),
+                {"get": ["n"], "set": ["n", true], "delete": ["n"], "names": []},
+            ],
+            "Backplane": [
+                Bus(),
+                broadcast.AwaitedBackplane(Bus()),
+                {
+                    "publish": ["c", "p"],
+                    "subscribe": ["c", func(string p): void {}],
+                    "unsubscribe": [1],
+                    "close": [],
+                },
+            ],
+            "MailerContract": [
+                Post(),
+                mailing.AwaitedMailer(Post()),
+                {"deliver": ["t", "s", "b", ""]},
+            ],
+            "SecretsProvider": [
+                Vault(),
+                secretstore.AwaitedSecrets(Vault()),
+                {"getSecret": ["n"], "hasSecret": ["n"]},
+            ],
+            "StorageContract": [
+                Blobs(),
+                storage.AwaitedStorage(Blobs()),
+                {"put": ["n", "c"], "get": ["n"], "exists": ["n"], "delete_": ["n"], "url": ["n"]},
+            ],
+            "PluginContract": [
+                Extension(),
+                plugins.AwaitedPlugin(Extension()),
+                {"name": [], "install": [null]},
+            ],
+            "McpProvider": [Tools(), mcpserver.AwaitedMcpProvider(Tools()), {"server": []}],
+            "Authenticator": [
+                Badge(),
+                authentication.AwaitedAuthenticator(Badge()),
+                {"name": [], "authenticate": [request]},
+            ],
+        };
+    }
+
+    /* interface: a check that the framework decided with the final value */
+    func scenarios(): dict<string, callable> {
+        let t = this;
+        return {
+            "ApiKeyResolver": func(): void {
+                for (key, status in {"good": "authenticated", "bad": "rejected"}) {
+                    t.assertEquals(
+                        status,
+                        t.through(gebweb.apiKeyAuthenticator(Keys()), {
+                            "method": "GET",
+                            "path": "/",
+                            "headers": {"X-API-Key": key},
+                        })
+                    );
+                }
+            },
+            "SessionUserLoader": func(): void {
+                let store = session.memorySessionStore();
+                for (id, status in {"ada": "authenticated", "bob": "rejected"}) {
+                    let response = store.save({"status": 200, "headers": {}}, {"user": id}, {});
+                    string cookie = ((response["headers"] as dict<string, any>)["Set-Cookie"] as string).split(";")[0];
+                    t.assertEquals(
+                        status,
+                        t.through(gebweb.sessionAuthenticator(store, Loader()), {
+                            "method": "GET",
+                            "path": "/",
+                            "headers": {"Cookie": cookie},
+                        })
+                    );
+                }
+            },
+            "JwtUserResolver": func(): void {
+                for (id, status in {"ada": "authenticated", "bob": "rejected"}) {
+                    string token = crypt.jwtSign({"sub": id, "exp": time.now() // 1000 + 60}, KEY);
+                    t.assertEquals(
+                        status,
+                        t.through(
+                            gebweb.jwtAuthenticator(KEY, Claims(), {"allowedAlgs": ["HS256"]}),
+                            {
+                                "method": "GET",
+                                "path": "/",
+                                "headers": {"Authorization": "Bearer " + token},
+                            }
+                        )
+                    );
+                }
+            },
+            "PermissionExtractor": func(): void {
+                for (id, status in {"ada": 200, "bob": 403}) {
+                    let app = t.signedIn(id as string);
+                    gebweb.usePermissions(app, Grants());
+                    t.assertEquals(status, gebweb.TestClient(app).get("/p/reader").status);
+                }
+            },
+            "RoleExtractor": func(): void {
+                for (id, status in {"ada": 200, "bob": 403}) {
+                    let app = t.signedIn(id as string);
+                    gebweb.useRoleExtractor(app, Roles());
+                    t.assertEquals(status, gebweb.TestClient(app).get("/p/staff").status);
+                }
+            },
+            "UserScopeExtractor": func(): void {
+                let app = t.signedIn("ada");
+                gebweb.useUserScope(app, Scope());
+                gebweb.useFeatures(app, gebweb.ConfigFlagStore({"u": {"users": ["ada"]}}));
+                t.assertTrue(gebweb.flags(app).enabled("u", User("ada")));
+                t.assertFalse(gebweb.flags(app).enabled("u", User("bob")));
+            },
+            "TenantResolver": func(): void {
+                let app = t.app();
+                gebweb.useTenant(app, Tenants());
+                t.assertEquals(
+                    {"id": "acme"},
+                    gebweb.TestClient(app).request("GET", "/p/tenant", null, {"X-Tenant": "acme"}).json()
+                );
+                t.assertEquals(400, gebweb.TestClient(app).get("/p/tenant").status);
+            },
+            "DocsGuard": func(): void {
+                let app = gebweb.app([Pages], {"docs": true});
+                gebweb.useDocsAuth(app, Docs());
+                t.assertEquals(
+                    200,
+                    gebweb.TestClient(app).request("GET", "/openapi.json", null, {"X-Docs": "yes"}).status
+                );
+                t.assertEquals(401, gebweb.TestClient(app).get("/openapi.json").status);
+            },
+            "OidcUserResolver": func(): void {
+                let app = t.app();
+                gebweb.useOidc(app, {
+                    "providers": [],
+                    "stateSecret": KEY,
+                    "publicBaseUrl": "https://app.example",
+                    "userResolver": Accounts(),
+                });
+                let provider = gebweb.oidcGithub("id", "secret");
+                t.assertNull(async.call(app.oidcConfig.userResolver, {}, provider));
+            },
+            "WafCheck": func(): void {
+                let client = t.configured("waf:\n  mode: block\n  checks:\n    bad: AsyncCheck\n");
+                t.assertEquals(404, client.get("/none").status);
+                t.assertEquals(403, client.request("GET", "/none", null, {"X-Bad": "yes"}).status);
+            },
+            "WafMatchHook": func(): void {
+                SEEN.clear();
+                let client = t.configured(
+                    "waf:\n  mode: block\n  checks:\n    bad: AsyncCheck\n  hooks:\n    onBlock: AsyncHit\n"
+                );
+                client.request("GET", "/none", null, {"X-Bad": "yes"});
+                t.assertEquals(["hit"], SEEN);
+            },
+            "BanHook": func(): void {
+                SEEN.clear();
+                let client = t.configured(
+                    "abuseGuard:\n  threshold: 1\n  hooks:\n    onBan: AsyncBanned\n"
+                );
+                client.get("/.env");
+                t.assertEquals(1, SEEN.length());
+            },
+            "ClientKey": func(): void {
+                let client = t.configured(
+                    "abuseGuard:\n  threshold: 1\n  hooks:\n    keyFn: AsyncKey\n"
+                );
+                client.request("GET", "/.env", null, {"X-Client": "a"});
+                t.assertEquals(403, client.request("GET", "/none", null, {"X-Client": "a"}).status);
+                t.assertEquals(404, client.request("GET", "/none", null, {"X-Client": "b"}).status);
+            },
+            "RequestMiddleware": func(): void {
+                t.assertEquals(202, gebweb.TestClient(t.app()).get("/early").status);
+            },
+            "ResponseMiddleware": func(): void {
+                t.assertEquals(
+                    "1",
+                    gebweb.TestClient(t.app()).get("/openapi.json").header("X-Late")
+                );
+            },
+            "Repository": func(): void {
+                let app = gebweb.app([Item]);
+                let items = Items();
+                gebweb.register(app, Items, func(): Items { return items; });
+                let client = gebweb.TestClient(app);
+                t.assertEquals(404, client.get("/items/1").status);
+                t.assertEquals(201, client.post("/items", {"id": "1", "label": "one"}).status);
+                t.assertEquals("one", (client.get("/items/1").json() as dict<string, any>)["label"]);
+                t.assertEquals(1, (client.get("/items").json() as dict<string, any>)["total"]);
+                t.assertEquals(204, client.delete("/items/1").status);
+                t.assertTrue(items.rows.isEmpty());
+            },
+        };
+    }
+
+    func declared(): dict<string, list<string>> {
+        dict<string, list<string>> out = {};
+        for (file in io.listDir("src")) {
+            if (!(file as string).endsWith(".gb")) {
+                continue;
+            }
+            string text = io.readText("src/" + (file as string));
+            for (part in text.split("\nexport interface ").slice(1)) {
+                string name = re.split("[^A-Za-z0-9_]", part)[0];
+                /* A facade re-export extends the interface of the same name. */
+                if (part.substring(0, part.indexOf("{")).contains("." + name)) {
+                    continue;
+                }
+                list<string> methods = [];
+                for (line in part.substring(0, part.indexOf("\n}")).split("\n")) {
+                    if (line.startsWith("    func ")) {
+                        methods.push(line.substring(9, line.indexOf("(")));
+                    }
+                }
+                this.same(name, false, methods.isEmpty());
+                out[name] = methods;
+            }
+        }
+        return out;
+    }
+
+    @test
+    func everyExportedInterfaceIsCovered(): void {
+        let adapters = this.adapters();
+        let scenarios = this.scenarios();
+        let declared = this.declared();
+        this.assertTrue(declared.length() >= 27);
+        for (name, methods in declared) {
+            int covers = [adapters.contains(name), scenarios.contains(name), INTERNAL.contains(name)]
+                .filter(func(bool b): bool { return b; }).length();
+            this.same(name + " needs an adapter, a scenario or a reason", 1, covers);
+            if (adapters.contains(name)) {
+                let arguments = adapters[name][2] as dict<string, any>;
+                this.same(name, methods.sorted(), arguments.keys().sorted());
+            }
+        }
+    }
+
+    @test
+    func everyAdapterMethodWaits(): void {
+        for (name, entry in this.adapters()) {
+            for (method, given in entry[2] as dict<string, list<any>>) {
+                string label = name + "." + method;
+                any task = reflect.method(entry[0], method)(...given);
+                this.same(label + " must be async in this test", true, task instanceof Task);
+                any expected = await task;
+                RAN.clear();
+                any actual = reflect.method(entry[1], method)(...given);
+                this.same(label + " goroutine", [sys.goroutineId()], RAN);
+                this.same(label, false, actual instanceof Task);
+                this.same(label, typeof(expected), typeof(actual));
+            }
+        }
+    }
+
+    /* The object an application registered stays readable, so only the adapters may call it. */
+    @test
+    func onlyAdaptersCallTheRegisteredObject(): void {
+        string held = "(\\.provider|\\.banStore|as Backplane\\)|\\.backplane|\\.mailerTransport|app\\.storage|\\.secretsProvider|\\.idempotencyStore|\\.loggerHandler|as storagemod\\.StorageContract\\)|as secretsmod\\.SecretsProvider\\)|as mcpmod\\.McpProvider\\)|as pluginmod\\.PluginContract\\)|as authentication\\.Authenticator\\)|as MailerContract\\))\\.([A-Za-z_]+)\\(";
+        string session = "(sessionStore|\\bstore)\\.(load|clear|save)\\(";
+        list<string> found = [];
+        for (file in io.listDir("src")) {
+            int number = 0;
+            for (line in io.readText("src/" + (file as string)).split("\n")) {
+                number += 1;
+                if (line.trim().startsWith("*") || line.contains("tasks.resolve(") || line.contains(".Awaited") || line.contains(" Awaited")) {
+                    continue;
+                }
+                if (re.test(held, line) || re.test(session, line)) {
+                    found.push("${file}:${number}: ${line.trim()}");
+                }
+            }
+        }
+        this.assertEquals([], found);
+    }
+
+    @test
+    func everyScenarioUsesTheFinalValue(): void {
+        list<string> failures = [];
+        for (name, scenario in this.scenarios()) {
+            try {
+                RAN.clear();
+                scenario();
+                this.same("goroutine", [sys.goroutineId()], RAN.copy().unique());
+            } catch (Error e) {
+                failures.push(name + ": " + e.message);
+            }
+        }
+        this.assertEquals([], failures);
+    }
+}

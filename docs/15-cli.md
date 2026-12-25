@@ -895,10 +895,12 @@ the docs routes are turned off:
     gebweb openapi --out openapi.yaml     # YAML, from the suffix
     gebweb openapi --format yaml          # YAML on stdout
 
-It runs the entry with `GEBWEB_OPENAPI` set. The app does not start: only the
-`auth` and `securitySchemes` sections are applied, as the server applies them,
-so no connection opens unless an auth hook class takes one. To export where the
-real database is out of reach, point `DATABASE_URL` at a SQLite file. See
+It runs the entry with `GEBWEB_OPENAPI` set. The app does not start: the
+security schemes are read from the `auth`, `auth_flows`, `session` and
+`securitySchemes` settings, so no database, session store or user provider is
+opened for them. Only a class in `auth.authenticators` that extends the built-in
+authenticator to publish its own scheme is built. Settings the app requires, such as environment variables without a
+default, must still be set. See
 [OpenAPI](13-openapi.md#spec-access-from-code).
 
 ## `gebweb generate <kind> <Name>`

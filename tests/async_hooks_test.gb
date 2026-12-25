@@ -1,0 +1,150 @@
+/**
+ * @title Async hooks and options
+ * @summary Policies, extractors, hook classes and option functions may be
+ * `async`: Gebweb decides with the final value, never the task.
+ */
+import test;
+import async;
+import db;
+import io;
+import path;
+import gebweb;
+
+class Doc {}
+
+class Member {
+    string id;
+    list<string> roles;
+
+    func Member(string id, list<string> roles = []) {
+        this.id = id;
+        this.roles = roles;
+    }
+}
+
+class DocPolicy {
+    @Policy("Doc")
+    async func create(Member user): bool {
+        await async.sleep(1);
+        return user.id == "ada";
+    }
+}
+
+@Controller("/docs-list")
+class Docs extends gebweb.Controller {
+    @Post("")
+    @Auth
+    @Can("create", "Doc")
+    func create(): dict<string, any> {
+        return {"made": true};
+    }
+
+    @Get("/staff")
+    @RequiresRole("staff")
+    func staff(): dict<string, any> {
+        return {"ok": true};
+    }
+}
+
+class AsyncRoles implements gebweb.RoleExtractor {
+    async func roles(any user): list<string> {
+        await async.sleep(1);
+        return (user as Member).roles;
+    }
+}
+
+class AsyncScope implements gebweb.UserScopeExtractor {
+    async func scope(any user): ?string {
+        await async.sleep(1);
+        return (user as Member).id;
+    }
+}
+
+class SlowSeeder extends gebweb.Seeder {
+    async func run(gebweb.Database database): void {
+        await async.sleep(5);
+        database.exec("insert into seeded (name) values (?)", "row");
+    }
+}
+
+class AsyncHooksTest extends test.Test {
+    func appAs(string id, list<string> roles = []): gebweb.GebwebApp {
+        let app = gebweb.app([Docs]);
+        gebweb.useAuthenticator(app, Member, func(any request): any { return Member(id, roles); });
+        return app;
+    }
+
+    @test
+    func canPolicyAllowsAndDenies(): void {
+        for (id, status in {"ada": 200, "bob": 403}) {
+            let app = this.appAs(id as string);
+            gebweb.registerPolicies(app, [DocPolicy()]);
+            this.assertEquals(status, gebweb.TestClient(app).post("/docs-list", {}).status);
+        }
+    }
+
+    @test
+    func roleExtractorClassGuardsRoutesAndDocs(): void {
+        for (role, status in {"staff": 200, "guest": 403}) {
+            let app = this.appAs("ada", [role as string]);
+            gebweb.useRoleExtractor(app, AsyncRoles());
+            this.assertEquals(status, gebweb.TestClient(app).get("/docs-list/staff").status);
+            let guard = gebweb.requireAppAuth(app, ["staff"]);
+            let denied = guard({"method": "GET", "path": "/docs", "headers": {}, "query": {}});
+            this.assertEquals(role == "guest", denied != null);
+        }
+    }
+
+    @test
+    func featureFlagsUseTheExtractedRolesAndScope(): void {
+        let app = this.appAs("ada");
+        gebweb.useRoleExtractor(app, AsyncRoles());
+        gebweb.useUserScope(app, AsyncScope());
+        gebweb.useFeatures(
+            app,
+            gebweb.ConfigFlagStore({"r": {"roles": ["staff"]}, "u": {"users": ["ada"]}})
+        );
+        this.assertTrue(gebweb.flags(app).enabled("r", Member("x", ["staff"])));
+        this.assertFalse(gebweb.flags(app).enabled("r", Member("x", ["guest"])));
+        this.assertTrue(gebweb.flags(app).enabled("u", Member("ada")));
+        this.assertFalse(gebweb.flags(app).enabled("u", Member("bob")));
+    }
+
+    @test
+    func assetCacheControlIsTheFinalValue(): void {
+        string dir = io.tempDir("async-assets-*");
+        defer io.remove(dir);
+        io.writeText(path.join(dir, "a.txt"), "hello");
+        let app = gebweb.app([]);
+        gebweb.useStaticAssets(app, dir, {"fingerprint": false, "cacheControl": async func(string name): string {
+            await async.sleep(1);
+            return "no-store";
+        }});
+        this.assertEquals(
+            "no-store",
+            gebweb.TestClient(app).get("/assets/a.txt").header("Cache-Control")
+        );
+    }
+
+    @test
+    func seedersFinishInsideTheirTransaction(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        conn.exec("create table seeded (name text not null)");
+        let app = gebweb.app([]);
+        gebweb.useTransactions(app, conn);
+        gebweb.seed(app, [SlowSeeder]);
+        this.assertEquals(1, conn.query("select count(*) as n from seeded").all()[0]["n"]);
+    }
+
+    @test
+    func signedUrlClockIsWaitedFor(): void {
+        let app = gebweb.app([]);
+        gebweb.useSignedUrls(app, {
+            "keys": ["0123456789abcdef0123456789abcdef"],
+            "clock": async func(): int { return 1000; },
+        });
+        this.assertTrue(
+            gebweb.signedUrl(app, "/x", {}, 60, {"absolute": false}).contains("expires=61")
+        );
+    }
+}

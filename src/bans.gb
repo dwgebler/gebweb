@@ -4,9 +4,13 @@
  * with listing, manual bans, unbans and connection-blocklist upkeep.
  */
 module gebweb.bans;
+import async;
 import net;
 import store;
 import time;
+
+/* How long after its longest ban a client still counts as a repeat offender. */
+const int REPEAT_SECONDS = 604800;
 
 /** Holds bans and per-guard offence counts by key. Durations are milliseconds. */
 export interface BanStore {
@@ -23,6 +27,39 @@ export interface BanStore {
 
     /** True when other processes share the store, so local blocklists need resyncing. */
     func shared(): bool;
+}
+
+/** BanStore over an application's store or service: every method, `async` or not, has finished when the call returns. */
+export class AwaitedBanStore implements BanStore {
+    BanStore inner;
+
+    func AwaitedBanStore(BanStore inner) {
+        this.inner = inner;
+    }
+
+    func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any> {
+        return async.call(this.inner.offend, key, guard, rule, threshold, windowMs, banMs);
+    }
+
+    func ban(string key, dict<string, any> entry, int banMs): void {
+        async.call(this.inner.ban, key, entry, banMs);
+    }
+
+    func get(string key): ?dict<string, any> {
+        return async.call(this.inner.get, key);
+    }
+
+    func unban(string key): bool {
+        return async.call(this.inner.unban, key);
+    }
+
+    func list(): list<dict<string, any>> {
+        return async.call(this.inner.list);
+    }
+
+    func shared(): bool {
+        return async.call(this.inner.shared);
+    }
 }
 
 /** A per-process store. Times come from `clock` (monotonic milliseconds by default). */
@@ -44,28 +81,30 @@ export class MemoryBanStore implements BanStore {
         if (this.counter.incr("n") % 1024 == 0) {
             this.sweep(now);
         }
-        let updated = this.offences.update(key, func(any old): any {
+        list<int> reached = [];
+        this.offences.update(key, func(any old): any {
             dict<string, any> byGuard = old == null ? {} : (old as dict<string, any>).copy();
-            int count = 0;
+            int count = 1;
             int start = now;
             let cur = byGuard.get(guard);
             if (cur != null && now - ((cur as dict<string, any>)["start"] as int) < windowMs) {
-                count = (cur as dict<string, any>)["count"] as int;
+                count = ((cur as dict<string, any>)["count"] as int) + 1;
                 start = (cur as dict<string, any>)["start"] as int;
             }
-            byGuard[guard] = {"count": count + 1, "start": start, "windowMs": windowMs};
-            return byGuard;
-        }) as dict<string, any>;
-        int count = (updated[guard] as dict<string, any>)["count"] as int;
-        if (count < threshold) {
-            return null;
-        }
-        this.offences.update(key, func(any old): any {
-            dict<string, any> byGuard = old == null ? {} : (old as dict<string, any>).copy();
-            byGuard.delete(guard);
+            /* The update may run again when another request got in between. */
+            reached.clear();
+            if (count >= threshold) {
+                reached.push(count);
+                byGuard.delete(guard);
+            } else {
+                byGuard[guard] = {"count": count, "start": start, "windowMs": windowMs};
+            }
             return byGuard;
         });
-        this.ban(key, {"guard": guard, "rule": rule, "reason": "", "hits": count}, banMs);
+        if (reached.isEmpty()) {
+            return null;
+        }
+        this.ban(key, {"guard": guard, "rule": rule, "reason": "", "hits": reached[0]}, banMs);
         return this.get(key);
     }
 
@@ -110,7 +149,7 @@ export class MemoryBanStore implements BanStore {
     }
 
     func now(): int {
-        return (this.clock)() as int;
+        return async.call(this.clock) as int;
     }
 
     func sweep(int now): void {
@@ -170,7 +209,9 @@ export func networkKey(string ip): string {
 
 /** Bans, offences and the connection blocklists they feed, for one app or one guard. */
 export class BanRegistry {
+    /** The store the registry was given; the registry itself calls `bans`. */
     BanStore banStore;
+    AwaitedBanStore bans;
     int syncMs;
     ?callable publisher;
     list<net.IpSet> blocklists;
@@ -179,6 +220,7 @@ export class BanRegistry {
 
     func BanRegistry(BanStore banStore, int syncSeconds = 30, ?callable publisher = null) {
         this.banStore = banStore;
+        this.bans = AwaitedBanStore(banStore);
         this.syncMs = syncSeconds * 1000;
         this.publisher = publisher;
         this.blocklists = [];
@@ -196,12 +238,12 @@ export class BanRegistry {
     /** Whether the key, as a guard computes it, is banned. */
     func isBanned(string key): bool {
         this.maybeSync();
-        return this.banStore.get(key) != null;
+        return this.bans.get(key) != null;
     }
 
     /** Counts an offence for a guard; returns the ban entry when this offence starts one. */
     func offend(string key, string guard, string rule, int threshold, int windowSeconds, int banSeconds): ?dict<string, any> {
-        let entry = this.banStore.offend(
+        let entry = this.bans.offend(
             key,
             guard,
             rule,
@@ -215,6 +257,35 @@ export class BanRegistry {
         return entry;
     }
 
+    /** Counts a request towards a burst; the burst that reaches threshold bans the key for the next of banSeconds and returns that length, else 0. */
+    func offendBurst(string key, string rule, int threshold, int windowSeconds, list<int> banSeconds): int {
+        if (this.bans.offend(key, "waf.burst", rule, threshold, windowSeconds * 1000, 1000) == null) {
+            return 0;
+        }
+        int memoryMs = (banSeconds[banSeconds.length() - 1] + REPEAT_SECONDS) * 1000;
+        int seconds = banSeconds[0];
+        for (level in 1..<banSeconds.length()) {
+            string counter = "waf.burst.${level}";
+            if (this.bans.offend(key, counter, rule, level + 1, memoryMs, 1000) == null) {
+                continue;
+            }
+            seconds = banSeconds[level];
+            /* Reaching the threshold clears the count, so restore it for the next burst. */
+            for (i in 0..<level) {
+                this.bans.offend(key, counter, rule, level + 1, memoryMs, 1000);
+            }
+        }
+        dict<string, any> entry = {
+            "guard": "waf",
+            "rule": rule,
+            "reason": "burst",
+            "hits": threshold,
+        };
+        this.bans.ban(key, entry, seconds * 1000);
+        this.applied(key, entry, seconds);
+        return seconds;
+    }
+
     /** Bans key for seconds; an IPv6 address bans its /64 as the guards do. */
     func ban(string key, int seconds, string reason = ""): dict<string, any> {
         if (key.isEmpty()) {
@@ -224,29 +295,29 @@ export class BanRegistry {
             throw ValueError("bans: seconds must be positive");
         }
         string k = normalizeKey(key);
-        this.banStore.ban(
+        this.bans.ban(
             k,
             {"guard": "manual", "rule": "", "reason": reason, "hits": 0},
             seconds * 1000
         );
-        dict<string, any> entry = this.banStore.get(k) ?? describe(k, {"guard": "manual", "reason": reason}, seconds * 1000);
+        dict<string, any> entry = this.bans.get(k) ?? describe(k, {"guard": "manual", "reason": reason}, seconds * 1000);
         this.applied(k, entry, seconds);
         return entry;
     }
 
     func get(string key): ?dict<string, any> {
-        return this.banStore.get(normalizeKey(key));
+        return this.bans.get(normalizeKey(key));
     }
 
     func list(): list<dict<string, any>> {
-        return this.banStore.list();
+        return this.bans.list();
     }
 
     /** Lifts a ban, clears its offence counts and removes it from the attached blocklists. */
     func unban(string key): bool {
         string k = normalizeKey(key);
-        let entry = this.banStore.get(k);
-        bool lifted = this.banStore.unban(k);
+        let entry = this.bans.get(k);
+        bool lifted = this.bans.unban(k);
         this.unblock(k);
         if (lifted) {
             dict<string, any> e = entry == null ? {} : entry as dict<string, any>;
@@ -266,7 +337,7 @@ export class BanRegistry {
             return;
         }
         list<string> live = [];
-        for (entry in this.banStore.list()) {
+        for (entry in this.bans.list()) {
             string k = entry["key"] as string;
             live.push(k);
             this.block(k, entry["expiresIn"] as int);
@@ -279,7 +350,7 @@ export class BanRegistry {
     }
 
     func maybeSync(): void {
-        if (this.blocklists.isEmpty() || !this.banStore.shared()) {
+        if (this.blocklists.isEmpty() || !this.bans.shared()) {
             return;
         }
         int now = time.monotonic();
@@ -307,7 +378,7 @@ export class BanRegistry {
         for (bl in this.blocklists) {
             try {
                 bl.add(key, seconds);
-                if (this.banStore.shared()) {
+                if (this.bans.shared()) {
                     this.added.set(key, true);
                 }
             } catch (ValueError e) {}

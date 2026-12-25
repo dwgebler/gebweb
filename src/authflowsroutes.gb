@@ -53,6 +53,19 @@ func field(string label, string name, string kind, string value, string extra = 
     return "<p><label>" + esc(label) + "<br><input type=\"" + kind + "\" name=\"" + name + "\" value=\"" + esc(value) + "\"" + extra + "></label></p>";
 }
 
+func flashMessages(any grouped): string {
+    if (!(grouped instanceof dict)) {
+        return "";
+    }
+    string out = "";
+    for (category, messages in grouped as dict<string, any>) {
+        for (message in messages as list<any>) {
+            out += "<p role=\"" + (category == "error" ? "alert" : "status") + "\">" + esc(message) + "</p>";
+        }
+    }
+    return out;
+}
+
 func defaultPage(string page, dict<string, any> ctx): string {
     string title = ctx["title"] as string;
     string body = "";
@@ -60,6 +73,7 @@ func defaultPage(string page, dict<string, any> ctx): string {
     if (!error.isEmpty()) {
         body += "<p role=\"alert\">" + esc(error) + "</p>";
     }
+    body += flashMessages(ctx["flashes"]);
     string csrf = (ctx["csrf"] ?? "") as string;
     string hidden = csrf.isEmpty() ? "" : "<input type=\"hidden\" name=\"_csrf\" value=\"" + esc(csrf) + "\">";
     if (page == "login") {
@@ -152,6 +166,8 @@ export class AuthFlowsController extends controllermod.Controller {
             response = this.view(request, this.views[page], ctx, status);
         } else {
             ctx["csrf"] = request.csrfToken() ?? "";
+            let injectors = appmod.viewContextInjectors(this.flows.app);
+            ctx["flashes"] = injectors.contains("flashes") ? injectors["flashes"](request) : null;
             response = this.html(defaultPage(page, ctx), status);
         }
         return response.withHeader("Cache-Control", "no-store").withHeader(
@@ -352,7 +368,7 @@ export class AuthFlowsController extends controllermod.Controller {
         if (user == null) {
             return problem(401, "Unauthorized", "Sign in to set up two-factor authentication.");
         }
-        if (this.flows.hasTwoFactor(this.flows.provider.idOf(user))) {
+        if (this.flows.hasTwoFactor(this.flows.users.idOf(user))) {
             return problem(409, "Conflict", "Two-factor authentication is already enabled.");
         }
         return http.jsonResponse(this.flows.beginTotpEnrollment(user));

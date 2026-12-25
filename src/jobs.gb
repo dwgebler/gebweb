@@ -5,7 +5,7 @@ import async;
 import datetime;
 import time;
 import store;
-import sys;
+import gebweb.inflight as inflight;
 import gebweb.logging as loggingmod;
 import crypt;
 import reflect;
@@ -284,7 +284,7 @@ func retryMaxAttempts(any retry, JobConfig config): int {
 
 func retryDelayMs(any retry, JobConfig config, int attempt): int {
     if (retry instanceof callable) {
-        return retry(attempt) as int;
+        return async.call(retry, attempt) as int;
     }
     if (retry instanceof dict) {
         let policy = retry as dict<string, any>;
@@ -311,6 +311,8 @@ func retryDelayMs(any retry, JobConfig config, int attempt): int {
 }
 
 func prepare(any app, JobConfig config): void {
+    config.openLock.lock();
+    defer config.openLock.unlock();
     if (config._registered) {
         return;
     }
@@ -321,17 +323,9 @@ func prepare(any app, JobConfig config): void {
             let job = Job(context.id, context.name, context.payload, context.attempt, app);
             job.queue = context.queue;
             job._context = context;
-            string marker = "jobTask:" + (sys.goroutineId() as string);
-            if (app != null) {
-                app.opsStore.set(marker, true);
-            }
-            try {
-                dispatch(job);
-            } finally {
-                if (app != null) {
-                    app.opsStore.delete(marker);
-                }
-            }
+            inflight.handler(app, func(): void {
+                async.call(dispatch, job);
+            });
         };
         let delay = func(int attempt): int { return retryDelayMs(retry, config, attempt); };
         config.engine.register(name, handler, {
@@ -373,12 +367,12 @@ export func runWorker(any app, JobConfig config, dict<string, any> opts): void {
     ?Task<any> scheduler = null;
     if (tick != null) {
         if (runner.drainOnce) {
-            (tick as callable)();
+            inflight.handler(app, tick as callable);
         } else {
             let callback = tick as callable;
             scheduler = async.run(func(): void {
                 while (state.get("stop") != true) {
-                    callback();
+                    inflight.handler(app, callback);
                     int deadline = time.monotonic() + ((opts["schedulerIntervalMs"] ?? config.pollIntervalMs) as int);
                     while (state.get("stop") != true && time.monotonic() < deadline) {
                         async.await(async.sleep(5));
@@ -390,7 +384,7 @@ export func runWorker(any app, JobConfig config, dict<string, any> opts): void {
     let handle = runner.start();
     try {
         while (!async.done(handle.task)) {
-            if (drain != null && ((drain as callable)() as bool)) {
+            if (drain != null && (async.call(drain as callable) as bool)) {
                 handle.requestStop();
             }
             if (scheduler != null && async.done(scheduler)) {

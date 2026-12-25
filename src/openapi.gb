@@ -14,6 +14,7 @@ import reflect;
 import crypt;
 import json;
 import gebweb.serialization as serialization;
+import money;
 import gebweb.auth as authmod;
 import gebweb.binding as binding;
 import gebweb.types as types;
@@ -77,6 +78,9 @@ func primitiveSchema(string t): dict<string, any> {
 func schemaRef(string typeName): dict<string, any> {
     string base = types.baseTypeName(typeName);
     bool nullable = typeName.startsWith("?");
+    if (base == "datetime.Instant" || base == "Instant") {
+        return {"type": nullable ? ["string", "null"] : "string", "format": "date-time"};
+    }
     dict<string, any> ref = {"$ref": "#/components/schemas/" + base};
     if (nullable) {
         /* JSON Schema 2020-12 lets us union $ref with explicit null. */
@@ -218,6 +222,13 @@ func isProblemSchema(any cls): bool {
 }
 
 func classSchema(any cls, SchemaNames names, ContextSchemas contexts): dict<string, any> {
+    if (cls == money.Money) {
+        return {
+            "type": "object",
+            "properties": {"amount": {"type": "string"}, "currency": {"type": "string"}},
+            "required": ["amount", "currency"],
+        };
+    }
     list<string> required = [];
     dict<string, any> properties = {};
     let chain = bindingChain(cls, [], names);
@@ -446,7 +457,7 @@ class ContextSchemas {
             raw.target = cls;
             return this.shapeSchema(raw, groups, writing, legacy, partial);
         }
-        if (groups == null || (cls == null && element == null)) {
+        if (groups == null || cls == money.Money || (cls == null && element == null)) {
             return typedSchema(t, cls, element, this.names);
         }
         if (element != null) {

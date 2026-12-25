@@ -1,0 +1,400 @@
+/**
+ * @title Async handlers
+ * @summary An `async func` works wherever Gebweb calls app code. Gebweb waits
+ * for it before it continues, and it runs as part of the request: it joins the
+ * route's transaction, shares per-request services and is profiled. A task the
+ * handler starts itself stays outside the transaction.
+ */
+import test;
+import async;
+import db;
+import http;
+import sys;
+import messaging.contract as contract;
+import messaging.managed as managed;
+import gebweb;
+import gebweb.events as eventsmod;
+import gebweb.jobs as jobsmod;
+import gebweb.scheduler as schedmod;
+
+func newConn(): db.Connection {
+    let conn = db.Connection("sqlite", ":memory:");
+    conn.exec("create table items (name text not null)");
+    return conn;
+}
+
+func names(db.Connection conn): list<any> {
+    list<any> out = [];
+    for (row in conn.query("select name from items order by rowid")) {
+        out.push(row["name"]);
+    }
+    return out;
+}
+
+class RequestScope {
+    int id = 0;
+}
+
+class ItemInput {
+    string name;
+}
+
+@Controller("/items")
+class AsyncItems extends gebweb.Controller {
+    gebweb.Database database;
+    gebweb.GebwebApp owner;
+
+    func AsyncItems(gebweb.Database database, gebweb.GebwebApp owner) {
+        parent();
+        this.database = database;
+        this.owner = owner;
+    }
+
+    async func add(string name): void {
+        await async.sleep(1);
+        this.database.exec("insert into items (name) values (?)", name);
+    }
+
+    @Get("/plain/{id}")
+    async func plain(int id, int page = 3): dict<string, any> {
+        await async.sleep(1);
+        return {"id": id, "page": page};
+    }
+
+    @Get("/started")
+    func started(): any {
+        return async.run(func(): any { return {"from": "task"}; });
+    }
+
+    @Get("/missing")
+    async func missing(): dict<string, any> {
+        await async.sleep(1);
+        throw gebweb.notFound("no such item");
+    }
+
+    @Post("/ok")
+    @Transactional
+    async func ok(ItemInput input): gebweb.Response {
+        await async.sleep(1);
+        this.database.exec("insert into items (name) values (?)", input.name);
+        return this.json({"inTx": this.database.inTransaction()}, 201);
+    }
+
+    @Post("/rejected")
+    @Transactional
+    async func rejected(): gebweb.Response {
+        this.database.exec("insert into items (name) values ('rejected')");
+        await async.sleep(1);
+        return this.json({"error": "nope"}, 422);
+    }
+
+    @Post("/thrown")
+    @Transactional
+    async func thrown(): gebweb.Response {
+        this.database.exec("insert into items (name) values ('thrown')");
+        await async.sleep(1);
+        throw gebweb.notFound("gone");
+    }
+
+    @Post("/helper")
+    @Transactional
+    async func helper(): dict<string, any> {
+        let inside = async.run(func(): bool { return this.database.inTransaction(); });
+        return {"own": this.database.inTransaction(), "task": await inside};
+    }
+
+    @Get("/scope")
+    async func scope(): dict<string, any> {
+        let first = gebweb.resolve(this.owner, RequestScope);
+        await async.sleep(1);
+        return {"same": first == gebweb.resolve(this.owner, RequestScope)};
+    }
+
+    @Get("/cached")
+    @Cache(ttl: 60)
+    async func cached(): dict<string, any> {
+        this.database.exec("insert into items (name) values ('cached')");
+        await async.sleep(1);
+        return {"cached": true};
+    }
+
+    @Post("/once")
+    @Idempotent
+    async func once(): dict<string, any> {
+        this.database.exec("insert into items (name) values ('once')");
+        await async.sleep(1);
+        return {"done": true};
+    }
+}
+
+class AsyncListener {
+    list<string> seen = [];
+
+    @On("item.added")
+    async func added(eventsmod.Event event): void {
+        await async.sleep(5);
+        this.seen.push(event.payload["name"] as string);
+    }
+}
+
+class AsyncJobs {
+    list<string> seen = [];
+
+    @Job("async-ok")
+    async func ok(jobsmod.Job job): void {
+        await async.sleep(5);
+        this.seen.push("ok");
+    }
+
+    @Job("async-fails")
+    async func fails(jobsmod.Job job): void {
+        await async.sleep(1);
+        throw ValueError("job broke");
+    }
+}
+
+class AsyncTask {
+    list<string> seen = [];
+
+    @Scheduled("* * * * *")
+    async func tick(): void {
+        await async.sleep(5);
+        this.seen.push("tick");
+    }
+}
+
+/** Delivers one message, then records how it was settled. */
+class OneMessageQueue implements contract.MessageQueue, contract.ManagedMessageQueue {
+    list<string> events;
+    bool delivered = false;
+
+    func OneMessageQueue(list<string> events) {
+        this.events = events;
+    }
+
+    func publish(any payload): void {}
+
+    func receive(int timeoutMs): ?dict<string, any> {
+        if (this.delivered) {
+            return null;
+        }
+        this.delivered = true;
+        return {"id": "m1", "handle": "m1", "body": "hello"};
+    }
+
+    func ack(any receipt): void {
+        this.events.push("ack");
+    }
+
+    func nack(any message, bool requeue = true): void {
+        this.events.push("nack");
+    }
+
+    func consume(callable handler): void {
+        this.consumeUntil(handler, func(): bool { return false; });
+    }
+
+    func consumeUntil(callable handler, callable stop): void {
+        managed.consume(this, handler, stop);
+    }
+
+    func close(): void {}
+}
+
+class AsyncMessages {
+    list<string> events;
+
+    func AsyncMessages(list<string> events) {
+        this.events = events;
+    }
+
+    @OnMessage("q")
+    async func onQueue(any msg): void {
+        await async.sleep(5);
+        this.events.push("handled");
+    }
+}
+
+class AsyncHandlersTest extends test.Test {
+    db.Connection conn;
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    ?string savedEnv = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "test");
+        this.conn = newConn();
+        this.app = gebweb.app([AsyncItems]);
+        gebweb.useTransactions(this.app, this.conn);
+        gebweb.useCacheStore(this.app);
+        gebweb.useIdempotencyStore(this.app, gebweb.memoryIdempotencyStore());
+        gebweb.registerPerRequest(
+            this.app,
+            RequestScope,
+            func(): RequestScope { return RequestScope(); }
+        );
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    @test
+    func actionResultIsTheResponse(): void {
+        let ok = this.client.get("/items/plain/7");
+        this.assertEquals({"id": 7, "page": 3}, ok.json());
+        this.assertEquals({"id": 7, "page": 5}, this.client.get("/items/plain/7?page=5").json());
+        this.assertEquals({"from": "task"}, this.client.get("/items/started").json());
+        this.assertEquals(404, this.client.get("/items/missing").status);
+    }
+
+    @test
+    func actionUsesTheRequestTransaction(): void {
+        let ok = this.client.post("/items/ok", {"name": "kept"});
+        this.assertEquals(201, ok.status);
+        this.assertEquals({"inTx": true}, ok.json());
+        this.assertEquals(422, this.client.post("/items/rejected", {}).status);
+        this.assertEquals(404, this.client.post("/items/thrown", {}).status);
+        this.assertEquals(["kept"], names(this.conn));
+        this.assertEquals(
+            {"own": true, "task": false},
+            this.client.post("/items/helper", {}).json()
+        );
+    }
+
+    @test
+    func actionSharesPerRequestServices(): void {
+        this.assertEquals({"same": true}, this.client.get("/items/scope").json());
+    }
+
+    @test
+    func cachedAndIdempotentRoutesStoreTheFinishedResponse(): void {
+        for (i in 0..<2) {
+            this.assertEquals({"cached": true}, this.client.get("/items/cached").json());
+        }
+        for (i in 0..<2) {
+            let r = this.client.request("POST", "/items/once", {}, {"Idempotency-Key": "k1"});
+            this.assertEquals({"done": true}, r.json());
+        }
+        this.assertEquals(["cached", "once"], names(this.conn));
+    }
+
+    @test
+    func middlewareIsWaitedFor(): void {
+        gebweb.before(this.app, async func(gebweb.Request request): any {
+            await async.sleep(1);
+            return request.header("X-Deny") == "1" ? http.response("denied", 403) : null;
+        });
+        gebweb.after(this.app, async func(gebweb.Request request, gebweb.Response response): any {
+            await async.sleep(1);
+            return response.withHeader("X-After", "yes");
+        });
+        this.assertEquals(
+            403,
+            this.client.request("GET", "/items/plain/1", null, {"X-Deny": "1"}).status
+        );
+        let ok = this.client.get("/items/plain/1");
+        this.assertEquals(200, ok.status);
+        this.assertEquals("yes", ok.header("X-After"));
+    }
+
+    @test
+    func authenticatorIsWaitedFor(): void {
+        let seen = [];
+        gebweb.useAuthenticator(this.app, RequestScope, async func(gebweb.Request request): any {
+            await async.sleep(1);
+            seen.push("asked");
+            return null;
+        });
+        let request = gebweb.Request({"method": "GET", "path": "/", "headers": {}, "query": {}});
+        this.assertEquals("absent", gebweb.authenticate(this.app, request).status);
+        this.assertEquals(["asked"], seen);
+    }
+
+    @test
+    func eventListenersFinishBeforePublishReturns(): void {
+        let listener = AsyncListener();
+        gebweb.useEvents(this.app);
+        gebweb.registerEventSubscribers(this.app, [listener]);
+        gebweb.on(this.app, "item.added", async func(eventsmod.Event event): void {
+            await async.sleep(5);
+            listener.seen.push("second");
+        });
+        gebweb.publish(this.app, "item.added", {"name": "first"});
+        this.assertEquals(["first", "second"], listener.seen);
+    }
+
+    @test
+    func jobsAreFinishedOrRetriedByTheirOutcome(): void {
+        let jobs = AsyncJobs();
+        let conn = db.Connection("sqlite", ":memory:");
+        gebweb.useJobs(this.app, conn);
+        gebweb.registerJobHandlers(this.app, [jobs]);
+        gebweb.enqueue(this.app, "async-ok", {});
+        let failing = gebweb.enqueue(this.app, "async-fails", {});
+        gebweb.runWorker(this.app, {"drainOnce": true});
+        this.assertEquals(["ok"], jobs.seen);
+        let row = jobsmod.get(this.app.jobConfig as jobsmod.JobConfig, failing) as dict<string, any>;
+        this.assertEquals("pending", row["status"]);
+    }
+
+    @test
+    func scheduledTasksFinishWithinTheTick(): void {
+        let task = AsyncTask();
+        let config = schedmod.newConfig(db.Connection("sqlite", ":memory:"), {"workerId": "a"});
+        schedmod.registerTasks(config, [task]);
+        schedmod.tick(config);
+        this.assertFalse(task.seen.isEmpty());
+    }
+
+    @test
+    func locksAreHeldUntilTheWorkFinishes(): void {
+        gebweb.useLocks(this.app, gebweb.MemoryLockStore());
+        let locks = gebweb.locks(this.app);
+        list<bool> free = [];
+        locks.withLock("k", 5, async func(): void {
+            await async.sleep(1);
+            free.push(locks.acquire("k", 5) != null);
+        });
+        this.assertEquals([false], free);
+        this.assertNotNull(locks.acquire("k", 5));
+    }
+
+    @test
+    func messagesAreSettledAfterTheHandlerFinishes(): void {
+        list<string> events = [];
+        gebweb.useMessageQueue(this.app, "q", OneMessageQueue(events));
+        gebweb.registerMessageHandlers(this.app, [AsyncMessages(events)]);
+        gebweb.runMessageWorker(this.app, {
+            "drainCheck": func(): bool { return events.contains("ack") || events.contains("nack"); },
+        });
+        this.assertEquals(["handled", "ack"], events);
+    }
+
+    @test
+    func statementsOfAnAsyncActionAreProfiled(): void {
+        gebweb.useProfiler(this.app, {"enabled": true});
+        let profile = gebweb.TestClient(this.app).post("/items/ok", {"name": "seen"}).profile() as dict<string, any>;
+        this.assertTrue("${profile["db"]}".contains("insert into items"));
+    }
+
+    @test
+    func middlewareCanBuildResponsesOnARealListener(): void {
+        gebweb.before(this.app, async func(gebweb.Request request): any {
+            await async.sleep(1);
+            return request.path() == "/items/plain/9" ? gebweb.Response("denied", 401) : null;
+        });
+        let server = gebweb.listen(this.app, "127.0.0.1:0");
+        string base = "http://" + http.serverAddr(server) + "/items/plain/";
+        this.assertEquals(401, http.get(base + "9")["status"]);
+        this.assertEquals(200, http.get(base + "8")["status"]);
+        gebweb.shutdown(this.app);
+    }
+}

@@ -1,0 +1,89 @@
+/**
+ * @title gebweb.inflight - work a shutdown waits for
+ * @summary Counts the worker loops running in this process and the
+ * application code they are executing, so `gebweb.shutdown` never closes
+ * a connection, broker handle or logger under a job, scheduled task or
+ * message handler.
+ */
+module gebweb.inflight;
+import async;
+import sys;
+import time;
+
+func marker(): string {
+    return "handlerTask:" + (sys.goroutineId() as string);
+}
+
+/** Runs a worker loop of `kind` ("job" or "message") that stops claiming work once the app drains. */
+export func worker(any app, string kind, callable loop): any {
+    if (app == null) {
+        return async.call(loop);
+    }
+    app.opsStore.incr("workers:" + kind);
+    try {
+        return async.call(loop);
+    } finally {
+        app.opsStore.incr("workers:" + kind, -1);
+    }
+}
+
+/** Runs application code on behalf of a worker. */
+export func handler(any app, callable body): void {
+    string mark = marker();
+    if (app == null || app.opsStore.get(mark) == true) {
+        async.call(body);
+        return;
+    }
+    app.opsStore.set(mark, true);
+    app.opsStore.incr("handlers");
+    try {
+        async.call(body);
+    } finally {
+        app.opsStore.incr("handlers", -1);
+        app.opsStore.delete(mark);
+    }
+}
+
+/** True when the caller is itself a job, scheduled task or message handler. */
+export func inHandler(any app): bool {
+    return app.opsStore.get(marker()) == true;
+}
+
+export func workers(any app, string kind): int {
+    return (app.opsStore.get("workers:" + kind) ?? 0) as int;
+}
+
+export func handlers(any app): int {
+    return (app.opsStore.get("handlers") ?? 0) as int;
+}
+
+/* Handlers that call shutdown wait for the others, never for themselves or each other. */
+func busy(any app, bool fromHandler): bool {
+    if (fromHandler) {
+        return handlers(app) > ((app.opsStore.get("handlersStopping") ?? 0) as int);
+    }
+    return handlers(app) > 0 || workers(app, "job") + workers(app, "message") > 0;
+}
+
+/** Waits until every worker and handler is finished; false when `deadline` passes first. */
+export func drain(any app, int deadline): bool {
+    bool fromHandler = inHandler(app);
+    if (fromHandler) {
+        app.opsStore.incr("handlersStopping");
+        /* A worker past its drain check may still be starting the job it claimed. */
+        time.sleep(20);
+    }
+    try {
+        while (busy(app, fromHandler)) {
+            if (time.monotonic() >= deadline) {
+                return false;
+            }
+            time.sleep(20);
+        }
+        return true;
+    } finally {
+        if (fromHandler) {
+            app.opsStore.incr("handlersStopping", -1);
+        }
+    }
+}

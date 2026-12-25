@@ -1,7 +1,10 @@
 module gebweb.serialization;
+import async;
 import json;
 import clone;
+import datetime;
 import gebweb.errors as errors;
+import money;
 import reflect;
 import gebweb.decorators as gwdec;
 import gebweb.types as types;
@@ -367,13 +370,17 @@ export func normalize(any value, list<string> groups = [], int depth = 0): any {
     } catch (Error error) {
         return value;
     }
-    if (cls == null || reflect.isBuiltin(cls) || (groups.isEmpty() && isPlain(cls))) {
+    if (cls == null || reflect.isBuiltin(cls) || isWholeValue(cls) || (groups.isEmpty() && isPlain(cls))) {
         return value;
     }
     if (groups.isEmpty()) {
         for (method in gwdec.instanceMethodNames(value)) {
             if (method == "__serialize" || method == "__serialize__") {
-                return normalize((reflect.method(value, method as string))(), groups, depth + 1);
+                return normalize(
+                    async.call(reflect.method(value, method as string)),
+                    groups,
+                    depth + 1
+                );
             }
         }
     }
@@ -487,7 +494,10 @@ export func inputData(any source, any cls, ?list<string> groups = null, int dept
     if (hooks && hasDeserializer(cls)) {
         return groups == null ? source : writableInput(source, cls, groups as list<string>, depth);
     }
-    let data = source as dict<string, any>;
+    return canonicalFields(source as dict<string, any>, cls, groups, depth, hooks);
+}
+
+func canonicalFields(dict<string, any> data, any cls, ?list<string> groups, int depth, bool hooks): dict<string, any> {
     dict<string, any> out = {};
     for (field in fields(cls)) {
         if (!fieldWritable(field, groups)) {
@@ -521,7 +531,7 @@ export func writableInput(any source, any cls, list<string> groups, int depth = 
     if (depth > 64) {
         throw ValueError("input nesting exceeds 64 levels");
     }
-    if (source == null || cls == null) {
+    if (source == null || cls == null || isWholeValue(cls)) {
         return source;
     }
     if (source instanceof list) {
@@ -570,76 +580,175 @@ export func writableInput(any source, any cls, list<string> groups, int depth = 
     return out;
 }
 
-func inputFieldValue(any value, dict<string, any> field): any {
+/* Money has no fields of its own to tag, so writing it is decided by the field that holds it. */
+func isWholeValue(any cls): bool {
+    return cls == money.Money;
+}
+
+class ParsedLeaf {
+    ?decimal number = null;
+    ?datetime.Instant instant = null;
+}
+
+/* The value json.parseAs gives a field of this type. The fields are converted one by one because parseAs hands a whole object to a constructor or `__deserialize`, and because JSON text shortens long decimals. */
+func declaredValue(any value, string declared, any scope, any known): any {
     if (value == null) {
         return null;
     }
-    string declaredType = field["type"] as string;
-    if (declaredType.startsWith("?")) {
-        declaredType = declaredType.substring(1);
+    string shape = declared.startsWith("?") ? declared.substring(1).trim() : declared.trim();
+    if (shape == "int") {
+        return wholeNumber(value);
     }
-    if (value instanceof int || value instanceof float || value instanceof decimal) {
-        if (declaredType == "float") {
-            return value as float;
+    if (shape == "float" || shape == "decimal") {
+        if (value instanceof int || value instanceof float || value instanceof decimal) {
+            return shape == "float" ? value as float : value as decimal;
         }
-        if (declaredType == "decimal") {
-            return value as decimal;
-        }
+        return shape == "decimal" && value instanceof string ? parsedLeaf("number", value).number ?? value : value;
     }
-    if (field["valueClass"] != null && value instanceof dict) {
-        dict<string, any> out = {};
-        for (key, item in value as dict<string, any>) {
-            out[key] = item == null ? null : json.parseAs(json.stringify(item), field["valueClass"]);
-        }
-        return out;
-    }
-    any childClass = field["class"] ?? field["elementClass"];
-    if (childClass == null) {
+    if (shape == "any" || types.isPrimitiveType(shape)) {
         return value;
     }
-    if (value instanceof list) {
-        list<any> out = [];
-        for (item in value as list<any>) {
-            out.push(item == null ? null : json.parseAs(json.stringify(item), childClass));
-        }
-        return out;
+    if (shape.endsWith("[]")) {
+        shape = "list<" + shape.substring(0, shape.length() - 2) + ">";
     }
-    return json.parseAs(json.stringify(value), childClass);
+    int open = shape.indexOf("<");
+    if (open > 0) {
+        string outer = shape.substring(0, open);
+        string inner = shape.substring(open + 1, shape.length() - 1);
+        if (outer == "list" || outer == "set") {
+            return value instanceof list ? declaredItems(value as list<any>, outer, inner, scope, known) : value;
+        }
+        if (outer == "dict") {
+            int comma = inner.indexOf(",");
+            if (comma < 0 || !(value instanceof dict)) {
+                return value;
+            }
+            dict<any, any> entries = {};
+            for (key, item in value as dict<any, any>) {
+                entries[key] = declaredValue(item, inner.substring(comma + 1), scope, known);
+            }
+            return entries;
+        }
+    }
+    any enumType = reflect.resolveEnum(scope, shape);
+    if (enumType != null) {
+        return enumValue(enumType, value);
+    }
+    any cls = known ?? reflect.resolveClass(scope, shape);
+    if (cls != null && !reflect.isBuiltin(cls)) {
+        return isWholeValue(cls) && !(value instanceof dict) ? value : json.parseAs(json.stringify(value), cls);
+    }
+    if (value instanceof string && shape.split(".").last() == "Instant") {
+        return parsedLeaf("instant", value).instant ?? value;
+    }
+    return value;
+}
+
+func declaredItems(list<any> values, string outer, string inner, any scope, any known): any {
+    list<any> items = [];
+    for (item in values) {
+        items.push(declaredValue(item, inner, scope, known));
+    }
+    if (outer == "list") {
+        return items;
+    }
+    set<any> members = {};
+    for (item in items) {
+        members.add(item);
+    }
+    return members;
+}
+
+func parsedLeaf(string kind, any value): ParsedLeaf {
+    try {
+        return json.parseAs(json.stringify({kind: value}), ParsedLeaf) as ParsedLeaf;
+    } catch (Error error) {
+        return ParsedLeaf();
+    }
+}
+
+/* JSON has one number type, so `3.0` is a whole number. */
+func wholeNumber(any value): any {
+    return value instanceof decimal && (value as decimal).truncate() == value ? value as int : value;
+}
+
+func enumValue(any enumType, any value): any {
+    if (!(value instanceof string || value instanceof int || value instanceof decimal || value instanceof bool || value instanceof list || value instanceof dict)) {
+        return value;
+    }
+    ?string backing = reflect.enumBacking(enumType);
+    any raw = value;
+    if (backing == "int") {
+        raw = value instanceof string && types.plainNumberText(value as string, true) ? (value as string).toInt() : wholeNumber(value);
+    }
+    if (backing == "int" ? !(raw instanceof int) : !(raw instanceof string)) {
+        string wanted = backing == null ? "a case name string" : (backing == "int" ? "an int backing value" : "a string backing value");
+        throw ValueError("expects ${wanted}, got ${json.stringify(value)}");
+    }
+    any found = backing == null ? enumType.fromName(raw) : enumType.tryFrom(raw);
+    if (found == null) {
+        throw ValueError("has no case for ${json.stringify(value)}");
+    }
+    return found;
+}
+
+func inputFieldValue(any value, dict<string, any> field, any cls): any {
+    try {
+        return declaredValue(
+            value,
+            field["type"] as string,
+            field["declaringClass"] ?? cls,
+            childClass(field)
+        );
+    } catch (ValueError error) {
+        throw ValueError("field \"" + fieldName(field, cls) + "\": " + error.message);
+    }
 }
 
 /* Merge-patch semantics, so an update never resets fields the client cannot write. */
-func mergedFieldValue(any current, any incoming, dict<string, any> field, ?list<string> nestedGroups): any {
-    if (incoming instanceof dict && current != null && field["class"] != null && reflect.class(current) == field["class"]) {
+func mergedFieldValue(any current, any incoming, dict<string, any> field, any cls, ?list<string> nestedGroups): any {
+    any own = field["class"];
+    if (incoming instanceof dict && current != null && own != null && !isWholeValue(own) && reflect.class(current) == own) {
         return mergeInto(clone.deep(current), incoming as dict<string, any>, nestedGroups);
     }
-    if (incoming instanceof dict && current instanceof dict && field["valueClass"] != null) {
+    any valueClass = field["valueClass"];
+    if (incoming instanceof dict && current instanceof dict && valueClass != null) {
         dict<string, any> merged = (current as dict<string, any>).copy();
         for (key, item in incoming as dict<string, any>) {
             if (item == null) {
                 merged.delete(key);
-            } else if (item instanceof dict && merged.contains(key) && merged[key] != null) {
+            } else if (item instanceof dict && !isWholeValue(valueClass) && merged.contains(key) && merged[key] != null) {
                 merged[key] = mergeInto(
                     clone.deep(merged[key]),
                     item as dict<string, any>,
                     nestedGroups
                 );
             } else {
-                merged[key] = json.parseAs(json.stringify(item), field["valueClass"]);
+                merged[key] = json.parseAs(json.stringify(item), valueClass);
             }
         }
         return merged;
     }
-    return inputFieldValue(incoming, field);
+    return inputFieldValue(incoming, field, cls);
 }
 
-func mergeInto(any target, dict<string, any> canonical, ?list<string> groups): any {
-    for (field in fields(reflect.class(target))) {
+func mergeInto(any target, dict<string, any> incoming, ?list<string> groups): any {
+    let cls = reflect.class(target);
+    /* A class with its own `__deserialize` still has the input's own keys. */
+    let canonical = hasDeserializer(cls) ? canonicalFields(incoming, cls, groups, 0, true) : incoming;
+    for (field in fields(cls)) {
         string name = field["name"] as string;
         if (canonical.contains(name) && fieldWritable(field, groups)) {
             reflect.setField(
                 target,
                 name,
-                mergedFieldValue(reflect.getField(target, name), canonical[name], field, groups)
+                mergedFieldValue(
+                    reflect.getField(target, name),
+                    canonical[name],
+                    field,
+                    cls,
+                    groups
+                )
             );
         }
     }
@@ -650,7 +759,7 @@ export func applyInput(any instance, dict<string, any> source, list<string> acti
     let cls = reflect.class(instance);
     bool strict = (opts["strict"] ?? false) as bool;
     ?list<string> nestedGroups = strict ? active : null;
-    let canonical = inputData(source, cls, nestedGroups) as dict<string, any>;
+    let canonical = canonicalFields(source, cls, nestedGroups, 0, true);
     let checked = clone.deep(instance);
     dict<string, any> updates = {};
     try {
@@ -661,6 +770,7 @@ export func applyInput(any instance, dict<string, any> source, list<string> acti
                     reflect.getField(checked, name),
                     canonical[name],
                     field,
+                    cls,
                     nestedGroups
                 );
                 reflect.setField(checked, name, value);

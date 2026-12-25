@@ -564,7 +564,7 @@ myapp: stopped cleanly in 160ms
 Readiness flips to 503 `{"status": "draining"}` so load balancers stop
 routing new traffic, the app's shared broadcast hub closes (ending
 `gebweb.sseHub` feeds and hub-joined WebSockets), the listeners stop accepting
-connections, in-flight requests and the in-process job worker drain, pending
+connections, in-flight requests and the job and message workers in the process drain, pending
 password-reset mail is delivered, then the shutdown hooks run. The last quarter of the 10-second budget is kept for the
 hooks, so the drain gets at most 7.5 seconds; a request still running then is
 logged as a problem rather than raised, and the hooks still run. Change the
@@ -593,7 +593,7 @@ gebweb.onShutdown(app, "audit", func(): void {
 The `audit` hook was registered last, so it runs first and can still use the
 connection that the `database` hook then closes.
 
-Hooks run at most once, after the listener and job-worker drain phases,
+Hooks run at most once, after the listener and worker drain phases,
 latest registered first (like `defer`), so something registered later can
 still use what was registered earlier. The hooks get the `hooksMs` reserve plus
 whatever the drain left over; a hook is skipped and reported as a shutdown
@@ -603,9 +603,14 @@ runs out of time is logged; later hooks run if there is still time. Registering 
 hook after the app starts serving throws a `RuntimeError`.
 
 `gebweb.shutdown(app, opts)` returns `true` for a clean shutdown and `false`
-otherwise, and `opts.reason` prefixes the first log line. An app that serves
+otherwise, and `opts.reason` prefixes the first log line. Called by a job,
+scheduled task or message handler it returns before the connections close; see
+[Graceful shutdown](18-background-jobs.md#graceful-shutdown-and-crash-recovery). An app that serves
 with `gebweb.serve` and calls `gebweb.shutdown` from its own signal handler
 gets the same phases: `serve` returns only after the hooks have finished.
+A signal handler works on copies of the program's objects, so have it send on an
+`async.channel` channel and call `gebweb.shutdown` from a task that receives; a
+custom logger otherwise loses the entries it has queued.
 
 The `app.stopping` and `app.stopped` events still fire (see
 [Events](19-events.md#framework-lifecycle-events)); use them to observe

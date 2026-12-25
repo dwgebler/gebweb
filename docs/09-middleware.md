@@ -818,7 +818,7 @@ guards never put tokens, cookies or credentials in `detail`.
 | `csrf` | `cookie_missing`, `cookie_invalid`, `cookie_expired`, `session_mismatch`, `token_missing`, `token_invalid`, `token_expired`, `token_mismatch` |
 | `auth` | `unauthenticated` (`detail` is `absent` when no credentials were sent and `rejected` when they were refused), `role`, `permission` and `policy` (`detail` names what was required), `email_unverified` |
 | `rateLimit` | `exceeded`; `backend_unavailable` when `redisRateLimit` refuses because Redis is down |
-| `waf` | `blocked` (`detail` is the rule name), `banned` |
+| `waf` | `blocked`, `ban_started` for a request that started a [burst ban](27a-waf.md#burst-bans) without being blocked itself (`detail` is the rule name for both), `banned` for later ones |
 | `abuseGuard` | `ban_started` for the request that triggered the ban, `banned` for later ones |
 | `maxBody` | `too_large` |
 | `signedUrl` | `missing`, `invalid`, `expired` |

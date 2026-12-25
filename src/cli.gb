@@ -30,7 +30,6 @@ module gebweb.cli;
  * the trusted-proxies flag/env replaces its trustedProxies entry.
  */
 
-import async;
 import io;
 import sys;
 import http;
@@ -413,27 +412,12 @@ func displayHost(string host): string {
 }
 
 func installShutdownSignals(appmod.GebwebApp app): void {
-    let stop = func(string name): void {
-        if (!app.opsStore.compareAndSet("signalShutdown", null, true)) {
-            appmod.logAt(app, "warn", "received " + name + " again, exiting immediately", {
-                "signal": name,
-            });
-            sys.exit(130);
-        }
-        /* Handlers run one at a time, so return at once and let a second signal force the exit. */
-        async.run(func(): void {
-            try {
-                appmod.shutdown(app, {"timeoutMs": 10000, "reason": "received " + name});
-            } catch (Error error) {
-                /* Nothing awaits this task, so an escaping error would vanish and leave the process waiting. */
-                io.stderrPrintln("shutdown failed: " + error.message);
-                app.opsStore.set("shutdownClean", false);
-                app.opsStore.set("shutdownComplete", true);
-            }
+    appmod.shutdownOnSignal(app, "signalShutdown", func(string name): void {
+        appmod.logAt(app, "warn", "received " + name + " again, exiting immediately", {
+            "signal": name,
         });
-    };
-    sys.onSignal("SIGINT", stop);
-    sys.onSignal("SIGTERM", stop);
+        sys.exit(130);
+    });
 }
 
 /**
@@ -548,4 +532,5 @@ func waitUntilStopped(appmod.GebwebApp app, http.ServerHandle handle): void {
     if (app.opsStore.get("signalShutdown") == true) {
         sys.exit((app.opsStore.get("shutdownClean") ?? true) as bool ? 0 : 1);
     }
+    appmod.requireClosed(app);
 }

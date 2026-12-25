@@ -1,0 +1,203 @@
+/**
+ * @title Authentication in an exported OpenAPI document
+ * @summary `gebweb openapi` reads the security schemes from the settings.
+ * They match what the started app publishes, for every way to configure
+ * authentication, and no connection opens for them.
+ */
+import io;
+import test;
+import web.session as session;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.authentication as authentication;
+import gebweb.openapi as openapi;
+
+const KEY = "0123456789abcdef0123456789abcdef";
+const SESSION = "session:\n  driver: memory\n  cookieName: sid\n";
+const FLOWS = "auth_flows:\n  provider: ExportUsers\n  secret: ${KEY}\n";
+const DATABASE = "database:\n  url: \"%DIR%\"\n";
+
+class ExportUser {
+    string id = "1";
+}
+
+class ExportUsers implements gebweb.UserProvider {
+    func ExportUsers(gebweb.Database database) {
+        database.query("select 1").all();
+    }
+
+    func findByEmail(string email): ?any {
+        return null;
+    }
+    func findById(string id): ?any {
+        return null;
+    }
+    func idOf(any user): string {
+        return "1";
+    }
+    func emailOf(any user): string {
+        return "a@example.com";
+    }
+    func passwordHashOf(any user): string {
+        return "";
+    }
+    func setPasswordHash(any user, string hash): void {}
+    func isVerified(any user): bool {
+        return true;
+    }
+    func markVerified(any user): void {}
+}
+
+class ExportKeys implements gebweb.ApiKeyResolver {
+    func ExportKeys(gebweb.Database database) {
+        database.query("select 1").all();
+    }
+
+    func findByKey(string key): ?any {
+        return null;
+    }
+}
+
+class ExportClaims implements gebweb.JwtUserResolver {
+    func fromClaims(dict<string, any> claims): ?any {
+        return null;
+    }
+}
+
+class ExportLoader implements gebweb.SessionUserLoader {
+    func load(dict<string, any> session): ?any {
+        return null;
+    }
+}
+
+class ExportBadge implements gebweb.Authenticator {
+    func ExportBadge(gebweb.Database database) {
+        database.query("select 1").all();
+    }
+
+    func name(): string {
+        return "badge";
+    }
+    func authenticate(gebweb.Request request): gebweb.AuthResult {
+        return gebweb.AuthResult("absent");
+    }
+}
+
+class ExportSigned extends authentication.CallbackAuthenticator {
+    func ExportSigned() {
+        parent(
+            "signed",
+            func(gebweb.Request request): gebweb.AuthResult { return gebweb.AuthResult("absent"); },
+            {"signedAuth": {"type": "http", "scheme": "signature"}}
+        );
+    }
+}
+
+class ExportSignedChild extends ExportSigned {}
+
+class ExportPage {
+    @Get("/me")
+    @Auth
+    func me(): dict<string, any> {
+        return {};
+    }
+}
+
+class OpenApiExportAuthTest extends test.Test {
+    func build(string yaml, string url, ?callable setup = null): gebweb.GebwebApp {
+        string dir = io.tempDir("gw-export-");
+        io.writeText(dir + "/services.yaml", yaml.replace("%DIR%", url));
+        let app = gebweb.app([ExportPage], {"docs": false});
+        gebweb.loadConfig(app, dir + "/services.yaml");
+        if (setup != null) {
+            (setup as callable)(app);
+        }
+        return app;
+    }
+
+    func spec(gebweb.GebwebApp app, any auth): dict<string, any> {
+        return openapi.build(app.info, gebweb.routes(app), auth);
+    }
+
+    /* The export runs against a database that cannot be reached. */
+    func same(string label, string yaml, list<string> names, ?callable setup = null): void {
+        let exported = this.build(yaml, "postgres://app:pw@db.invalid/app", setup);
+        let described = appmod.describeAuth(exported);
+        this.assertEquals({label: names}, {label: described == null ? [] : described.securitySchemes.keys()});
+        this.assertTrue(exported.opsStore.get("startup") == null);
+
+        let served = this.build(yaml, "sqlite::memory:", setup);
+        gebweb.TestClient(served);
+        this.assertEquals({label: this.spec(served, served.auth)}, {label: this.spec(exported, described)});
+        gebweb.shutdown(served);
+    }
+
+    @test
+    func matchesTheServedDocumentForEverySource(): void {
+        string both = DATABASE + SESSION;
+        this.same("none", SESSION, []);
+        this.same("flows only", both + FLOWS, ["cookieAuth"]);
+        this.same(
+            "flows and auth",
+            both + FLOWS + "auth:\n  user: ExportUser\n  loginPath: /login\n",
+            ["cookieAuth"]
+        );
+        this.same(
+            "session",
+            SESSION + "auth:\n  user: ExportUser\n  session:\n    loader: ExportLoader\n",
+            ["cookieAuth"]
+        );
+        this.same(
+            "api key",
+            both + "auth:\n  user: ExportUser\n  apiKey:\n    resolver: ExportKeys\n    header: X-Key\n    bearer: true\n",
+            ["apiKeyAuth", "bearerAuth"]
+        );
+        this.same(
+            "jwt",
+            "auth:\n  user: ExportUser\n  jwt:\n    resolver: ExportClaims\n    alg: HS256\n    key: ${KEY}\n",
+            ["bearerAuth"]
+        );
+        this.same(
+            "everything",
+            both + FLOWS + "auth:\n  user: ExportUser\n  authenticators: [ExportBadge, ExportSignedChild]\n  defaultScheme: apiKeyAuth\n  apiKey:\n    resolver: ExportKeys\n    bearer: true\n  jwt:\n    resolver: ExportClaims\n    alg: HS256\n    key: ${KEY}\n  session:\n    loader: ExportLoader\nsecuritySchemes:\n  partner:\n    type: apiKey\n    in: header\n    name: X-Partner\n",
+            ["signedAuth", "cookieAuth", "apiKeyAuth", "bearerAuth", "partner"]
+        );
+        this.same("disabled", both + "auth_flows:\n  enabled: false\n  provider: ExportUsers\n", []);
+    }
+
+    @test
+    func setupInCodeWins(): void {
+        let store = session.memorySessionStore();
+        store.cookieName = "own";
+        this.same("useAuth", DATABASE + SESSION + FLOWS + "auth:\n  user: ExportUser\n  apiKey:\n    resolver: ExportKeys\n", ["apiKeyAuth", "cookieAuth"], func(gebweb.GebwebApp app): void {
+            gebweb.useSession(app, store);
+            gebweb.useAuth(app, ExportUser, [
+                gebweb.apiKeyAuthenticator(func(string key): any { return null; }),
+            ]);
+        });
+        this.same("useAuthenticator", DATABASE + SESSION + FLOWS, ["bearerAuth"], func(gebweb.GebwebApp app): void {
+            gebweb.useAuthenticator(
+                app,
+                ExportUser,
+                func(gebweb.Request request): any { return null; }
+            );
+        });
+    }
+
+    @test
+    func aConfigurationTheServerRefusesIsRefused(): void {
+        for (yaml, message in {
+            "auth:\n  user: ExportUser\n": "the auth section needs at least one",
+            "auth:\n  user: ExportUser\n  session:\n    loader: ExportLoader\n": "auth.session needs a session store",
+            "securitySchemes:\n  partner:\n    type: http\n    scheme: basic\n": "the securitySchemes section needs an authenticator",
+        }) {
+            let app = this.build(yaml, "");
+            try {
+                appmod.describeAuth(app);
+                this.fail("accepted: " + yaml);
+            } catch (RuntimeError error) {
+                this.assertContains(error.message, message);
+            }
+        }
+    }
+}

@@ -47,6 +47,7 @@ import reflect;
 import async;
 import store;
 import time;
+import gebweb.inflight as inflight;
 import gebweb.logging as loggingmod;
 import messaging.contract as contract;
 import messaging.managed as managed;
@@ -154,8 +155,44 @@ func onMessageHandlesOf(any method): list<string> {
 
 /** Own one serial managed consumer task per selected handle, joining all tasks on drain. */
 export func runWorker(any app, MessagingConfig config, dict<string, any> opts): void {
+    let prepared = prepareHandles(config, opts);
+    /* A handle without managed consumption stops only when shutdown closes it, so shutdown cannot wait for its loop. */
+    if (prepared.any(func(dict<string, any> record): bool { return !(record["managed"] as bool); })) {
+        consumeAll(app, config, opts, prepared);
+        return;
+    }
+    inflight.worker(app, "message", func(): void {
+        consumeAll(app, config, opts, prepared);
+    });
+}
+
+func prepareHandles(MessagingConfig config, dict<string, any> opts): list<dict<string, any>> {
     ?string filter = opts["handle"] as ?string;
     list<string> selected = (opts["handles"] ?? []) as list<string>;
+    list<dict<string, any>> prepared = [];
+    for (handleName in config.handles.keys()) {
+        if (filter != null && handleName != filter) {
+            continue;
+        }
+        if (selected.length() > 0 && !selected.contains(handleName)) {
+            continue;
+        }
+        if (!config.handlers.contains(handleName)) {
+            continue;
+        }
+        let record = config.handles[handleName];
+        let handle = record["handle"];
+        string kind = record["kind"] as string;
+        bool managed = kind == "queue" ? handle instanceof contract.ManagedMessageQueue : handle instanceof contract.ManagedMessageTopic;
+        if ((opts["requireManaged"] ?? false) == true && !managed) {
+            throw ValueError("gebweb: broker handle lacks managed consumption: " + handleName);
+        }
+        prepared.push({"name": handleName, "handle": handle, "kind": kind, "managed": managed});
+    }
+    return prepared;
+}
+
+func consumeAll(any app, MessagingConfig config, dict<string, any> opts, list<dict<string, any>> prepared): void {
     let state = store.Store();
     ?callable drain = opts["drainCheck"] as ?callable;
     int timeout = (opts["shutdownTimeoutMs"] ?? 30000) as int;
@@ -183,26 +220,6 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
         }
     }
     list<dict<string, any>> tasks = [];
-    list<dict<string, any>> prepared = [];
-    for (handleName in config.handles.keys()) {
-        if (filter != null && handleName != filter) {
-            continue;
-        }
-        if (selected.length() > 0 && !selected.contains(handleName)) {
-            continue;
-        }
-        if (!config.handlers.contains(handleName)) {
-            continue;
-        }
-        let record = config.handles[handleName];
-        let handle = record["handle"];
-        string kind = record["kind"] as string;
-        bool managed = kind == "queue" ? handle instanceof contract.ManagedMessageQueue : handle instanceof contract.ManagedMessageTopic;
-        if ((opts["requireManaged"] ?? false) == true && !managed) {
-            throw ValueError("gebweb: broker handle lacks managed consumption: " + handleName);
-        }
-        prepared.push({"name": handleName, "handle": handle, "kind": kind});
-    }
     config.started = true;
     for (record in prepared) {
         let handle = record["handle"];
@@ -221,17 +238,17 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
                     int startedAt = time.monotonic();
                     try {
                         let stop = func(): bool {
-                            return state.get("stop") == true || (drain != null && ((drain as callable)() as bool));
+                            return state.get("stop") == true || (drain != null && (async.call(drain as callable) as bool));
                         };
                         let deliver = onFailure == "stop" ? dispatcher : withFailurePolicy(config, name, kind, current, dispatcher, maxDeliveries, deadLetterName, counts);
                         if (kind == "queue" && current instanceof contract.ManagedMessageQueue) {
-                            current.consumeUntil(deliver, stop);
+                            async.call(current.consumeUntil, deliver, stop);
                         } else if (kind == "topic" && current instanceof contract.ManagedMessageTopic) {
-                            current.subscribeUntil(deliver, stop);
+                            async.call(current.subscribeUntil, deliver, stop);
                         } else if (kind == "queue") {
-                            current.consume(deliver);
+                            async.call(current.consume, deliver);
                         } else {
-                            current.subscribe(deliver);
+                            async.call(current.subscribe, deliver);
                         }
                         return;
                     } catch (Error e) {
@@ -241,7 +258,7 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
                         if (!factories.contains(name) || restarts >= maxRestarts || state.get("stop") == true) {
                             throw e;
                         }
-                        current.close();
+                        async.call(current.close);
                         (config.logSink)(
                             "warn",
                             "broker " + name + " failed; reconnecting: " + e.message,
@@ -263,14 +280,14 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
                             return;
                         }
                         let factory = factories[name] as callable;
-                        current = factory();
+                        current = async.call(factory);
                         if ((opts["requireManaged"] ?? false) == true && !(kind == "queue" ? current instanceof contract.ManagedMessageQueue : current instanceof contract.ManagedMessageTopic)) {
                             throw ValueError("gebweb: reconnect factory returned an unmanaged handle: " + name);
                         }
                     }
                 }
             } finally {
-                current.close();
+                async.call(current.close);
             }
         });
         tasks.push({"name": name, "task": task, "done": false});
@@ -280,7 +297,7 @@ export func runWorker(any app, MessagingConfig config, dict<string, any> opts): 
     list<string> failures = [];
     bool overdue = false;
     while (pending > 0) {
-        if (drain != null && ((drain as callable)() as bool)) {
+        if (drain != null && (async.call(drain as callable) as bool)) {
             state.set("stop", true);
         }
         for (record in tasks) {
@@ -353,9 +370,9 @@ export func runHandleLoop(any app, MessagingConfig config, string handleName): v
     let entries = config.handlers.contains(handleName) ? config.handlers[handleName] : [];
     let dispatcher = makeDispatcher(app, handleName, entries);
     if (kind == "topic") {
-        handle.subscribe(dispatcher);
+        async.call(handle.subscribe, dispatcher);
     } else {
-        handle.consume(dispatcher);
+        async.call(handle.consume, dispatcher);
     }
 }
 
@@ -414,7 +431,7 @@ func withFailurePolicy(MessagingConfig config, string name, string kind, any que
             int deliveries = reported ?? (id == "" ? maxDeliveries : counts.bump(id));
             if (deliveries < maxDeliveries) {
                 try {
-                    queue.nack(m, true);
+                    async.call(queue.nack, m, true);
                     (config.logSink)(
                         "warn",
                         "message handler failed on " + name + "; requeued (delivery " + (deliveries as string) + " of " + (maxDeliveries as string) + "): " + e.message,
@@ -425,8 +442,11 @@ func withFailurePolicy(MessagingConfig config, string name, string kind, any que
             }
             counts.forget(id);
             if (deadLetterName != null) {
-                config.handles[deadLetterName as string]["handle"].publish(m["body"]);
-                queue.ack(m["handle"]);
+                async.call(
+                    config.handles[deadLetterName as string]["handle"].publish,
+                    m["body"]
+                );
+                async.call(queue.ack, m["handle"]);
                 (config.logSink)(
                     "error",
                     "message handler failed on " + name + "; moved to " + (deadLetterName as string) + ": " + e.message,
@@ -434,7 +454,7 @@ func withFailurePolicy(MessagingConfig config, string name, string kind, any que
                 );
                 return;
             }
-            queue.nack(m, false);
+            async.call(queue.nack, m, false);
             (config.logSink)(
                 "error",
                 "message handler failed on " + name + "; rejected: " + e.message,
@@ -452,13 +472,22 @@ func withFailurePolicy(MessagingConfig config, string name, string kind, any que
  *  as one aggregated error so the consume / subscribe loop's
  *  ack/nack semantics still apply. */
 func makeDispatcher(any app, string handleName, list<dict<string, any>> entries): callable {
+    let dispatchAll = dispatcherFor(handleName, entries);
+    return func(any msg): void {
+        inflight.handler(app, func(): void {
+            dispatchAll(msg);
+        });
+    };
+}
+
+func dispatcherFor(string handleName, list<dict<string, any>> entries): callable {
     return func(any msg): void {
         list<string> failures = [];
         for (entry in entries) {
             let e = entry as dict<string, any>;
             let dispatch = e["method"] as callable;
             try {
-                dispatch(msg);
+                async.call(dispatch, msg);
             } catch (Error err) {
                 failures = failures.push((e["handlerName"] as string) + ": " + err.message);
             }

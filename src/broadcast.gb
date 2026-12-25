@@ -243,7 +243,7 @@ export class Hub {
             return;
         }
         let hub = this;
-        this._remoteId = (this.backplane as Backplane).subscribe(this.channel, func(string payload): void {
+        this._remoteId = AwaitedBackplane(this.backplane as Backplane).subscribe(this.channel, func(string payload): void {
             hub._receive(payload);
         });
     }
@@ -258,7 +258,7 @@ export class Hub {
             this._lock.unlock();
         }
         if (id >= 0 && this.backplane != null) {
-            (this.backplane as Backplane).unsubscribe(id);
+            AwaitedBackplane(this.backplane as Backplane).unsubscribe(id);
         }
     }
 
@@ -267,12 +267,13 @@ export class Hub {
             return;
         }
         try {
-            (this.backplane as Backplane).publish(
+            AwaitedBackplane(this.backplane as Backplane).publish(
                 this.channel,
                 json.stringify({"origin": this.instanceId, "data": msg})
             );
         } catch (Error e) {
-            (this.logSink)(
+            async.call(
+                this.logSink,
                 "warn",
                 "gebweb broadcast: publishing to the backplane failed: " + e.message,
                 {"channel": this.channel}
@@ -437,6 +438,31 @@ export interface Backplane {
     func close(): void;
 }
 
+/** Backplane over an application's store or service: every method, `async` or not, has finished when the call returns. */
+export class AwaitedBackplane implements Backplane {
+    Backplane inner;
+
+    func AwaitedBackplane(Backplane inner) {
+        this.inner = inner;
+    }
+
+    func publish(string channel, string payload): void {
+        async.call(this.inner.publish, channel, payload);
+    }
+
+    func subscribe(string channel, callable handler): int {
+        return async.call(this.inner.subscribe, channel, handler);
+    }
+
+    func unsubscribe(int id): void {
+        async.call(this.inner.unsubscribe, id);
+    }
+
+    func close(): void {
+        async.call(this.inner.close);
+    }
+}
+
 func closeConn(any conn): void {
     try {
         conn.close();
@@ -506,11 +532,14 @@ class ChannelHandlers {
     func deliver(string channel, string payload, callable logSink): void {
         for (handler in this.forChannel(channel)) {
             try {
-                handler(payload);
+                async.call(handler, payload);
             } catch (Error e) {
-                logSink("warn", "gebweb broadcast: a backplane handler failed: " + e.message, {
-                    "channel": channel,
-                });
+                async.call(
+                    logSink,
+                    "warn",
+                    "gebweb broadcast: a backplane handler failed: " + e.message,
+                    {"channel": channel}
+                );
             }
         }
     }
@@ -587,7 +616,7 @@ export class MessagingBackplane implements Backplane {
         string message = json.stringify({"channel": channel, "payload": payload});
         this._publishLock.lock();
         try {
-            this.publisher.publish(message);
+            async.call(this.publisher.publish, message);
         } finally {
             this._publishLock.unlock();
         }
@@ -645,13 +674,14 @@ export class MessagingBackplane implements Backplane {
             let current = this._currentSubscriber();
             try {
                 if (current instanceof contract.ManagedMessageTopic) {
-                    current.subscribeUntil(dispatch, stop);
+                    async.call(current.subscribeUntil, dispatch, stop);
                 } else {
-                    current.subscribe(dispatch);
+                    async.call(current.subscribe, dispatch);
                 }
             } catch (Error e) {
                 if (this.closed.load() == 0) {
-                    (this.logSink)(
+                    async.call(
+                        this.logSink,
                         "warn",
                         "gebweb broadcast: the messaging subscription failed: " + e.message,
                         {}
@@ -662,7 +692,8 @@ export class MessagingBackplane implements Backplane {
                 return;
             }
             if (this.topicOptions == null) {
-                (this.logSink)(
+                async.call(
+                    this.logSink,
                     "warn",
                     "gebweb broadcast: the messaging subscription ended; build the backplane from topic options to reconnect",
                     {}
@@ -685,7 +716,8 @@ export class MessagingBackplane implements Backplane {
                     this._closeQuietly(fresh);
                 }
             } catch (Error e) {
-                (this.logSink)(
+                async.call(
+                    this.logSink,
                     "warn",
                     "gebweb broadcast: reconnecting the messaging subscription failed: " + e.message,
                     {}
@@ -730,7 +762,7 @@ export class MessagingBackplane implements Backplane {
 
     func _closeQuietly(any handle): void {
         try {
-            handle.close();
+            async.call(handle.close);
         } catch (Error e) {
             /* Already closed. */
         }
@@ -818,7 +850,8 @@ export class RedisBackplane implements Backplane {
                 try {
                     first = this._open();
                 } catch (Error e) {
-                    (this.logSink)(
+                    async.call(
+                        this.logSink,
                         "warn",
                         "gebweb broadcast: subscribing to redis failed; retrying: " + e.message,
                         {}
@@ -887,7 +920,8 @@ export class RedisBackplane implements Backplane {
                 try {
                     current = this._open();
                 } catch (Error e) {
-                    (this.logSink)(
+                    async.call(
+                        this.logSink,
                         "warn",
                         "gebweb broadcast: reconnecting the redis subscription failed: " + e.message,
                         {}
@@ -899,7 +933,8 @@ export class RedisBackplane implements Backplane {
                     (current as redis.Subscription).consumeUntil(dispatch, stop);
                 } catch (Error e) {
                     if (this.closed.load() == 0) {
-                        (this.logSink)(
+                        async.call(
+                            this.logSink,
                             "warn",
                             "gebweb broadcast: the redis subscription failed: " + e.message,
                             {}

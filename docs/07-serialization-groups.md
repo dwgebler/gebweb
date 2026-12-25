@@ -321,9 +321,10 @@ field, and `writeGroups: "all"` also accepts untagged fields.
 
 `PATCH` updates supplied fields; an absent field keeps its value. Explicit null
 sets a nullable field to null. A nested object updates only the fields it
-supplies, so fields outside the write context keep their stored values. Entries
-of a `dict<string, T>` field merge by key, and a null entry removes its key.
-Lists are replaced. This is an in-memory merge, not a recursive database update. `PUT` builds a fresh
+supplies, so fields outside the write context keep their stored values. When
+`T` is a class, entries of a `dict<string, T>` field merge by key, and a null
+entry removes its key. Lists, sets, other dicts and `money.Money` values are
+replaced. This is an in-memory merge, not a recursive database update. `PUT` builds a fresh
 entity before applying input. Request schemas for resource PATCH operations do
 not require omitted fields.
 

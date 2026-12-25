@@ -4,6 +4,7 @@ module gebweb.redisbackend;
  * @title gebweb.redisbackend
  * @summary Redis-backed cache store + distributed rate limiter for gebweb.
  */
+import async;
 import redis;
 import async.channel as ch;
 import async.sync as sync;
@@ -79,7 +80,7 @@ export class RedisPool {
             if (slot == null) {
                 slot = this.connectOne();
             }
-            let result = fn(slot);
+            let result = async.call(fn, slot);
             if (this.closed) {
                 slot.close();
                 returned = true;
@@ -115,7 +116,7 @@ export class SharedClientPool {
     func withClient(callable fn): any {
         this.gate.lock();
         defer this.gate.unlock();
-        return fn(this.client);
+        return async.call(fn, this.client);
     }
 }
 
@@ -247,7 +248,7 @@ export class RedisCacheStore {
     func warn(string op, any e): void {
         string msg = "gebweb.redisCacheStore ${op}: redis error (failing open): ${e}";
         if (this.logger != null) {
-            (this.logger as callable)(msg);
+            async.call(this.logger as callable, msg);
         } else {
             io.println(msg);
         }
@@ -358,7 +359,7 @@ export class RedisBanStore implements bansmod.BanStore {
     func warn(string op, any e): void {
         string msg = "gebweb.RedisBanStore ${op}: redis error (failing open): ${e}";
         if (this.logger != null) {
-            (this.logger as callable)(msg);
+            async.call(this.logger as callable, msg);
         } else {
             io.println(msg);
         }
@@ -420,7 +421,7 @@ export func redisRateLimit(dict<string, any> opts): callable {
     callable _keyFn = keyFn;
 
     return func(any request): any {
-        string key = _prefix + _keyFn(request);
+        string key = _prefix + async.call(_keyFn, request);
         try {
             let allowed = _pool.withClient(func(any c): any {
                 return c.eval(TOKEN_BUCKET, [key], [_ps as string, _burst as string, "1"]);
@@ -433,7 +434,7 @@ export func redisRateLimit(dict<string, any> opts): callable {
         } catch (Error e) {
             string m = "gebweb.redisRateLimit: redis error: ${e}";
             if (_logger != null) {
-                (_logger as callable)(m);
+                async.call(_logger as callable, m);
             } else {
                 io.println(m);
             }

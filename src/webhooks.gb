@@ -1,4 +1,5 @@
 module webhooks;
+import async;
 import http;
 import json;
 import crypt;
@@ -158,7 +159,7 @@ export class WebhookJobHandler {
             deliverNow(this.config, sub, event, payload);
         } catch (Error e) {
             if (job.attempts >= this.config.maxAttempts && this.config.deadLetter != null) {
-                (this.config.deadLetter)(event, payload, e.message);
+                async.call(this.config.deadLetter, event, payload, e.message);
             }
             throw e;
         }
@@ -175,7 +176,7 @@ export func deliverNow(WebhookConfig cfg, WebhookSubscription sub, string event,
     dict<string, string> headers = {"Content-Type": "application/json"};
     headers[cfg.timestampHeader] = "${datetime.nowUnix()}";
     if (!sub.secret.isEmpty()) {
-        string sig = cfg.signer != null ? (cfg.signer)(body, sub.secret) as string : defaultSign(body, sub.secret);
+        string sig = cfg.signer != null ? async.call(cfg.signer, body, sub.secret) as string : defaultSign(body, sub.secret);
         headers[cfg.signatureHeader] = sig;
     }
     let response = cfg.client.post(sub.url, null, {

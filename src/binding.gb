@@ -20,6 +20,7 @@ module gebweb.binding;
  *    primitive coercion (int, float, bool, string).
  */
 
+import async;
 import json;
 import async.atomic as atomic;
 import async.sync as sync;
@@ -1363,7 +1364,7 @@ func invokeBound(any handler, list<any> args, list<dict<string, any>> params): a
         }
     }
     if (!anyOmitted) {
-        return handler(...args);
+        return async.call(handler, ...args);
     }
     dict<string, any> named = {};
     for (i in 0..<args.length()) {
@@ -1372,7 +1373,7 @@ func invokeBound(any handler, list<any> args, list<dict<string, any>> params): a
         }
         named[params[i]["name"] as string] = args[i];
     }
-    return handler(...named);
+    return async.call(handler, ...named);
 }
 
 func groupFiltered(any result, list<string> groups): any {
@@ -1662,7 +1663,7 @@ func resolveRouteUser(?authmod.AuthConfig auth, bool needsUser, list<any> needed
     }
     bool profiled = request.contains("_profile");
     if (neededRoles.length() > 0) {
-        let roles = (cfg.roleExtractor)(user) as list<string>;
+        let roles = async.call(cfg.roleExtractor, user) as list<string>;
         bool granted = authmod.anyRoleMatches(roles, neededRoles);
         if (profiled) {
             profilingmod.noteDecision(request, "role", "any of", neededRoles.join(", "), granted);
@@ -1673,7 +1674,7 @@ func resolveRouteUser(?authmod.AuthConfig auth, bool needsUser, list<any> needed
         }
     }
     if (neededPermissions.length() > 0) {
-        let perms = (cfg.permissionExtractor)(user) as list<string>;
+        let perms = async.call(cfg.permissionExtractor, user) as list<string>;
         bool granted = authmod.allPermissionsHeld(perms, neededPermissions);
         if (profiled) {
             profilingmod.noteDecision(
@@ -1771,7 +1772,7 @@ export func wrapRouteCache(callable adapter, dict<string, any> decorator, callab
         }
         let config = cache as cachemod.CacheConfig;
         let tagGens = cachemod.captureTagGenerations(config, cachemod.resolveTags(tags, request));
-        let cached = cachemod.openEnvelope(config.store.get(key), config);
+        let cached = cachemod.openEnvelope(config.entries.get(key), config);
         if (request.contains("_profile")) {
             profilingmod.noteCache(request, cached != null ? "hit" : "miss", key);
         }
@@ -1953,7 +1954,7 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
             bool cacheable = cache != null && hasCache && !isSse && !isWs && cachemod.cacheableMethod(request);
             string userScope = (cacheable && needsUser) ? authmod.userScope(auth as authmod.AuthConfig, user) : "";
             if (cacheable && (!needsUser || !userScope.isEmpty())) {
-                let store = (cache as cachemod.CacheConfig).store;
+                let store = (cache as cachemod.CacheConfig).entries;
                 let varyHeaders = meta["cacheVary"] as list<any>;
                 cacheKey = cachemod.cacheKey(request, varyHeaders);
                 if (needsUser) {

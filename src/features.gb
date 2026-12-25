@@ -4,6 +4,7 @@ module gebweb.features;
  * @title gebweb.features
  * @summary Feature flags: flag stores, sticky percentage rollout, allow-lists and environment overrides.
  */
+import async;
 import crypt;
 import db;
 import json;
@@ -27,6 +28,31 @@ export interface FlagStore {
     func set(string name, any definition): void;
     func delete(string name): void;
     func names(): list<string>;
+}
+
+/** FlagStore over an application's store or service: every method, `async` or not, has finished when the call returns. */
+export class AwaitedFlagStore implements FlagStore {
+    FlagStore inner;
+
+    func AwaitedFlagStore(FlagStore inner) {
+        this.inner = inner;
+    }
+
+    func get(string name): any {
+        return async.call(this.inner.get, name);
+    }
+
+    func set(string name, any definition): void {
+        async.call(this.inner.set, name, definition);
+    }
+
+    func delete(string name): void {
+        async.call(this.inner.delete, name);
+    }
+
+    func names(): list<string> {
+        return async.call(this.inner.names);
+    }
 }
 
 /** Flags from the `features.flags` configuration; changes made at run time stay in this process. */
@@ -155,6 +181,7 @@ export class RedisFlagStore implements FlagStore {
 /** Evaluates flags from a FlagStore, caching each definition for `cacheTtl` seconds. */
 export class FeatureFlags {
     FlagStore store;
+    AwaitedFlagStore definitions;
     int cacheTtlMs;
     storemod.Store cache;
     callable authLookup;
@@ -165,6 +192,7 @@ export class FeatureFlags {
             throw ValueError("gebweb features: cacheTtl must not be negative");
         }
         this.store = store;
+        this.definitions = AwaitedFlagStore(store);
         this.cacheTtlMs = cacheTtl * 1000;
         this.cache = storemod.Store();
         this.authLookup = authLookup ?? func(): any { return null; };
@@ -236,9 +264,9 @@ export class FeatureFlags {
         }
         any raw = null;
         try {
-            raw = this.store.get(name);
+            raw = this.definitions.get(name);
         } catch (Error e) {
-            (this.logSink)("warn", "feature flag store failed; using the last known definition", {
+            async.call(this.logSink, "warn", "feature flag store failed; using the last known definition", {
                 "flag": name,
                 "error": e.message,
             });
@@ -254,17 +282,17 @@ export class FeatureFlags {
     /** Stores a definition after checking its shape. */
     func set(string name, any definition): void {
         normalize(name, definition);
-        this.store.set(name, definition);
+        this.definitions.set(name, definition);
         this.cache.delete(name);
     }
 
     func delete(string name): void {
-        this.store.delete(name);
+        this.definitions.delete(name);
         this.cache.delete(name);
     }
 
     func names(): list<string> {
-        return this.store.names();
+        return this.definitions.names();
     }
 
     /** Drops cached definitions so the next check reads the store. */
@@ -442,7 +470,7 @@ func userId(?authmod.AuthConfig auth, any user): string {
         let id = (user as dict<string, any>)["id"] ?? null;
         return id == null ? "" : "${id}";
     }
-    let id = auth == null ? authmod.defaultUserScopeExtractor(user) : ((auth as authmod.AuthConfig).userScopeExtractor)(user);
+    let id = auth == null ? authmod.defaultUserScopeExtractor(user) : async.call((auth as authmod.AuthConfig).userScopeExtractor, user);
     return id == null ? "" : "${id}";
 }
 
@@ -454,7 +482,7 @@ func userRoles(?authmod.AuthConfig auth, any user): list<string> {
         return stringList((user as dict<string, any>)["roles"] ?? []);
     }
     return stringList(
-        auth == null ? authmod.defaultRoleExtractor(user) : ((auth as authmod.AuthConfig).roleExtractor)(user)
+        auth == null ? authmod.defaultRoleExtractor(user) : async.call((auth as authmod.AuthConfig).roleExtractor, user)
     );
 }
 

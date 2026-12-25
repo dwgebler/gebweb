@@ -1,0 +1,307 @@
+/**
+ * @title Burst bans and traversal probes
+ * @summary The WAF's `ban.burst` bans a client that sends many near-certain
+ * attacks in a short time whatever the rules' action, for longer each time,
+ * and the abuse guard counts every request the WAF calls a traversal.
+ */
+import test;
+import async;
+import store;
+import gebweb;
+import gebweb.middleware as mw;
+import gebweb.waf as wafmod;
+
+const string ATTACK = "/a/../../Windows/error.aspx";
+const string XSS = "/?q=%3Cscript%3E";
+const dict<string, string> EMBEDDED = {"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"};
+
+@Controller("/")
+class BurstHome extends gebweb.Controller {
+    @Get("")
+    func home(): string {
+        return "ok";
+    }
+}
+
+/** A store whose every answer arrives late. */
+class LateBanStore implements gebweb.BanStore {
+    gebweb.MemoryBanStore inner = gebweb.MemoryBanStore();
+
+    async func offend(string key, string guard, string rule, int threshold, int windowMs, int banMs): ?dict<string, any> {
+        await async.sleep(1);
+        return this.inner.offend(key, guard, rule, threshold, windowMs, banMs);
+    }
+
+    async func ban(string key, dict<string, any> entry, int banMs): void {
+        await async.sleep(1);
+        this.inner.ban(key, entry, banMs);
+    }
+
+    async func get(string key): ?dict<string, any> {
+        await async.sleep(1);
+        return this.inner.get(key);
+    }
+
+    async func unban(string key): bool {
+        return this.inner.unban(key);
+    }
+
+    async func list(): list<dict<string, any>> {
+        return this.inner.list();
+    }
+
+    async func shared(): bool {
+        return false;
+    }
+}
+
+class WafBurstTest extends test.Test {
+    any clock = null;
+    list<string> lines = [];
+
+    func setUp(): void {
+        this.clock = store.Store();
+        this.clock.set("ms", 1000);
+        this.lines = [];
+    }
+
+    func advance(int seconds): void {
+        this.clock.incr("ms", seconds * 1000);
+    }
+
+    func now(): callable {
+        let clock = this.clock;
+        return func(): int { return clock.get("ms") as int; };
+    }
+
+    func appWith(dict<string, any> opts): gebweb.GebwebApp {
+        let app = gebweb.app([BurstHome]);
+        let lines = this.lines;
+        dict<string, any> all = {
+            "mode": "log",
+            "logger": func(string s): void {
+                lines.push(s);
+            },
+        };
+        gebweb.before(app, wafmod.wafWithClock({...all, ...opts}, this.now()));
+        return app;
+    }
+
+    func client(dict<string, any> opts, string ip = "203.0.113.9"): any {
+        return gebweb.TestClient(this.appWith(opts), {"clientIp": ip});
+    }
+
+    func statuses(any client, string path, int times): list<int> {
+        list<int> out = [];
+        for (i in 0..<times) {
+            out.push(client.get(path).status);
+        }
+        return out;
+    }
+
+    @test
+    func logModeNeverBansWithoutBurst(): void {
+        let c = this.client({"ban": {"threshold": 2, "banSeconds": 60}});
+        this.assertEquals([404, 404, 404, 404], this.statuses(c, ATTACK, 4));
+        this.assertEquals(200, c.get("/").status);
+    }
+
+    @test
+    func burstBansInLogMode(): void {
+        let c = this.client({"ban": {"burst": {"threshold": 3, "banSeconds": 60}}});
+        this.assertEquals([404, 404, 403, 403], this.statuses(c, ATTACK, 4));
+        this.assertEquals(403, c.get("/").status);
+        this.assertTrue(
+            this.lines.contains("[waf] ban ip=203.0.113.9 rule=pathTraversal burst=3 seconds=60")
+        );
+        this.advance(61);
+        this.assertEquals(200, c.get("/").status);
+    }
+
+    @test
+    func defaultsNeedTwentyMatchesInAMinute(): void {
+        let c = this.client({"ban": {"burst": {}}});
+        this.statuses(c, ATTACK, 19);
+        this.assertEquals(200, c.get("/").status);
+        this.advance(61);
+        this.statuses(c, ATTACK, 19);
+        this.assertEquals(200, c.get("/").status);
+        this.assertEquals(403, c.get(ATTACK).status);
+        this.advance(899);
+        this.assertEquals(403, c.get("/").status);
+        this.advance(2);
+        this.assertEquals(200, c.get("/").status);
+    }
+
+    @test
+    func contentRulesCountOnlyWhenListed(): void {
+        let byDefault = this.client({"ban": {"burst": {"threshold": 2, "banSeconds": 60}}});
+        this.assertEquals([200, 200, 200], this.statuses(byDefault, XSS, 3));
+        let listed = this.client({
+            "ban": {"burst": {"threshold": 2, "banSeconds": 60, "rules": ["xss"]}},
+        });
+        this.assertEquals([200, 403], this.statuses(listed, XSS, 2));
+    }
+
+    @test
+    func aRequestCountsOnceAndSkippedRulesDoNotCount(): void {
+        let twice = this.client({"ban": {"burst": {"threshold": 2, "banSeconds": 60}}});
+        this.assertEquals([404, 403], this.statuses(twice, "/a%01/../b%01", 2));
+        let skipped = this.client({
+            "protocol": {"encodedTraversal": false, "pathTraversal": false},
+            "ban": {"burst": {"threshold": 1, "banSeconds": 60}},
+        });
+        this.assertEquals([404, 404], this.statuses(skipped, ATTACK, 2));
+        let allowed = this.client({"allowIps": ["203.0.113.9"], "ban": {"burst": {"threshold": 1}}});
+        this.assertEquals([404, 404], this.statuses(allowed, ATTACK, 2));
+    }
+
+    @test
+    func countAndBlockActionsCountToo(): void {
+        for (action in ["count", "block"]) {
+            let c = this.client({
+                "mode": action,
+                "ban": {"burst": {"threshold": 2, "banSeconds": 60}},
+            });
+            this.statuses(c, ATTACK, 2);
+            this.assertEquals(403, c.get("/").status);
+        }
+    }
+
+    @test
+    func repeatOffendersAreBannedForLonger(): void {
+        let c = this.client({"ban": {"burst": {"threshold": 1, "banSeconds": [10, 100, 1000]}}});
+        for (seconds in [10, 100, 1000, 1000]) {
+            this.assertEquals(403, c.get(ATTACK).status);
+            this.advance((seconds as int) - 1);
+            this.assertEquals(403, c.get("/").status);
+            this.advance(2);
+            this.assertEquals(200, c.get("/").status);
+        }
+        this.advance(8 * 86400);
+        this.assertEquals(403, c.get(ATTACK).status);
+        this.advance(11);
+        this.assertEquals(200, c.get("/").status);
+    }
+
+    @test
+    func clientsAreCountedSeparately(): void {
+        let app = this.appWith({"ban": {"burst": {"threshold": 2, "banSeconds": 60}}});
+        let bad = gebweb.TestClient(app, {"clientIp": "203.0.113.9"});
+        let good = gebweb.TestClient(app, {"clientIp": "203.0.113.10"});
+        this.statuses(bad, ATTACK, 2);
+        this.assertEquals(403, bad.get("/").status);
+        this.assertEquals(200, good.get("/").status);
+    }
+
+    @test
+    func sharedRegistryRefusesInBothGuardsAndUnbanForgetsRepeats(): void {
+        let app = gebweb.app([BurstHome]);
+        gebweb.before(app, gebweb.abuseGuard({"bans": app}));
+        gebweb.before(
+            app,
+            gebweb.waf({
+                "mode": "log",
+                "bans": app,
+                "blocklist": gebweb.blocklist(app),
+                "logger": func(string s): void {},
+                "ban": {"burst": {"threshold": 1, "banSeconds": [60, 600], "rules": ["xss"]}},
+            })
+        );
+        let c = gebweb.TestClient(app, {"clientIp": "203.0.113.9"});
+        this.assertEquals(403, c.get(XSS).status);
+        let entry = gebweb.bans(app).list()[0];
+        this.assertEquals("waf", entry["guard"]);
+        this.assertEquals("xss", entry["rule"]);
+        this.assertEquals("burst", entry["reason"]);
+        this.assertEquals(1, entry["hits"]);
+        this.assertEquals(60, entry["expiresIn"]);
+        this.assertTrue(gebweb.blocklist(app).contains("203.0.113.9"));
+        this.assertTrue(gebweb.bans(app).unban("203.0.113.9"));
+        this.assertEquals(200, c.get("/").status);
+        c.get(XSS);
+        this.assertEquals(60, gebweb.bans(app).list()[0]["expiresIn"]);
+    }
+
+    @test
+    func burstsWorkWithAnAsyncBanStore(): void {
+        let registry = gebweb.BanRegistry(LateBanStore(), 0);
+        list<int> lengths = [];
+        for (i in 0..<6) {
+            lengths.push(registry.offendBurst("192.0.2.7", "nullByte", 2, 60, [60, 600]));
+        }
+        this.assertEquals([0, 60, 0, 600, 0, 600], lengths);
+        this.assertTrue(registry.isBanned("192.0.2.7"));
+    }
+
+    @test
+    func aLongerBlockBanIsKept(): void {
+        let c = this.client({
+            "mode": "block",
+            "ban": {
+                "threshold": 1,
+                "banSeconds": 500,
+                "burst": {"threshold": 1, "banSeconds": 10},
+            },
+        });
+        c.get(ATTACK);
+        this.advance(400);
+        this.assertEquals(403, c.get("/").status);
+    }
+
+    @test
+    func invalidBurstOptionsAreRejected(): void {
+        for (burst in [
+            5,
+            {"threshold": 0},
+            {"windowSeconds": 0},
+            {"banSeconds": 0},
+            {"banSeconds": []},
+            {"banSeconds": [60, "x"]},
+            {"banSeconds": [600, 60]},
+            {"rules": ["nope"]},
+            {"rules": []},
+            {"extra": 1},
+        ]) {
+            this.assertRejected({"burst": burst});
+        }
+        this.assertRejected({});
+        this.assertRejected({"threshold": 2, "burst": {}});
+        wafmod.validateWafOptions({"ban": {"burst": {"banSeconds": [60, 600]}}});
+    }
+
+    func assertRejected(dict<string, any> ban): void {
+        this.assertThrowsOf(
+            func(): void {
+                wafmod.validateWafOptions({"ban": ban});
+            },
+            ValueError
+        );
+    }
+
+    func guardStatus(string path, dict<string, string> headers): int {
+        let app = gebweb.app([BurstHome]);
+        gebweb.before(app, mw.abuseGuard({"threshold": 1, "banSeconds": 60}));
+        return gebweb.TestClient(app).request("GET", path, null, headers).status;
+    }
+
+    @test
+    func guardCountsWhatTheWafCallsATraversal(): void {
+        for (path in [ATTACK, "/a/..", "/a/%2e%2e", "/a/%2E.", "/a/..%2fb", "/a%2f..", "/a/..%5cb", "/a/%252e%252e", "/a/%25252e%25252e/b"]) {
+            this.assertEquals(403, this.guardStatus(path as string, {}));
+        }
+        for (path in ["/a/.../b", "/a/...", "/a/..b", "/a/b..", "/v1..2/x", "/a/..;/b"]) {
+            this.assertEquals(404, this.guardStatus(path as string, {}));
+        }
+    }
+
+    @test
+    func guardExemptsOnlyWhatABrowserCanEmbed(): void {
+        for (path in [ATTACK, "/a/..", "/a/%2e%2E", "/a/.%2e/b", "/a\\..\\b"]) {
+            this.assertEquals(403, this.guardStatus(path as string, EMBEDDED));
+        }
+        for (path in ["/.env", "/a/..%2fb", "/a/%252e%252e/b", "/a/..%5cb"]) {
+            this.assertEquals(404, this.guardStatus(path as string, EMBEDDED));
+        }
+    }
+}

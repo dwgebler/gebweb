@@ -491,7 +491,7 @@ func zeroDefault(dialect sqlDialect, col entityColumn) string {
 		return ""
 	}
 	if col.Kind == "json" {
-		if strings.HasPrefix(col.Type, "list<") || strings.HasSuffix(col.Type, "[]") {
+		if strings.HasPrefix(col.Type, "list<") || strings.HasPrefix(col.Type, "set<") || strings.HasSuffix(col.Type, "[]") {
 			return "'[]'"
 		}
 		return "'{}'"

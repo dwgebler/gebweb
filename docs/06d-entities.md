@@ -132,8 +132,8 @@ Writes use the `@Column` name or the field name in snake_case. Reads use the
 row mapper, so the class also maps rows from your own SQL. Write `@Column`
 bare, not as `@gebweb.Column`, because the mapper looks for that name.
 
-Fields hold the same types the mapper reads. A nested class, list or dict is
-stored as JSON text, a backed enum as its value, and a plain enum as its
+Fields hold the same types the mapper reads. A nested class, list, set or dict
+is stored as JSON text, a backed enum as its value, and a plain enum as its
 variant name.
 
 ## SqlRepository

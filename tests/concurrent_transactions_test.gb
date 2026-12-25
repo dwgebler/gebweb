@@ -1,0 +1,55 @@
+/**
+ * @title Concurrent transactional requests
+ * @summary `@Transactional` requests that arrive together wait for the pool's
+ * connections instead of failing.
+ */
+import async;
+import async.tasks as tasks;
+import db;
+import gebweb;
+import http;
+import test;
+
+@Controller("/orders")
+class OrderController extends gebweb.Controller {
+    gebweb.Database database;
+
+    func OrderController(gebweb.Database database) {
+        parent();
+        this.database = database;
+    }
+
+    @Post("")
+    @Transactional
+    func create(): gebweb.Response {
+        this.database.exec("insert into orders (item) values (?)", "tea");
+        await async.sleep(5);
+        return this.created({"item": "tea"}, "/orders");
+    }
+}
+
+class ConcurrentTransactionsTest extends test.Test {
+    @test
+    func requestsWaitForEachOthersTransactions(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        conn.exec("create table orders (item text not null)");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.addControllers(app, [OrderController]);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        try {
+            string url = "http://" + http.serverAddr(server) + "/orders";
+
+            let codes = tasks.map(
+                range(1, 12),
+                func(int n): int { return http.postJson(url, {}).status(); },
+                {"concurrency": 6}
+            );
+
+            this.assertEquals([201], codes.unique());
+            this.assertEquals(12, conn.queryOne("select count(*) as n from orders")["n"]);
+        } finally {
+            http.shutdown(server);
+        }
+    }
+}

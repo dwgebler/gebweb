@@ -37,6 +37,7 @@ module gebweb.mailing;
  *     gebweb.send(app, WelcomeMail(user.email, user.name));
  */
 
+import async;
 import async.sync as sync;
 import bytes;
 import crypt;
@@ -55,6 +56,19 @@ import reflect;
  *  template rendering. */
 export interface MailerContract {
     func deliver(string to, string subject, string htmlBody, string fromOverride): void;
+}
+
+/** MailerContract over an application's store or service: every method, `async` or not, has finished when the call returns. */
+export class AwaitedMailer implements MailerContract {
+    MailerContract inner;
+
+    func AwaitedMailer(MailerContract inner) {
+        this.inner = inner;
+    }
+
+    func deliver(string to, string subject, string htmlBody, string fromOverride): void {
+        async.call(this.inner.deliver, to, subject, htmlBody, fromOverride);
+    }
 }
 
 /**
@@ -345,7 +359,7 @@ func hostFromEndpoint(string url): string {
  *  Called from gebweb.send (sync path) and from the
  *  _gebweb_mailer_deliver job handler (async path). */
 export func deliverNow(MailerContract mailer, string to, string subject, string body, string fromOverride): void {
-    mailer.deliver(to, subject, body, fromOverride);
+    AwaitedMailer(mailer).deliver(to, subject, body, fromOverride);
 }
 
 /** Build the {to, subject, body, from} payload that flows through
@@ -356,13 +370,13 @@ export func renderPayload(any app, Mailable mail, callable renderView): dict<str
     if (mail.to.isEmpty()) {
         throw errors.new("RuntimeError", "mailer: Mailable.to is empty");
     }
-    string subject = mail.subject();
-    string template = mail.template();
+    string subject = async.call(mail.subject);
+    string template = async.call(mail.template);
     string body = "";
     if (!template.isEmpty()) {
-        body = renderView(template, mail.context()) as string;
+        body = renderView(template, async.call(mail.context)) as string;
     } else {
-        body = mail.html();
+        body = async.call(mail.html);
     }
     return {
         "to": mail.to,
@@ -383,7 +397,7 @@ export class MailerJobHandler {
         if (mailerRef == null) {
             throw errors.new("RuntimeError", "mailer: no mailer registered on app when delivering job");
         }
-        let m = mailerRef as MailerContract;
+        let m = AwaitedMailer(mailerRef as MailerContract);
         m.deliver(
             payload["to"] as string,
             payload["subject"] as string,

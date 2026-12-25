@@ -1,0 +1,69 @@
+/**
+ * @title Auth flows: flash messages on the built-in pages
+ * @summary A message queued by a redirect to a built-in auth page is shown
+ * there once, escaped, with errors announced as alerts.
+ */
+import test;
+import gebweb;
+import authflows_donor as donor;
+
+class NoticeController extends gebweb.Controller {
+    @Post("/notice")
+    func notice(gebweb.Request request, string text, string category = "success", string to = "/auth/login"): dict<string, any> {
+        return this.redirectWithFlash(request, to, category, text);
+    }
+}
+
+class AuthFlowsFlashTest extends test.Test {
+    donor.Harness h;
+    gebweb.TestClient browser;
+
+    func setUp(): void {
+        this.h = donor.Harness();
+        gebweb.addControllers(this.h.app, [NoticeController()]);
+        this.browser = gebweb.TestClient(this.h.app, {"cookieJar": true});
+    }
+
+    func tearDown(): void {
+        this.h.close();
+    }
+
+    func page(string path): string {
+        return this.browser.request("GET", path, null, {"Accept": "text/html"}).text();
+    }
+
+    @test
+    func theSignInPageShowsAMessageOnce(): void {
+        this.browser.post("/notice?text=Account%20created.", null);
+
+        string first = this.page("/auth/login");
+        string second = this.page("/auth/login");
+
+        this.assertContains(first, "<p role=\"status\">Account created.</p>");
+        this.assertFalse(second.contains("Account created."));
+    }
+
+    @test
+    func aMessageIsEscaped(): void {
+        this.browser.post(
+            "/notice?category=error&text=%3Cscript%3Ealert(1)%3C%2Fscript%3E%22'",
+            null
+        );
+
+        string html = this.page("/auth/login");
+
+        this.assertContains(html, "<p role=\"alert\">&lt;script&gt;alert(1)&lt;/script&gt;");
+        this.assertFalse(html.contains("<script"));
+    }
+
+    @test
+    func theOtherPagesShowMessagesToo(): void {
+        this.browser.post("/notice?text=One&to=/auth/password/forgot", null);
+        this.browser.post("/notice?text=Two&to=/auth/password/forgot", null);
+
+        string html = this.page("/auth/password/forgot");
+
+        this.assertContains(html, "<p role=\"status\">One</p><p role=\"status\">Two</p>");
+        this.assertFalse(this.page("/auth/login").contains("One"));
+    }
+}

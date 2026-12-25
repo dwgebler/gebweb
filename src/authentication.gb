@@ -1,4 +1,5 @@
 module gebweb.authentication;
+import async;
 import reflect;
 import gebweb.request as reqmod;
 import gebweb.jwt as jwtmod;
@@ -15,6 +16,9 @@ export class AuthResult {
             || (status != "authenticated" && user != null)) {
             throw ValueError("invalid authentication result");
         }
+        if (user instanceof Task) {
+            throw TypeError("gebweb: the authenticated user is a Task; wait for it before building the AuthResult");
+        }
         this.status = status;
         this.user = user;
         this.authenticator = authenticator;
@@ -24,6 +28,33 @@ export class AuthResult {
 export interface Authenticator {
     func name(): string;
     func authenticate(reqmod.Request request): AuthResult;
+}
+
+/** Authenticator over an application's store or service: every method, `async` or not, has finished when the call returns. */
+export class AwaitedAuthenticator implements Authenticator {
+    Authenticator inner;
+
+    func AwaitedAuthenticator(Authenticator inner) {
+        this.inner = inner;
+    }
+
+    func name(): string {
+        return async.call(this.inner.name) as string;
+    }
+
+    func authenticate(reqmod.Request request): AuthResult {
+        return async.call(this.inner.authenticate, request);
+    }
+}
+
+/** The response with the request's session ended, from a store whose `clear` may be `async`. */
+export func clearSession(any store, dict<string, any> response, dict<string, any> request): dict<string, any> {
+    return async.call(store.clear, response, request) as dict<string, any>;
+}
+
+/** The session `store` holds for the request, from a store whose `load` may be `async`. */
+export func loadSession(any store, dict<string, any> request): dict<string, any> {
+    return async.call(store.load, request) as dict<string, any>;
 }
 
 export class CallbackAuthenticator implements Authenticator {
@@ -45,7 +76,7 @@ export class CallbackAuthenticator implements Authenticator {
     }
 
     func authenticate(reqmod.Request request): AuthResult {
-        return (this.callback)(request) as AuthResult;
+        return async.call(this.callback, request) as AuthResult;
     }
 }
 
@@ -70,6 +101,25 @@ export func sessionCookieName(any store): string {
     return name instanceof string && !(name as string).isEmpty() ? name as string : "geb_sid";
 }
 
+/** OpenAPI schemes of the built-in authenticators, readable without building one. */
+export func jwtSchemes(): dict<string, any> {
+    return {"bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}};
+}
+
+export func apiKeySchemes(dict<string, any> opts = {}): dict<string, any> {
+    dict<string, any> schemes = {
+        "apiKeyAuth": {"type": "apiKey", "in": "header", "name": opts["header"] ?? "X-API-Key"},
+    };
+    if ((opts["bearer"] ?? false) as bool) {
+        schemes["bearerAuth"] = {"type": "http", "scheme": "bearer"};
+    }
+    return schemes;
+}
+
+export func cookieSchemes(string cookieName): dict<string, any> {
+    return {"cookieAuth": {"type": "apiKey", "in": "cookie", "name": cookieName}};
+}
+
 export func jwtAuthenticator(any key, callable resolveUser, dict<string, any> opts): Authenticator {
     if (!opts.contains("allowedAlgs") || (opts["allowedAlgs"] as list<string>).isEmpty()) {
         throw ValueError("jwtAuthenticator requires explicit allowedAlgs");
@@ -90,21 +140,21 @@ export func jwtAuthenticator(any key, callable resolveUser, dict<string, any> op
         if (claims == null) {
             return AuthResult("rejected");
         }
-        let user = resolveUser(claims as dict<string, any>);
+        let user = async.call(resolveUser, claims as dict<string, any>);
         return user == null ? AuthResult("rejected") : AuthResult("authenticated", user);
-    }, {"bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}});
+    }, jwtSchemes());
 }
 
 export func jwtAuthenticator(any key, hooks.JwtUserResolver resolver, dict<string, any> opts): Authenticator {
     return jwtAuthenticator(
         key,
-        func(dict<string, any> claims): ?any { return resolver.fromClaims(claims); },
+        func(dict<string, any> claims): ?any { return async.call(resolver.fromClaims, claims); },
         opts
     );
 }
 
 export func apiKeyAuthenticator(hooks.ApiKeyResolver resolver, dict<string, any> opts = {}): Authenticator {
-    return apiKeyAuthenticator(func(string key): ?any { return resolver.findByKey(key); }, opts);
+    return apiKeyAuthenticator(func(string key): ?any { return async.call(resolver.findByKey, key); }, opts);
 }
 
 export func apiKeyAuthenticator(callable resolveByKey, dict<string, any> opts = {}): Authenticator {
@@ -112,10 +162,6 @@ export func apiKeyAuthenticator(callable resolveByKey, dict<string, any> opts = 
     bool bearer = (opts["bearer"] ?? false) as bool;
     if (header.isEmpty()) {
         throw ValueError("API key header must not be empty");
-    }
-    dict<string, any> schemes = {"apiKeyAuth": {"type": "apiKey", "in": "header", "name": header}};
-    if (bearer) {
-        schemes["bearerAuth"] = {"type": "http", "scheme": "bearer"};
     }
     return CallbackAuthenticator("apiKey", func(reqmod.Request request): AuthResult {
         ?string raw = request.header(header);
@@ -131,9 +177,9 @@ export func apiKeyAuthenticator(callable resolveByKey, dict<string, any> opts = 
         if (raw == null || raw == "") {
             return AuthResult("rejected");
         }
-        let user = resolveByKey(raw as string);
+        let user = async.call(resolveByKey, raw as string);
         return user == null ? AuthResult("rejected") : AuthResult("authenticated", user);
-    }, schemes);
+    }, apiKeySchemes(opts));
 }
 
 export func sessionAuthenticator(any store, callable fromSession): Authenticator {
@@ -142,18 +188,18 @@ export func sessionAuthenticator(any store, callable fromSession): Authenticator
         if (request.cookie(cookieName) == null) {
             return AuthResult("absent");
         }
-        let data = store.load(request.toDict()) as dict<string, any>;
+        let data = loadSession(store, request.toDict());
         if (data.isEmpty()) {
             return AuthResult("rejected");
         }
-        let user = fromSession(data);
+        let user = async.call(fromSession, data);
         return user == null ? AuthResult("rejected") : AuthResult("authenticated", user);
-    }, {"cookieAuth": {"type": "apiKey", "in": "cookie", "name": cookieName}});
+    }, cookieSchemes(cookieName));
 }
 
 export func sessionAuthenticator(any store, hooks.SessionUserLoader loader): Authenticator {
     return sessionAuthenticator(
         store,
-        func(dict<string, any> session): ?any { return loader.load(session); }
+        func(dict<string, any> session): ?any { return async.call(loader.load, session); }
     );
 }

@@ -53,6 +53,7 @@ module gebweb.auth;
  *    matches the registered user class receives the resolved user.
  */
 
+import async;
 import reflect;
 import secrets;
 import http;
@@ -130,7 +131,7 @@ export func defaultUserScopeExtractor(any user): string {
 
 /** Key fragment that partitions per-user state (cache entries, idempotency records); "" means the user has no scope. */
 export func userScope(AuthConfig cfg, any user): string {
-    let scope = (cfg.userScopeExtractor)(user);
+    let scope = async.call(cfg.userScopeExtractor, user);
     if (scope == null) {
         return "";
     }
@@ -445,13 +446,13 @@ export func authenticate(AuthConfig cfg, reqmod.Request request): authentication
     if ((state["key"] ?? "") == cfg.cacheKey) {
         return state["result"] as authentication.AuthResult;
     }
-    let raw = (cfg.authenticator)(request);
+    let raw = async.call(cfg.authenticator, request);
     let result = raw instanceof authentication.AuthResult ? raw as authentication.AuthResult : (raw == null ? authentication.AuthResult("absent") : authentication.AuthResult("authenticated", raw));
     state["key"] = cfg.cacheKey;
     state["result"] = result;
     request["_user"] = result.user;
     if (cfg.observer != null) {
-        (cfg.observer as callable)(request, result);
+        async.call(cfg.observer as callable, request, result);
     }
     return result;
 }
@@ -466,7 +467,11 @@ export func failureResponse(?AuthConfig cfg, dict<string, any> request, errmod.H
         && (result as authentication.AuthResult).status != "authenticated") {
         let config = cfg as AuthConfig;
         if (config.failureHandler != null) {
-            let response = (config.failureHandler as callable)(reqmod.Request(request), result);
+            let response = async.call(
+                config.failureHandler as callable,
+                reqmod.Request(request),
+                result
+            );
             return response instanceof http.Response ? (response as http.Response).toDict() : response as dict<string, any>;
         }
         if (!config.loginPath.isEmpty() && reqmod.prefersHtml(request)) {

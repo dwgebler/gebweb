@@ -400,10 +400,10 @@ Panels record only what Gebweb itself does or calls during the request:
 
 - Database statements and HTTP calls are recorded for every call the
   request's own task makes through the `db` and `http` modules, including
-  Gebweb repositories, connections and HTTP clients. Calls made by `async`
-  functions and other tasks, by the asynchronous `http.Client` methods
-  (`getAsync`, `postAsync`, `requestAsync`), by `http.fetchAll` and
-  `http.fetchStream`, or by `http.listen` handlers are not recorded. The
+  Gebweb repositories, connections and HTTP clients. This includes the body of
+  an `async` action or middleware. Calls made by tasks the handler starts, by
+  the asynchronous `http.Client` methods (`getAsync`, `postAsync`,
+  `requestAsync`), by `http.fetchAll` and `http.fetchStream`, or by `http.listen` handlers are not recorded. The
   Geblang manual's observability reference lists, under "Call capture",
   which `db` and `http` calls are recorded.
 - Templates are recorded when they render through the app's view engine.

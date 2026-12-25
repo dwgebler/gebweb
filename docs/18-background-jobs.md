@@ -534,6 +534,30 @@ between scheduler and jobs. `runWorker` installs signal handlers only when
 neither `drainOnce` nor `maxJobs` is supplied. Finite test runs leave process
 signal handling alone. The CLI forwards termination signals to its child.
 
+`gebweb.shutdown` waits for every worker running in the process, whichever call
+started it, before it runs shutdown hooks and closes connections and the logger.
+A job, scheduled task or message handler still running when the drain part of the
+[shutdown budget](37-deployment.md#shutdown-and-drain) ends is reported as a
+problem and loses its connections. On SIGTERM `runWorker` uses that 10-second
+budget, so jobs get at most 7.5 seconds to finish. A job that never returns
+does not keep `runWorker` waiting: it returns when the shutdown is over.
+
+A job, scheduled task or message handler may call `gebweb.shutdown` itself: it
+waits for the other jobs, not for itself. The call returns after the shutdown
+hooks, and its result covers the phases up to there. Connections and the logger
+stay open until the handler has returned and its outcome is recorded: the job is
+completed or retried, the message acknowledged. The last tenth of the budget is
+kept for this; a handler that is still running when it ends loses its
+connections. A problem in this last step is logged, and the `runWorker`,
+`runMessageWorker`, `workerCli` or `gebweb.serve` call that was waiting for the
+shutdown throws a `RuntimeError`, so the process does not exit with 0.
+
+Call it on the handler's own task. A shutdown started in another task, through
+`await helper(app)` with an `async` helper, `async.run` or `tasks.map`, cannot
+tell which handler it belongs to: it waits for that handler until the drain time
+is over, reports a problem and closes the connections under it. To use an `async`
+helper, write `async.call(helper, app)`, which runs it on the handler's task.
+
 A claim carries a fresh token and a renewable lease. Heartbeats extend it while
 the handler is alive, including while cancellation is pending. After a crash,
 expired claims are recovered using their persisted attempt ceiling and delay;

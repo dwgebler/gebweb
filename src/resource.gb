@@ -39,6 +39,7 @@ module gebweb.resource;
  *   });
  */
 
+import async;
 import json;
 import reflect;
 import gebweb.authz as authz;
@@ -312,16 +313,16 @@ func listRoute(any app, ResourceInfo info, callable repoLookup, string path): di
     let reads = resourceReadGroups(info);
     let visible = visibleFieldNames(info);
     let handler = func(dict<string, any> request): dict<string, any> {
-        let repo = repoLookup();
+        let repo = AwaitedRepository(repoLookup());
         dict<string, string> query = binding.parseQueryString((request["query"] ?? "") as string);
         let filterDict = parseFilterQuery((request["query"] ?? "") as string);
         for (name in filterDict.keys()) {
             requireVisible(visible, name as string, "filter");
         }
-        bool filteredQuery = filterDict.length() > 0 && (repoHasMethod(repo, "findPage") || repoHasMethod(repo, "findBy"));
+        bool filteredQuery = filterDict.length() > 0 && (repo.has("findPage") || repo.has("findBy"));
         /* The repository count includes rows the policy hides, so it would leak their number. */
         bool policed = authz.hasPolicy(app, info.entityName, "view");
-        if (!filteredQuery && repoHasMethod(repo, "listCursor")) {
+        if (!filteredQuery && repo.has("listCursor")) {
             let cursor = repository.cursorFromQuery(query);
             requireVisible(visible, cursor.sort, "sort");
             let page = repo.listCursor(cursor);
@@ -335,9 +336,9 @@ func listRoute(any app, ResourceInfo info, callable repoLookup, string path): di
         requireVisible(visible, page.sort, "sort");
         list<any> items = [];
         ?int total = null;
-        if (filteredQuery && repoHasMethod(repo, "findPage")) {
+        if (filteredQuery && repo.has("findPage")) {
             items = (repo.findPage(filterDict, page)) as list<any>;
-            if (repoHasMethod(repo, "count")) {
+            if (repo.has("count")) {
                 total = repo.count(filterDict);
             }
         } else if (filteredQuery) {
@@ -347,7 +348,7 @@ func listRoute(any app, ResourceInfo info, callable repoLookup, string path): di
             items = page.offset < end ? matches.slice(page.offset, end) : [];
         } else {
             items = (repo.list(page)) as list<any>;
-            if (repoHasMethod(repo, "count")) {
+            if (repo.has("count")) {
                 total = repo.count();
             }
         }
@@ -395,16 +396,58 @@ func requireVisible(list<string> visible, string raw, string param): void {
     }
 }
 
-/* Repository capability probe: returns true when the repo instance
- * exposes a method by the given name. Used to opt into the
- * cursor/count/findBy extras without requiring them on the interface. */
-func repoHasMethod(any repo, string name): bool {
-    for (entry in deco.instanceMethodNames(repo)) {
-        if ((entry as string).lower() == name.lower()) {
-            return true;
-        }
+/* An application's repository with each call finished when it returns. Only find, list, save and delete are required; `has` probes for the rest. */
+class AwaitedRepository {
+    any inner;
+
+    func AwaitedRepository(any inner) {
+        this.inner = inner;
     }
-    return false;
+
+    func has(string name): bool {
+        for (entry in deco.instanceMethodNames(this.inner)) {
+            if ((entry as string).lower() == name.lower()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    func find(string id): any {
+        return async.call(this.inner.find, id);
+    }
+
+    func list(repository.Page page): list<any> {
+        return async.call(this.inner.list, page) as list<any>;
+    }
+
+    func save(any entity): any {
+        return async.call(this.inner.save, entity);
+    }
+
+    func delete(string id): void {
+        async.call(this.inner.delete, id);
+    }
+
+    func listCursor(repository.Cursor cursor): any {
+        return async.call(this.inner.listCursor, cursor);
+    }
+
+    func findPage(dict<string, string> filters, repository.Page page): list<any> {
+        return async.call(this.inner.findPage, filters, page) as list<any>;
+    }
+
+    func findBy(dict<string, string> filters): list<any> {
+        return async.call(this.inner.findBy, filters) as list<any>;
+    }
+
+    func count(): int {
+        return async.call(this.inner.count) as int;
+    }
+
+    func count(dict<string, string> filters): int {
+        return async.call(this.inner.count, filters) as int;
+    }
 }
 
 /* Parses `filter=field:value&filter=other:value` repeated query
@@ -436,7 +479,7 @@ func createRoute(any app, ResourceInfo info, callable repoLookup, validation.Ass
     let reads = resourceReadGroups(info);
     let writes = resourceWriteGroups(info);
     let handler = func(dict<string, any> request): dict<string, any> {
-        let repo = repoLookup();
+        let repo = AwaitedRepository(repoLookup());
         /* Build a blank entity and apply only the writable-group
          * fields from the request body. Untagged fields are still
          * accepted (default-permissive); fields tagged with groups
@@ -463,7 +506,7 @@ func readOneRoute(any app, ResourceInfo info, callable repoLookup, string path):
     let entityName = info.entityName;
     let reads = resourceReadGroups(info);
     let handler = func(dict<string, any> request): dict<string, any> {
-        let repo = repoLookup();
+        let repo = AwaitedRepository(repoLookup());
         string id = readIdParam(request);
         let entity = repo.find(id);
         if (entity == null) {
@@ -487,7 +530,7 @@ func replaceRoute(any app, ResourceInfo info, callable repoLookup, validation.As
     let reads = resourceReadGroups(info);
     let writes = resourceWriteGroups(info);
     let handler = func(dict<string, any> request): dict<string, any> {
-        let repo = repoLookup();
+        let repo = AwaitedRepository(repoLookup());
         string id = readIdParam(request);
         /* Authorize against the existing row when one is present (PUT may also
          * create); a missing row falls through to the upsert below. */
@@ -534,7 +577,7 @@ func patchRoute(any app, ResourceInfo info, callable repoLookup, validation.Asse
     let reads = resourceReadGroups(info);
     let writes = resourceWriteGroups(info);
     let handler = func(dict<string, any> request): dict<string, any> {
-        let repo = repoLookup();
+        let repo = AwaitedRepository(repoLookup());
         string id = readIdParam(request);
         let existing = repo.find(id);
         if (existing == null) {
@@ -562,7 +605,7 @@ func patchRoute(any app, ResourceInfo info, callable repoLookup, validation.Asse
 func deleteRoute(any app, ResourceInfo info, callable repoLookup, string path): dict<string, any> {
     let entityName = info.entityName;
     let handler = func(dict<string, any> request): dict<string, any> {
-        let repo = repoLookup();
+        let repo = AwaitedRepository(repoLookup());
         string id = readIdParam(request);
         /* Load the row to authorize the delete; skip when already absent. */
         let current = repo.find(id);

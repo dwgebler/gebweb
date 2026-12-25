@@ -962,7 +962,7 @@ io.println(client.get("/search?q=ordinary").status);
 ```
 
 Offences older than `windowSeconds` stop counting, and `log` and `count`
-matches do not add offences. Without `bans`, ban state belongs to this
+matches do not add offences; a [burst ban](#burst-bans) counts those too. Without `bans`, ban state belongs to this
 middleware instance and disappears on restart. IPv6 identities use a /64 ban
 key by default; a custom `keyFn` uses its returned key directly.
 
@@ -984,6 +984,60 @@ gebweb.cli(app, {"name": "support", "server": {"ipBlocklist": blocklist}});
 Keys that are not valid IPs/CIDRs cannot enter that blocklist. The server's
 blocklist operates before WAF middleware: a WAF allowlist cannot override an
 address already rejected by the server.
+
+### Burst bans
+
+A scanner can send hundreds of attacks while the WAF is in `log` mode, where
+nothing is refused. `burst` inside `ban` bans a client that matches near-certain
+rules many times in a short window, whatever action those rules have. It is off
+unless given:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import waf_app;
+
+let app = waf_app.build({
+    "mode": "log",
+    "ban": {"burst": {"threshold": 3, "banSeconds": [900, 3600, 86400]}},
+    "logger": func(string line): void {},
+});
+let client = gebweb.TestClient(app);
+for (i in 1..3) {
+    io.println(client.get("/a/..%2f..%2fetc").status);
+}
+io.println(client.get("/search?q=ordinary").status);
+```
+
+```text
+404
+404
+403
+403
+```
+
+- On a served app the HTTP server refuses single-encoded traversal such as
+  `/a/..%2fetc` with 400 before the WAF, so such requests never count; see
+  [how the path checks interact with the server](#protocol-checks).
+- A request counts once however many rules it matches. The defaults are 20
+  requests in 60 seconds.
+- By default only `pathTraversal`, `encodedTraversal`, `nullByte` and
+  `controlChars` count. `rules` replaces that list with any built-in or custom
+  rule names. Content rules such as `sqli` can match ordinary text, so watch
+  them in `log` mode before listing them.
+- `banSeconds` is one length or a list. With a list, each further burst uses
+  the next length and stays at the last; the default is 15 minutes, an hour,
+  then a day. A client counts as a repeat offender for the longest length plus
+  seven days, and `unban` clears its history.
+- The request that starts the ban gets 403 and the log line
+  `[waf] ban ip=203.0.113.9 rule=encodedTraversal burst=20 seconds=900`. The
+  registry entry has the reason `burst`.
+- Clients that share an address, such as an office network, are counted and
+  banned together. Keep the threshold above what a few people could cause.
+
+`burst` can be the only key in `ban`, or sit beside `threshold` and
+`banSeconds`; when one request would start both bans, the longer one applies.
 
 ### Manage bans
 
@@ -1121,7 +1175,8 @@ start where a path segment starts and end at a `/`, a `.` or the end of the
 path. `/.env`, `/app/.env`, `/.env.local` and `/wp-config.php.bak` are probes;
 `/.envelope` and `/docs/.env-guide` are not. The guard checks both the path and
 the path as the client sent it, decoded once, so `/static/..%2f.env` counts
-even though the server resolved it away. `match: "substring"` matches a probe
+even though the server resolved it away. Any `..` segment is a probe, also at the
+end of the path or behind several layers of encoding, as it is for the WAF. `match: "substring"` matches a probe
 anywhere in the path instead, as earlier releases did.
 
 By default a client is banned after 3 probes within 10 minutes, for an hour;
@@ -1138,6 +1193,8 @@ a third-party page that embeds a probe URL, such as
   a `Sec-Fetch-Dest` of `image`, `script`, `style`, `font`, `audio`, `video`,
   `track` or `embed`. The client sets those headers, so a scanner that sends
   both is not counted either.
+- A path sent with a plain `..` segment, or one written `%2e%2e`, always
+  counts, because browsers resolve those before sending a request.
 - A request with one of those destinations in any other mode, such as
   `cors`, or without `Sec-Fetch-Mode` counts, and so does a probe marked
   `Sec-Fetch-Site: cross-site` with any other destination.
@@ -1294,7 +1351,8 @@ the `waf` section.
 | `message` | `"forbidden"` | The 403 Problem Details `detail`. |
 | `logger` | Stdout; the app logger in a section or `useWaf` | `func(string line): void` receiving a formatted line for each `block` or `log` match, each check failure and each ban it starts; its errors are ignored. A field holding spaces, quotes, control or non-ASCII characters is quoted with those bytes written as `\xNN`, so a request cannot forge a log line. |
 | `onBlock` | None | `func(any request, dict<string, any> hit): void`, called on every match whatever its action. |
-| `ban` | None | `{"threshold": n, "banSeconds": s, "windowSeconds": w}`: ban after `n` blocked requests within `w` seconds (default 600). `threshold` and `banSeconds` are required; all three must be positive ints. |
+| `ban` | None | `{"threshold": n, "banSeconds": s, "windowSeconds": w}`: ban after `n` blocked requests within `w` seconds (default 600). `threshold` and `banSeconds` are required unless `burst` is the only key; all three must be positive ints. |
+| `ban.burst` | None | `{"threshold": 20, "windowSeconds": 60, "banSeconds": [900, 3600, 86400], "rules": [...]}`, every key optional: see [Burst bans](#burst-bans). |
 | `bans` | Private | The app, to keep bans in its [ban registry](#manage-bans) and refuse keys banned by other guards. |
 | `blocklist` | None | Optional shared `net.IpSet` to receive escalated bans. |
 | `keyFn` | `request.clientIp()` | Custom identity used by IP checks and bans; defaults group IPv6 bans by /64. |

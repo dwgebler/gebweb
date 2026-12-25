@@ -28,6 +28,7 @@ module gebweb.cache;
  * can override the store's coarser TTL.
  */
 
+import async;
 import bytes;
 import datetime;
 import gebweb.decorators as gwdec;
@@ -35,14 +36,49 @@ import gebweb.i18n as i18nmod;
 import store as storemod;
 import web;
 
+/* The registered store's methods, each finished when the call returns; tag methods exist only on stores that support tags. */
+class AwaitedCacheStore {
+    any inner;
+
+    func AwaitedCacheStore(any inner) {
+        this.inner = inner;
+    }
+
+    func get(string key): any {
+        return async.call(this.inner.get, key);
+    }
+
+    func set(string key, any value): void {
+        async.call(this.inner.set, key, value);
+    }
+
+    func delete(string key): void {
+        async.call(this.inner.delete, key);
+    }
+
+    func tagGen(string tag): int {
+        return async.call(this.inner.tagGen, tag) as int;
+    }
+
+    func bumpTag(string tag): int {
+        return async.call(this.inner.bumpTag, tag) as int;
+    }
+
+    func addTagKey(string tag, string key): void {
+        async.call(this.inner.addTagKey, tag, key);
+    }
+}
+
 /** Holds the cache store plus the tag state. When the store provides cross-process tags (`supportsTags()`), generations and the key index live in the shared store and invalidation is distributed; otherwise they live in a thread-safe per-app index (process-local). */
 export class CacheConfig {
     any store;
+    AwaitedCacheStore entries;
     storemod.Store tagIndex;
     bool sharedTags;
 
     func CacheConfig(any store) {
         this.store = store;
+        this.entries = AwaitedCacheStore(store);
         this.tagIndex = storemod.Store();
         this.sharedTags = storeSupportsTags(store);
     }
@@ -53,13 +89,13 @@ func storeSupportsTags(any store): bool {
     if (!gwdec.instanceMethodNames(store).contains("supportsTags")) {
         return false;
     }
-    return store.supportsTags() as bool;
+    return async.call(store.supportsTags) as bool;
 }
 
 /* Current generation of a tag: from the shared store when available, else the process-local index. */
 func currentTagGen(CacheConfig cfg, string tag): int {
     if (cfg.sharedTags) {
-        return cfg.store.tagGen(tag) as int;
+        return cfg.entries.tagGen(tag) as int;
     }
     let g = cfg.tagIndex.get("gebweb-taggen|" + tag);
     return (g != null) ? (g as int) : 0;
@@ -183,7 +219,7 @@ export func resolveTags(list<string> tags, dict<string, any> request): list<stri
 export func indexTags(CacheConfig cfg, list<string> tags, string key): void {
     for (tag in tags) {
         if (cfg.sharedTags) {
-            cfg.store.addTagKey(tag as string, key);
+            cfg.entries.addTagKey(tag as string, key);
             continue;
         }
         string indexKey = "gebweb-tag|" + (tag as string);
@@ -213,7 +249,7 @@ export func indexTags(CacheConfig cfg, list<string> tags, string key): void {
 /** Delete every cached response recorded under `tag`, then the index. */
 export func invalidateTag(CacheConfig cfg, string tag): int {
     if (cfg.sharedTags) {
-        return cfg.store.bumpTag(tag) as int;
+        return cfg.entries.bumpTag(tag) as int;
     }
     string indexKey = "gebweb-tag|" + tag;
     /* Advance the tag generation first (unconditionally, even when the index is empty): a response computed against the old generation - including one whose key was stored but not yet indexed - is then detected as stale on read, closing the store-before-index publication race. */
@@ -228,7 +264,7 @@ export func invalidateTag(CacheConfig cfg, string tag): int {
         if (cfg.tagIndex.compareAndSet(indexKey, existing, [])) {
             int dropped = 0;
             for (k in keys) {
-                cfg.store.delete(k as string);
+                cfg.entries.delete(k as string);
                 dropped = dropped + 1;
             }
             return dropped;
@@ -290,7 +326,7 @@ export func storeResponse(CacheConfig cfg, string key, int ttl, list<any> tags, 
     if (status < 200 || status >= 300 || isStreamed(response) || carriesVisitorState(request, response)) {
         return false;
     }
-    cfg.store.set(key, envelope(response, ttl, tagGens));
+    cfg.entries.set(key, envelope(response, ttl, tagGens));
     if (tags.length() > 0) {
         list<string> tagStrings = [];
         for (t in tags) {

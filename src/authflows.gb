@@ -34,6 +34,47 @@ export interface UserProvider {
     func markVerified(any user): void;
 }
 
+/** UserProvider over an application's store or service: every method, `async` or not, has finished when the call returns. */
+export class AwaitedUserProvider implements UserProvider {
+    UserProvider inner;
+
+    func AwaitedUserProvider(UserProvider inner) {
+        this.inner = inner;
+    }
+
+    func findByEmail(string email): ?any {
+        return async.call(this.inner.findByEmail, email);
+    }
+
+    func findById(string id): ?any {
+        return async.call(this.inner.findById, id);
+    }
+
+    func idOf(any user): string {
+        return async.call(this.inner.idOf, user);
+    }
+
+    func emailOf(any user): string {
+        return async.call(this.inner.emailOf, user);
+    }
+
+    func passwordHashOf(any user): string {
+        return async.call(this.inner.passwordHashOf, user);
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        async.call(this.inner.setPasswordHash, user, hash);
+    }
+
+    func isVerified(any user): bool {
+        return async.call(this.inner.isVerified, user);
+    }
+
+    func markVerified(any user): void {
+        async.call(this.inner.markVerified, user);
+    }
+}
+
 /** Outcome of a password sign-in: "ok", "two_factor", "invalid" or "locked". */
 export class LoginResult {
     string status;
@@ -317,7 +358,9 @@ func bumpEpoch(txmod.StoreConnection sql, string userId): void {
 /** The services behind the flows; reach them with `gebweb.authFlows(app)`. */
 export class AuthFlows {
     appmod.GebwebApp app;
+    /** The provider the flows were given; the flows themselves call `users`. */
     UserProvider provider;
+    AwaitedUserProvider users;
     ?db.Connection conn;
     any connectionSource;
     bool _installed;
@@ -378,6 +421,7 @@ export class AuthFlows {
         }
         this.app = app;
         this.provider = provider;
+        this.users = AwaitedUserProvider(provider);
         this.conn = conn instanceof db.Connection ? conn as db.Connection : null;
         this.connectionSource = conn;
         this._installed = false;
@@ -445,7 +489,7 @@ export class AuthFlows {
     }
 
     func now(): int {
-        return (this.clock)() as int;
+        return async.call(this.clock) as int;
     }
 
     /* ----- passwords ----- */
@@ -467,11 +511,11 @@ export class AuthFlows {
 
     /** Verifies the current password, then sets a new one and signs out other sessions; a wrong password counts toward the sign-in lockout. */
     func changePassword(any user, string current, string newPassword, string clientIp = ""): bool {
-        string account = this.accountKey(this.provider.emailOf(user));
+        string account = this.accountKey(this.users.emailOf(user));
         if (this.signInLockRemaining(user, clientIp) > 0) {
             return false;
         }
-        if (!crypt.passwordVerify(current, this.provider.passwordHashOf(user))) {
+        if (!crypt.passwordVerify(current, this.users.passwordHashOf(user))) {
             this.recordFailure(account, this.lockoutMaxFailures);
             if (!clientIp.isEmpty()) {
                 this.recordFailure(this.ipKey(clientIp), this.ipMaxFailures);
@@ -485,8 +529,8 @@ export class AuthFlows {
     }
 
     func setPassword(any user, string newPassword): void {
-        string id = this.provider.idOf(user);
-        this.provider.setPasswordHash(user, crypt.passwordHash(newPassword));
+        string id = this.users.idOf(user);
+        this.users.setPasswordHash(user, crypt.passwordHash(newPassword));
         this.revokeRememberTokens(id);
         this.invalidateSessions(id);
     }
@@ -517,7 +561,7 @@ export class AuthFlows {
     /** Seconds until the user's account, or this client address, may try a password again, or 0. */
     func signInLockRemaining(any user, string clientIp = ""): int {
         return this.withIpLock(
-            this.lockRemaining(this.accountKey(this.provider.emailOf(user))),
+            this.lockRemaining(this.accountKey(this.users.emailOf(user))),
             clientIp
         );
     }
@@ -581,8 +625,8 @@ export class AuthFlows {
 
     /** Clears the sign-in and two-factor lockouts of a user. */
     func unlock(any user): void {
-        this.clearThrottle(this.accountKey(this.provider.emailOf(user)));
-        this.clearThrottle(this.throttleKey("totp", this.provider.idOf(user)));
+        this.clearThrottle(this.accountKey(this.users.emailOf(user)));
+        this.clearThrottle(this.throttleKey("totp", this.users.idOf(user)));
     }
 
     /** Checks a password sign-in, counting failures per account and per client address. */
@@ -593,12 +637,12 @@ export class AuthFlows {
         if (locked > 0) {
             return LoginResult("locked", null, locked);
         }
-        let user = this.provider.findByEmail(email.trim());
+        let user = this.users.findByEmail(email.trim());
         bool ok = false;
         if (user == null) {
             crypt.passwordVerify(password, this._dummyHash);
         } else {
-            ok = crypt.passwordVerify(password, this.provider.passwordHashOf(user));
+            ok = crypt.passwordVerify(password, this.users.passwordHashOf(user));
         }
         if (!ok) {
             this.recordFailure(account, this.lockoutMaxFailures);
@@ -606,7 +650,7 @@ export class AuthFlows {
             return LoginResult("invalid");
         }
         this.clearThrottle(account);
-        if (this.hasTwoFactor(this.provider.idOf(user))) {
+        if (this.hasTwoFactor(this.users.idOf(user))) {
             return LoginResult("two_factor", user);
         }
         return LoginResult("ok", user);
@@ -639,7 +683,7 @@ export class AuthFlows {
         if (!(epoch instanceof int) || (epoch as int) != this.sessionEpoch(id as string)) {
             return null;
         }
-        return this.provider.findById(id as string);
+        return this.users.findById(id as string);
     }
 
     func requireSessionStore(): any {
@@ -675,7 +719,7 @@ export class AuthFlows {
 
     /** Signs the user in on `response`: a fresh session, plus a remember-me cookie when asked. */
     func completeLogin(dict<string, any> request, dict<string, any> response, any user, bool remember): dict<string, any> {
-        string id = this.provider.idOf(user);
+        string id = this.users.idOf(user);
         let out = this.startSession(request, response, this.sessionData(id), true);
         if (remember) {
             out = appendCookie(
@@ -698,7 +742,7 @@ export class AuthFlows {
             request,
             response,
             {
-                "authFlowsPendingUser": this.provider.idOf(user),
+                "authFlowsPendingUser": this.users.idOf(user),
                 "authFlowsPendingAt": this.now(),
                 "authFlowsPendingRemember": remember,
             },
@@ -712,17 +756,17 @@ export class AuthFlows {
         if (store == null) {
             return null;
         }
-        let data = store.load(request) as dict<string, any>;
+        let data = authentication.loadSession(store, request);
         let id = data[SESSION_PENDING] ?? null;
         let at = data[SESSION_PENDING_AT] ?? null;
         if (!(id instanceof string) || !(at instanceof int) || this.now() - (at as int) > this.pendingTtl) {
             return null;
         }
-        return this.provider.findById(id as string);
+        return this.users.findById(id as string);
     }
 
     func pendingRemember(dict<string, any> request): bool {
-        let data = this.requireSessionStore().load(request) as dict<string, any>;
+        let data = authentication.loadSession(this.requireSessionStore(), request);
         return (data[SESSION_PENDING_REMEMBER] ?? false) == true;
     }
 
@@ -735,7 +779,7 @@ export class AuthFlows {
         let out = response;
         let store = this.app.sessionStore;
         if (store != null) {
-            out = store.clear(out, request) as dict<string, any>;
+            out = authentication.clearSession(store, out, request);
             if (this.app.csrfConfig != null) {
                 out = csrfmod.rebindAfterSessionChange(
                     this.app.csrfConfig as csrfmod.CsrfConfig,
@@ -820,7 +864,7 @@ export class AuthFlows {
             });
             return null;
         }
-        let user = this.provider.findById(userId);
+        let user = this.users.findById(userId);
         if (user == null) {
             return null;
         }
@@ -869,7 +913,7 @@ export class AuthFlows {
     func authenticate(reqmod.Request request): authentication.AuthResult {
         let store = this.app.sessionStore;
         if (store != null && request.cookie(authentication.sessionCookieName(store)) != null) {
-            let data = store.load(request.toDict()) as dict<string, any>;
+            let data = authentication.loadSession(store, request.toDict());
             if (data.contains(SESSION_USER)) {
                 let user = this.userFromSession(data);
                 return user == null ? authentication.AuthResult("rejected") : authentication.AuthResult("authenticated", user);
@@ -894,7 +938,7 @@ export class AuthFlows {
         let flows = this;
         return authentication.CallbackAuthenticator("authFlows", func(reqmod.Request request): authentication.AuthResult {
             return flows.authenticate(request);
-        }, {"cookieAuth": {"type": "apiKey", "in": "cookie", "name": flows.sessionCookieName()}});
+        }, authentication.cookieSchemes(flows.sessionCookieName()));
     }
 
     func sessionCookieName(): string {
@@ -910,7 +954,7 @@ export class AuthFlows {
                 out = this.startSession(
                     request,
                     out,
-                    this.sessionData(this.provider.idOf(r["user"])),
+                    this.sessionData(this.users.idOf(r["user"])),
                     false
                 );
             }
@@ -944,18 +988,18 @@ export class AuthFlows {
         return appmod.signedUrl(
             this.app,
             "/auth/verify-email/{id}",
-            {"id": this.provider.idOf(user), "h": this.emailHash(this.provider.emailOf(user))},
+            {"id": this.users.idOf(user), "h": this.emailHash(this.users.emailOf(user))},
             this.verifyTtl
         );
     }
 
     /** Mails a verification link unless the address is already verified. */
     func sendVerification(any user): bool {
-        if (this.provider.isVerified(user)) {
+        if (this.users.isVerified(user)) {
             return false;
         }
         string url = this.verificationUrl(user);
-        string email = this.provider.emailOf(user);
+        string email = this.users.emailOf(user);
         string safe = encoding.htmlEscape(url);
         (this.sendMail)(
             AuthFlowMail(
@@ -972,15 +1016,15 @@ export class AuthFlows {
 
     /** Marks the user verified when `emailHash` still matches their address; call after checking the signature. */
     func verifyEmail(string userId, string emailHash): bool {
-        let user = this.provider.findById(userId);
+        let user = this.users.findById(userId);
         if (user == null) {
             return false;
         }
-        if (!secrets.constantTimeEqual(this.emailHash(this.provider.emailOf(user)), emailHash)) {
+        if (!secrets.constantTimeEqual(this.emailHash(this.users.emailOf(user)), emailHash)) {
             return false;
         }
-        if (!this.provider.isVerified(user)) {
-            this.provider.markVerified(user);
+        if (!this.users.isVerified(user)) {
+            this.users.markVerified(user);
         }
         return true;
     }
@@ -1031,11 +1075,11 @@ export class AuthFlows {
     }
 
     func _sendResetLink(string email): void {
-        let user = this.provider.findByEmail(email);
+        let user = this.users.findByEmail(email);
         if (user == null) {
             return;
         }
-        string id = this.provider.idOf(user);
+        string id = this.users.idOf(user);
         this.sql().durable(func(txmod.StoreConnection sql): void {
             sql.exec("DELETE FROM gebweb_auth_tokens WHERE user_id = ? AND purpose = 'reset'", id);
         });
@@ -1046,7 +1090,7 @@ export class AuthFlows {
             {"token": token},
             this.resetTtl
         );
-        string address = this.provider.emailOf(user);
+        string address = this.users.emailOf(user);
         string safe = encoding.htmlEscape(url);
         try {
             (this.sendMail)(
@@ -1098,7 +1142,7 @@ export class AuthFlows {
         if ((spent["rowsAffected"] as int) != 1) {
             return false;
         }
-        let user = this.provider.findById(row["user_id"] as string);
+        let user = this.users.findById(row["user_id"] as string);
         if (user == null) {
             return false;
         }
@@ -1132,7 +1176,7 @@ export class AuthFlows {
 
     /** Starts enrolment: a new secret and its otpauth URI; confirm it with a first code. */
     func beginTotpEnrollment(any user): dict<string, any> {
-        string id = this.provider.idOf(user);
+        string id = this.users.idOf(user);
         if (this.hasTwoFactor(id)) {
             throw ValueError("two-factor authentication is already enabled");
         }
@@ -1146,7 +1190,7 @@ export class AuthFlows {
         );
         return {
             "secret": secret,
-            "uri": totpUri(secret, this.issuer, this.provider.emailOf(user), this.totp),
+            "uri": totpUri(secret, this.issuer, this.users.emailOf(user), this.totp),
         };
     }
 
@@ -1192,7 +1236,7 @@ export class AuthFlows {
 
     /** Confirms enrolment with a first code; returns the recovery codes, or null for a wrong code. */
     func confirmTotpEnrollment(any user, string code, string clientIp = ""): ?list<string> {
-        string id = this.provider.idOf(user);
+        string id = this.users.idOf(user);
         if (!this.checkSecondFactor(user, clientIp, func(): bool { return this.matchTotp(id, code, false) >= 0; })) {
             return null;
         }
@@ -1202,7 +1246,7 @@ export class AuthFlows {
 
     /** Checks a TOTP code or an unused recovery code for a second-factor sign-in. */
     func verifySecondFactor(any user, string code, string clientIp = ""): bool {
-        string id = this.provider.idOf(user);
+        string id = this.users.idOf(user);
         return this.checkSecondFactor(user, clientIp, func(): bool {
             return this.matchTotp(id, code, true) >= 0 || this.useRecoveryCode(id, code);
         });
@@ -1210,7 +1254,7 @@ export class AuthFlows {
 
     /* Wrong codes count per user and per client address, like wrong passwords. */
     func checkSecondFactor(any user, string clientIp, callable check): bool {
-        string key = this.throttleKey("totp", this.provider.idOf(user));
+        string key = this.throttleKey("totp", this.users.idOf(user));
         if (this.twoFactorLockRemaining(user, clientIp) > 0) {
             return false;
         }
@@ -1229,7 +1273,7 @@ export class AuthFlows {
     /** Seconds until second-factor attempts are allowed again for the user, or this client address, or 0. */
     func twoFactorLockRemaining(any user, string clientIp = ""): int {
         return this.withIpLock(
-            this.lockRemaining(this.throttleKey("totp", this.provider.idOf(user))),
+            this.lockRemaining(this.throttleKey("totp", this.users.idOf(user))),
             clientIp
         );
     }
@@ -1239,7 +1283,7 @@ export class AuthFlows {
         if (!this.verifySecondFactor(user, code, clientIp)) {
             return false;
         }
-        string id = this.provider.idOf(user);
+        string id = this.users.idOf(user);
         this.sql().exec("DELETE FROM gebweb_auth_totp WHERE user_id = ?", id);
         this.sql().exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ?", id);
         return true;
@@ -1272,7 +1316,7 @@ export class AuthFlows {
 
     /** Replaces the user's recovery codes after checking a current TOTP code. */
     func regenerateRecoveryCodes(any user, string code, string clientIp = ""): ?list<string> {
-        string id = this.provider.idOf(user);
+        string id = this.users.idOf(user);
         if (!this.hasTwoFactor(id)) {
             return null;
         }
@@ -1284,7 +1328,7 @@ export class AuthFlows {
 
     /** How many unused recovery codes the user has. */
     func recoveryCodesRemaining(any user): int {
-        return this.sql().query("SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?", this.provider.idOf(user)).all().length();
+        return this.sql().query("SELECT code_hash FROM gebweb_auth_recovery_codes WHERE user_id = ?", this.users.idOf(user)).all().length();
     }
 
     func useRecoveryCode(string userId, string code): bool {

@@ -228,8 +228,12 @@ transactional work in the handler and stream from committed data.
 
 ## Concurrency
 
-The transaction belongs to the task handling the request. A task started with
-`async` inside the handler does not join it. Each open request transaction
+The transaction belongs to the task handling the request. An `async` action or
+middleware runs in that task and uses the transaction like any other. A task the
+handler starts itself, with `async.run` or by calling an `async` method, does
+not join it: do the writes that must commit together in the action's own body.
+To call an `async` method inside the transaction, use
+`async.call(this.save, order)`. Each open request transaction
 holds one pooled connection until it commits or rolls back, so size
 `maxOpenConns` for the number of concurrent transactional requests (see
 [Database connections and concurrency](06b-database-connections.md)).

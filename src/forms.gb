@@ -9,6 +9,8 @@
  * For JSON callers (Accept: application/json), the existing 422
  * Problem-Details response is returned unchanged.
  */
+import async;
+import gebweb.authentication as authentication;
 import gebweb.errors as gerrors;
 import gebweb.binding as binding;
 import gebweb.request as reqmod;
@@ -46,9 +48,9 @@ export func sessionCookieOptions(dict<string, any> request, dict<string, any> ov
  */
 export func saveSession(any store, dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request): dict<string, any> {
     if (reflect.parameters(reflect.method(store, "save")).length() >= 4) {
-        return store.save(response, data, options, request) as dict<string, any>;
+        return async.call(store.save, response, data, options, request) as dict<string, any>;
     }
-    return store.save(response, data, options) as dict<string, any>;
+    return async.call(store.save, response, data, options) as dict<string, any>;
 }
 
 /** Save session data under a new session id, deleting the request's record; for identity changes. */
@@ -95,7 +97,7 @@ export func withErrors(any sessionStore, dict<string, any> response, dict<string
  * Returns an empty dict when nothing is queued.
  */
 export func currentOldInput(any sessionStore, dict<string, any> request): dict<string, any> {
-    let data = sessionStore.load(request) as dict<string, any>;
+    let data = authentication.loadSession(sessionStore, request);
     if (data.contains(OLD_INPUT_KEY)) {
         return data[OLD_INPUT_KEY] as dict<string, any>;
     }
@@ -106,7 +108,7 @@ export func currentOldInput(any sessionStore, dict<string, any> request): dict<s
  * Read the queued errors dict from the current session.
  */
 export func currentErrors(any sessionStore, dict<string, any> request): dict<string, list<string>> {
-    let data = sessionStore.load(request) as dict<string, any>;
+    let data = authentication.loadSession(sessionStore, request);
     if (data.contains(ERRORS_KEY)) {
         return data[ERRORS_KEY] as dict<string, list<string>>;
     }
@@ -165,7 +167,7 @@ export func sessionDataForResponse(any sessionStore, dict<string, any> response,
     }
     headers["Cookie"] = pairs.join("; ");
     updated["headers"] = headers;
-    return sessionStore.load(updated) as dict<string, any>;
+    return authentication.loadSession(sessionStore, updated);
 }
 
 /**
@@ -196,7 +198,7 @@ export func formRehydration(callable sessionLookup, ?callable optionsLookup = nu
             "headers": {"Location": target, "Content-Type": "text/plain"},
             "body": "",
         };
-        let data = store.load(request) as dict<string, any>;
+        let data = authentication.loadSession(store, request);
         /* Anonymous submissions must not mint a session record sized by the request body. */
         if (!data.isEmpty()) {
             try {

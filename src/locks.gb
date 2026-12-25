@@ -4,6 +4,7 @@ module gebweb.locks;
  * @title gebweb.locks
  * @summary Distributed locks: owner-token leases in a database table, Redis or process memory.
  */
+import async;
 import async.sync as sync;
 import db;
 import secrets;
@@ -22,6 +23,27 @@ export interface LockStore {
     func extend(string key, string token, int ttlMs): bool;
 }
 
+/** LockStore over an application's store or service: every method, `async` or not, has finished when the call returns. */
+export class AwaitedLockStore implements LockStore {
+    LockStore inner;
+
+    func AwaitedLockStore(LockStore inner) {
+        this.inner = inner;
+    }
+
+    func acquire(string key, string token, int ttlMs): bool {
+        return async.call(this.inner.acquire, key, token, ttlMs);
+    }
+
+    func release(string key, string token): bool {
+        return async.call(this.inner.release, key, token);
+    }
+
+    func extend(string key, string token, int ttlMs): bool {
+        return async.call(this.inner.extend, key, token, ttlMs);
+    }
+}
+
 /** Raised by withLock when the lock stays held by someone else. */
 export class LockUnavailableError extends RuntimeError {
     string key;
@@ -37,26 +59,29 @@ export class Lock {
     string key;
     string token;
     LockStore store;
+    AwaitedLockStore leaseStore;
 
     func Lock(string key, string token, LockStore store) {
         this.key = key;
         this.token = token;
         this.store = store;
+        this.leaseStore = AwaitedLockStore(store);
     }
 
     /** Releases the lock; false when it had already expired or been released. */
     func release(): bool {
-        return this.store.release(this.key, this.token);
+        return this.leaseStore.release(this.key, this.token);
     }
 
     /** Sets the lock to expire `ttlSeconds` from now; false when it is no longer held. */
     func extend(int ttlSeconds): bool {
-        return this.store.extend(this.key, this.token, ttlMillis(ttlSeconds));
+        return this.leaseStore.extend(this.key, this.token, ttlMillis(ttlSeconds));
     }
 }
 
 export class Locks {
     LockStore store;
+    AwaitedLockStore leaseStore;
     int pollMs;
 
     func Locks(LockStore store, int pollMs = 100) {
@@ -64,6 +89,7 @@ export class Locks {
             throw ValueError("gebweb locks: pollMs must be positive");
         }
         this.store = store;
+        this.leaseStore = AwaitedLockStore(store);
         this.pollMs = pollMs;
     }
 
@@ -71,7 +97,7 @@ export class Locks {
     func acquire(string key, int ttlSeconds): ?Lock {
         checkKey(key);
         string token = secrets.randomHex(16);
-        if (this.store.acquire(key, token, ttlMillis(ttlSeconds))) {
+        if (this.leaseStore.acquire(key, token, ttlMillis(ttlSeconds))) {
             return Lock(key, token, this.store);
         }
         return null;
@@ -93,7 +119,7 @@ export class Locks {
         }
         let held = lock as Lock;
         try {
-            return fn();
+            return async.call(fn);
         } finally {
             held.release();
         }

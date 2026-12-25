@@ -40,6 +40,7 @@ export interface ResponseMiddleware {
     func handle(reqmod.Request request, http.Response response): http.Response;
 }
 
+import async;
 import compress as compressmod;
 import http;
 import json;
@@ -506,8 +507,8 @@ export func rateLimitWithClock(dict<string, any> opts, callable clock): callable
     int sweepEvery = 1024;
     let sweepCounter = store.Store();
     return func(any request): ?http.Response {
-        string key = keyFn(request);
-        int now = clock() as int;
+        string key = async.call(keyFn, request);
+        int now = async.call(clock) as int;
         if (staleAfterMs > 0 && sweepCounter.incr("n") % sweepEvery == 0) {
             sweepStaleBuckets(buckets, now, staleAfterMs);
         }
@@ -705,7 +706,7 @@ export func abuseGuardWithClock(dict<string, any> opts, callable clock): callabl
     registry.attach(blocklist);
 
     return func(any request): ?http.Response {
-        string id = keyFn(request);
+        string id = async.call(keyFn, request);
         if (id.isEmpty() || allow.contains(id) || allowKeys.contains(id)) {
             return null;
         }
@@ -715,7 +716,7 @@ export func abuseGuardWithClock(dict<string, any> opts, callable clock): callabl
             return abuseForbidden(message);
         }
 
-        if (!isProbe(request, badPaths, bySegment) || isSubresourceLoad(request)) {
+        if (!isProbe(request, badPaths, bySegment) || (isSubresourceLoad(request) && !sendsDotSegment(request))) {
             return null;
         }
 
@@ -735,7 +736,7 @@ export func abuseGuardWithClock(dict<string, any> opts, callable clock): callabl
                 );
             }
             if (onBan != null) {
-                (onBan as callable)(key);
+                async.call(onBan as callable, key);
             }
             rejection.reject(request, "abuseGuard", "ban_started", 403);
             return abuseForbidden(message);
@@ -744,9 +745,17 @@ export func abuseGuardWithClock(dict<string, any> opts, callable clock): callabl
     };
 }
 
+/* Browsers resolve these before sending, so no page can make a visitor request one. */
+func sendsDotSegment(any request): bool {
+    return wafmod.hasDotSegment(wafmod.requestRawPath(request, "").lower().replace("%2e", "."));
+}
+
 func isProbe(any request, list<string> badPaths, bool bySegment): bool {
     string path = request.path();
     string raw = wafmod.decodePathOnce(wafmod.requestRawPath(request, path)).replace("\\", "/").lower();
+    if ((raw.contains("..") && wafmod.hasDotSegment(raw)) || ((path.contains("..") || path.contains("%")) && wafmod.pathTraverses(path))) {
+        return true;
+    }
     path = path.lower();
     for (pat in badPaths) {
         string p = pat as string;
@@ -878,7 +887,7 @@ export func wrapRouteRateLimitWithClock(callable adapter, int perSecond, int bur
         string key = wafmod.networkKey(
             (request["clientIp"] ?? (request["remoteAddr"] ?? "")) as string
         );
-        int now = clock() as int;
+        int now = async.call(clock) as int;
         if (staleAfterMs > 0 && sweepCounter.incr("n") % sweepEvery == 0) {
             sweepStaleBuckets(buckets, now, staleAfterMs);
         }
@@ -903,7 +912,7 @@ export func wrapRoutePolicyLimitWithClock(callable adapter, callable policy, cal
     let buckets = store.Store();
     let sweepCounter = store.Store();
     return func(dict<string, any> request): dict<string, any> {
-        let current = policy();
+        let current = async.call(policy);
         if (current == null) {
             return adapter(request) as dict<string, any>;
         }
@@ -913,7 +922,7 @@ export func wrapRoutePolicyLimitWithClock(callable adapter, callable policy, cal
         string key = wafmod.networkKey(
             (request["clientIp"] ?? (request["remoteAddr"] ?? "")) as string
         );
-        int now = clock() as int;
+        int now = async.call(clock) as int;
         if (sweepCounter.incr("n") % 1024 == 0) {
             sweepStaleBuckets(buckets, now, windowMs + 2000);
         }

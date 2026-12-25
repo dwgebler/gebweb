@@ -297,6 +297,11 @@ them.
 | `POST /auth/two-factor/recovery-codes` | Replaces the recovery codes after a current TOTP `code`. |
 | `POST /auth/two-factor/disable` | Turns two-factor off after a current code or recovery code. |
 
+The built-in pages show waiting [flash messages](24-flash.md), escaped, so a
+redirect to `/auth/login` can say why it happened:
+`this.redirectWithFlash(request, "/auth/login", "success", "Account created.")`.
+Your own page templates read them from `flashes`, as in any view.
+
 A request whose `Accept` header prefers `text/html` gets HTML: forms, re-rendered
 forms with an error, and 303 redirects after a successful sign-in or sign-out.
 Other requests get JSON, with Problem Details for failures. Typical failures

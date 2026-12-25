@@ -186,6 +186,8 @@ Manual: [entities](https://geblang.com/gebweb/docs/entities.html),
 A response status below 400 commits after the handler returns; 400 or above,
 or any exception, rolls back. Only statements through `gebweb.Database` (and
 `SqlRepository`, framework stores and `gebweb.enqueue`) join it.
+An `async` action runs in the request and joins the transaction; a task it
+starts itself does not. `async.call(fn, ...)` runs an `async` method inside it.
 
 <!-- doctest:run -->
 ```gb

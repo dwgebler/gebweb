@@ -1218,9 +1218,11 @@ class AccountsTest extends test.Test {
         let account = {"email": "ada@example.com", "password": "correct horse battery"};
 
         let signup = this.submit("/signup", account);
+        let signInPage = this.browser.get("/auth/login").text();
         let login = this.submit("/auth/login", account);
 
         this.assertEquals(303, signup);
+        this.assertContains(signInPage, "Account created.");
         this.assertEquals(303, login);
         this.assertContains(this.browser.get("/account").text(), "Signed in as ada@example.com");
     }

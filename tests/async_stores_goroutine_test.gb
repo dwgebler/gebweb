@@ -1,0 +1,199 @@
+/**
+ * @title Async stores run on the caller's goroutine
+ * @summary Request transactions and scopes belong to a goroutine, so async
+ * methods of a session, cache or idempotency store and of a broker handle
+ * must run on the one that called Gebweb.
+ */
+import async;
+import io;
+import store;
+import sys;
+import test;
+import web.session as session;
+import gebweb;
+
+list<string> SEEN = [];
+
+func seen(string name): void {
+    SEEN.push(name + "@" + (sys.goroutineId() as string));
+}
+
+class AsyncSessions {
+    session.MemorySessionStore inner = session.memorySessionStore();
+    string cookieName = "geb_sid";
+    ?gebweb.Database database = null;
+
+    func note(string name): void {
+        seen(name);
+        if (this.database != null) {
+            this.database.exec("insert into audit (tx) values (?)", this.database.inTransaction());
+        }
+    }
+
+    async func load(dict<string, any> request): dict<string, any> {
+        seen("load");
+        await async.sleep(1);
+        return this.inner.load(request);
+    }
+
+    async func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        this.note("save");
+        await async.sleep(1);
+        return this.inner.save(response, data, options, request);
+    }
+
+    async func clear(dict<string, any> response, dict<string, any> request): dict<string, any> {
+        this.note("clear");
+        await async.sleep(1);
+        return this.inner.clear(response, request);
+    }
+}
+
+class DerivedSessions extends AsyncSessions {}
+
+class AsyncEntries {
+    store.Store data = store.Store();
+
+    async func get(string key): any {
+        seen("get");
+        await async.sleep(1);
+        return this.data.get(key);
+    }
+
+    async func set(string key, any value, int ttl = 0): void {
+        seen("set");
+        await async.sleep(1);
+        this.data.set(key, value);
+    }
+
+    async func putIfAbsent(string key, any value, int ttl = 0): bool {
+        seen("putIfAbsent");
+        await async.sleep(1);
+        return this.data.compareAndSet(key, null, value);
+    }
+
+    async func delete(string key): void {
+        seen("delete");
+        await async.sleep(1);
+        this.data.delete(key);
+    }
+}
+
+class AsyncQueue {
+    list<any> sent = [];
+
+    async func publish(any body): void {
+        seen("publish");
+        await async.sleep(1);
+        this.sent.push(body);
+    }
+}
+
+@Controller("")
+class Orders extends gebweb.Controller {
+    gebweb.GebwebApp app;
+    gebweb.Database database;
+
+    func Orders(gebweb.GebwebApp app, gebweb.Database database) {
+        parent();
+        this.app = app;
+        this.database = database;
+    }
+
+    @Post("/orders")
+    @Transactional
+    func place(gebweb.Request request): dict<string, any> {
+        this.database.exec("insert into orders (item) values (?)", "book");
+        return gebweb.flash(this.app, request.toDict(), gebweb.html("placed"), "info", "Placed");
+    }
+
+    @Post("/refused")
+    @Transactional
+    func refuse(gebweb.Request request): dict<string, any> {
+        gebweb.flash(this.app, request.toDict(), gebweb.html("no"), "info", "Lost");
+        throw RuntimeError("refused");
+    }
+}
+
+@Controller("")
+class Shop extends gebweb.Controller {
+    @Get("/cached")
+    @Cache(ttl: 60)
+    func cached(): dict<string, any> {
+        return {"ok": true};
+    }
+
+    @Post("/pay")
+    @Idempotent
+    func pay(): dict<string, any> {
+        return {"paid": true};
+    }
+}
+
+class AsyncStoresGoroutineTest extends test.Test {
+    func setUp(): void {
+        SEEN.clear();
+    }
+
+    func here(list<string> names): void {
+        string id = sys.goroutineId() as string;
+        this.assertEquals(names.map(func(string n): string { return n + "@" + id; }), SEEN);
+    }
+
+    @test
+    func sessionHelpersRunEveryMethodHere(): void {
+        for (sessions in [AsyncSessions(), DerivedSessions()]) {
+            SEEN.clear();
+            session.regenerate(sessions, gebweb.html("x"), {"a": 1}, {}, {"headers": {}});
+            session.flashes(sessions, {"headers": {}});
+            session.withFlash(sessions, gebweb.html("x"), {"headers": {}}, "info", "m", {});
+            session.clearFlashes(sessions, gebweb.html("x"), {"headers": {}}, {});
+            this.here(["clear", "save", "load", "load", "save", "load", "save"]);
+        }
+    }
+
+    @test
+    func aSessionStoreJoinsTheRequestTransaction(): void {
+        let app = gebweb.app([Orders]);
+        string dir = io.tempDir("gw-async-stores-");
+        io.writeText(dir + "/services.yaml", "database:\n  url: \"sqlite:${dir}/app.db\"\n");
+        gebweb.loadConfig(app, dir + "/services.yaml");
+        defer gebweb.shutdown(app);
+        let database = gebweb.resolve(app, gebweb.Database) as gebweb.Database;
+        database.exec("create table orders (item text)");
+        database.exec("create table audit (tx integer)");
+        let sessions = DerivedSessions();
+        sessions.database = database;
+        gebweb.useSession(app, sessions);
+        let client = gebweb.TestClient(app);
+
+        this.assertEquals(200, client.post("/orders", {}).status);
+        this.assertEquals([{"tx": 1}], database.query("select tx from audit").all());
+
+        this.assertThrows(func(): void {
+            client.post("/refused", {});
+        });
+        this.assertEquals(1, database.queryOne("select count(*) as n from audit")["n"]);
+    }
+
+    @test
+    func cacheIdempotencyAndBrokerCallsRunHere(): void {
+        let app = gebweb.app([Shop]);
+        gebweb.useCacheStore(app, AsyncEntries());
+        gebweb.useIdempotencyStore(app, AsyncEntries());
+        let queue = AsyncQueue();
+        gebweb.useMessageQueue(app, "mail", queue);
+        let client = gebweb.TestClient(app);
+
+        client.get("/cached");
+        this.assertEquals(200, client.get("/cached").status);
+        client.request("POST", "/pay", {}, {"Idempotency-Key": "k1"});
+        client.request("POST", "/pay", {}, {"Idempotency-Key": "k1"});
+        gebweb.publishMessage(app, "mail", {"n": 1});
+
+        this.assertEquals([{"n": 1}], queue.sent);
+        this.assertTrue(SEEN.length() >= 7);
+        string id = "@" + (sys.goroutineId() as string);
+        this.assertEquals([], SEEN.filter(func(string s): bool { return !s.endsWith(id); }));
+    }
+}

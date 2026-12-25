@@ -5,11 +5,13 @@
  * processes.
  */
 import test;
+import async;
 import io;
 import net;
 import secrets;
 import sys;
 import gebweb;
+import gebweb.bans as bans;
 
 class BanStoreContract {
     test.Test t;
@@ -82,6 +84,58 @@ class BanStoreTest extends test.Test {
         string prefix = "gbtest:bans:" + secrets.randomHex(4) + ":";
 
         BanStoreContract(this, gebweb.RedisBanStore({"address": redisAddr(), "prefix": prefix})).run();
+    }
+
+    func assertBurstsEscalate(gebweb.BanStore store): void {
+        let registry = gebweb.BanRegistry(store, 0);
+        list<int> lengths = [];
+        for (i in 0..<8) {
+            lengths.push(registry.offendBurst("192.0.2.7", "nullByte", 2, 60, [60, 600, 6000]));
+        }
+        let entry = registry.get("192.0.2.7") as dict<string, any>;
+        registry.unban("192.0.2.7");
+        registry.offendBurst("192.0.2.7", "nullByte", 2, 60, [60, 600, 6000]);
+        int afterUnban = registry.offendBurst("192.0.2.7", "nullByte", 2, 60, [60, 600, 6000]);
+        int listed = registry.list().length();
+        registry.unban("192.0.2.7");
+
+        this.assertEquals([0, 60, 0, 600, 0, 6000, 0, 6000], lengths);
+        this.assertEquals(
+            "waf nullByte burst 2",
+            "${entry["guard"]} ${entry["rule"]} ${entry["reason"]} ${entry["hits"]}"
+        );
+        this.assertEquals(60, afterUnban);
+        this.assertEquals(1, listed);
+    }
+
+    @test
+    func memoryStoreLengthensRepeatedBurstBans(): void {
+        this.assertBurstsEscalate(gebweb.MemoryBanStore());
+    }
+
+    @test
+    func concurrentOffencesStartOneBan(): void {
+        for (round in 1..300) {
+            let registry = bans.BanRegistry(gebweb.MemoryBanStore());
+            list<any> tasks = [];
+            for (i in 1..13) {
+                tasks.push(async.run(func(): int {
+                    return registry.offendBurst("198.51.100.7", "nullByte", 8, 60, [900, 3600]);
+                }));
+            }
+            let started = (await async.all(tasks)).filter(func(int seconds): bool { return seconds > 0; });
+            this.assertEquals([900], started);
+        }
+    }
+
+    @test
+    func redisStoreLengthensRepeatedBurstBans(): void {
+        if (redisAddr() == "") {
+            this.skip("GEBLANG_REDIS_TEST_ADDR unset");
+            return;
+        }
+        string prefix = "gbtest:bans:" + secrets.randomHex(4) + ":";
+        this.assertBurstsEscalate(gebweb.RedisBanStore({"address": redisAddr(), "prefix": prefix}));
     }
 
     @test

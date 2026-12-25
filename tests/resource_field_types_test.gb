@@ -1,0 +1,426 @@
+/**
+ * @title @ApiResource field types
+ * @summary Enum, date, set, money and nested fields convert on create, replace
+ * and patch as a `@Body` class converts them, are stored and read back, and
+ * leave the fields a client may not write alone.
+ */
+import test;
+import datetime;
+import db;
+import json;
+import money;
+import gebweb;
+import gebweb.serialization as serialization;
+
+enum Status: string {
+    Draft = "draft",
+    Live = "live"
+}
+
+enum Colour {
+    Red,
+    Blue
+}
+
+enum Level: int {
+    Low = 1,
+    High = 2
+}
+
+class Part {
+    @Groups("read", "write")
+    ?Status status = null;
+
+    @Groups("read", "write")
+    ?money.Money fee = null;
+
+    @Groups("read")
+    string origin = "factory";
+}
+
+@Entity("products")
+@Public
+@ApiResource("/products")
+class Product {
+    @Id
+    @Groups("read")
+    ?int id = null;
+
+    @Groups("read")
+    Status review = Status.Draft;
+
+    @Groups("read", "write")
+    ?Status status = null;
+
+    @Groups("read", "write")
+    ?Colour colour = null;
+
+    @Groups("read", "write")
+    ?Level level = null;
+
+    @Groups("read", "write")
+    list<Status> history = [];
+
+    @Groups("read", "write")
+    dict<string, Status> regions = {};
+
+    @Groups("read", "write")
+    set<string> labels = {};
+
+    @Groups("read", "write")
+    set<Status> seen = {};
+
+    @Groups("read", "write")
+    ?datetime.Instant at = null;
+
+    @Groups("read", "write")
+    ?money.Money cost = null;
+
+    @Groups("read", "write")
+    ?Part part = null;
+
+    @Groups("read", "write")
+    dict<string, Part> parts = {};
+
+    static func repositoryClass(): any {
+        return gebweb.SqlRepository;
+    }
+}
+
+/* The same fields with and without a constructor, which json.parseAs would call instead of filling them. */
+class PlainInput {
+    ?Status status = null;
+    Status must = Status.Draft;
+    ?Colour colour = null;
+    ?Level level = null;
+    list<Status> history = [];
+    dict<string, Status> regions = {};
+    set<string> labels = {};
+    set<Status> seen = {};
+    Status[] order = [];
+    ?datetime.Instant at = null;
+    list<datetime.Instant> times = [];
+    ?money.Money cost = null;
+    ?bytes blob = null;
+    float ratio = 0.0f;
+    ?decimal price = null;
+    int count = 0;
+    bool ok = false;
+    dict<string, int> counts = {};
+    list<list<int>> grid = [];
+}
+
+class BuiltInput {
+    ?Status status = null;
+    Status must = Status.Draft;
+    ?Colour colour = null;
+    ?Level level = null;
+    list<Status> history = [];
+    dict<string, Status> regions = {};
+    set<string> labels = {};
+    set<Status> seen = {};
+    Status[] order = [];
+    ?datetime.Instant at = null;
+    list<datetime.Instant> times = [];
+    ?money.Money cost = null;
+    ?bytes blob = null;
+    float ratio = 0.0f;
+    ?decimal price = null;
+    int count = 0;
+    bool ok = false;
+    dict<string, int> counts = {};
+    list<list<int>> grid = [];
+
+    func BuiltInput(int count = 0) {
+        this.count = count;
+    }
+}
+
+class BodyController extends gebweb.Controller {
+    @Post("/plain")
+    func plain(@Body PlainInput input): any {
+        return input;
+    }
+}
+
+let BINDER_CASES = [
+    "{\"status\": \"live\"}",
+    "{\"status\": \"gone\"}",
+    "{\"status\": 3}",
+    "{\"status\": [\"live\"]}",
+    "{\"status\": null}",
+    "{\"must\": null}",
+    "{\"colour\": \"Blue\"}",
+    "{\"colour\": \"blue\"}",
+    "{\"colour\": 1}",
+    "{\"level\": 2}",
+    "{\"level\": 2.0}",
+    "{\"level\": \"2\"}",
+    "{\"level\": 5}",
+    "{\"level\": true}",
+    "{\"history\": [\"draft\", \"live\"]}",
+    "{\"history\": [\"gone\"]}",
+    "{\"history\": [null]}",
+    "{\"history\": \"draft\"}",
+    "{\"regions\": {\"eu\": \"live\"}}",
+    "{\"regions\": {\"eu\": \"gone\"}}",
+    "{\"labels\": [\"a\", \"a\", \"b\"]}",
+    "{\"labels\": [1]}",
+    "{\"seen\": [\"live\", \"live\"]}",
+    "{\"order\": [\"live\"]}",
+    "{\"at\": \"2026-01-31T10:20:30Z\"}",
+    "{\"at\": \"soon\"}",
+    "{\"times\": [\"2026-01-31T10:20:30Z\"]}",
+    "{\"cost\": {\"amount\": \"1.50\", \"currency\": \"GBP\"}}",
+    "{\"cost\": \"1.50\"}",
+    "{\"blob\": \"aGk=\"}",
+    "{\"ratio\": 2}",
+    "{\"ratio\": \"2\"}",
+    "{\"price\": 2}",
+    "{\"price\": \"2.50\"}",
+    "{\"price\": \"x\"}",
+    "{\"count\": 3.0}",
+    "{\"count\": 1.5}",
+    "{\"count\": \"3\"}",
+    "{\"ok\": 1}",
+    "{\"counts\": {\"a\": \"1\"}}",
+    "{\"grid\": [[1]]}",
+    "{\"grid\": [[\"a\"]]}",
+];
+
+func applied(any target, string body): string {
+    try {
+        return json.stringify(
+            serialization.applyInput(target, json.parse(body) as dict<string, any>, [])
+        );
+    } catch (Error e) {
+        return e.message.substring(e.message.indexOf("invalid input: ") + 15);
+    }
+}
+
+func messageOf(any response): string {
+    return (response.json() as dict<string, any>)["detail"] as string;
+}
+
+class ResourceFieldTypesTest extends test.Test {
+    db.Connection conn;
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.conn = db.connect("sqlite", ":memory:");
+        this.app = gebweb.app([Product], {"docs": true});
+        gebweb.registerInstance(this.app, db.Connection, this.conn);
+        this.conn.exec(
+            "CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, review TEXT, status TEXT, colour TEXT, level INTEGER, history TEXT, regions TEXT, labels TEXT, seen TEXT, at DATETIME, cost TEXT, part TEXT, parts TEXT)"
+        );
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func tearDown(): void {
+        this.conn.close();
+    }
+
+    func stored(): dict<string, any> {
+        return this.client.get("/products/1").json() as dict<string, any>;
+    }
+
+    func assertStored(dict<string, any> expected): void {
+        let row = this.stored();
+        for (name, value in expected) {
+            this.assertEquals({name: value}, {name: row[name]});
+        }
+    }
+
+    func fullInput(): dict<string, any> {
+        return {
+            "status": "live",
+            "colour": "Blue",
+            "level": 2,
+            "history": ["draft", "live"],
+            "regions": {"eu": "live"},
+            "labels": ["new", "new"],
+            "seen": ["draft"],
+            "at": "2026-01-31T10:20:30Z",
+            "cost": {"amount": "1.50", "currency": "GBP"},
+            "part": {"status": "live", "fee": {"amount": "2.00", "currency": "EUR"}},
+            "parts": {"lid": {"status": "draft"}},
+        };
+    }
+
+    @test
+    func createStoresEveryFieldAndReadsItBack(): void {
+        let created = this.client.post("/products", this.fullInput());
+
+        this.assertEquals(201, created.status);
+        this.assertEquals(created.json(), this.stored());
+        let expected = this.fullInput();
+        expected["labels"] = ["new"];
+        expected["part"] = {
+            "status": "live",
+            "fee": {"amount": "2.00", "currency": "EUR"},
+            "origin": "factory",
+        };
+        expected["parts"] = {"lid": {"status": "draft", "fee": null, "origin": "factory"}};
+        this.assertStored(expected);
+    }
+
+    @test
+    func replaceConvertsAndResetsTheRest(): void {
+        this.client.post("/products", this.fullInput());
+
+        let replaced = this.client.put("/products/1", {"colour": "Red", "labels": ["b"]});
+
+        this.assertEquals(200, replaced.status);
+        this.assertStored({
+            "colour": "Red",
+            "labels": ["b"],
+            "status": null,
+            "history": [],
+            "cost": null,
+        });
+    }
+
+    @test
+    func patchConvertsTheFieldsSent(): void {
+        this.client.post("/products", this.fullInput());
+
+        let patched = this.client.patch("/products/1", {
+            "status": null,
+            "level": 1,
+            "cost": {"amount": "9.00", "currency": "EUR"},
+            "part": {"status": "draft"},
+            "parts": {
+                "lid": {"fee": {"amount": "3.00", "currency": "GBP"}},
+                "base": {"status": "live"},
+            },
+        });
+
+        this.assertEquals(200, patched.status);
+        this.assertStored({
+            "status": null,
+            "level": 1,
+            "colour": "Blue",
+            "cost": {"amount": "9.00", "currency": "EUR"},
+            "part": {
+                "status": "draft",
+                "fee": {"amount": "2.00", "currency": "EUR"},
+                "origin": "factory",
+            },
+            "parts": {
+                "lid": {
+                    "status": "draft",
+                    "fee": {"amount": "3.00", "currency": "GBP"},
+                    "origin": "factory",
+                },
+                "base": {"status": "live", "fee": null, "origin": "factory"},
+            },
+        });
+    }
+
+    @test
+    func aValueThatDoesNotFitIsRefusedAndNothingChanges(): void {
+        this.client.post("/products", this.fullInput());
+        let before = this.stored();
+
+        let status = this.client.patch("/products/1", {"level": 1, "status": "gone"});
+        let nested = this.client.patch("/products/1", {"part": {"status": "gone"}});
+        let cost = this.client.patch("/products/1", {"cost": {"amount": "9.00"}});
+        let created = this.client.post("/products", {"history": ["gone"]});
+
+        this.assertEquals([400, 400, 400, 400], [
+            status.status,
+            nested.status,
+            cost.status,
+            created.status,
+        ]);
+        this.assertEquals(
+            "invalid input: field \"status\": has no case for \"gone\"",
+            messageOf(status)
+        );
+        this.assertContains(messageOf(nested), "\"status\"");
+        this.assertContains(messageOf(cost), "\"cost\"");
+        this.assertContains(messageOf(created), "\"history\"");
+        this.assertEquals(before, this.stored());
+    }
+
+    @test
+    func protectedFieldsStayProtected(): void {
+        dict<string, any> hostile = this.fullInput();
+        hostile["id"] = 40;
+        hostile["review"] = "live";
+        hostile["part"] = {"status": "live", "origin": "forged"};
+        hostile["parts"] = {"lid": {"status": "live", "origin": "forged"}};
+
+        let created = this.client.post("/products", hostile).json() as dict<string, any>;
+        this.client.patch("/products/1", hostile);
+        this.client.put("/products/1", hostile);
+
+        this.assertEquals(1, created["id"]);
+        let row = this.stored();
+        this.assertEquals(1, row["id"]);
+        this.assertEquals("draft", row["review"]);
+        this.assertEquals("factory", (row["part"] as dict<string, any>)["origin"]);
+        this.assertEquals(
+            {"lid": {"status": "live", "fee": null, "origin": "factory"}},
+            row["parts"]
+        );
+        this.assertEquals(404, this.client.get("/products/40").status);
+    }
+
+    @test
+    func everyValueConvertsAsInABody(): void {
+        let binder = gebweb.TestClient(gebweb.app([BodyController()], {"docs": false}));
+        for (body in BINDER_CASES) {
+            let bound = binder.request("POST", "/plain", body, {"Content-Type": "application/json"});
+            string expected = bound.status == 200 ? bound.text() : messageOf(bound).replace("invalid JSON body: ", "");
+
+            this.assertEquals(body + expected, body + applied(PlainInput(), body));
+            this.assertEquals(body + expected, body + applied(BuiltInput(), body));
+        }
+    }
+
+    @test
+    func valuesThatAreNotJsonAreKept(): void {
+        let target = PlainInput();
+        let at = datetime.Instant("2026-01-31T10:20:30Z");
+
+        serialization.applyInput(
+            target,
+            {
+                "status": Status.Live,
+                "at": at,
+                "blob": "hi" as bytes,
+                "count": 99999999999999999999,
+                "price": 0.1234567890123456789,
+            },
+            []
+        );
+
+        this.assertEquals(Status.Live, target.status);
+        this.assertEquals(at, target.at);
+        this.assertEquals("hi" as bytes, target.blob);
+        this.assertEquals(99999999999999999999, target.count);
+        this.assertEquals(0.1234567890123456789, target.price);
+    }
+
+    @test
+    func openapiDescribesTheFields(): void {
+        let schemas = ((this.client.get("/openapi.json").json() as dict<string, any>)["components"] as dict<string, any>)["schemas"] as dict<string, any>;
+
+        let product = (schemas["Product"] as dict<string, any>)["properties"] as dict<string, any>;
+
+        this.assertEquals(
+            {"type": ["string", "null"], "enum": ["draft", "live", null]},
+            product["status"]
+        );
+        this.assertEquals({"type": ["string", "null"], "format": "date-time"}, product["at"]);
+        this.assertEquals(
+            ["amount", "currency"],
+            ((schemas["Money"] as dict<string, any>)["properties"] as dict<string, any>).keys()
+        );
+        for (name in schemas.keys()) {
+            this.assertFalse(name.startsWith("Money_"));
+        }
+    }
+}

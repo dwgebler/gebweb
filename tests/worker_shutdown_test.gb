@@ -1,0 +1,554 @@
+/**
+ * @title Shutdown waits for running workers
+ * @summary A worker that is told to stop finishes the job, scheduled task or
+ * message it is on before shutdown hooks run and connections close, within
+ * the shutdown budget, however shutdown was started.
+ */
+import async;
+import db;
+import io;
+import messaging.contract as contract;
+import messaging.managed as managed;
+import store;
+import sys;
+import test;
+import time;
+import gebweb;
+import fixtures.log_capture as logcap;
+
+const work = store.Store();
+
+func step(string name): void {
+    work.update("steps", func(any list_): any { return [...((list_ ?? []) as list<any>), name]; });
+}
+
+func steps(): list<any> {
+    return (work.get("steps") ?? []) as list<any>;
+}
+
+func waitFor(string name): void {
+    int limit = time.monotonic() + 5000;
+    while (!steps().contains(name)) {
+        if (time.monotonic() > limit) {
+            throw RuntimeError("never reached: " + name + ", got " + steps().join(", "));
+        }
+        time.sleep(5);
+    }
+}
+
+@Tag("job.handler")
+class Slow {
+    gebweb.Database database;
+
+    func Slow(gebweb.Database database) {
+        this.database = database;
+    }
+
+    @Job("slow")
+    func slow(any job): void {
+        string name = job.payload["name"] as string;
+        this.database.exec("insert into done (step) values (?)", name + " begin");
+        step(name + " begin");
+        time.sleep((job.payload["ms"] ?? 200) as int);
+        this.database.exec("insert into done (step) values (?)", name + " end");
+        step(name + " end");
+    }
+
+    @Job("stop")
+    func stop(any job): void {
+        waitFor("other begin");
+        step("stop called");
+        work.set("clean", gebweb.shutdown(job.app, {"timeoutMs": 4000}));
+        step("stop returned");
+    }
+}
+
+@Tag("message.handler")
+class Mail {
+    @OnMessage("mail")
+    async func receive(any message): void {
+        step("mail begin");
+        await async.sleep(200);
+        step("mail end");
+    }
+}
+
+class OneMessage implements contract.ManagedMessageQueue {
+    func consumeUntil(callable handler, callable shouldStop): void {
+        handler({"id": "1", "body": "x", "handle": "h"});
+        while (!(shouldStop() as bool)) {
+            time.sleep(5);
+        }
+        step("queue drained");
+    }
+
+    func close(): void {
+        step("queue closed");
+    }
+}
+
+/** Handlers that ask for the shutdown themselves. */
+@Tag("job.handler")
+class Stoppers {
+    @Job("stopAsync")
+    async func stopAsync(any job): void {
+        await async.sleep(1);
+        work.set("clean", gebweb.shutdown(job.app, {"timeoutMs": 4000}));
+        step("stop returned");
+    }
+
+    @Job("stopThenFail")
+    func stopThenFail(any job): void {
+        gebweb.shutdown(job.app, {"timeoutMs": 4000});
+        throw RuntimeError("after the shutdown");
+    }
+
+    @Job("stopThenHang")
+    func stopThenHang(any job): void {
+        work.set("clean", gebweb.shutdown(job.app, {"timeoutMs": 400}));
+        waitFor("released");
+    }
+
+    @Job("stopInHelper")
+    func stopInHelper(any job): void {
+        work.set("clean", async.call(stopSoon, job.app));
+    }
+
+    @Job("stopWhileSignalled")
+    func stopWhileSignalled(any job): void {
+        gebweb.GebwebApp app = job.app as gebweb.GebwebApp;
+        gebweb.shutdown(app, {"timeoutMs": 4000});
+        sys.raise("SIGTERM");
+        while (app.opsStore.get("workerSignal") != true) {
+            time.sleep(5);
+        }
+        step("signalled");
+    }
+}
+
+async func stopSoon(gebweb.GebwebApp app): bool {
+    await async.sleep(1);
+    return gebweb.shutdown(app, {"timeoutMs": 4000});
+}
+
+class Nightly {
+    gebweb.Database database;
+
+    func Nightly(gebweb.Database database) {
+        this.database = database;
+    }
+
+    @Scheduled("* * * * *")
+    func stop(): void {
+        gebweb.shutdown(work.get("app") as gebweb.GebwebApp, {"timeoutMs": 4000});
+        this.database.exec("insert into done (step) values ('scheduled')");
+    }
+}
+
+@Tag("message.handler")
+class StoppingMail {
+    @OnMessage("stopmail")
+    func receive(any message): void {
+        work.set("clean", gebweb.shutdown(work.get("app") as gebweb.GebwebApp, {"timeoutMs": 4000}));
+        step("mail end");
+    }
+}
+
+/** Settles in the app's own database, so an acknowledgement needs it open. */
+class DatabaseQueue implements contract.MessageQueue, contract.ManagedMessageQueue {
+    db.Connection conn;
+
+    func DatabaseQueue(db.Connection conn) {
+        this.conn = conn;
+    }
+
+    func publish(any payload): void {}
+
+    func receive(int timeoutMs): ?dict<string, any> {
+        return {"id": "m1", "handle": "m1", "body": "hello"};
+    }
+
+    func ack(any receipt): void {
+        this.conn.exec("insert into done (step) values ('ack')");
+    }
+
+    func nack(any message, bool requeue = true): void {
+        this.conn.exec("insert into done (step) values ('nack')");
+    }
+
+    func consume(callable handler): void {
+        this.consumeUntil(handler, func(): bool { return false; });
+    }
+
+    func consumeUntil(callable handler, callable stop): void {
+        managed.consume(this, handler, stop);
+    }
+
+    func close(): void {}
+}
+
+class WorkerShutdownTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        work.delete("steps");
+        work.delete("clean");
+        this.dir = io.tempDir("gw-worker-shutdown-");
+    }
+
+    func tearDown(): void {
+        sys.clearSignal("SIGTERM");
+        sys.clearSignal("SIGINT");
+    }
+
+    func app(): gebweb.GebwebApp {
+        let app = gebweb.app([]);
+        io.writeText(
+            this.dir + "/services.yaml",
+            "database:\n  url: \"sqlite:${this.dir}/app.db\"\njobs:\n  enabled: true\n"
+        );
+        gebweb.loadConfig(app, this.dir + "/services.yaml");
+        (gebweb.resolve(app, db.Connection) as db.Connection).exec("create table done (step text)");
+        gebweb.useMessageQueue(app, "mail", OneMessage());
+        gebweb.onShutdown(app, "last", func(): void {
+            step("hook");
+        });
+        return app;
+    }
+
+    func worker(gebweb.GebwebApp app, string name, dict<string, any> opts = {}): any {
+        return async.run(func(): void {
+            gebweb.runWorker(app, opts);
+            step(name + " returned");
+        });
+    }
+
+    @test
+    func aSignalWaitsForTheRunningJob(): void {
+        let app = this.app();
+        gebweb.enqueue(app, "slow", {"name": "one"});
+        let running = this.worker(app, "worker");
+        waitFor("one begin");
+        sys.raise("SIGTERM");
+        await async.timeout(running, 8000);
+        this.assertEquals(["one begin", "one end", "hook", "worker returned"], steps());
+        let after = db.connect("sqlite", this.dir + "/app.db");
+        defer after.close();
+        this.assertEquals(2, after.queryOne("select count(*) as n from done")["n"]);
+    }
+
+    @test
+    func aDirectShutdownWaitsForEveryWorker(): void {
+        let app = this.app();
+        gebweb.enqueue(app, "slow", {"name": "one"});
+        gebweb.enqueue(app, "slow", {"name": "two", "ms": 500});
+        let first = this.worker(app, "worker");
+        let second = this.worker(app, "worker");
+        waitFor("one begin");
+        waitFor("two begin");
+        this.assertTrue(gebweb.shutdown(app));
+        await async.timeout(first, 5000);
+        await async.timeout(second, 5000);
+        this.assertEquals(
+            ["one end", "two end", "hook", "worker returned", "worker returned"],
+            steps().slice(2)
+        );
+    }
+
+    @test
+    func aJobThatShutsDownWaitsForTheOtherJobs(): void {
+        let app = this.app();
+        gebweb.enqueue(app, "stop", {});
+        gebweb.enqueue(app, "slow", {"name": "other", "ms": 300});
+        int started = time.monotonic();
+        await async.timeout(this.worker(app, "worker", {"maxConcurrency": 2}), 8000);
+        this.assertEquals(
+            ["other begin", "stop called", "other end", "hook", "stop returned", "worker returned"],
+            steps()
+        );
+        this.assertTrue(work.get("clean") as bool);
+        this.assertLessThan(2500, time.monotonic() - started);
+    }
+
+    @test
+    func twoJobsMayShutDownAtOnce(): void {
+        let app = this.app();
+        gebweb.enqueue(app, "slow", {"name": "other", "ms": 100});
+        gebweb.enqueue(app, "stop", {});
+        gebweb.enqueue(app, "stop", {});
+        int started = time.monotonic();
+        await async.timeout(this.worker(app, "worker", {"maxConcurrency": 3}), 8000);
+        this.assertLessThan(2500, time.monotonic() - started);
+        this.assertTrue(steps().contains("hook"));
+    }
+
+    @test
+    func theBudgetEndsTheWait(): void {
+        let app = this.app();
+        gebweb.enqueue(app, "slow", {"name": "long", "ms": 2000});
+        let running = this.worker(app, "worker");
+        waitFor("long begin");
+        int started = time.monotonic();
+        this.assertFalse(gebweb.shutdown(app, {"timeoutMs": 400}));
+        this.assertLessThan(1500, time.monotonic() - started);
+        this.assertEquals(["long begin", "hook"], steps());
+        await async.timeout(running, 8000);
+    }
+
+    @test
+    func aWorkerWithItsOwnDrainCheckStopsToo(): void {
+        let app = this.app();
+        gebweb.enqueue(app, "slow", {"name": "one"});
+        let running = this.worker(app, "worker", {"drainCheck": func(): bool { return false; }});
+        waitFor("one begin");
+        this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 3000}));
+        await async.timeout(running, 5000);
+        this.assertEquals(["one begin", "one end", "hook", "worker returned"], steps());
+    }
+
+    @test
+    func aScheduledTaskMayShutDown(): void {
+        let app = this.app();
+        let stopped = store.Store();
+        int started = time.monotonic();
+        await async.timeout(this.worker(app, "worker", {
+            "schedulerIntervalMs": 5,
+            "schedulerTick": func(): void {
+                if (stopped.compareAndSet("done", null, true)) {
+                    gebweb.shutdown(app, {"timeoutMs": 4000});
+                }
+            },
+        }), 8000);
+        this.assertLessThan(2500, time.monotonic() - started);
+        this.assertEquals(["hook", "worker returned"], steps());
+    }
+
+    @test
+    func aFinalDrainMayRunInAShutdownHook(): void {
+        let app = this.app();
+        gebweb.onShutdown(app, "final", func(): void {
+            gebweb.runWorker(app, {"drainOnce": true});
+            gebweb.runWorker(app, {});
+            step("final");
+        });
+        this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 2000}));
+        this.assertEquals(["final", "hook"], steps());
+    }
+
+    @test
+    func aMessageIsHandledBeforeShutdownClosesAnything(): void {
+        let app = this.app();
+        let running = async.run(func(): void {
+            gebweb.runMessageWorker(app);
+            step(app.opsStore.get("shutdownComplete") == true ? "after shutdown" : "too early");
+        });
+        waitFor("mail begin");
+        this.assertTrue(gebweb.shutdown(app));
+        await async.timeout(running, 5000);
+        this.assertEquals(
+            ["mail begin", "mail end", "queue drained", "queue closed", "hook", "after shutdown"],
+            steps()
+        );
+    }
+
+    @test
+    func theModuleWorkerIsWaitedForToo(): void {
+        let app = this.app();
+        gebweb.enqueue(app, "slow", {"name": "one"});
+        let running = async.run(func(): int {
+            int code = gebweb.workerCli(app, []);
+            step(app.opsStore.get("shutdownComplete") == true ? "after shutdown" : "too early");
+            return code;
+        });
+        waitFor("one begin");
+        this.assertTrue(gebweb.shutdown(app));
+        this.assertEquals(0, await async.timeout(running, 5000));
+        this.assertEquals(["one begin", "one end", "hook", "after shutdown"], steps());
+    }
+    func jobRows(string name): list<dict<string, any>> {
+        let conn = db.connect("sqlite", this.dir + "/app.db");
+        defer conn.close();
+        return conn.query(
+            "select i.status, i.attempts, a.outcome, a.finished_at_ms from geblang_jobs_items i"
+                + " join geblang_jobs_attempts a on a.job_id = i.id where i.name = ?",
+            name
+        ).all();
+    }
+
+    func doneSteps(): list<any> {
+        let conn = db.connect("sqlite", this.dir + "/app.db");
+        defer conn.close();
+        return conn.query("select step from done").all().map(func(dict<string, any> row): any { return row["step"]; });
+    }
+
+    func assertRecorded(string name, int jobs, logcap.Capture capture): void {
+        let rows = this.jobRows(name);
+        this.assertEquals(jobs, rows.length());
+        for (row in rows) {
+            this.assertEquals("completed", row["status"]);
+            this.assertEquals(1, row["attempts"]);
+            this.assertEquals("completed", row["outcome"]);
+            this.assertNotNull(row["finished_at_ms"]);
+        }
+        this.assertNothingLost(capture);
+        this.assertTrue(capture.messages().last().startsWith("stopped cleanly"));
+    }
+
+    func assertNothingLost(logcap.Capture capture): void {
+        this.assertFalse(capture.messages().contains("job.lost"));
+        this.assertFalse(capture.messages().contains("job.finish_failed"));
+    }
+
+    func logged(gebweb.GebwebApp app): logcap.Capture {
+        let capture = logcap.Capture();
+        gebweb.useLogger(app, capture.handle);
+        return capture;
+    }
+
+    @test
+    func aJobThatShutsDownIsRecordedAsFinished(): void {
+        for (name in ["stop", "stopAsync", "stopInHelper"]) {
+            this.setUp();
+            let app = this.app();
+            let capture = this.logged(app);
+            step("other begin");
+            gebweb.enqueue(app, name, {});
+            await async.timeout(this.worker(app, "worker"), 8000);
+            this.assertTrue(work.get("clean") as bool);
+            this.assertRecorded(name, 1, capture);
+        }
+    }
+
+    @test
+    func twoStoppingJobsAreBothRecorded(): void {
+        let app = this.app();
+        let capture = this.logged(app);
+        step("other begin");
+        gebweb.enqueue(app, "stop", {});
+        gebweb.enqueue(app, "stop", {});
+        await async.timeout(this.worker(app, "worker", {"maxConcurrency": 2}), 8000);
+        this.assertRecorded("stop", 2, capture);
+        this.assertEquals(1, steps().filter(func(any s): bool { return s == "hook"; }).length());
+    }
+
+    @test
+    func aFiniteRunReturnsAfterTheConnectionClosed(): void {
+        let app = this.app();
+        let capture = this.logged(app);
+        gebweb.enqueue(app, "stopAsync", {});
+        await async.timeout(this.worker(app, "worker", {"drainOnce": true}), 8000);
+        this.assertTrue(app.opsStore.get("shutdownComplete") as bool);
+        this.assertRecorded("stopAsync", 1, capture);
+    }
+
+    @test
+    func aJobThatFailsAfterItsShutdownIsRetried(): void {
+        let app = this.app();
+        let capture = this.logged(app);
+        gebweb.enqueue(app, "stopThenFail", {});
+        await async.timeout(this.worker(app, "worker"), 8000);
+        let rows = this.jobRows("stopThenFail");
+        this.assertEquals(1, rows.length());
+        this.assertEquals("pending", rows[0]["status"]);
+        this.assertEquals("retry", rows[0]["outcome"]);
+        this.assertNotNull(rows[0]["finished_at_ms"]);
+        this.assertNothingLost(capture);
+    }
+
+    @test
+    func aSignalDuringAJobsOwnShutdownChangesNothing(): void {
+        let app = this.app();
+        let capture = this.logged(app);
+        gebweb.enqueue(app, "stopWhileSignalled", {});
+        await async.timeout(this.worker(app, "worker"), 8000);
+        this.assertEquals(["hook", "signalled", "worker returned"], steps());
+        this.assertRecorded("stopWhileSignalled", 1, capture);
+    }
+
+    @test
+    func theBudgetEndsAShutdownWhoseJobNeverReturns(): void {
+        let app = this.app();
+        gebweb.enqueue(app, "stopThenHang", {});
+        let running = async.run(func(): string {
+            try {
+                gebweb.runWorker(app);
+                return "returned";
+            } catch (RuntimeError e) {
+                return e.message;
+            }
+        });
+        this.assertContains(await async.timeout(running, 8000), "shutdown had problems");
+        this.assertTrue(work.get("clean") as bool);
+        this.assertFalse(app.opsStore.get("shutdownClean") as bool);
+        step("released");
+    }
+
+    @test
+    func aProblemWhileClosingFailsTheModuleWorker(): void {
+        let app = this.app();
+        app.ownedResources.push({"name": "broken", "close": func(): void {
+            throw RuntimeError("cannot close");
+        }});
+        gebweb.enqueue(app, "stopAsync", {});
+        string message = "";
+        try {
+            gebweb.workerCli(app, []);
+        } catch (RuntimeError e) {
+            message = e.message;
+        }
+        this.assertContains(message, "shutdown had problems");
+        this.assertTrue(work.get("clean") as bool);
+        this.assertEquals("completed", this.jobRows("stopAsync")[0]["status"]);
+    }
+
+    @test
+    func aScheduledTaskThatShutsDownKeepsItsConnection(): void {
+        for (entry in ["runWorker", "workerCli"]) {
+            this.setUp();
+            let app = this.app();
+            let capture = this.logged(app);
+            work.set("app", app);
+            gebweb.useScheduler(app);
+            gebweb.registerScheduledTasks(app, [Nightly(gebweb.resolve(app, gebweb.Database) as gebweb.Database)]);
+            await async.timeout(async.run(func(): void {
+                if (entry == "workerCli") {
+                    gebweb.workerCli(app, []);
+                } else {
+                    gebweb.runWorker(app);
+                }
+            }), 8000);
+            this.assertEquals(["scheduled"], this.doneSteps());
+            this.assertFalse(capture.messages().any(func(string m): bool { return m.contains("failed"); }));
+            this.assertTrue(capture.messages().last().startsWith("stopped cleanly"));
+        }
+    }
+
+    @test
+    func aMessageWhoseHandlerShutsDownIsAcknowledgedOnce(): void {
+        let app = this.app();
+        let capture = this.logged(app);
+        work.set("app", app);
+        gebweb.useMessageQueue(app, "stopmail", DatabaseQueue(gebweb.resolve(app, db.Connection) as db.Connection));
+        await async.timeout(async.run(func(): void {
+            gebweb.runMessageWorker(app, {"handle": "stopmail"});
+        }), 8000);
+        this.assertEquals(["hook", "mail end"], steps());
+        this.assertEquals(["ack"], this.doneSteps());
+        this.assertTrue(capture.messages().last().startsWith("stopped cleanly"));
+    }
+
+    @test
+    func aJobOfAServingAppMayShutItDown(): void {
+        io.writeText(this.dir + "/served.yaml", "database:\n  url: \"sqlite:${this.dir}/app.db\"\njobs:\n  inProcessWorker: true\n");
+        let app = gebweb.app([]);
+        gebweb.loadConfig(app, this.dir + "/served.yaml");
+        gebweb.useMessageQueue(app, "mail", OneMessage());
+        let capture = this.logged(app);
+        gebweb.enqueue(app, "stopAsync", {});
+        await async.timeout(async.run(func(): void {
+            gebweb.serve(app, "127.0.0.1:0");
+        }), 8000);
+        this.assertTrue(work.get("clean") as bool);
+        this.assertRecorded("stopAsync", 1, capture);
+    }
+}

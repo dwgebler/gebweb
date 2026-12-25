@@ -4,6 +4,7 @@ module gebweb.idempotency;
  * @title gebweb.idempotency
  * @summary @Idempotent decorator flow: in-memory store, fingerprint, claim/replay/release.
  */
+import async;
 import crypt;
 import db;
 import json;
@@ -407,14 +408,14 @@ export func applyIdempotency(any records, dict<string, any> dec, dict<string, an
     string fp = fingerprint(request);
 
     /* Atomic claim. */
-    let claimed = records.putIfAbsent(recordKey, {"state": "in-progress", "fingerprint": fp}, ttl) as bool;
+    let claimed = async.call(records.putIfAbsent, recordKey, {"state": "in-progress", "fingerprint": fp}, ttl) as bool;
 
     if (!claimed) {
         /* Key already exists - read current state. */
-        let existing = records.get(recordKey);
+        let existing = async.call(records.get, recordKey);
         if (existing == null) {
             /* Expired between putIfAbsent and get: treat as fresh claim. */
-            records.set(recordKey, {"state": "in-progress", "fingerprint": fp}, ttl);
+            async.call(records.set, recordKey, {"state": "in-progress", "fingerprint": fp}, ttl);
             return runAndFinalize(records, recordKey, fp, ttl, runHandler);
         }
         let rec = existing as dict<string, any>;
@@ -458,17 +459,18 @@ func runAndFinalize(any records, string recordKey, string fp, int ttl, callable 
             if (resp.contains("__serveFile")) {
                 stored["__serveFilePath"] = web.serveFilePath(resp["__serveFile"]);
             }
-            records.set(
+            async.call(
+                records.set,
                 recordKey,
                 {"state": "completed", "fingerprint": fp, "response": stored},
                 ttl
             );
         } else {
-            records.delete(recordKey);
+            async.call(records.delete, recordKey);
         }
         return resp;
     } catch (Error err) {
-        records.delete(recordKey);
+        async.call(records.delete, recordKey);
         throw err;
     }
 }
