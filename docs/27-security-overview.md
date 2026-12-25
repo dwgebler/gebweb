@@ -288,7 +288,7 @@ limiter lets requests through when Redis fails unless `failOpen` is `false`.
 The WAF matches known attack patterns; it does not sanitize HTML or parse
 SQL. It parses multipart fields only for `body:NAME` targets, field exclusions and
 `quoted-printable` parts. A body over `maxScanBytes` (256 KiB) is not
-scanned; a JSON or urlencoded one, or one an `@Body` or `@ApiResource` route
+scanned, apart from the form fields and file names of an upload; a JSON or urlencoded one, or one an `@Body` or `@ApiResource` route
 binds, gets 403 in every `mode` (see [Large bodies](27a-waf.md#large-bodies) and
 [What the guards do and do not do](27a-waf.md#what-the-guards-do-and-do-not-do)).
 

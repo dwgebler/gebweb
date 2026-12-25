@@ -309,11 +309,18 @@ the rules of a [`@Body` class](03-parameter-binding.md#request-bodies):
 | `money.Money` | `{"amount": "1.50", "currency": "GBP"}`, always the whole value |
 | `decimal` | a number or its text |
 | `set<T>`, `list<T>`, `dict<string, T>` | an array or object whose members fit `T`; a set drops repeats |
-| a class | an object |
+| a class | an object; a class with a static [`__deserialize`](03-parameter-binding.md#custom-decoding-with-__deserialize) gets it as sent |
 
 A `bytes` field cannot be written from JSON; use an
 [upload](12-file-uploads.md). A value that does not fit is a 400 that names the
 field, such as `field "status": has no case for "gone"`, and nothing is saved.
+
+A patch updates the fields it names inside a nested object and keeps the rest.
+When the object's class has a `__deserialize` and the patch names none of the
+class's writable fields, as in `{"name": {"full": "Ada Lovelace"}}`,
+`__deserialize` builds a new value instead, which replaces every writable
+field; have it throw for keys it does not know. When the class uses `@Groups`,
+the fields the client cannot write keep their values.
 
 ## The repository interface
 

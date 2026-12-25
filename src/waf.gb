@@ -615,6 +615,65 @@ func scanMultipart(WafRun run, WafScanners scanners, any request, string body, l
     return false;
 }
 
+/* The parts as the app will read them; null when it cannot parse them either. */
+func formParts(any request): ?dict<string, any> {
+    try {
+        return reqmod.parsedMultipart(request.toDict());
+    } catch (Error e) {
+        return null;
+    }
+}
+
+/* What scanning a part costs besides its text. */
+const int PART_OVERHEAD = 64;
+
+/* The bytes scanFormParts would scan: everything but the files' contents. */
+func formPartsSize(dict<string, any> form): int {
+    int size = 0;
+    for (name, value in form["fields"] as dict<string, any>) {
+        size += PART_OVERHEAD + (name as bytes).length() + (value as bytes).length();
+    }
+    for (name, file in form["files"] as dict<string, any>) {
+        for (text in fileTexts(name as string, file as dict<string, any>)) {
+            size += PART_OVERHEAD + (text as bytes).length();
+        }
+    }
+    return size;
+}
+
+/* What the app reads of an uploaded file besides its content. */
+func fileTexts(string name, dict<string, any> file): list<string> {
+    return [name, file["filename"] as string, file["contentType"] as string];
+}
+
+/* The form fields and file details of a multipart body too large to scan whole. */
+func scanFormParts(WafRun run, WafScanners scanners, dict<string, any> form, ?ExclusionView view): bool {
+    list<string> whole = view == null ? [] : (view as ExclusionView).whole;
+    dict<string, list<string>> excluded = view == null ? {} : (view as ExclusionView).fields;
+    list<string> base = targetRules(run, "body", whole);
+    for (name, value in form["fields"] as dict<string, any>) {
+        list<string> rules = minus(
+            unionRules(base, targetRules(run, "body:" + (name as string), whole)),
+            excluded.get(name as string) ?? []
+        );
+        if (scanPart(run, scanners, name as string, base) || scanPart(run, scanners, value as string, rules)) {
+            return true;
+        }
+    }
+    for (name, file in form["files"] as dict<string, any>) {
+        for (text in fileTexts(name as string, file as dict<string, any>)) {
+            if (scanPart(run, scanners, text, base)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+func scanPart(WafRun run, WafScanners scanners, string text, list<string> rules): bool {
+    return !rules.isEmpty() && scanTarget(run, scanners, text, "body", rules, false);
+}
+
 /* An excluded field's raw part skips its excluded rules only when it holds exactly the value the app parses for that field. */
 func scanRawParts(WafRun run, WafScanners scanners, any request, string body, list<string> base, dict<string, list<string>> fields): bool {
     let segments = reqmod.multipartSegments(request.toDict());
@@ -1035,13 +1094,22 @@ func wafEvaluate(any request, string ip, WafPolicy policy): WafRun {
             }
         }
     }
-    /* An oversized body is left unscanned; the other targets still are. */
+    /* An oversized body is left unscanned, except a multipart body's form fields; the other targets still are. */
+    ?dict<string, any> form = null;
     if (policy.maxScan > 0 && body.length() * 4 > policy.maxScan) {
         int scanBytes = (body as bytes).length();
         if (scanBytes > policy.maxScan) {
             /* An unscanned body the app would parse or bind reaches the handler unchecked, so it blocks in every mode unless configured. */
             string ctype = (request.header("Content-Type") ?? "") as string;
             bool parsedBody = declaresParsedBody(ctype) || policy.bindsBody(method, path, isMultipart(ctype));
+            if (!parsedBody && ctype.trim().lower().startsWith("multipart/")) {
+                form = formParts(request);
+                /* Files make a legitimate upload large; form text over the limit is refused where the route binds it. */
+                if (form != null && formPartsSize(form as dict<string, any>) > policy.maxScan) {
+                    form = null;
+                    parsedBody = policy.bindsBody(method, path, false);
+                }
+            }
             body = "";
             if (run.on("scanLimit") && run.report({"rule": "scanLimit", "target": "body", "value": "${scanBytes}"}, parsedBody ? "block" : "log")) {
                 return run;
@@ -1050,6 +1118,9 @@ func wafEvaluate(any request, string ip, WafPolicy policy): WafRun {
     }
     let view = policy.exclusions.isEmpty() ? null : exclusionView(policy.exclusions, path, route);
     if (scanContent(run, request, path, q, body, headers, policy.scanners, view)) {
+        return run;
+    }
+    if (form != null && scanFormParts(run, policy.scanners, form as dict<string, any>, view)) {
         return run;
     }
     list<string> skip = view == null ? [] : (view as ExclusionView).checks;

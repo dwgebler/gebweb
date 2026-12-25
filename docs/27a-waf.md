@@ -21,7 +21,7 @@ not the access boundary.
 
 They also do not inspect uploaded files beyond their raw bytes, sanitize HTML,
 parse SQL or decode every possible encoding; [What is inspected](#what-is-inspected) lists exactly
-what they read. A body larger than `maxScanBytes` is not signature-scanned;
+what they read. A body larger than `maxScanBytes` is not signature-scanned, apart from the form fields of an upload;
 see [Large bodies](#large-bodies) for which such bodies are blocked and which
 pass.
 
@@ -200,7 +200,7 @@ first column of each table below. The hit also carries `target`, `value` and
 | `blockedHeader` | `blockedHeaders` | Any listed header is present, whatever its value. |
 | `bodySize` | `maxBodyBytes` | The limit is positive and the body is larger, in bytes. A dict or list body counts its JSON serialization. |
 | `userAgent` | `blockUserAgents` | `User-Agent`, lowercased, contains any listed substring. |
-| `scanLimit` | `maxScanBytes` | The body is larger than the limit, in bytes. The body is not signature-scanned; the path, query string and cookies still are. Whether it is blocked or logged is described in [Large bodies](#large-bodies). |
+| `scanLimit` | `maxScanBytes` | The body is larger than the limit, in bytes. The body is not signature-scanned, apart from the form fields of an upload; the path, query string and cookies still are. Whether it is blocked or logged is described in [Large bodies](#large-bodies). |
 
 ### Protocol checks
 
@@ -546,13 +546,16 @@ parse gets 403, since it cannot be scanned. This happens in every `mode`,
 The WAF knows the routes only when it is given the app: `"routes": app` with
 `gebweb.waf(opts)`, or the `waf` section.
 
+Any other multipart body over the limit, such as one sent to an upload route
+(one with a `dict<string, gebweb.UploadedFile>` parameter), is logged, and only
+what files do not account for is scanned: the names and values of its form
+fields, and each file's field name, file name and content type. File contents
+are not. When that text alone, counted with 64 bytes for each part, is over the
+limit, the body is blocked if the handler also binds the form's fields to a
+class; otherwise it passes on unscanned.
+
 Any other body over the limit is logged and passed on unscanned:
 
-- a multipart body sent to an upload route, one with a
-  `dict<string, gebweb.UploadedFile>` parameter, even if it also binds the
-  form's text fields to a DTO, since files make such bodies large;
-- a multipart body sent to a route that does not bind its fields, such as an
-  `@ApiResource` route or a handler taking the request;
 - a `text/plain` body (even one holding JSON) or a body without a
   `Content-Type` sent to a route that reads the body itself, such as one
   taking the request.
@@ -560,9 +563,7 @@ Any other body over the limit is logged and passed on unscanned:
 Bodies within the limit are scanned as usual. Only an explicit `scanLimit`
 action, set as below, changes either outcome.
 
-On an upload route that also binds a form DTO, this means the form's text
-fields bind without a signature scan whenever the whole body is over the
-limit. To refuse such a body instead, put
+To refuse a large upload instead of passing its files on unscanned, put
 `@Waf({"actions": {"scanLimit": "block"}})` on the handler (or its
 controller). Every upload larger than `maxScanBytes` to that route then gets
 403; raise `maxScanBytes` if the route must take larger files, so they are
@@ -1345,7 +1346,7 @@ the `waf` section.
 | `blockedHeaders` | `[]` | Match header presence, case-insensitively. |
 | `blockUserAgents` | `[]` | Case-insensitive substrings of `User-Agent` to match. |
 | `maxBodyBytes` | `0` | Optional body byte limit; zero disables it. Exceeding it is a WAF match, normally 403. |
-| `maxScanBytes` | `262144` | Bodies larger than this, in bytes, are not signature-scanned and report a `scanLimit` match; zero scans every body. |
+| `maxScanBytes` | `262144` | Bodies larger than this, in bytes, are not signature-scanned, apart from the form fields of an upload, and report a `scanLimit` match; zero scans every body. |
 | `maxScanValues` | `5000` | JSON bodies with more values than this are scanned as text, raw and with string escapes decoded, instead of walked value by value; zero leaves only the request's `maxBodyValues` limit. |
 | `exclusions` | `[]` | Scoped signature and custom-check exemptions; see below. |
 | `message` | `"forbidden"` | The 403 Problem Details `detail`. |

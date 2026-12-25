@@ -152,6 +152,14 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
   read and written whole, as `{"amount": "1.50", "currency": "GBP"}`. Under write
   groups it was always refused, and under output groups it showed the object's
   internal fields.
+- A nested object whose class has a static `__deserialize` gets the keys the
+  client sent on `@ApiResource` create, replace and patch. It got an empty dict,
+  and a patch answered 200 without saving
+  ([Field types](docs/06-repositories.md#field-types)).
+- The WAF scans the form fields, file names and content types of an upload over
+  `maxScanBytes`; only the files' contents pass unscanned. When that text alone
+  is over the limit and the route binds the fields, the upload gets 403
+  ([Large bodies](docs/27a-waf.md#large-bodies)).
 - `SqlRepository` stores a set field as a JSON array and reads it back; it
   wrote text that could not be read. `gebweb migrate diff` gives such a column
   `'[]'` as its default when it adds one.

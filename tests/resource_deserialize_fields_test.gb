@@ -1,0 +1,154 @@
+/**
+ * @title Resource fields that decode themselves
+ * @summary A field whose class has a static `__deserialize` gets the keys the
+ * client sent on create, replace and patch, alone or in a list or dict. A
+ * patch that names the class's own fields still updates only those, and fields
+ * outside the write groups keep their values.
+ */
+import gebweb;
+import gebweb.repository as repository;
+import store;
+import test;
+
+class DecodedName {
+    @Groups("read", "write")
+    string first = "";
+    @Groups("read", "write")
+    string last = "";
+    @Groups("read")
+    string checkedBy = "";
+    string note = "";
+
+    static func __deserialize(dict<string, any> data): DecodedName {
+        let name = DecodedName();
+        name.first = (data["first"] ?? "") as string;
+        if (data.contains("full")) {
+            list<string> parts = (data["full"] as string).split(" ");
+            name.first = parts[0];
+            name.last = parts[1];
+        }
+        name.checkedBy = (data["checkedBy"] ?? "nobody") as string;
+        return name;
+    }
+}
+
+let decodedRows = store.Store();
+
+@Public
+@ApiResource("/decoded")
+class DecodedPerson {
+    @Groups("read")
+    string id = "1";
+    @Groups("read", "write")
+    ?DecodedName name = null;
+    @Groups("read", "write")
+    list<DecodedName> aliases = [];
+    @Groups("read", "write")
+    dict<string, DecodedName> contacts = {};
+
+    static func repositoryClass(): any {
+        return DecodedPersonRepo;
+    }
+}
+
+class DecodedPersonRepo implements repository.Repository<DecodedPerson> {
+    func find(string id): ?DecodedPerson {
+        return decodedRows.get(id) as ?DecodedPerson;
+    }
+
+    func list(repository.Page page): list<DecodedPerson> {
+        return [];
+    }
+
+    func save(DecodedPerson entity): DecodedPerson {
+        decodedRows.set("1", entity);
+        return entity;
+    }
+
+    func delete(string id): void {}
+}
+
+class ResourceDeserializeFieldsTest extends test.Test {
+    func setUp(): void {
+        let person = DecodedPerson();
+        let name = DecodedName();
+        name.first = "Ada";
+        name.last = "Lovelace";
+        name.checkedBy = "admin";
+        name.note = "internal";
+        person.name = name;
+        person.contacts = {"home": name};
+        decodedRows.set("1", person);
+    }
+
+    func send(string method, string body): any {
+        let client = gebweb.TestClient(gebweb.app([DecodedPerson], {"docs": false}));
+        string path = method == "POST" ? "/decoded" : "/decoded/1";
+        return client.request(method, path, body, {"Content-Type": "application/json"});
+    }
+
+    @test
+    func createAndReplaceGiveTheClassTheKeysTheClientSent(): void {
+        string body = "{\"name\": {\"full\": \"Bob Moss\"}, \"aliases\": [{\"full\": \"B M\"}], \"contacts\": {\"work\": {\"full\": \"C D\"}}}";
+
+        for (method in ["POST", "PUT"]) {
+            let saved = this.send(method, body).json() as dict<string, any>;
+
+            this.assertEquals(
+                {"first": "Bob", "last": "Moss", "checkedBy": "nobody"},
+                saved["name"]
+            );
+            this.assertEquals(
+                [{"first": "B", "last": "M", "checkedBy": "nobody"}],
+                saved["aliases"]
+            );
+            this.assertEquals(
+                {"work": {"first": "C", "last": "D", "checkedBy": "nobody"}},
+                saved["contacts"]
+            );
+        }
+    }
+
+    @test
+    func aPatchWithTheClassesOwnKeysBuildsANewValue(): void {
+        string body = "{\"name\": {\"full\": \"Bob Moss\", \"checkedBy\": \"me\"}, \"contacts\": {\"home\": {\"full\": \"C D\"}, \"work\": {\"full\": \"E F\"}}}";
+
+        let saved = this.send("PATCH", body).json() as dict<string, any>;
+
+        this.assertEquals({"first": "Bob", "last": "Moss", "checkedBy": "admin"}, saved["name"]);
+        this.assertEquals(
+            {
+                "home": {"first": "C", "last": "D", "checkedBy": "admin"},
+                "work": {"first": "E", "last": "F", "checkedBy": "nobody"},
+            },
+            saved["contacts"]
+        );
+    }
+
+    @test
+    func aPatchThatNamesFieldsUpdatesOnlyThose(): void {
+        let saved = this.send("PATCH", "{\"name\": {\"first\": \"Bob\", \"extra\": 1}}").json() as dict<string, any>;
+
+        this.assertEquals({"first": "Bob", "last": "Lovelace", "checkedBy": "admin"}, saved["name"]);
+    }
+
+    @test
+    func aPatchTheClassRefusesAnswers400AndSavesNothing(): void {
+        let response = this.send("PATCH", "{\"name\": {\"full\": \"Bob\"}}");
+
+        this.assertEquals(400, response.status);
+        this.assertEquals(
+            "Ada",
+            ((decodedRows.get("1") as DecodedPerson).name as DecodedName).first
+        );
+    }
+
+    @test
+    func aRebuiltValueKeepsItsUntaggedFields(): void {
+        this.send("PATCH", "{\"name\": {\"full\": \"Bob Moss\", \"note\": \"mine\"}}");
+
+        let name = (decodedRows.get("1") as DecodedPerson).name as DecodedName;
+
+        this.assertEquals(["Bob", "internal"], [name.first, name.note]);
+    }
+}

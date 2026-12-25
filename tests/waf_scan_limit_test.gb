@@ -486,4 +486,89 @@ class WafScanLimitTest extends test.Test {
 
         this.assertEquals([403, 200], statuses);
     }
+
+    /* Statuses of large uploads holding `parts` besides the file. */
+    func uploadStatus(string parts, dict<string, any> opts = {}, string path = "/bound/upload", string filename = "a.bin", string kind = "form-data"): int {
+        let app = gebweb.app([BoundBodyController], {"docs": false});
+        opts["routes"] = app;
+        opts["logger"] = func(string line): void {};
+        gebweb.before(app, gebweb.waf(opts));
+        string body = parts + multipartPart("f", filename, "<script>" + "x".repeat(262200)) + "--XX--\r\n";
+        return gebweb.TestClient(app).request("POST", path, body, {"Content-Type": "multipart/${kind}; boundary=XX"}).status;
+    }
+
+    @test
+    func theFormFieldsOfALargeUploadAreScanned(): void {
+        string attack = "<script>alert(1)</script>";
+
+        list<int> statuses = [
+            this.uploadStatus(multipartPart("q", "", "a")),
+            this.uploadStatus(multipartPart("q", "", attack)),
+            this.uploadStatus(multipartPart("q", "", "a") + multipartPart(attack, "", "a")),
+            this.uploadStatus(multipartPart("q", "", "a"), {}, "/bound/upload", "<script>x.png"),
+            this.uploadStatus(multipartPart("q", "", attack), {}, "/bound/raw"),
+        ];
+
+        this.assertEquals([200, 403, 403, 403, 403], statuses);
+    }
+
+    @test
+    func theFieldsOfALargeUploadAreScannedWhenServed(): void {
+        string file = multipartPart("f", "a.bin", "x".repeat(262200)) + "--XX--\r\n";
+        list<int> statuses = [];
+
+        this.servedBound(func(string base): void {
+            for (value in ["plain", "<script>alert(1)</script>"]) {
+                statuses.push(
+                    this.sendMultipart(base + "/bound/upload", multipartPart("q", "", value) + file)
+                );
+            }
+        });
+
+        this.assertEquals([200, 403], statuses);
+    }
+
+    @test
+    func fieldRulesAndExclusionsApplyToALargeUpload(): void {
+        string attack = multipartPart("q", "", "<script>alert(1)</script>");
+        dict<string, any> onlyOther = {"targets": {"xss": ["body:other"]}};
+        dict<string, any> onlyField = {"targets": {"xss": ["body:q"]}};
+        dict<string, any> excluded = {"exclusions": [{"fields": ["q"], "rules": ["xss"]}]};
+
+        list<int> statuses = [
+            this.uploadStatus(attack, onlyOther),
+            this.uploadStatus(attack, onlyField),
+            this.uploadStatus(attack, excluded),
+        ];
+
+        this.assertEquals([200, 403, 200], statuses);
+    }
+
+    @test
+    func formTextOverTheLimitIsRefusedOnAnUploadRouteThatBindsIt(): void {
+        string text = multipartPart("q", "", "x".repeat(262200));
+        string many = "";
+        for (i in 1..5000) {
+            many += multipartPart("n${i}", "", "");
+        }
+
+        list<int> statuses = [
+            this.uploadStatus(text),
+            this.uploadStatus(multipartPart("q", "", "a") + many),
+            this.uploadStatus(text, {"actions": {"scanLimit": "log"}}),
+            this.uploadStatus(text, {}, "/bound/files"),
+        ];
+
+        this.assertEquals([403, 403, 200, 200], statuses);
+    }
+
+    @test
+    func fileNamesOfOtherLargeMultipartBodiesAreScanned(): void {
+        list<int> statuses = [
+            this.uploadStatus("", {}, "/bound/files", "a.bin", "mixed"),
+            this.uploadStatus("", {}, "/bound/files", "<script>x.png", "mixed"),
+        ];
+
+        this.assertEquals([200, 403], statuses);
+    }
 }

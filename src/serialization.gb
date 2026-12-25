@@ -732,10 +732,27 @@ func mergedFieldValue(any current, any incoming, dict<string, any> field, any cl
     return inputFieldValue(incoming, field, cls);
 }
 
+/* Input that names no writable field is only for the hook to read; the result keeps the fields the client cannot write. */
+func rebuilt(any target, dict<string, any> incoming, any cls, ?list<string> groups): any {
+    let built = json.parseAs(json.stringify(incoming), cls);
+    bool grouped = plan(cls)["grouped"] as bool;
+    for (field in fields(cls)) {
+        if (grouped && !fieldWritable(field, groups)) {
+            string name = field["name"] as string;
+            reflect.setField(built, name, reflect.getField(target, name));
+        }
+    }
+    return built;
+}
+
 func mergeInto(any target, dict<string, any> incoming, ?list<string> groups): any {
     let cls = reflect.class(target);
     /* A class with its own `__deserialize` still has the input's own keys. */
-    let canonical = hasDeserializer(cls) ? canonicalFields(incoming, cls, groups, 0, true) : incoming;
+    bool custom = hasDeserializer(cls);
+    let canonical = custom ? canonicalFields(incoming, cls, groups, 0, true) : incoming;
+    if (custom && canonical.isEmpty() && !incoming.isEmpty()) {
+        return rebuilt(target, incoming, cls, groups);
+    }
     for (field in fields(cls)) {
         string name = field["name"] as string;
         if (canonical.contains(name) && fieldWritable(field, groups)) {
