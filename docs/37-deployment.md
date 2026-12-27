@@ -454,7 +454,7 @@ four read and write timeouts, the three WebSocket timeouts and
 `webSocketAllowedOrigins` (see
 [WebSockets](11-websockets-and-sse.md#allowed-origins)).
 It also holds `autoOptions`, which answers `OPTIONS` on routed paths (see
-[Routing](02-routing.md#options)).
+[Routing](02-routing.md#head-and-options)).
 `gebweb.cli`, `gebweb.serve` and `gebweb.listen` apply it to every listener.
 A key given in code overrides the same key of the section, and
 `--trusted-proxies` or `GEBWEB_TRUSTED_PROXIES` replaces `trustedProxies`.

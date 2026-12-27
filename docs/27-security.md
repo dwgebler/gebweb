@@ -158,8 +158,8 @@ maxBodyBytes:
 ```
 
 In code, `gebweb.useMaxBodyBytes(app, 1024)` does the same and wins over the
-section. A positive limit is also passed to the HTTP server unless server options
-override it. The server limit protects buffering at the transport boundary;
+section. `0` removes the limit. The limit is also passed to the HTTP server unless
+server options override it. The server limit protects buffering at the transport boundary;
 route-level checks run after the request is available to the framework.
 
 A body that is parsed as JSON (`@Body`, `Request.json()`, `@ApiResource`) or as

@@ -309,7 +309,7 @@ the rules of a [`@Body` class](03-parameter-binding.md#request-bodies):
 | `money.Money` | `{"amount": "1.50", "currency": "GBP"}`, always the whole value |
 | `decimal` | a number or its text |
 | `set<T>`, `list<T>`, `dict<string, T>` | an array or object whose members fit `T`; a set drops repeats |
-| a class | an object; a class with a static [`__deserialize`](03-parameter-binding.md#custom-decoding-with-__deserialize) gets it as sent |
+| a class | an object; a class with a static [`__deserialize`](03-parameter-binding.md#request-bodies) gets it as sent |
 
 A `bytes` field cannot be written from JSON; use an
 [upload](12-file-uploads.md). A value that does not fit is a 400 that names the

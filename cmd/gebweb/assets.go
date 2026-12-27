@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -201,7 +203,8 @@ func stageTemplates(srcDir, stagedDir string, doMinify bool) error {
 	if doMinify {
 		m = minify.New()
 		// Pages extend layouts and middleware edits </body>, so no tag may become implied.
-		m.Add("text/html", &mhtml.Minifier{KeepDocumentTags: true, KeepEndTags: true})
+		// A rendered value can hold spaces, so quotes must stay too.
+		m.Add("text/html", &mhtml.Minifier{KeepDocumentTags: true, KeepEndTags: true, KeepQuotes: true})
 	}
 	return filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -223,11 +226,15 @@ func stageTemplates(srcDir, stagedDir string, doMinify bool) error {
 			return err
 		}
 		if m != nil && strings.EqualFold(filepath.Ext(path), ".html") {
-			out, mErr := minifyTemplate(m, data)
+			// The minifier edits its input in place.
+			out, mErr := minifyTemplate(m, bytes.Clone(data))
 			if mErr != nil {
 				return fmt.Errorf("minify template %s: %w", path, mErr)
 			}
-			data = out
+			// The minifier reads view tags as text or attributes and can drop or rewrite them.
+			if slices.Equal(viewTagPattern.FindAllString(string(data), -1), viewTagPattern.FindAllString(string(out), -1)) {
+				data = out
+			}
 		}
 		return os.WriteFile(dest, data, 0o644)
 	})
@@ -236,6 +243,7 @@ func stageTemplates(srcDir, stagedDir string, doMinify bool) error {
 var (
 	charRefPattern     = regexp.MustCompile(`&#[0-9]+;?|&#[xX][0-9a-fA-F]+;?|&(?:lbrace|rbrace|lcub|rcub|percnt|num);`)
 	htmlCommentPattern = regexp.MustCompile(`(?s)<!--.*?(?:-->|\z)`)
+	viewTagPattern     = regexp.MustCompile(`(?s)\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\}`)
 )
 
 // viewDelimiters are the characters of the `{{ }}`, `{% %}` and `{# #}` view tags.

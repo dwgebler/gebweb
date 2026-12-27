@@ -11,7 +11,7 @@ apply underneath everything described here.
 This chapter is a map of what the framework adds, organised by attack. Each
 entry says what happens by default, which option changes it, with a link to
 the chapter that documents the option, and what is left to your application.
-It describes Gebweb 1.19.0.
+It describes Gebweb 1.19.1.
 
 Several defaults depend on the environment. `GEBWEB_ENV` unset, empty or
 `production` means `prod`; `development` means `dev`; any other value is used

@@ -1,0 +1,52 @@
+import test;
+import http;
+import gebweb;
+
+const OVER_SERVER_DEFAULT = 11 * 1024 * 1024;
+
+@gebweb.Controller("/")
+class UploadController extends gebweb.Controller {
+    @gebweb.Post("/size")
+    func size(gebweb.Request request): any {
+        return this.json({"length": request.text().length()});
+    }
+}
+
+class MaxBodyZeroTest extends test.Test {
+    func postStatus(gebweb.GebwebApp app, int size, dict<string, any> opts = {}): int {
+        let server = gebweb.listen(app, "127.0.0.1:0", opts);
+        try {
+            return http.request("http://" + http.serverAddr(server) + "/size")
+                .withMethod("POST")
+                .withHeader("Content-Type", "text/plain")
+                .withBody("a".repeat(size))
+                .send()
+                .status();
+        } finally {
+            http.close(server);
+        }
+    }
+
+    @test
+    func zeroRemovesTheServerLimitToo(): void {
+        let app = gebweb.app([UploadController]);
+        gebweb.useMaxBodyBytes(app, 0);
+
+        this.assertEquals(200, this.postStatus(app, OVER_SERVER_DEFAULT));
+    }
+
+    @test
+    func defaultLimitStillRefusesALargeBody(): void {
+        let app = gebweb.app([UploadController]);
+
+        this.assertEquals(413, this.postStatus(app, OVER_SERVER_DEFAULT));
+    }
+
+    @test
+    func serverOptionStillWinsOverZero(): void {
+        let app = gebweb.app([UploadController]);
+        gebweb.useMaxBodyBytes(app, 0);
+
+        this.assertEquals(413, this.postStatus(app, 2000, {"maxBodyBytes": 1000}));
+    }
+}

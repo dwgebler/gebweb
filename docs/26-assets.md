@@ -283,8 +283,10 @@ JavaScript/JSX/TypeScript/TSX entries are bundled and minified by esbuild into
 `outDir/<basename>.js`. CSS is bundled and minified into `<basename>.css`.
 Sass entries require `sass` or `dart-sass` on PATH, then their CSS is minified.
 Output uses the entry's basename, so give entries distinct output names.
-HTML templates are minified in a staging copy with template tags preserved;
-the originals are left alone. Minification keeps the `<html>`, `<head>` and
+HTML templates are minified in a staging copy; the originals are left alone. A
+template whose view tags minification would change, for example a loop of
+options in a `<select>` or a condition inside an HTML tag, is embedded as
+written. Quotes around attribute values are always kept. Minification keeps the `<html>`, `<head>` and
 `<body>` tags and every end tag, such as `</body>` and `</li>`. Other template files are copied.
 
 `--no-minify` disables asset and template minification. `--no-sass` permits
