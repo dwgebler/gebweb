@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.55.2 or later with Gebweb 1.19.3.
+Use Geblang 1.55.2 or later with Gebweb 1.19.4.
 
 Most applications with password sign-in need the same account flows. Gebweb's
 auth flows kit supplies them as services over your own user store:
@@ -284,7 +284,7 @@ them.
 
 | Route | Purpose |
 |-------|---------|
-| `GET /auth/login`, `POST /auth/login` | Sign-in form; `email`, `password`, optional `remember`. JSON answers `{"status": "ok"}` or `{"status": "two_factor_required"}`; a browser is redirected. |
+| `GET /auth/login`, `POST /auth/login` | Sign-in form; `email`, `password`, optional `remember` and `return_to`. JSON answers `{"status": "ok"}` or `{"status": "two_factor_required"}`; a browser is redirected. |
 | `POST /auth/logout` | Ends the session and revokes this device's remember-me token. |
 | `GET /auth/two-factor`, `POST /auth/two-factor` | Second step for accounts with TOTP; `code` takes a TOTP code or a recovery code. |
 | `GET /auth/verify-email/{id}` | The signed verification link. |
@@ -296,6 +296,25 @@ them.
 | `POST /auth/two-factor/confirm` | Confirms enrolment with a first `code`; returns `recoveryCodes`. |
 | `POST /auth/two-factor/recovery-codes` | Replaces the recovery codes after a current TOTP `code`. |
 | `POST /auth/two-factor/disable` | Turns two-factor off after a current code or recovery code. |
+
+### Returning to the page that was wanted
+
+With `loginPath: /auth/login`, a signed-out browser that asks for `/account`
+is sent to `/auth/login?return_to=%2Faccount` and lands on `/account` after
+signing in. The form carries the address through failed attempts, and the
+session carries it through the second step.
+
+You can also link to the form with an address: `/auth/login?return_to=/reports`.
+A JSON client may send `return_to` with the sign-in, and the answer that
+completes it has the address as `redirect`:
+
+```json
+{"status": "ok", "redirect": "/reports"}
+```
+
+`return_to` must be a URL-encoded path on the same site, starting with a single
+`/` and at most 2000 characters long. Anything else is ignored, and browsers go
+to `homePath`.
 
 The built-in pages show waiting [flash messages](24-flash.md), escaped, so a
 redirect to `/auth/login` can say why it happened:
@@ -340,12 +359,19 @@ for the JSON routes.
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `homePath` | `"/"` | Where browsers go after signing in or out. |
+| `homePath` | `"/"` | Where browsers go after signing in, unless `return_to` names a page, and after signing out. |
 | `views` | `{}` | Template names for the pages `login`, `twoFactor`, `forgot`, `reset` and `message`, rendered through `useViews`. |
 
 A replacement template receives the request's view context (including `csrf`)
-plus `title`, `error`, and per page `email`, `token`, or `message`, `link` and
-`linkText`. Post to the same routes and name the fields as in the table above.
+plus `title`, `error`, and per page `email`, `returnTo`, `token`, or `message`,
+`link` and `linkText`. A `login` template returns people to the page they wanted
+when its form has a hidden `return_to` field:
+
+```html
+{% if returnTo %}<input type="hidden" name="return_to" value="{{ returnTo }}">{% endif %}
+```
+
+Post to the same routes and name the fields as in the table above.
 Pages are sent with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`,
 so a reset token in the address bar is not leaked to linked sites.
 
@@ -520,7 +546,7 @@ for audit logs, alerts and "new sign-in" mails:
 | Event | Payload | When |
 |-------|---------|------|
 | `auth.login` | `request`, `user`, `provider` | A sign-in completed, after the second factor if there is one. |
-| `auth.logout` | `request`, `user` | Someone who was signed in signed out. |
+| `auth.logout` | `request`, `user` | A sign-out was requested. `user` is null when nobody was signed in, for example because the session had expired. |
 | `auth.login_failed` | `email`, `user`, `clientIp`, `reason`, `provider` | A sign-in was refused. |
 | `auth.locked` | `kind`, `email`, `user`, `clientIp`, `seconds` | Failures started a [lockout](#lockout); once per lockout. |
 | `auth.password_changed` | `user`, `reason` | The password was changed (`change`) or reset by mail (`reset`). |
@@ -533,7 +559,8 @@ for audit logs, alerts and "new sign-in" mails:
   `second_factor` for a wrong code, and `locked` for an attempt during a lockout.
 - `kind` in `auth.locked` is `account`, `second_factor` or `address` (the client
   address). Its `email` and `user` are those of the last failed attempt.
-- `user` is null when no account has the address, and for a password sign-in
+- In `auth.login_failed` and `auth.locked`, `user` is null when no account has
+  the address, and in `auth.login_failed` also for a password sign-in
   refused as `locked`. `email` is whatever was typed, so treat it as untrusted.
 - `provider` is null here. [Sign-in with an external provider](33-oidc.md) emits
   `auth.login` and `auth.login_failed` with the provider's name.

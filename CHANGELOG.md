@@ -1,5 +1,39 @@
 # Gebweb changelog
 
+## 1.19.4
+
+Requires Geblang 1.55.2 or later.
+
+### Added
+
+- Signing in returns people to the page they wanted. The `loginPath` redirect
+  adds the address as `return_to`, and the account flow routes go there after
+  the password and any second factor, instead of to `homePath`. JSON clients
+  that send `return_to` get it back as `redirect`. Only paths on the same site
+  are accepted. See
+  [Returning to the page that was wanted](docs/40a-account-flows.md#returning-to-the-page-that-was-wanted).
+- Sign-in with an external provider does the same for a `return_to` parameter on
+  the request given to `gebweb.oidcLoginUrl`.
+
+### Changed
+
+- The `loginPath` redirect has a query string, so a test that compares its
+  `Location` with the bare path needs updating. This includes `AccountsTest` in
+  projects that `gebweb new` created with accounts, which should expect
+  `/auth/login?return_to=%2Faccount`. A replacement `login` template needs a
+  hidden `return_to` field to use the address; without it, sign-in goes to
+  `homePath` as before.
+- `auth.logout` is emitted for every sign-out. `user` is null when nobody was
+  signed in, for example because the session had expired, so a listener that uses
+  `user` must check it.
+
+### Fixed
+
+- `gebweb.runWorker`, `gebweb.runMessageWorker` and `inProcessWorker` refuse an
+  option they do not know and list the ones they do. A misspelt `drainOnce`
+  made the worker run forever. `pollIntervalMs` was accepted there and ignored;
+  set it in the `jobs` section.
+
 ## 1.19.3
 
 Requires Geblang 1.55.2 or later.

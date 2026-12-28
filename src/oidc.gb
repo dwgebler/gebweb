@@ -1,12 +1,14 @@
 module gebweb.oidc;
 import crypt;
 import bytes;
+import encoding;
 import datetime;
 import secrets as secstdlib;
 import store;
 import gebweb.csrf as csrfmod;
 import gebweb.httpclient as httpclientmod;
 import gebweb.jwt as jwtmod;
+import gebweb.request as reqmod;
 
 /**
  * Configuration for one OIDC / OAuth2 provider. `flavor` is
@@ -138,14 +140,18 @@ export class OidcConfig {
  * verifier + challenge and an HMAC-signed state value that the
  * callback verifies. Returns `{url, stateCookie}`: redirect the
  * browser to `url` and set `stateCookie` on the response so the
- * callback can recover the PKCE verifier.
+ * callback can recover the PKCE verifier. `returnTo`, a path on this site,
+ * is signed into the cookie; the callback redirects there. An unsafe one
+ * is dropped.
  */
-export func loginUrl(OidcProvider provider, string redirectUri, string stateSecret): dict<string, any> {
+export func loginUrl(OidcProvider provider, string redirectUri, string stateSecret, string returnTo = ""): dict<string, any> {
     string verifier = secstdlib.randomBase64(32);
     string challenge = pkceChallenge(verifier);
     string state = secstdlib.randomBase64(16);
-    string signature = signState(provider.name, state, verifier, stateSecret);
-    string stateCookie = state + "." + verifier + "." + signature;
+    string target = reqmod.returnPath(returnTo);
+    string packed = target.isEmpty() ? "" : "." + base64UrlNoPad(bytes.fromString(target));
+    string signature = signState(provider.name, state, verifier + packed, stateSecret);
+    string stateCookie = state + "." + verifier + "." + signature + packed;
     list<string> parts = [];
     parts = parts.push("client_id=" + urlEncode(provider.clientId));
     parts = parts.push("redirect_uri=" + urlEncode(redirectUri));
@@ -209,7 +215,7 @@ func signState(string providerName, string state, string verifier, string secret
  */
 export func verifyState(OidcProvider provider, string stateCookie, string returnedState, string secret): string {
     let parts = stateCookie.split(".");
-    if (parts.length() != 3) {
+    if (parts.length() != 3 && parts.length() != 4) {
         return "";
     }
     string state = parts[0] as string;
@@ -218,11 +224,21 @@ export func verifyState(OidcProvider provider, string stateCookie, string return
     if (state != returnedState) {
         return "";
     }
-    let expected = signState(provider.name, state, verifier, secret);
+    string packed = parts.length() == 4 ? "." + (parts[3] as string) : "";
+    let expected = signState(provider.name, state, verifier + packed, secret);
     if (!secstdlib.constantTimeEqual(expected, sig)) {
         return "";
     }
     return verifier;
+}
+
+/** The path `loginUrl` was given to return to, or "". Read it only after `verifyState` accepted the cookie. */
+export func stateReturnTo(string stateCookie): string {
+    let parts = stateCookie.split(".");
+    if (parts.length() != 4) {
+        return "";
+    }
+    return reqmod.returnPath(encoding.base64UrlDecode(parts[3] as string));
 }
 
 /**

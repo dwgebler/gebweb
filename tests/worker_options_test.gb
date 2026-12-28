@@ -1,0 +1,98 @@
+/**
+ * @title Unknown worker options
+ * @summary runWorker, runMessageWorker and the jobs section's
+ * inProcessWorker refuse a misspelt option instead of running without it.
+ */
+import db;
+import io;
+import test;
+import gebweb;
+
+class WorkerOptionsTest extends test.Test {
+    func refusal(callable run): string {
+        try {
+            run();
+        } catch (ValueError e) {
+            return e.message;
+        }
+        return "accepted";
+    }
+
+    @test
+    func aJobWorkerRefusesAnOptionItDoesNotKnow(): void {
+        let app = gebweb.app();
+        gebweb.useJobs(app, db.connect("sqlite", ":memory:"));
+        for (name in ["drainonce", "pollIntervalMs"]) {
+            string message = this.refusal(func(): void {
+                gebweb.runWorker(app, {name: true, "maxJobs": 0});
+            });
+            this.assertContains(message, "gebweb.runWorker: unknown option \"" + name + "\"");
+            this.assertContains(message, "drainOnce");
+        }
+    }
+
+    @test
+    func aJobWorkerTakesEveryDocumentedOption(): void {
+        let app = gebweb.app();
+        gebweb.useJobs(app, db.connect("sqlite", ":memory:"));
+        gebweb.runWorker(app, {
+            "queues": ["high", "low"],
+            "names": ["report"],
+            "maxConcurrency": 2,
+            "queueConcurrency": {"low": 1},
+            "drainOnce": true,
+            "maxJobs": 1,
+            "workerId": "w1",
+            "shutdownTimeoutMs": 1000,
+            "maxStoreFailures": 3,
+            "drainCheck": func(): bool { return false; },
+            "schedulerTick": func(): void {},
+            "schedulerIntervalMs": 1000,
+        });
+        this.assertTrue(true);
+    }
+
+    @test
+    func theInProcessWorkerTakesItsOwnSchedulerTick(): void {
+        string message = this.refusal(func(): void {
+            gebweb.useJobs(gebweb.app(), db.connect("sqlite", ":memory:"), {
+                "inProcessWorker": {"schedulerTick": func(): void {}, "schedulerIntervalMs": 1000},
+            });
+        });
+        this.assertEquals("accepted", message);
+    }
+
+    @test
+    func aMessageWorkerRefusesAnOptionItDoesNotKnow(): void {
+        string message = this.refusal(func(): void {
+            gebweb.runMessageWorker(gebweb.app(), {"requiremanaged": true});
+        });
+        this.assertContains(message, "gebweb.runMessageWorker: unknown option \"requiremanaged\"");
+        this.assertContains(message, "requireManaged");
+    }
+
+    @test
+    func theInProcessWorkerRefusesAnOptionItDoesNotKnow(): void {
+        string inCode = this.refusal(func(): void {
+            gebweb.useJobs(
+                gebweb.app(),
+                db.connect("sqlite", ":memory:"),
+                {"inProcessWorker": {"queue": "high"}}
+            );
+        });
+        this.assertContains(inCode, "gebweb.useJobs inProcessWorker: unknown option \"queue\"");
+
+        string dir = io.tempDir("gebweb-worker-options-");
+        defer io.remove(dir);
+        io.writeText(
+            dir + "/services.yaml",
+            "database:\n  url: \"sqlite::memory:\"\njobs:\n  inProcessWorker:\n    maxconcurrency: 4\n"
+        );
+        string inYaml = this.refusal(func(): void {
+            let app = gebweb.app([], {"docs": false});
+            gebweb.loadConfig(app, dir + "/services.yaml");
+            gebweb.TestClient(app);
+        });
+        this.assertContains(inYaml, "unknown option \"maxconcurrency\"");
+    }
+}

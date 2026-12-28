@@ -349,6 +349,14 @@ A protected route that fails authentication answers 401 Problem Details, with
 sends browsers to the sign-in page instead: a request that prefers HTML gets a
 303 redirect to that local path, and API clients keep the 401.
 
+The redirect names the page the browser asked for, so that sign-in can return
+to it: a signed-out request for `/account?tab=2` goes to
+`/auth/login?return_to=%2Faccount%3Ftab%3D2`. Only a full-page `GET` is named;
+a form post, an htmx fragment or an address over 2000 characters goes to plain
+`loginPath`. The [account flow routes](40a-account-flows.md#returning-to-the-page-that-was-wanted)
+use the address for you. A sign-in page of your own must check that `return_to`
+is a path on your site before redirecting to it.
+
 ```yaml
 auth:
   user: Account

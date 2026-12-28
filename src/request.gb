@@ -684,17 +684,53 @@ export func sameOriginReferer(dict<string, any> request, string fallback): strin
     return isLocalPath(path) ? path : fallback;
 }
 
-/* "//host" and "/\host" are protocol-relative to browsers. */
-func isLocalPath(string p): bool {
-    if (!p.startsWith("/") || p.startsWith("//") || p.contains("\\")) {
+/** True for a path on this site. Browsers read a backslash as a slash, so "/\\host" is as external as "//host". */
+export func isLocalPath(string path): bool {
+    if (!path.startsWith("/") || path.startsWith("//") || path.contains("\\")) {
         return false;
     }
-    for (bad in ["\r", "\n", "\t"]) {
-        if (p.contains(bad)) {
+    for (code in path.codePoints()) {
+        if (code < 32 || code == 127) {
             return false;
         }
     }
     return true;
+}
+
+const MAX_RETURN_PATH = 2000;
+
+/**
+ * `path` when it is safe to send a browser to after signing in: a path on
+ * this site, URL-encoded, of at most 2000 characters. Otherwise "".
+ */
+export func returnPath(string path): string {
+    if (path.length() > MAX_RETURN_PATH || !isLocalPath(path)) {
+        return "";
+    }
+    for (code in path.codePoints()) {
+        if (code <= 32 || code > 126) {
+            return "";
+        }
+    }
+    return path;
+}
+
+/** The address of the page a browser asked for, as a `returnPath`; "" for anything but a full-page GET. */
+export func requestedPage(dict<string, any> request): string {
+    let req = Request(request);
+    if (req.method() != "GET" || (req.isHtmx() && !req.isBoosted())) {
+        return "";
+    }
+    string query = (request["query"] ?? "") as string;
+    return returnPath(req.rawPath() + (query.isEmpty() ? "" : "?" + query));
+}
+
+/** `path` with `return_to` added, or unchanged when there is nothing to return to. */
+export func withReturnTo(string path, string returnTo): string {
+    if (returnTo.isEmpty()) {
+        return path;
+    }
+    return path + (path.contains("?") ? "&" : "?") + "return_to=" + encoding.urlEncode(returnTo);
 }
 
 func normalizeAuthority(string authority, string scheme): string {

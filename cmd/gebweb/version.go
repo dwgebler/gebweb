@@ -3,7 +3,7 @@ package main
 // version is the Gebweb framework + CLI version. Bumped per
 // release of the gebweb package; tracked alongside the
 // `version:` field in the package manifest at the repo root.
-const version = "1.19.3"
+const version = "1.19.4"
 
 // geblangVersion is the oldest Geblang release this gebweb version runs on.
 const geblangVersion = "1.55.2"

@@ -1,0 +1,307 @@
+/**
+ * @title Returning to the wanted page after signing in
+ * @summary The loginPath redirect names the page that was asked for; the
+ * sign-in form, failed attempts, lockouts and the two-factor step keep it;
+ * JSON clients get it back; external providers carry it in the state cookie;
+ * addresses on other sites are ignored.
+ */
+import encoding;
+import http;
+import test;
+import gebweb;
+import gebweb.oidc as oidc;
+import authflows_donor as donor;
+
+const PASSWORD = "correct horse";
+const STATE_SECRET = "test-only-oidc-state-secret-0123456789";
+let HTML = {"Accept": "text/html"};
+let UNSAFE = [
+    "https://evil.example/",
+    "//evil.example/",
+    "/\\evil.example/",
+    "\\\\evil.example",
+    "evil",
+    "javascript:alert(1)",
+    "/a\r\nSet-Cookie: x=1",
+    "/a\tb",
+    "/a b",
+    "/caf\u{e9}",
+    "/" + "a".repeat(2000),
+];
+
+class ReturnToTest extends test.Test {
+    ?donor.Harness h = null;
+
+    func setUp(): void {
+        this.h = donor.Harness({"lockoutMaxFailures": 2, "rateLimit": false}, {
+            "homePath": "/dashboard",
+        });
+        let h = this.harness();
+        gebweb.useAuth(
+            h.app,
+            donor.Account,
+            [h.flows.authenticator()],
+            {"loginPath": "/auth/login"}
+        );
+        h.addAccount("ada@example.test", PASSWORD);
+    }
+
+    func tearDown(): void {
+        this.harness().close();
+    }
+
+    func harness(): donor.Harness {
+        return this.h as donor.Harness;
+    }
+
+    func wanted(string target, dict<string, any> headers = HTML, string method = "GET"): ?string {
+        return this.harness().client.request(method, target, null, headers).header("Location");
+    }
+
+    func submit(string path, dict<string, string> fields, string cookie = ""): any {
+        list<string> parts = [];
+        for (name, value in fields) {
+            parts.push(name + "=" + encoding.urlEncode(value));
+        }
+        return this.harness().client.request("POST", path, parts.join("&"), {
+            "Accept": "text/html",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Cookie": cookie,
+        });
+    }
+
+    func signIn(string returnTo, string password = PASSWORD): any {
+        return this.submit(
+            "/auth/login",
+            {"email": "ada@example.test", "password": password, "return_to": returnTo}
+        );
+    }
+
+    /* Turns two-factor on and returns its secret. */
+    func enroll(): string {
+        let h = this.harness();
+        let ada = h.accounts.findOneBy({"email": "ada@example.test"}) as donor.Account;
+        string secret = h.flows.beginTotpEnrollment(ada)["secret"] as string;
+        h.flows.confirmTotpEnrollment(ada, gebweb.totpCode(secret, h.clock.now));
+        h.clock.advance(60);
+        return secret;
+    }
+
+    @test
+    func theLoginRedirectNamesThePageAndItsQuery(): void {
+        this.assertEquals("/auth/login?return_to=%2Fme", this.wanted("/me"));
+        this.assertEquals(
+            "/auth/login?return_to=%2Fme%3Fa%3D1%26b%3Dx%2520y",
+            this.wanted("/me?a=1&b=x%20y")
+        );
+        this.assertEquals("/auth/login", this.wanted("/me?q=" + "a".repeat(2000)));
+    }
+
+    @test
+    func htmxFragmentsAreNotReturnedTo(): void {
+        this.assertEquals("/auth/login", this.wanted("/me", HTML.merge({"HX-Request": "true"})));
+        this.assertEquals(
+            "/auth/login?return_to=%2Fme",
+            this.wanted("/me", HTML.merge({"HX-Request": "true", "HX-Boosted": "true"}))
+        );
+    }
+
+    @test
+    func aLoginPathWithAQueryKeepsIt(): void {
+        let h = this.harness();
+        gebweb.useAuth(
+            h.app,
+            donor.Account,
+            [h.flows.authenticator()],
+            {"loginPath": "/signin?theme=dark"}
+        );
+        this.assertEquals("/signin?theme=dark&return_to=%2Fme", this.wanted("/me"));
+    }
+
+    @test
+    func theFormCarriesThePageThroughAFailedAttempt(): void {
+        string field = 'name="return_to" value="/me?a=1&amp;b=&#34;"';
+        let form = this.harness().client.request(
+            "GET",
+            "/auth/login?return_to=" + encoding.urlEncode('/me?a=1&b="'),
+            null,
+            HTML
+        );
+        this.assertContains(form.text(), field);
+
+        let failed = this.signIn('/me?a=1&b="', "wrong");
+        this.assertEquals(401, failed.status);
+        this.assertContains(failed.text(), field);
+        this.signIn('/me?a=1&b="', "wrong");
+        let locked = this.signIn('/me?a=1&b="');
+        this.assertEquals(429, locked.status);
+        this.assertContains(locked.text(), field);
+    }
+
+    @test
+    func signingInGoesToThePage(): void {
+        let done = this.signIn("/me?a=1");
+        this.assertEquals(303, done.status);
+        this.assertEquals("/me?a=1", done.header("Location"));
+        this.assertEquals("/dashboard", this.signIn("").header("Location"));
+    }
+
+    @test
+    func aFormThatPostsToItsOwnAddressNeedsNoField(): void {
+        let done = this.submit(
+            "/auth/login?return_to=%2Fme",
+            {"email": "ada@example.test", "password": PASSWORD}
+        );
+        this.assertEquals("/me", done.header("Location"));
+    }
+
+    @test
+    func addressesOnOtherSitesAreIgnored(): void {
+        for (target in UNSAFE) {
+            this.assertEquals("/dashboard", this.signIn(target).header("Location"));
+            let form = this.harness().client.request(
+                "GET",
+                "/auth/login?return_to=" + encoding.urlEncode(target),
+                null,
+                HTML
+            );
+            this.assertFalse(form.text().contains("return_to"));
+        }
+    }
+
+    @test
+    func theSecondFactorKeepsThePage(): void {
+        string secret = this.enroll();
+        let h = this.harness();
+        let first = this.signIn("/me?a=1");
+        this.assertEquals("/auth/two-factor", first.header("Location"));
+        string cookie = donor.cookieHeader(donor.setCookies(first));
+        this.assertEquals(401, this.submit("/auth/two-factor", {"code": "000000"}, cookie).status);
+        let done = this.submit(
+            "/auth/two-factor",
+            {"code": gebweb.totpCode(secret, h.clock.now)},
+            cookie
+        );
+        this.assertEquals("/me?a=1", done.header("Location"));
+    }
+
+    @test
+    func anExpiredSecondFactorStillKnowsThePage(): void {
+        this.enroll();
+        let h = this.harness();
+        string cookie = donor.cookieHeader(donor.setCookies(this.signIn("/me")));
+        h.clock.advance(3600);
+        let page = h.client.request("GET", "/auth/two-factor", null, HTML.merge({"Cookie": cookie}));
+        this.assertEquals("/auth/login?return_to=%2Fme", page.header("Location"));
+        let posted = this.submit("/auth/two-factor", {"code": "000000"}, cookie);
+        this.assertEquals(401, posted.status);
+        this.assertContains(posted.text(), 'name="return_to" value="/me"');
+    }
+
+    @test
+    func jsonClientsGetThePageBack(): void {
+        let client = this.harness().client;
+        let body = {"email": "ada@example.test", "password": PASSWORD};
+        this.assertEquals({"status": "ok"}, client.post("/auth/login", body).json());
+        this.assertEquals(
+            {"status": "ok", "redirect": "/me"},
+            client.post("/auth/login", body.merge({"return_to": "/me"})).json()
+        );
+        this.assertEquals(
+            {"status": "ok"},
+            client.post("/auth/login", body.merge({"return_to": "//evil.example"})).json()
+        );
+
+        string secret = this.enroll();
+        let first = client.post("/auth/login", body.merge({"return_to": "/me"}));
+        this.assertEquals({"status": "two_factor_required"}, first.json());
+        let done = client.request(
+            "POST",
+            "/auth/two-factor",
+            {"code": gebweb.totpCode(secret, this.harness().clock.now)},
+            {"Cookie": donor.cookieHeader(donor.setCookies(first))}
+        );
+        this.assertEquals({"status": "ok", "redirect": "/me"}, done.json());
+    }
+}
+
+class LoginStart {
+    ?gebweb.GebwebApp app = null;
+
+    @Get("/start")
+    func start(gebweb.Request request): http.Response {
+        let login = gebweb.oidcLoginUrl(this.app as gebweb.GebwebApp, "github", request.toDict());
+        return http.redirect(login["url"] as string, 303).withHeader(
+            "Set-Cookie",
+            "geb_oidc=" + (login["stateCookie"] as string) + "; Path=/; HttpOnly"
+        );
+    }
+}
+
+class OidcReturnToTest extends test.Test {
+    func signIn(string target): any {
+        let server = http.listen("127.0.0.1:0", func(dict<string, any> request): dict<string, any> {
+            return {
+                "status": 200,
+                "body": request["path"] == "/token" ? '{"access_token":"t"}' : '{"id":7,"login":"ada"}',
+            };
+        });
+        defer http.shutdown(server, 1000);
+        let provider = oidc.github("example-client", "example-secret");
+        provider.tokenEndpoint = "http://" + http.serverAddr(server) + "/token";
+        provider.userinfoEndpoint = "http://" + http.serverAddr(server) + "/user";
+        let start = LoginStart();
+        let app = gebweb.app([start], {"docs": false});
+        start.app = app;
+        gebweb.useOidc(app, {
+            "publicBaseUrl": "https://app.example.test",
+            "providers": [provider],
+            "stateSecret": STATE_SECRET,
+            "successRedirect": "/home",
+            "userResolver": func(dict<string, any> claims, gebweb.OidcProvider p): dict<string, any> {
+                return {"login": claims["login"]};
+            },
+        });
+        let client = gebweb.TestClient(app);
+        let begun = client.get(
+            "/start" + (target.isEmpty() ? "" : "?return_to=" + encoding.urlEncode(target))
+        );
+        string cookie = donor.setCookies(begun)["geb_oidc"];
+        return client.request(
+            "GET",
+            "/auth/github/callback?code=c&state=" + encoding.urlEncode(cookie.split(".")[0]),
+            null,
+            {"Cookie": "geb_oidc=" + cookie}
+        );
+    }
+
+    @test
+    func theProviderSignInEndsAtThePage(): void {
+        this.assertEquals("/me?a=1&b=x%20y", this.signIn("/me?a=1&b=x%20y").header("Location"));
+        this.assertEquals("/home", this.signIn("").header("Location"));
+        for (target in UNSAFE) {
+            this.assertEquals("/home", this.signIn(target).header("Location"));
+        }
+    }
+
+    @test
+    func thePageInTheStateCookieIsSigned(): void {
+        let provider = oidc.github("example-client", "example-secret");
+        string cookie = oidc.loginUrl(provider, "https://app.example.test/cb", STATE_SECRET, "/me")["stateCookie"] as string;
+        let parts = cookie.split(".");
+        string state = parts[0];
+
+        this.assertEquals(4, parts.length());
+        this.assertEquals(parts[1], oidc.verifyState(provider, cookie, state, STATE_SECRET));
+        this.assertEquals("/me", oidc.stateReturnTo(cookie));
+        string other = encoding.base64UrlEncode("/other").trimEnd("=");
+        for (forged in [parts.slice(0, 3).join("."), parts.slice(0, 3).join(".") + "." + other, cookie + ".x"]) {
+            this.assertEquals("", oidc.verifyState(provider, forged, state, STATE_SECRET));
+        }
+        string plain = oidc.loginUrl(provider, "https://app.example.test/cb", STATE_SECRET)["stateCookie"] as string;
+        this.assertEquals(
+            "",
+            oidc.verifyState(provider, plain + "." + other, plain.split(".")[0], STATE_SECRET)
+        );
+    }
+}

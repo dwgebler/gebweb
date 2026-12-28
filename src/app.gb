@@ -899,10 +899,11 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
         if (user == null) {
             return oidcFailure(app, request, cfg, provider, "user_rejected", "userResolver returned null");
         }
+        string returnTo = oidcmod.stateReturnTo(stateCookie);
         dict<string, any> response = {
             "status": 302,
             "headers": {
-                "Location": cfg.successRedirect,
+                "Location": returnTo.isEmpty() ? cfg.successRedirect : returnTo,
                 "Set-Cookie": "geb_oidc=; Max-Age=0; Path=/; HttpOnly",
             },
             "body": "",
@@ -1023,7 +1024,8 @@ func buildSelfUrl(oidcmod.OidcConfig cfg, any request, string path): string {
 /**
  * Build the authorization URL for `providerName`. Returns
  * `{url, stateCookie}`; redirect the browser to `url` and write
- * `stateCookie` as the `geb_oidc` cookie.
+ * `stateCookie` as the `geb_oidc` cookie. A `return_to` query parameter
+ * on `request` is where the browser goes after signing in.
  */
 export func oidcLoginUrl(GebwebApp app, string providerName, any request): dict<string, any> {
     applySection(app, "oidc");
@@ -1039,7 +1041,13 @@ export func oidcLoginUrl(GebwebApp app, string providerName, any request): dict<
                 request,
                 cfg.callbackPathPrefix + "/" + p.name + "/callback"
             );
-            return oidcmod.loginUrl(p, redirectUri, cfg.stateSecret);
+            let req = request instanceof reqmod.Request ? request as reqmod.Request : reqmod.Request(request as dict<string, any>);
+            return oidcmod.loginUrl(
+                p,
+                redirectUri,
+                cfg.stateSecret,
+                req.query("return_to") ?? ""
+            );
         }
     }
     throw RuntimeError("oidcLoginUrl: no provider named '" + providerName + "'");
@@ -3234,6 +3242,11 @@ export func useJobs(GebwebApp app, ?db.Connection conn = null, dict<string, any>
                 app.opsStore.set("inProcessWorker", {});
             }
         } else if (v instanceof dict) {
+            wafmod.rejectUnknownOptions(
+                "gebweb.useJobs inProcessWorker",
+                v as dict<string, any>,
+                jobsmod.WORKER_OPTIONS
+            );
             app.opsStore.set("inProcessWorker", v);
         } else {
             throw ValueError("useJobs inProcessWorker must be true or a dict of worker options");
@@ -8820,19 +8833,6 @@ export func useAuth(GebwebApp app, any userClass, list<authentication.Authentica
     return installAuthChain(app, userClass, authenticators, opts);
 }
 
-/* Browsers read a backslash as a slash, so "/\\host" is as external as "//host". */
-func isLocalPath(string path): bool {
-    if (!path.startsWith("/") || path.startsWith("//") || path.contains("\\")) {
-        return false;
-    }
-    for (code in path.codePoints()) {
-        if (code < 32 || code == 127) {
-            return false;
-        }
-    }
-    return true;
-}
-
 func installAuthChain(GebwebApp app, any userClass, list<authentication.Authenticator> authenticators, dict<string, any> opts): GebwebApp {
     list<authentication.Authenticator> chain = authenticators.copy();
     list<string> names = [];
@@ -8872,7 +8872,7 @@ func installAuthChain(GebwebApp app, any userClass, list<authentication.Authenti
     config.challenge = (opts["challenge"] ?? (names.contains("jwt") ? "Bearer" : "")) as string;
     config.failureHandler = opts.contains("onFailure") ? opts["onFailure"] as callable : null;
     config.loginPath = (opts["loginPath"] ?? "") as string;
-    if (!config.loginPath.isEmpty() && !isLocalPath(config.loginPath)) {
+    if (!config.loginPath.isEmpty() && !reqmod.isLocalPath(config.loginPath)) {
         throw ValueError("loginPath must be a local path starting with a single /");
     }
     observeAuthentication(app, config);

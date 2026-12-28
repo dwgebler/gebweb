@@ -183,6 +183,13 @@ helper does not set that cookie itself. Register the exact callback URI with
 the identity provider: by default `/auth/<provider.name>/callback` at your
 public origin.
 
+A `return_to` query parameter on that request is where the browser goes after
+signing in, instead of `successRedirect`: link to `/login/google?return_to=/reports`.
+It must be a URL-encoded path on the same site, starting with a single `/` and
+at most 2000 characters long; anything else is ignored. The address travels in
+the signed state cookie. To choose it yourself, set `query` in the request
+dictionary.
+
 Set `publicBaseUrl` (for example `"https://app.example.test"`) to build the
 `redirect_uri` from that origin on every login and code exchange. It is
 required unless `GEBWEB_ENV` is `dev` or `test`: in any other environment,
@@ -212,7 +219,7 @@ actual public callback URI, session store and proxy setup.
 | `userResolver` | Required | In the section, a class implementing `gebweb.OidcUserResolver`; in code, also `func(dict<string, any> claims, gebweb.OidcProvider provider): ?dict<string, any>`. |
 | `callbackPathPrefix` | `"/auth"` | Prefix for mounted GET callback routes. |
 | `publicBaseUrl` | Required outside dev and test | Absolute `http(s)://host[:port]` origin used for `redirect_uri`; a trailing `/` is ignored. In dev and test it may be omitted, and the request Host is used. |
-| `successRedirect` | `"/"` | Application-controlled post-login location. |
+| `successRedirect` | `"/"` | Where the browser goes after signing in, unless `return_to` named a page. |
 | `failureRedirect` | `"/login"` | Application-controlled failure location; receives an `error` query parameter. |
 
 Create the callback configuration once during setup. Keep login/callback paths

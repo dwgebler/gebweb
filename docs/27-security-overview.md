@@ -11,7 +11,7 @@ apply underneath everything described here.
 This chapter is a map of what the framework adds, organised by attack. Each
 entry says what happens by default, which option changes it, with a link to
 the chapter that documents the option, and what is left to your application.
-It describes Gebweb 1.19.3.
+It describes Gebweb 1.19.4.
 
 Several defaults depend on the environment. `GEBWEB_ENV` unset, empty or
 `production` means `prod`; `development` means `dev`; any other value is used
@@ -407,7 +407,11 @@ domain to a phishing site.
 
 **Default.** Framework redirects go to configured paths: account flows to
 fixed routes, failed sign-in to `loginPath`, OIDC to `successRedirect` and
-`failureRedirect`. `this.back` follows only a same-origin `Referer`. The
+`failureRedirect`. Signing in, with a password or through OIDC, goes to the
+request's `return_to` instead when that is a URL-encoded path on the same site
+of at most 2000 characters
+([Returning to the page that was wanted](40a-account-flows.md#returning-to-the-page-that-was-wanted)).
+`this.back` follows only a same-origin `Referer`. The
 plain-HTTP redirect next to a TLS listener uses `--domain` when given;
 otherwise it answers `400` to a `Host` that is not a host name or address with
 an optional port, and sends `Cache-Control: no-store`.

@@ -1233,7 +1233,7 @@ class AccountsTest extends test.Test {
         let api = this.browser.request("GET", "/account", null, {"Accept": "application/json"});
 
         this.assertEquals(303, page.status);
-        this.assertEquals("/auth/login", page.header("Location"));
+        this.assertEquals("/auth/login?return_to=%2Faccount", page.header("Location"));
         this.assertEquals(401, api.status);
     }
 }

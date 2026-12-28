@@ -461,6 +461,8 @@ Call it once with the intended selection rather than starting unobserved loops.
 | `maxDeliveries` | `5` | Deliveries before a failed queue message is dead-lettered or rejected. |
 | `deadLetters` | `{}` | Map from a queue handle name to the registered handle that receives its rejected messages. |
 
+An unknown option raises `ValueError`.
+
 With neither selector supplied, `GEBWEB_WORKER_HANDLES` provides a comma-separated
 list when set. Explicit selectors override it. Unregistered selections and
 handles with no registered handlers do not start tasks; an empty selection of

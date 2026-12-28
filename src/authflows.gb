@@ -127,6 +127,7 @@ let SESSION_EPOCH = "authEpoch";
 let SESSION_PENDING = "authFlowsPendingUser";
 let SESSION_PENDING_AT = "authFlowsPendingAt";
 let SESSION_PENDING_REMEMBER = "authFlowsPendingRemember";
+let SESSION_PENDING_RETURN = "authFlowsPendingReturnTo";
 
 export const REQUEST_REMEMBERED = "_authFlowsRemembered";
 export const REQUEST_FORGET = "_authFlowsForget";
@@ -845,8 +846,8 @@ export class AuthFlows {
         return out;
     }
 
-    /** Parks a password-verified user until the second factor is checked. */
-    func beginTwoFactor(dict<string, any> request, dict<string, any> response, any user, bool remember): dict<string, any> {
+    /** Parks a password-verified user until the second factor is checked, with the page to go to afterwards. */
+    func beginTwoFactor(dict<string, any> request, dict<string, any> response, any user, bool remember, string returnTo = ""): dict<string, any> {
         bool hadToken = this.settle(request, null);
         let out = this.startSession(
             request,
@@ -855,6 +856,7 @@ export class AuthFlows {
                 "authFlowsPendingUser": this.users.idOf(user),
                 "authFlowsPendingAt": this.now(),
                 "authFlowsPendingRemember": remember,
+                "authFlowsPendingReturnTo": reqmod.returnPath(returnTo),
             },
             true
         );
@@ -881,7 +883,14 @@ export class AuthFlows {
         return (data[SESSION_PENDING_REMEMBER] ?? false) == true;
     }
 
-    /** Clears the session and the remember-me token for this request. */
+    /** The page a sign-in waiting for its second factor should end at, or "". Kept after the wait has expired. */
+    func pendingReturnTo(dict<string, any> request): string {
+        let store = this.app.sessionStore;
+        let value = store == null ? null : authentication.loadSession(store, request)[SESSION_PENDING_RETURN];
+        return value instanceof string ? reqmod.returnPath(value as string) : "";
+    }
+
+    /** Clears the session and the remember-me token for this request, and emits `auth.logout`. */
     func logout(dict<string, any> request, dict<string, any> response): dict<string, any> {
         let user = appmod.hasListeners(this.app, "auth.logout") ? this.signedInUser(request) : null;
         this.settle(request, null);
@@ -899,12 +908,7 @@ export class AuthFlows {
             }
         }
         out = this.clearRememberCookie(request, out);
-        if (user != null) {
-            this.emit(
-                "auth.logout",
-                {"request": reqmod.Request(request), "user": user}
-            );
-        }
+        this.emit("auth.logout", {"request": reqmod.Request(request), "user": user});
         return out;
     }
 

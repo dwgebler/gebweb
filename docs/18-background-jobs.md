@@ -459,6 +459,7 @@ control. Its main options are:
 | `shutdownTimeoutMs` | `30000` | Worker shutdown budget. |
 | `maxStoreFailures` | `10` | Consecutive admission-store failures before the worker fails. |
 
+An unknown option raises `ValueError`, here and under `inProcessWorker`.
 `pollIntervalMs` and lease/heartbeat settings come from the `jobs` section,
 rather than worker-option overrides. `GEBWEB_WORKER_JOBS` supplies a comma-separated name
 filter only when `names` is absent. The module CLI's `--job` selections override
