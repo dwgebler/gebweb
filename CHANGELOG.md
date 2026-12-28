@@ -1,5 +1,50 @@
 # Gebweb changelog
 
+## 1.19.2
+
+Requires Geblang 1.54.0 or later. Geblang 1.55.1 also makes the JWT and
+single sign-on checks stricter, so upgrade it too if you use them.
+
+### Security
+
+- Signing in replaces a remembered user. When a request carried one user's
+  remember-me cookie and the app checked authentication on it, for example in a
+  `before` hook, another user who signed in became the remembered one, and a
+  pending two-factor sign-in was lost.
+- The same applies to signing in with an external provider when the app also uses
+  account flows.
+- Signing out in such a request signs out. The remembered user was signed in
+  again at once. After either, `request.user()` no longer returns the old user.
+- Signing in revokes the remember-me token the browser already had and removes or
+  replaces its cookie. On a shared browser, the earlier user came back when the
+  new session ended. A user who signs in again without `remember` is no longer
+  remembered on that device.
+- `flows.authenticate` uses a remember-me token only once per request. A second
+  call looked like a copied token and ended all of the user's sessions.
+- A sign-in attempt for an account without a password takes as long as any other
+  wrong password. It answered at once, which showed that the account existed.
+
+### Added
+
+- Account events: `auth.login`, `auth.logout`, `auth.login_failed`, `auth.locked`,
+  `auth.password_changed`, `auth.email_verified`, `auth.two_factor_enabled`,
+  `auth.two_factor_disabled`, `auth.recovery_code_used` and
+  `auth.remember_token_reused`
+  ([Account events](docs/40a-account-flows.md#account-events)). Sign-in with
+  an external provider emits the first and third.
+- `job.failed`, `schedule.failed` and `message.dead_lettered` events for background
+  work that failed for good
+  ([Lifecycle events](docs/19-events.md#framework-lifecycle-events)).
+- `flows.renewSession` gives a signed-in user a fresh session without emitting
+  `auth.login`, for your own password-change route. `flows.reportFailedLogin` emits
+  `auth.login_failed` from a custom route.
+
+### Changed
+
+- `TestClient` emits `app.start` when it starts the app, as serving does, so setup
+  in a listener also runs in tests. `address` is empty. If a listener throws,
+  creating the client throws.
+
 ## 1.19.1
 
 Requires Geblang 1.54.0 or later. Rebuild applications made with

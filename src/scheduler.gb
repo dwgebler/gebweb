@@ -72,6 +72,8 @@ export class ScheduleConfig {
     bool started;
     int prunedMinute;
     callable logSink;
+    /* Set by the app to publish a failure as an event. */
+    callable notify;
     callable lockLookup;
     ?locksmod.Locks defaultLocks;
 
@@ -79,6 +81,7 @@ export class ScheduleConfig {
         this.lockLookup = func(): ?locksmod.Locks { return null; };
         this.defaultLocks = null;
         this.logSink = loggingmod.stderrSink();
+        this.notify = func(string name, dict<string, any> payload): void {};
         this.conn = conn;
         this.tickIntervalMs = 30000;
         this.leaseSec = 60;
@@ -204,6 +207,7 @@ export func registerTasks(ScheduleConfig config, list<any> instances): void {
                 }
                 let dispatch = run;
                 jobs.handlers[jobName] = {
+                    "task": task["name"],
                     "instance": instance,
                     "method": func(jobsmod.Job job): void {
                         async.call(dispatch);
@@ -358,6 +362,7 @@ export func tick(ScheduleConfig config): void {
                     "error": e.message,
                 }
             );
+            (config.notify)("schedule.failed", {"task": task["name"], "error": e.message});
         }
     }
 }

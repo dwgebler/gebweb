@@ -1,0 +1,269 @@
+/**
+ * @title Auth flows: remember-me against sign-in, sign-out and repeated checks
+ * @summary With every request authenticated by a `before` hook, a remembered
+ * user never replaces a sign-in, survives a sign-out, or is spent twice.
+ */
+import test;
+import crypt;
+import gebweb;
+import time;
+import authflows_donor as donor;
+
+const PASSWORD = "correct horse";
+
+class AuthFlowsRememberedTest extends test.Test {
+    ?donor.Harness h = null;
+
+    func setUp(): void {
+        let h = donor.Harness();
+        this.h = h;
+        gebweb.before(h.app, func(gebweb.Request request): any {
+            gebweb.authenticate(h.app, request);
+            return null;
+        });
+        h.addAccount("ada@example.test", PASSWORD);
+        h.addAccount("bob@example.test", PASSWORD);
+    }
+
+    func tearDown(): void {
+        this.harness().close();
+    }
+
+    func harness(): donor.Harness {
+        return this.h as donor.Harness;
+    }
+
+    func send(string method, string path, any body, dict<string, string> jar): any {
+        let r = this.harness().client.request(method, path, body, {
+            "Cookie": donor.cookieHeader(jar),
+        });
+        for (name, value in donor.setCookies(r)) {
+            jar[name] = value;
+        }
+        return r;
+    }
+
+    func login(dict<string, string> jar, string email, bool remember): any {
+        return this.send(
+            "POST",
+            "/auth/login",
+            {"email": email, "password": PASSWORD, "remember": remember},
+            jar
+        );
+    }
+
+    /* A browser that kept only its remember-me cookie. */
+    func rememberedAda(): dict<string, string> {
+        dict<string, string> jar = {};
+        this.login(jar, "ada@example.test", true);
+        jar.remove("geb_sid");
+        return jar;
+    }
+
+    func who(dict<string, string> jar): ?string {
+        let r = this.send("GET", "/me", null, jar);
+        return r.status == 200 ? r.json()["email"] as string : null;
+    }
+
+    func enrol(string email): string {
+        let user = this.harness().accounts.findOneBy({"email": email}) as donor.Account;
+        string secret = this.harness().flows.beginTotpEnrollment(user)["secret"] as string;
+        this.harness().flows.confirmTotpEnrollment(
+            user,
+            gebweb.totpCode(secret, this.harness().clock.now)
+        );
+        this.harness().clock.advance(60);
+        return secret;
+    }
+
+    @test
+    func rememberedUserStillSignsIn(): void {
+        let jar = this.rememberedAda();
+        this.assertEquals("ada@example.test", this.who(jar));
+        jar.remove("geb_sid");
+        this.assertEquals("ada@example.test", this.who(jar));
+    }
+
+    @test
+    func signInReplacesTheRememberedUser(): void {
+        for (remember in [false, true]) {
+            let jar = this.rememberedAda();
+            let old = jar["geb_remember"];
+            this.login(jar, "bob@example.test", remember);
+            this.assertEquals("bob@example.test", this.who(jar));
+            jar.remove("geb_sid");
+            this.assertEquals(remember ? "bob@example.test" : null, this.who(jar));
+            this.assertNull(this.who({"geb_remember": old}));
+        }
+    }
+
+    @test
+    func signInWithASessionAlsoDropsTheOldCookie(): void {
+        dict<string, string> jar = {};
+        this.login(jar, "ada@example.test", true);
+        this.login(jar, "bob@example.test", false);
+        this.assertEquals("", jar["geb_remember"]);
+        jar.remove("geb_sid");
+        this.assertNull(this.who(jar));
+    }
+
+    @test
+    func signOutEndsARememberedSignIn(): void {
+        let jar = this.rememberedAda();
+        let old = jar["geb_remember"];
+        this.assertEquals(200, this.send("POST", "/auth/logout", {}, jar).status);
+        this.assertNull(this.who(jar));
+        this.assertNull(this.who({"geb_remember": old}));
+    }
+
+    @test
+    func twoFactorSignInSurvivesTheRememberedUser(): void {
+        string secret = this.enrol("bob@example.test");
+        let jar = this.rememberedAda();
+        this.assertEquals(
+            "two_factor_required",
+            this.login(jar, "bob@example.test", true).json()["status"]
+        );
+        this.assertNull(this.who(jar));
+        let code = gebweb.totpCode(secret, this.harness().clock.now);
+        this.assertEquals(200, this.send("POST", "/auth/two-factor", {"code": code}, jar).status);
+        this.assertEquals("bob@example.test", this.who(jar));
+        jar.remove("geb_sid");
+        this.assertEquals("bob@example.test", this.who(jar));
+    }
+
+    @test
+    func repeatedChecksSpendTheTokenOnce(): void {
+        let h = this.harness();
+        dict<string, string> other = {};
+        this.login(other, "ada@example.test", false);
+        list<string> seen = [];
+        gebweb.before(h.app, func(gebweb.Request request): any {
+            for (i in 1..2) {
+                seen.push(h.flows.authenticate(request).status);
+            }
+            return null;
+        });
+        let jar = this.rememberedAda();
+        seen.clear();
+        this.assertEquals("ada@example.test", this.who(jar));
+        this.assertEquals(["authenticated", "authenticated"], seen);
+        this.assertEquals("ada@example.test", this.who(other));
+        seen.clear();
+        this.assertNull(this.who({"geb_remember": "unknown.token"}));
+        this.assertEquals(["rejected", "rejected"], seen);
+    }
+
+    @test
+    func checksAfterASignInSeeTheNewUserAndKeepItsCookie(): void {
+        let h = this.harness();
+        list<any> seen = [];
+        gebweb.after(h.app, func(gebweb.Request request, any response): any {
+            if (request.path().startsWith("/auth/")) {
+                for (user in [request.user(), h.flows.authenticate(request).user, gebweb.authenticate(h.app, request).user]) {
+                    seen.push(user == null ? null : (user as donor.Account).email);
+                }
+            }
+            return response;
+        });
+        let jar = this.rememberedAda();
+        seen.clear();
+        this.login(jar, "bob@example.test", true);
+        this.assertFalse((jar["geb_remember"] ?? "").isEmpty());
+        this.send("POST", "/auth/logout", {}, jar);
+        string bob = "bob@example.test";
+        this.assertEquals([bob, bob, bob, null, null, null], seen);
+    }
+
+    func watchLogins(): list<string> {
+        list<string> seen = [];
+        gebweb.on(this.harness().app, "auth.login", func(gebweb.Event event): void {
+            let request = event.payload["request"] as gebweb.Request;
+            seen.push(request.path() + " " + (event.payload["user"] as donor.Account).email);
+        });
+        return seen;
+    }
+
+    @test
+    func loginEventFiresOnlyForACompletedSignIn(): void {
+        let seen = this.watchLogins();
+        this.harness().client.post("/auth/login", {
+            "email": "ada@example.test",
+            "password": "wrong",
+        });
+        this.assertEquals([], seen);
+        let jar = this.rememberedAda();
+        this.assertEquals(["/auth/login ada@example.test"], seen);
+        this.assertEquals("ada@example.test", this.who(jar));
+        let changed = this.send(
+            "POST",
+            "/auth/password/change",
+            {"current": PASSWORD, "password": "a brand new secret"},
+            jar
+        );
+        this.assertEquals(200, changed.status);
+        this.assertEquals("ada@example.test", this.who(jar));
+        this.send("POST", "/auth/logout", {}, jar);
+        this.assertEquals(1, seen.length());
+    }
+
+    @test
+    func loginEventWaitsForTheSecondFactor(): void {
+        string secret = this.enrol("bob@example.test");
+        let seen = this.watchLogins();
+        dict<string, string> jar = {};
+        this.login(jar, "bob@example.test", false);
+        this.send("POST", "/auth/two-factor", {"code": "000000x"}, jar);
+        this.assertEquals([], seen);
+        this.send(
+            "POST",
+            "/auth/two-factor",
+            {"code": gebweb.totpCode(secret, this.harness().clock.now)},
+            jar
+        );
+        this.assertEquals(["/auth/two-factor bob@example.test"], seen);
+    }
+
+    @test
+    func failingLoginListenerDoesNotStopTheSignIn(): void {
+        gebweb.on(this.harness().app, "auth.login", func(gebweb.Event event): void {
+            throw RuntimeError("audit store down");
+        });
+        dict<string, string> jar = {};
+        this.assertEquals(200, this.login(jar, "ada@example.test", false).status);
+        this.assertEquals("ada@example.test", this.who(jar));
+    }
+
+    @test
+    func accountsWithoutAPasswordAreCheckedLikeWrongPasswords(): void {
+        let h = this.harness();
+        for (stored in ["", "!", "not a hash"]) {
+            let account = donor.Account();
+            account.email = "passkey@example.test";
+            account.passwordHash = stored;
+            let saved = h.accounts.save(account);
+            /* A dummy hash the password matches must still not sign anyone in. */
+            h.flows._dummyHash = crypt.passwordHash(PASSWORD);
+            this.assertEquals(
+                "invalid",
+                h.flows.attempt("passkey@example.test", PASSWORD, "").status
+            );
+            this.assertEquals("invalid", h.flows.attempt("passkey@example.test", stored, "").status);
+            h.flows.unlock(saved);
+            h.accounts.delete(saved);
+        }
+    }
+
+    @test
+    func accountsWithoutAPasswordTakeAsLongAsWrongPasswords(): void {
+        let h = this.harness();
+        let account = donor.Account();
+        account.email = "passkey@example.test";
+        h.accounts.save(account);
+        /* Costly enough that the check cannot finish this fast; a slow machine only adds time. */
+        h.flows._dummyHash = crypt.bcryptHash("unused", 13);
+        int started = time.monotonic();
+        this.assertEquals("invalid", h.flows.attempt("passkey@example.test", "x", "").status);
+        this.assertTrue(time.monotonic() - started >= 50);
+    }
+}

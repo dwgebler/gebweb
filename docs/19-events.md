@@ -281,7 +281,7 @@ same bus. Register them during application or plugin setup.
 
 | Event | Payload | Timing |
 |-------|---------|--------|
-| `app.start` | `address` | Before binding the first listener; normally once per app. A listener failure prevents binding and allows a later startup attempt to emit it again. Under `geblang serve`, `address` is empty, since the server binds after the entry loads. |
+| `app.start` | `address` | Before binding the first listener; normally once per app. A listener failure prevents binding and allows a later startup attempt to emit it again. Under `geblang serve`, `address` is empty, since the server binds after the entry loads. `TestClient` emits it too, with an empty `address`. |
 | `app.stopping` | Empty | After marking the app as draining, before stopping listeners; once per app. |
 | `app.stopped` | Empty | After the shutdown drain attempt and shutdown hooks; once per app. |
 | `request.start` | `request` | After admission, before routing and middleware. |
@@ -291,12 +291,27 @@ same bus. Register them during application or plugin setup.
 | `auth.authenticated` | `request`, `result` | Authentication resolved a user. |
 | `auth.rejected` | `request`, `result` | Supplied credentials were rejected. |
 | `auth.absent` | `request`, `result` | Authentication found no credentials. |
+| `auth.login`, `auth.logout`, `auth.login_failed`, `auth.locked` and other account events | See [account events](40a-account-flows.md#account-events) | Someone signs in or out, fails to, or changes their account through account flows or an [external provider](33-oidc.md). |
+| `job.failed` | `id`, `name`, `attempts`, `error` | A [background job](18-background-jobs.md) failed its last attempt. |
+| `schedule.failed` | `task`, `error` | A scheduled task failed; a queued one, on its last attempt. `task` is `ClassName.method`. |
+| `message.dead_lettered` | `queue`, `deadLetter`, `id`, `error` | A queue message moved to the handle named in [`deadLetters`](22-messaging.md). |
 
 `request` is a `gebweb.Request`, `response` is an `http.Response`, and `result`
-is a `gebweb.authentication.AuthResult`. Authentication events fire only when
-something asks for authentication, once per request/configuration; a public
-route does not implicitly authenticate. Composed authenticators populate
-`result.authenticator` with their name; legacy registration APIs need not.
+is a `gebweb.authentication.AuthResult`. `auth.authenticated`, `auth.rejected`
+and `auth.absent` fire only when something asks for authentication, once per
+request/configuration; a public route does not implicitly authenticate. Composed
+authenticators populate `result.authenticator` with their name; legacy
+registration APIs need not.
+
+In `job.failed`, `schedule.failed` and `message.dead_lettered`, `error` is the
+error message. `attempts` counts every run of the job, including those before a
+manual retry. They fire in the process that runs the worker or scheduler, so
+register their listeners in the app that process builds. A job whose worker
+crashed on its last attempt is marked failed without an event.
+
+There is no event for a request refused by CSRF checks, the firewall, a rate
+limit, a ban or a missing role. Read the reason in a `request.finish` listener
+with `request.rejection()`, which is null when nothing refused the request.
 
 ### Request order and response changes
 
@@ -398,7 +413,7 @@ cleanup
 | Domain events | Aggregate ordinary errors; `HttpException` aborts immediately. |
 | `app.start` | Propagate failure and prevent listener binding. |
 | `request.start`, `request.response` | Ordinary errors aggregate and enter normal dispatcher error handling; `HttpException` rejects immediately. |
-| `auth.*` | Observer failures, including `HttpException`, are logged and do not change authentication. |
+| `auth.*`, `job.failed`, `schedule.failed`, `message.dead_lettered` | Observer failures, including `HttpException`, are logged and do not change the outcome. |
 | `request.error`, `request.finish` | Failures are logged and cannot suppress the original error or skip request finalizers. |
 | `app.stopping`, `app.stopped` | Failures are logged; shutdown continues. |
 

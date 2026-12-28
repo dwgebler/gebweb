@@ -155,7 +155,9 @@ configuration. Do not rely on a previous case's app or execution order.
 ## Replacing collaborators
 
 Register fakes before constructing `TestClient`: creating the client starts the
-app, which runs discovery and builds the controllers, listed or discovered.
+app, which runs discovery, builds the controllers, listed or discovered, and
+emits `app.start` if nothing has started the app yet. Register `app.start`
+listeners before the client too.
 
 For an interface dependency, register its implementation with
 `di.registerInterfaceInstance`. Here the fake holds seeded objects and returns

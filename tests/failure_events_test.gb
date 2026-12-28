@@ -1,0 +1,82 @@
+/**
+ * @title Events for failed background work
+ * @summary `job.failed` after the last attempt and `schedule.failed` for
+ * direct and queued tasks; a retried job emits nothing.
+ */
+import db;
+import gebweb;
+import test;
+import fixtures.log_capture as logcap;
+
+class FailingJobs {
+    @Job("report")
+    func handle(gebweb.Job job): void {
+        throw RuntimeError("source unavailable");
+    }
+}
+
+class FailingTasks {
+    @Scheduled("* * * * *", id: "sweep", retry: {"maxAttempts": 1})
+    func sweep(): void {
+        throw RuntimeError("disk full");
+    }
+}
+
+class FailureEventsTest extends test.Test {
+    list<string> seen = [];
+    ?db.Connection conn = null;
+
+    func tearDown(): void {
+        (this.conn as db.Connection).close();
+    }
+
+    func build(): gebweb.GebwebApp {
+        this.seen = [];
+        let seen = this.seen;
+        let app = gebweb.app([]);
+        this.conn = db.connect("sqlite", ":memory:");
+        gebweb.useLogger(app, logcap.Capture().handle);
+        gebweb.on(app, "job.failed", func(gebweb.Event event): void {
+            let p = event.payload;
+            seen.push("${p["name"]} ${p["id"]} ${p["attempts"]} ${p["error"]}");
+        });
+        gebweb.on(app, "schedule.failed", func(gebweb.Event event): void {
+            seen.push("${event.payload["task"]} ${event.payload["error"]}");
+        });
+        return app;
+    }
+
+    @test
+    func aJobReportsOnlyItsLastFailure(): void {
+        let app = this.build();
+        gebweb.useJobs(app, this.conn, {"pollIntervalMs": 1, "maxAttempts": 2, "backoffMs": [0]});
+        gebweb.registerJobHandlers(app, [FailingJobs()]);
+        string id = gebweb.enqueue(app, "report", {});
+        gebweb.runWorker(app, {"drainOnce": true});
+        this.assertEquals(["report ${id} 2 source unavailable"], this.seen);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aDirectScheduledTaskReportsItsFailure(): void {
+        let app = this.build();
+        gebweb.useScheduler(app, {"connection": this.conn});
+        gebweb.registerScheduledTasks(app, [FailingTasks()]);
+        gebweb.tickScheduler(app);
+        this.assertEquals(["FailingTasks.sweep disk full"], this.seen);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aQueuedScheduledTaskReportsAsATask(): void {
+        let app = this.build();
+        gebweb.useJobs(app, this.conn, {"pollIntervalMs": 1});
+        gebweb.useScheduler(app, {"execution": "queued"});
+        gebweb.registerScheduledTasks(app, [FailingTasks()]);
+        (this.conn as db.Connection).exec("UPDATE geblang_jobs_schedules SET next_due_ms = 1");
+        gebweb.tickScheduler(app);
+        gebweb.runWorker(app, {"drainOnce": true});
+        this.assertEquals(["FailingTasks.sweep disk full"], this.seen);
+        gebweb.shutdown(app);
+    }
+}

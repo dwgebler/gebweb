@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.54.0 or later with Gebweb 1.19.1.
+Use Geblang 1.54.0 or later with Gebweb 1.19.2.
 
 Most applications with password sign-in need the same account flows. Gebweb's
 auth flows kit supplies them as services over your own user store:
@@ -423,6 +423,11 @@ requests before its first response arrives can be signed out; the session
 cookie set by the first response prevents this afterwards. Sign-out revokes the
 device's token, and a password change or reset revokes all of them.
 
+Signing in, and starting a two-factor sign-in, also revokes the token the
+browser already had, whoever it belonged to. Without `remember`, its cookie is
+removed too, so signing in again without `remember` ends remember-me on that
+device.
+
 ## Two-factor authentication
 
 Enrolment is two steps. `flows.beginTotpEnrollment(user)` returns `secret` (base32)
@@ -506,6 +511,55 @@ verification, so its response time is close to that of a wrong password.
 The counters are stored in the database, so they hold across app instances and
 restarts. The `@AuthRateLimit` limit on the routes is kept in each process
 and slows bursts from one address; the lockout is the durable limit.
+
+## Account events
+
+The flows report what happens to an account on the [event bus](19-events.md),
+for audit logs, alerts and "new sign-in" mails:
+
+| Event | Payload | When |
+|-------|---------|------|
+| `auth.login` | `request`, `user`, `provider` | A sign-in completed, after the second factor if there is one. |
+| `auth.logout` | `request`, `user` | Someone who was signed in signed out. |
+| `auth.login_failed` | `email`, `user`, `clientIp`, `reason`, `provider` | A sign-in was refused. |
+| `auth.locked` | `kind`, `email`, `user`, `clientIp`, `seconds` | Failures started a [lockout](#lockout); once per lockout. |
+| `auth.password_changed` | `user`, `reason` | The password was changed (`change`) or reset by mail (`reset`). |
+| `auth.email_verified` | `user` | A verification link was accepted for an unverified address. |
+| `auth.two_factor_enabled`, `auth.two_factor_disabled` | `user` | Two-factor was turned on or off. |
+| `auth.recovery_code_used` | `user`, `remaining` | A recovery code was spent; `remaining` are left. |
+| `auth.remember_token_reused` | `request`, `user` | A copied remember-me cookie was used, and all of the user's sessions ended. |
+
+- `reason` in `auth.login_failed` is `invalid` for a wrong address or password,
+  `second_factor` for a wrong code, and `locked` for an attempt during a lockout.
+- `kind` in `auth.locked` is `account`, `second_factor` or `address` (the client
+  address). Its `email` and `user` are those of the last failed attempt.
+- `user` is null when no account has the address, and for a password sign-in
+  refused as `locked`. `email` is whatever was typed, so treat it as untrusted.
+- `provider` is null here. [Sign-in with an external provider](33-oidc.md) emits
+  `auth.login` and `auth.login_failed` with the provider's name.
+- No payload has a password, code or token, but `request` has the submitted form.
+  Log fields you choose, not the whole request.
+
+<!-- doctest:fragment context=app -->
+```gb
+gebweb.on(app, "auth.login", func(gebweb.Event event): void {
+    let request = event.payload["request"] as gebweb.Request;
+    io.println("sign-in from " + request.clientIp());
+});
+gebweb.on(app, "auth.login_failed", func(gebweb.Event event): void {
+    io.println("refused: " + (event.payload["reason"] as string));
+});
+```
+
+A listener that fails is logged and changes nothing else. Listeners run before the
+response is sent, so hand slow work such as mail to a [job](18-background-jobs.md).
+
+A request signed in by a remember-me cookie, and the new session after a password
+change, do not emit `auth.login`. In your own password-change route, call
+`flows.renewSession`, which takes the same arguments as `completeLogin` and does
+not emit the event. In your own two-factor route, call `verifySecondFactor` even
+during a lockout, or report the refusal with
+`flows.reportFailedLogin(email, user, clientIp, "locked")`.
 
 ## Storage
 
@@ -629,6 +683,8 @@ yourself; see [testing](14-testing.md).
 | `gebweb.UserProvider` | The account-store contract you implement. |
 | `flows.authenticator()` | Session and remember-me authenticator; joins the app's authentication automatically. |
 | `flows.attempt`, `completeLogin`, `beginTwoFactor`, `logout` | Sign-in building blocks for custom routes. |
+| `flows.renewSession` | A fresh session for a user who is already signed in, without the `auth.login` event. |
+| `flows.reportFailedLogin(email, user, clientIp, reason)` | Emit `auth.login_failed` from a custom route. |
 | `flows.sendVerification`, `verifyEmail` | Email verification. |
 | `flows.requestPasswordReset`, `resetPassword`, `changePassword`, `passwordProblem` | Passwords. |
 | `flows.drain()` | Wait for password-reset requests still running in the background. |

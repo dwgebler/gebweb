@@ -326,6 +326,14 @@ Upstream error bodies may appear in those logs; restrict access and apply your
 redaction policy. An exception from the application user resolver propagates
 as an application error; it is not converted into `user_rejected`.
 
+## Events
+
+A completed sign-in emits `auth.login` with `request`, `user` and `provider`.
+Here `user` is the session data your resolver returned. A failed one emits
+`auth.login_failed` with `clientIp`, `provider` and one of the codes above as
+`reason`; its `email` is empty and its `user` is null. See
+[lifecycle events](19-events.md#framework-lifecycle-events).
+
 ## Provider presets
 
 These are the presets shipped with the framework:

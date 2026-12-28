@@ -1,0 +1,276 @@
+/**
+ * @title Auth flows: account events
+ * @summary Sign-out, failed sign-ins, lockouts, password, email, two-factor
+ * and copied-cookie events, plus sign-in through an external provider that
+ * replaces a remembered user.
+ */
+import http;
+import test;
+import gebweb;
+import gebweb.oidc as oidc;
+import authflows_donor as donor;
+
+const PASSWORD = "correct horse";
+const STATE_SECRET = "test-only-oidc-state-secret-0123456789";
+const NAMES = [
+    "auth.login",
+    "auth.logout",
+    "auth.login_failed",
+    "auth.locked",
+    "auth.password_changed",
+    "auth.email_verified",
+    "auth.two_factor_enabled",
+    "auth.two_factor_disabled",
+    "auth.recovery_code_used",
+    "auth.remember_token_reused",
+];
+
+class AuthFlowsEventsTest extends test.Test {
+    ?donor.Harness h = null;
+    list<gebweb.Event> seen = [];
+
+    func setUp(): void {
+        this.h = donor.Harness({"lockoutMaxFailures": 2, "ipMaxFailures": 3});
+        this.harness().addAccount("ada@example.test", PASSWORD);
+        this.seen = [];
+        let seen = this.seen;
+        for (name in NAMES) {
+            gebweb.on(this.harness().app, name, func(gebweb.Event event): void {
+                seen.push(event);
+            });
+        }
+    }
+
+    func tearDown(): void {
+        this.harness().close();
+    }
+
+    func harness(): donor.Harness {
+        return this.h as donor.Harness;
+    }
+
+    func ada(): donor.Account {
+        return this.harness().accounts.findOneBy({"email": "ada@example.test"}) as donor.Account;
+    }
+
+    /* The events since the last call, as "name detail". */
+    func drain(string key): list<string> {
+        list<string> out = [];
+        for (event in this.seen) {
+            any value = event.payload[key] ?? null;
+            out.push(
+                event.name + " " + (value instanceof donor.Account ? (value as donor.Account).email : "${value}")
+            );
+        }
+        this.seen.clear();
+        return out;
+    }
+
+    func login(string password, bool remember = false, string email = "ada@example.test"): any {
+        return this.harness().client.post(
+            "/auth/login",
+            {"email": email, "password": password, "remember": remember}
+        );
+    }
+
+    func logout(string cookie): void {
+        this.harness().client.request("POST", "/auth/logout", {}, {"Cookie": cookie});
+    }
+
+    @test
+    func signOutNamesTheUserOfASessionOrRememberMeCookie(): void {
+        let first = donor.setCookies(this.login(PASSWORD));
+        let second = donor.setCookies(this.login(PASSWORD, true));
+        this.seen.clear();
+        this.logout(donor.cookieHeader(first));
+        this.assertEquals(["auth.logout ada@example.test"], this.drain("user"));
+        this.logout("geb_remember=" + second["geb_remember"]);
+        this.assertEquals(["auth.logout ada@example.test"], this.drain("user"));
+    }
+
+    @test
+    func signOutWithNobodySignedInEmitsNothing(): void {
+        let cookies = donor.setCookies(this.login(PASSWORD));
+        this.logout(donor.cookieHeader(cookies));
+        this.seen.clear();
+        this.logout("");
+        this.logout(donor.cookieHeader(cookies));
+        this.logout("geb_remember=made.up");
+        this.assertEquals([], this.drain("user"));
+    }
+
+    @test
+    func failedSignInsCarryTheReasonAndLockOnce(): void {
+        this.login("wrong");
+        this.assertEquals(
+            {
+                "email": "ada@example.test",
+                "user": this.seen[0].payload["user"],
+                "clientIp": "127.0.0.1",
+                "reason": "invalid",
+                "provider": null,
+            },
+            this.seen[0].payload
+        );
+        this.assertEquals("ada@example.test", (this.seen[0].payload["user"] as donor.Account).email);
+        this.seen.clear();
+        this.login("wrong");
+        this.assertEquals("account", this.seen[0].payload["kind"]);
+        this.assertEquals(900, this.seen[0].payload["seconds"]);
+        this.assertEquals(
+            ["auth.locked ada@example.test", "auth.login_failed ada@example.test"],
+            this.drain("email")
+        );
+        this.login(PASSWORD);
+        this.assertEquals(["auth.login_failed locked"], this.drain("reason"));
+    }
+
+    @test
+    func anUnknownAddressFailsWithoutAUserAndLocksTheClient(): void {
+        for (name in ["x", "y"]) {
+            this.login("wrong", false, name + "@example.test");
+        }
+        this.assertEquals(["auth.login_failed null", "auth.login_failed null"], this.drain("user"));
+        this.login("wrong", false, "z@example.test");
+        this.assertEquals(["auth.locked address", "auth.login_failed null"], this.drain("kind"));
+    }
+
+    @test
+    func passwordChangesAndResetsAreReported(): void {
+        let h = this.harness();
+        this.assertFalse(h.flows.changePassword(this.ada(), "wrong", "a brand new secret"));
+        this.assertEquals([], this.drain("reason"));
+        this.assertTrue(h.flows.changePassword(this.ada(), PASSWORD, "a brand new secret"));
+        this.assertEquals(["auth.password_changed change"], this.drain("reason"));
+        h.client.post("/auth/password/forgot", {"email": "ada@example.test"});
+        string link = donor.linkIn(h.sent()[0]["body"] as string);
+        string token = link.substring(link.indexOf("token=") + 6, link.indexOf("&expires="));
+        this.assertEquals(
+            200,
+            h.client.post("/auth/password/reset", {"token": token, "password": "another new secret"}).status
+        );
+        this.assertEquals(["auth.password_changed reset"], this.drain("reason"));
+    }
+
+    @test
+    func emailVerificationIsReportedOnce(): void {
+        let flows = this.harness().flows;
+        string id = this.ada().id as string;
+        for (i in 1..2) {
+            this.assertTrue(flows.verifyEmail(id, flows.emailHash("ada@example.test")));
+        }
+        this.assertEquals(["auth.email_verified ada@example.test"], this.drain("user"));
+    }
+
+    @test
+    func twoFactorChangesCodesAndFailuresAreReported(): void {
+        let h = this.harness();
+        string secret = h.flows.beginTotpEnrollment(this.ada())["secret"] as string;
+        this.assertNull(h.flows.confirmTotpEnrollment(this.ada(), "wrong"));
+        this.assertEquals([], this.drain("user"));
+        let codes = h.flows.confirmTotpEnrollment(this.ada(), gebweb.totpCode(secret, h.clock.now)) as list<string>;
+        this.assertEquals(["auth.two_factor_enabled ada@example.test"], this.drain("user"));
+
+        this.assertTrue(h.flows.verifySecondFactor(this.ada(), codes[0]));
+        this.assertEquals(
+            ["auth.recovery_code_used ${codes.length() - 1}"],
+            this.drain("remaining")
+        );
+        this.assertFalse(h.flows.verifySecondFactor(this.ada(), codes[0]));
+        this.assertEquals(["auth.login_failed second_factor"], this.drain("reason"));
+
+        h.clock.advance(60);
+        this.assertTrue(h.flows.disableTwoFactor(this.ada(), gebweb.totpCode(secret, h.clock.now)));
+        this.assertEquals(["auth.two_factor_disabled ada@example.test"], this.drain("user"));
+    }
+
+    @test
+    func secondFactorLockIsReported(): void {
+        let h = this.harness();
+        string secret = h.flows.beginTotpEnrollment(this.ada())["secret"] as string;
+        h.flows.confirmTotpEnrollment(this.ada(), gebweb.totpCode(secret, h.clock.now));
+        string cookie = donor.cookieHeader(donor.setCookies(this.login(PASSWORD)));
+        this.seen.clear();
+        list<int> statuses = [];
+        for (i in 1..3) {
+            statuses.push(
+                h.client.request("POST", "/auth/two-factor", {"code": "wrong"}, {"Cookie": cookie}).status
+            );
+        }
+        this.assertEquals([401, 401, 429], statuses);
+        this.assertEquals("second_factor", this.seen[1].payload["kind"]);
+        this.assertEquals(
+            [
+                "auth.login_failed second_factor",
+                "auth.locked null",
+                "auth.login_failed second_factor",
+                "auth.login_failed locked",
+            ],
+            this.drain("reason")
+        );
+    }
+
+    @test
+    func aCopiedRememberMeCookieIsReported(): void {
+        string old = donor.setCookies(this.login(PASSWORD, true))["geb_remember"];
+        let client = this.harness().client;
+        this.assertEquals(
+            200,
+            client.request("GET", "/me", null, {"Cookie": "geb_remember=" + old}).status
+        );
+        this.seen.clear();
+        this.assertEquals(
+            401,
+            client.request("GET", "/me", null, {"Cookie": "geb_remember=" + old}).status
+        );
+        this.assertEquals("/me", (this.seen[0].payload["request"] as gebweb.Request).path());
+        this.assertEquals(["auth.remember_token_reused ada@example.test"], this.drain("user"));
+    }
+
+    @test
+    func providerSignInReplacesARememberedUser(): void {
+        let h = this.harness();
+        let bob = h.addAccount("bob@example.test", PASSWORD);
+        let server = http.listen("127.0.0.1:0", func(dict<string, any> request): dict<string, any> {
+            return {
+                "status": 200,
+                "body": request["path"] == "/token" ? '{"access_token":"t"}' : '{"id":7,"login":"bob"}',
+            };
+        });
+        defer http.shutdown(server, 1000);
+        let provider = oidc.github("example-client", "example-secret");
+        provider.tokenEndpoint = "http://" + http.serverAddr(server) + "/token";
+        provider.userinfoEndpoint = "http://" + http.serverAddr(server) + "/user";
+        gebweb.useOidc(h.app, {
+            "publicBaseUrl": "https://app.example.test",
+            "providers": [provider],
+            "stateSecret": STATE_SECRET,
+            "userResolver": func(dict<string, any> claims, gebweb.OidcProvider p): dict<string, any> {
+                return h.flows.sessionData(bob.id as string);
+            },
+        });
+        gebweb.before(h.app, func(gebweb.Request request): any {
+            gebweb.authenticate(h.app, request);
+            return null;
+        });
+        string remembered = donor.setCookies(this.login(PASSWORD, true))["geb_remember"];
+        this.seen.clear();
+        string state = oidc.loginUrl(provider, "https://app.example.test/auth/github/callback", STATE_SECRET)["stateCookie"] as string;
+        let response = h.client.request(
+            "GET",
+            "/auth/github/callback?code=c&state=" + state.split(".")[0],
+            null,
+            {"Cookie": "geb_oidc=" + state + "; geb_remember=" + remembered}
+        );
+        this.assertEquals(302, response.status);
+        let cookies = donor.setCookies(response);
+        this.assertEquals("", cookies["geb_remember"]);
+        let me = h.client.request("GET", "/me", null, {"Cookie": donor.cookieHeader(cookies)});
+        this.assertEquals("bob@example.test", me.json()["email"]);
+        this.assertEquals(["auth.login github"], this.drain("provider"));
+
+        h.client.get("/auth/github/callback?error=access_denied");
+        this.assertEquals("github", this.seen[0].payload["provider"]);
+        this.assertEquals(["auth.login_failed access_denied"], this.drain("reason"));
+    }
+}

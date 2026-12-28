@@ -42,6 +42,8 @@ export class JobConfig {
     ?core.Queue engine;
     bool _registered;
     callable logSink;
+    /* Set by the app to publish a failure as an event. */
+    callable notify;
     callable connect;
     string namespace;
     dict<string, any> queueOptions;
@@ -50,6 +52,7 @@ export class JobConfig {
 
     func JobConfig(callable connect, dict<string, any> opts = {}) {
         this.logSink = loggingmod.stderrSink();
+        this.notify = func(string name, dict<string, any> payload): void {};
         this.connect = connect;
         this.conn = null;
         this.engine = null;
@@ -101,6 +104,27 @@ func logJobEvent(JobConfig config, dict<string, any> event): void {
         }
     }
     (config.logSink)(level, kind, fields);
+    if (kind == "job.failed") {
+        notifyFailure(config, event);
+    }
+}
+
+/* A queued scheduled task runs under a hashed job name, so its failure is reported as the task's. */
+func notifyFailure(JobConfig config, dict<string, any> event): void {
+    let handler = config.handlers.get(event["name"] as string) ?? {};
+    if (handler.contains("task")) {
+        (config.notify)("schedule.failed", {"task": handler["task"], "error": event["error"]});
+        return;
+    }
+    (config.notify)(
+        "job.failed",
+        {
+            "id": event["jobId"],
+            "name": event["name"],
+            "attempts": event["sequence"],
+            "error": event["error"],
+        }
+    );
 }
 
 /** Resolves the queue's connection and creates its tables, once; enqueue, workers and startup call it. */

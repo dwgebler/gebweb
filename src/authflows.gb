@@ -128,6 +128,10 @@ let SESSION_PENDING = "authFlowsPendingUser";
 let SESSION_PENDING_AT = "authFlowsPendingAt";
 let SESSION_PENDING_REMEMBER = "authFlowsPendingRemember";
 
+export const REQUEST_REMEMBERED = "_authFlowsRemembered";
+export const REQUEST_FORGET = "_authFlowsForget";
+const REQUEST_SETTLED = "_authFlowsSettled";
+
 let OPTION_NAMES = [
     "connection",
     "secret",
@@ -516,15 +520,13 @@ export class AuthFlows {
             return false;
         }
         if (!crypt.passwordVerify(current, this.users.passwordHashOf(user))) {
-            this.recordFailure(account, this.lockoutMaxFailures);
-            if (!clientIp.isEmpty()) {
-                this.recordFailure(this.ipKey(clientIp), this.ipMaxFailures);
-            }
+            this.failAccount(this.users.emailOf(user), user, clientIp);
             return false;
         }
         this.clearThrottle(account);
         this.requireAcceptablePassword(newPassword);
         this.setPassword(user, newPassword);
+        this.emit("auth.password_changed", {"user": user, "reason": "change"});
         return true;
     }
 
@@ -535,7 +537,45 @@ export class AuthFlows {
         this.invalidateSessions(id);
     }
 
+    func emit(string name, dict<string, any> payload): void {
+        appmod.notifyLifecycle(this.app, name, payload);
+    }
+
     /* ----- sign-in and lockout ----- */
+
+    /** Emits `auth.login_failed`; `attempt` and `verifySecondFactor` do so themselves. */
+    func reportFailedLogin(string email, ?any user, string clientIp, string reason): void {
+        this.emit(
+            "auth.login_failed",
+            {"email": email, "user": user, "clientIp": clientIp, "reason": reason, "provider": null}
+        );
+    }
+
+    func reportLock(string kind, string email, ?any user, string clientIp): void {
+        this.emit(
+            "auth.locked",
+            {
+                "kind": kind,
+                "email": email,
+                "user": user,
+                "clientIp": clientIp,
+                "seconds": this.lockoutSeconds,
+            }
+        );
+    }
+
+    func failAccount(string email, ?any user, string clientIp): void {
+        if (this.recordFailure(this.accountKey(email), this.lockoutMaxFailures)) {
+            this.reportLock("account", email, user, clientIp);
+        }
+        this.failAddress(email, user, clientIp);
+    }
+
+    func failAddress(string email, ?any user, string clientIp): void {
+        if (!clientIp.isEmpty() && this.recordFailure(this.ipKey(clientIp), this.ipMaxFailures)) {
+            this.reportLock("address", email, user, clientIp);
+        }
+    }
 
     func throttleKey(string kind, string value): string {
         return kind + ":" + crypt.sha256(value);
@@ -576,12 +616,12 @@ export class AuthFlows {
         return remaining > 0 ? remaining : 0;
     }
 
-    /* Durable, so a rolled-back request still counts the failure. */
-    func recordFailure(string key, int maxFailures): void {
+    /* Durable, so a rolled-back request still counts the failure. True when this failure started a lock. */
+    func recordFailure(string key, int maxFailures): bool {
         int now = this.now();
         int windowStart = now - this.lockoutWindow;
         int lockFor = this.lockoutSeconds;
-        this.sql().durable(func(txmod.StoreConnection sql): void {
+        return this.sql().durable(func(txmod.StoreConnection sql): bool {
             let bumped = sql.exec(
                 "UPDATE gebweb_auth_throttle SET failures = failures + 1 WHERE throttle_key = ? AND window_start > ?",
                 key,
@@ -609,14 +649,15 @@ export class AuthFlows {
                     }
                 }
             }
-            sql.exec(
+            let locked = sql.exec(
                 "UPDATE gebweb_auth_throttle SET locked_until = ? WHERE throttle_key = ? AND failures >= ? AND locked_until <= ?",
                 now + lockFor,
                 key,
                 maxFailures,
                 now
             );
-        });
+            return (locked["rowsAffected"] as int) > 0;
+        }) as bool;
     }
 
     func clearThrottle(string key): void {
@@ -632,21 +673,23 @@ export class AuthFlows {
     /** Checks a password sign-in, counting failures per account and per client address. */
     func attempt(string email, string password, string clientIp): LoginResult {
         string account = this.accountKey(email);
-        string ip = this.ipKey(clientIp);
         int locked = this.withIpLock(this.lockRemaining(account), clientIp);
         if (locked > 0) {
+            this.reportFailedLogin(email, null, clientIp, "locked");
             return LoginResult("locked", null, locked);
         }
         let user = this.users.findByEmail(email.trim());
+        string hash = user == null ? "" : this.users.passwordHashOf(user);
         bool ok = false;
-        if (user == null) {
-            crypt.passwordVerify(password, this._dummyHash);
+        if (hash.startsWith("$")) {
+            ok = crypt.passwordVerify(password, hash);
         } else {
-            ok = crypt.passwordVerify(password, this.users.passwordHashOf(user));
+            /* An unknown user, or one without a password, must take as long as a wrong password. */
+            crypt.passwordVerify(password, this._dummyHash);
         }
         if (!ok) {
-            this.recordFailure(account, this.lockoutMaxFailures);
-            this.recordFailure(ip, this.ipMaxFailures);
+            this.failAccount(email, user, clientIp);
+            this.reportFailedLogin(email, user, clientIp, "invalid");
             return LoginResult("invalid");
         }
         this.clearThrottle(account);
@@ -717,10 +760,76 @@ export class AuthFlows {
         return out;
     }
 
-    /** Signs the user in on `response`: a fresh session, plus a remember-me cookie when asked. */
+    /* A remembered user must not outlive a sign-in or sign-out in the same request; `user` answers later checks. */
+    func settle(dict<string, any> request, ?any user): bool {
+        request.remove(REQUEST_REMEMBERED);
+        request.remove(REQUEST_FORGET);
+        request[REQUEST_SETTLED] = {"user": user};
+        request.remove("_authentication");
+        request["_user"] = user;
+        let cookie = reqmod.Request(request).cookie(this.rememberCookie);
+        if (cookie == null || (cookie as string).isEmpty()) {
+            return false;
+        }
+        this.revokeRememberToken(cookie as string);
+        return true;
+    }
+
+    func clearRememberCookie(dict<string, any> request, dict<string, any> response): dict<string, any> {
+        return appendCookie(
+            response,
+            cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions)
+        );
+    }
+
+    /** Signs the user in as `renewSession` does, then emits `auth.login`. */
     func completeLogin(dict<string, any> request, dict<string, any> response, any user, bool remember): dict<string, any> {
+        let out = this.renewSession(request, response, user, remember);
+        this.emit("auth.login", {
+            "request": reqmod.Request(request),
+            "user": user,
+            "provider": null,
+        });
+        return out;
+    }
+
+    /** Ends a remember-me sign-in that `session`, written by another sign-in route, replaces. */
+    func supersede(dict<string, any> request, dict<string, any> response, dict<string, any> session): dict<string, any> {
+        return this.settle(request, this.userFromSession(session)) ? this.clearRememberCookie(request, response) : response;
+    }
+
+    /* Who a sign-out signs out, without spending the remember-me token. */
+    func signedInUser(dict<string, any> request): ?any {
+        for (key in [REQUEST_SETTLED, REQUEST_REMEMBERED]) {
+            if (request.contains(key)) {
+                return (request[key] as dict<string, any>)["user"];
+            }
+        }
+        let store = this.app.sessionStore;
+        if (store != null) {
+            let user = this.userFromSession(authentication.loadSession(store, request));
+            if (user != null) {
+                return user;
+            }
+        }
+        let cookie = reqmod.Request(request).cookie(this.rememberCookie);
+        let found = cookie == null ? null : this.tokenRow("remember", cookie as string);
+        if (found == null) {
+            return null;
+        }
+        let row = found as dict<string, any>;
+        bool valid = row["validatorMatches"] == true && (row["expires_at"] as int) > this.now();
+        return valid ? this.users.findById(row["user_id"] as string) : null;
+    }
+
+    /** Gives `response` a fresh session for the user, plus a remember-me cookie when asked, without emitting `auth.login`. Any remember-me token the request carries is revoked. */
+    func renewSession(dict<string, any> request, dict<string, any> response, any user, bool remember): dict<string, any> {
         string id = this.users.idOf(user);
+        bool hadToken = this.settle(request, user);
         let out = this.startSession(request, response, this.sessionData(id), true);
+        if (hadToken && !remember) {
+            out = this.clearRememberCookie(request, out);
+        }
         if (remember) {
             out = appendCookie(
                 out,
@@ -738,7 +847,8 @@ export class AuthFlows {
 
     /** Parks a password-verified user until the second factor is checked. */
     func beginTwoFactor(dict<string, any> request, dict<string, any> response, any user, bool remember): dict<string, any> {
-        return this.startSession(
+        bool hadToken = this.settle(request, null);
+        let out = this.startSession(
             request,
             response,
             {
@@ -748,6 +858,7 @@ export class AuthFlows {
             },
             true
         );
+        return hadToken ? this.clearRememberCookie(request, out) : out;
     }
 
     /** The user awaiting a second factor in this request's session, or null. */
@@ -772,10 +883,8 @@ export class AuthFlows {
 
     /** Clears the session and the remember-me token for this request. */
     func logout(dict<string, any> request, dict<string, any> response): dict<string, any> {
-        let cookie = reqmod.Request(request).cookie(this.rememberCookie);
-        if (cookie != null) {
-            this.revokeRememberToken(cookie as string);
-        }
+        let user = appmod.hasListeners(this.app, "auth.logout") ? this.signedInUser(request) : null;
+        this.settle(request, null);
         let out = response;
         let store = this.app.sessionStore;
         if (store != null) {
@@ -789,10 +898,14 @@ export class AuthFlows {
                 );
             }
         }
-        return appendCookie(
-            out,
-            cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions)
-        );
+        out = this.clearRememberCookie(request, out);
+        if (user != null) {
+            this.emit(
+                "auth.logout",
+                {"request": reqmod.Request(request), "user": user}
+            );
+        }
+        return out;
     }
 
     /* ----- selector/validator tokens ----- */
@@ -840,7 +953,7 @@ export class AuthFlows {
     }
 
     /* A known selector with a wrong validator means a copied token, so all of the user's tokens and sessions go. */
-    func consumeRememberToken(string token): ?dict<string, any> {
+    func consumeRememberToken(string token, ?reqmod.Request request = null): ?dict<string, any> {
         let found = this.tokenRow("remember", token);
         if (found == null) {
             return null;
@@ -855,6 +968,10 @@ export class AuthFlows {
                 );
                 bumpEpoch(sql, userId);
             });
+            this.emit(
+                "auth.remember_token_reused",
+                {"request": request, "user": this.users.findById(userId)}
+            );
             return null;
         }
         int remaining = (row["expires_at"] as int) - this.now();
@@ -909,8 +1026,21 @@ export class AuthFlows {
         );
     }
 
-    /** Session first, then a remember-me cookie; a valid session wins. */
+    /** Session first, then a remember-me cookie; a valid session wins. A repeated call in one request does not use the cookie again. */
     func authenticate(reqmod.Request request): authentication.AuthResult {
+        if (request.contains(REQUEST_SETTLED)) {
+            let user = (request[REQUEST_SETTLED] as dict<string, any>)["user"];
+            return user == null ? authentication.AuthResult("absent") : authentication.AuthResult("authenticated", user);
+        }
+        if (request.contains(REQUEST_REMEMBERED)) {
+            return authentication.AuthResult(
+                "authenticated",
+                (request[REQUEST_REMEMBERED] as dict<string, any>)["user"]
+            );
+        }
+        if (request.contains(REQUEST_FORGET)) {
+            return authentication.AuthResult("rejected");
+        }
         let store = this.app.sessionStore;
         if (store != null && request.cookie(authentication.sessionCookieName(store)) != null) {
             let data = authentication.loadSession(store, request.toDict());
@@ -923,13 +1053,13 @@ export class AuthFlows {
         if (cookie == null || (cookie as string).isEmpty()) {
             return authentication.AuthResult("absent");
         }
-        let remembered = this.consumeRememberToken(cookie as string);
+        let remembered = this.consumeRememberToken(cookie as string, request);
         if (remembered == null) {
-            request["_authFlowsForget"] = true;
+            request[REQUEST_FORGET] = true;
             return authentication.AuthResult("rejected");
         }
         let r = remembered as dict<string, any>;
-        request["_authFlowsRemembered"] = r;
+        request[REQUEST_REMEMBERED] = r;
         return authentication.AuthResult("authenticated", r["user"]);
     }
 
@@ -948,8 +1078,8 @@ export class AuthFlows {
     /** Writes the cookies a remember-me sign-in produced: a session and the rotated token. */
     func finishRequest(dict<string, any> request, dict<string, any> response): dict<string, any> {
         let out = response;
-        if (request.contains("_authFlowsRemembered")) {
-            let r = request["_authFlowsRemembered"] as dict<string, any>;
+        if (request.contains(REQUEST_REMEMBERED)) {
+            let r = request[REQUEST_REMEMBERED] as dict<string, any>;
             if (this.app.sessionStore != null) {
                 out = this.startSession(
                     request,
@@ -968,11 +1098,8 @@ export class AuthFlows {
                     this.app.sessionCookieOptions
                 )
             );
-        } else if (request.contains("_authFlowsForget")) {
-            out = appendCookie(
-                out,
-                cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions)
-            );
+        } else if (request.contains(REQUEST_FORGET)) {
+            out = this.clearRememberCookie(request, out);
         }
         return out;
     }
@@ -1025,6 +1152,7 @@ export class AuthFlows {
         }
         if (!this.users.isVerified(user)) {
             this.users.markVerified(user);
+            this.emit("auth.email_verified", {"user": user});
         }
         return true;
     }
@@ -1148,6 +1276,7 @@ export class AuthFlows {
         }
         this.setPassword(user, newPassword);
         this.unlock(user);
+        this.emit("auth.password_changed", {"user": user, "reason": "reset"});
         return true;
     }
 
@@ -1241,14 +1370,40 @@ export class AuthFlows {
             return null;
         }
         this.sql().exec("UPDATE gebweb_auth_totp SET confirmed = 1 WHERE user_id = ?", id);
-        return this.newRecoveryCodes(id);
+        let codes = this.newRecoveryCodes(id);
+        this.emit("auth.two_factor_enabled", {"user": user});
+        return codes;
     }
 
     /** Checks a TOTP code or an unused recovery code for a second-factor sign-in. */
     func verifySecondFactor(any user, string code, string clientIp = ""): bool {
+        bool locked = this.twoFactorLockRemaining(user, clientIp) > 0;
+        if (!locked && this.acceptSecondFactor(user, code, clientIp)) {
+            return true;
+        }
+        this.reportFailedLogin(
+            this.users.emailOf(user),
+            user,
+            clientIp,
+            locked ? "locked" : "second_factor"
+        );
+        return false;
+    }
+
+    func acceptSecondFactor(any user, string code, string clientIp): bool {
         string id = this.users.idOf(user);
         return this.checkSecondFactor(user, clientIp, func(): bool {
-            return this.matchTotp(id, code, true) >= 0 || this.useRecoveryCode(id, code);
+            if (this.matchTotp(id, code, true) >= 0) {
+                return true;
+            }
+            if (!this.useRecoveryCode(id, code)) {
+                return false;
+            }
+            this.emit(
+                "auth.recovery_code_used",
+                {"user": user, "remaining": this.recoveryCodesRemaining(user)}
+            );
+            return true;
         });
     }
 
@@ -1263,10 +1418,11 @@ export class AuthFlows {
             this.clearThrottle(key);
             return true;
         }
-        this.recordFailure(key, this.lockoutMaxFailures);
-        if (!clientIp.isEmpty()) {
-            this.recordFailure(this.ipKey(clientIp), this.ipMaxFailures);
+        string email = this.users.emailOf(user);
+        if (this.recordFailure(key, this.lockoutMaxFailures)) {
+            this.reportLock("second_factor", email, user, clientIp);
         }
+        this.failAddress(email, user, clientIp);
         return false;
     }
 
@@ -1280,12 +1436,13 @@ export class AuthFlows {
 
     /** Turns two-factor off after checking a current code or recovery code. */
     func disableTwoFactor(any user, string code, string clientIp = ""): bool {
-        if (!this.verifySecondFactor(user, code, clientIp)) {
+        if (!this.acceptSecondFactor(user, code, clientIp)) {
             return false;
         }
         string id = this.users.idOf(user);
         this.sql().exec("DELETE FROM gebweb_auth_totp WHERE user_id = ?", id);
         this.sql().exec("DELETE FROM gebweb_auth_recovery_codes WHERE user_id = ?", id);
+        this.emit("auth.two_factor_disabled", {"user": user});
         return true;
     }
 

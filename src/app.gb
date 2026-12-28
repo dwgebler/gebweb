@@ -833,6 +833,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
         if (query.contains("error")) {
             return oidcFailure(
                 app,
+                request,
                 cfg,
                 provider,
                 oidcErrorCode(query["error"] as string),
@@ -842,6 +843,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
         if (!query.contains("code") || !query.contains("state")) {
             return oidcFailure(
                 app,
+                request,
                 cfg,
                 provider,
                 "invalid_request",
@@ -859,6 +861,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
         if (verifier.isEmpty()) {
             return oidcFailure(
                 app,
+                request,
                 cfg,
                 provider,
                 "invalid_state",
@@ -874,7 +877,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
         try {
             tokens = oidcmod.exchangeCode(provider, query["code"] as string, redirectUri, verifier);
         } catch (Error e) {
-            return oidcFailure(app, cfg, provider, "token_exchange_failed", e.message);
+            return oidcFailure(app, request, cfg, provider, "token_exchange_failed", e.message);
         }
         dict<string, any> claims = {};
         try {
@@ -882,6 +885,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
         } catch (Error e) {
             return oidcFailure(
                 app,
+                request,
                 cfg,
                 provider,
                 provider.flavor == "github" ? "userinfo_failed" : "invalid_id_token",
@@ -891,7 +895,7 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
         /* An exception from the app's resolver is an application error, so it is not turned into a failed sign-in. */
         let user = async.call(cfg.userResolver, claims, provider);
         if (user == null) {
-            return oidcFailure(app, cfg, provider, "user_rejected", "userResolver returned null");
+            return oidcFailure(app, request, cfg, provider, "user_rejected", "userResolver returned null");
         }
         dict<string, any> response = {
             "status": 302,
@@ -918,17 +922,32 @@ func makeOidcCallback(GebwebApp app, oidcmod.OidcProvider provider, oidcmod.Oidc
                     true
                 );
             }
+            if (app.authFlows != null) {
+                response = app.authFlows.supersede(request, response, user);
+            }
         }
+        notifyLifecycle(
+            app,
+            "auth.login",
+            {"request": reqmod.Request(request), "user": user, "provider": provider.name}
+        );
         return response;
     };
 }
 
 /* Redirects a failed sign-in to failureRedirect with a short code; the detail goes only to the server log. */
-func oidcFailure(GebwebApp app, oidcmod.OidcConfig cfg, oidcmod.OidcProvider provider, string code, string detail): dict<string, any> {
+func oidcFailure(GebwebApp app, dict<string, any> request, oidcmod.OidcConfig cfg, oidcmod.OidcProvider provider, string code, string detail): dict<string, any> {
     logAt(app, "warn", "oidc sign-in failed (" + provider.name + ", " + code + "): " + detail, {
         "provider": provider.name,
         "code": code,
         "detail": detail,
+    });
+    notifyLifecycle(app, "auth.login_failed", {
+        "email": "",
+        "user": null,
+        "clientIp": reqmod.Request(request).clientIp(),
+        "reason": code,
+        "provider": provider.name,
     });
     string sep = cfg.failureRedirect.contains("?") ? "&" : "?";
     return {
@@ -3199,6 +3218,7 @@ export func useJobs(GebwebApp app, ?db.Connection conn = null, dict<string, any>
         settings
     );
     (app.jobConfig as jobsmod.JobConfig).logSink = appLogSink(app);
+    (app.jobConfig as jobsmod.JobConfig).notify = failureNotifier(app);
     bindFrameworkJobHandlers(app);
     if (settings.contains("inProcessWorker")) {
         let v = settings["inProcessWorker"];
@@ -3304,6 +3324,12 @@ export func useScheduler(GebwebApp app, dict<string, any> opts): GebwebApp {
     return app;
 }
 
+func failureNotifier(GebwebApp app): callable {
+    return func(string name, dict<string, any> payload): void {
+        notifyLifecycle(app, name, payload);
+    };
+}
+
 func buildScheduler(GebwebApp app, dict<string, any> request): schedmod.ScheduleConfig {
     let queue = app.jobConfig;
     bool queued = (request["execution"] ?? "direct") == "queued";
@@ -3325,6 +3351,7 @@ func buildScheduler(GebwebApp app, dict<string, any> request): schedmod.Schedule
     }
     let cfg = schedmod.newConfig(conn, effective);
     cfg.logSink = appLogSink(app);
+    cfg.notify = failureNotifier(app);
     cfg.lockLookup = func(): ?locksmod.Locks { return app.lockService; };
     return cfg;
 }
@@ -3824,6 +3851,7 @@ export func useMessaging(GebwebApp app): GebwebApp {
     if (app.messagingConfig == null) {
         app.messagingConfig = messagingmod.newConfig();
         (app.messagingConfig as messagingmod.MessagingConfig).logSink = appLogSink(app);
+        (app.messagingConfig as messagingmod.MessagingConfig).notify = failureNotifier(app);
     }
     return app;
 }
@@ -8988,8 +9016,12 @@ func emitLifecycle(GebwebApp app, string name, dict<string, any> payload): void 
     }
 }
 
+export func hasListeners(GebwebApp app, string name): bool {
+    return app.eventConfig != null && eventsmod.subscriberCount(app.eventConfig as eventsmod.EventConfig, name) > 0;
+}
+
 /* Error and completion observers must not suppress the original failure or cleanup. */
-func notifyLifecycle(GebwebApp app, string name, dict<string, any> payload): void {
+export func notifyLifecycle(GebwebApp app, string name, dict<string, any> payload): void {
     try {
         emitLifecycle(app, name, payload);
     } catch (Error error) {

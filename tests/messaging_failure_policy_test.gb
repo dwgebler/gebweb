@@ -241,6 +241,13 @@ class MessagingFailurePolicyTest extends test.Test {
         gebweb.useMessageQueue(app, "q", q);
         gebweb.useMessageQueue(app, "dlq", dlq);
         gebweb.registerMessageHandlers(app, [FailingHandlers(channel.Channel<string>(8))]);
+        let reported = channel.Channel<string>(8);
+        gebweb.on(app, "message.dead_lettered", func(gebweb.Event event): void {
+            let p = event.payload;
+            reported.send(
+                "${p["queue"]} ${p["deadLetter"]} ${(p["error"] as string).endsWith("cannot process bad")}"
+            );
+        });
 
         let worker = this.start(app, {"maxDeliveries": 2, "deadLetters": {"q": "dlq"}});
         q.publish("bad");
@@ -251,6 +258,8 @@ class MessagingFailurePolicyTest extends test.Test {
 
         this.assertEquals(["published bad", "nack bad#1 true", "ack bad#2"], events);
         this.assertEquals(["published bad"], moved);
+        this.assertEquals("q dlq true", reported.tryRecv());
+        this.assertNull(reported.tryRecv());
     }
 
     @test

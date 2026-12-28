@@ -350,7 +350,7 @@ A failed CLI startup ends that app's lifecycle; create a new app to retry.
 Use `gebweb.on(app, "app.start", listener)` only for work that must run just
 before the first application listener binds. Register it during setup. It runs
 normally once per app; if it throws, binding is prevented and a retry may run
-it again. It is not an after-listen notification. `app.stopping` and
+it again. `TestClient` runs it as well. It is not an after-listen notification. `app.stopping` and
 `app.stopped` observe shutdown; use `onShutdown` for resource cleanup. See
 [lifecycle events](19-events.md#framework-lifecycle-events).
 

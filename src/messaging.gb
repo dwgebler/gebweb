@@ -68,9 +68,12 @@ export class MessagingConfig {
     dict<string, list<dict<string, any>>> handlers;
     bool started;
     callable logSink;
+    /* Set by the app to publish a failure as an event. */
+    callable notify;
 
     func MessagingConfig() {
         this.logSink = loggingmod.stderrSink();
+        this.notify = func(string name, dict<string, any> payload): void {};
         this.handles = {};
         this.handlers = {};
         this.started = false;
@@ -451,6 +454,10 @@ func withFailurePolicy(MessagingConfig config, string name, string kind, any que
                     "error",
                     "message handler failed on " + name + "; moved to " + (deadLetterName as string) + ": " + e.message,
                     {"broker": name, "error": e.message, "deadLetter": deadLetterName}
+                );
+                (config.notify)(
+                    "message.dead_lettered",
+                    {"queue": name, "deadLetter": deadLetterName, "id": id, "error": e.message}
                 );
                 return;
             }
