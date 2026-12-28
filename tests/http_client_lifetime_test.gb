@@ -1,0 +1,164 @@
+/**
+ * @title Lifetime of outbound clients
+ * @summary A client built while serving a request keeps working in later
+ * requests, whether it comes from `services.yaml`, `newHttpClient`, single
+ * sign-on or webhooks.
+ */
+import gebweb;
+import gebweb.oidc as oidc;
+import gebweb.webhooks as webhooks;
+import http;
+import io;
+import path;
+import test;
+
+string upstream = "";
+
+dict<string, gebweb.GebwebApp> served = {};
+
+class LazyClients {
+    dict<string, any> kept = {};
+
+    func keep(string name, callable make): any {
+        if (!this.kept.contains(name)) {
+            this.kept[name] = make();
+        }
+        return this.kept[name];
+    }
+}
+
+@Controller("/lifetime")
+class LifetimeController extends gebweb.Controller {
+    LazyClients lazy;
+
+    func LifetimeController(LazyClients lazy) {
+        parent();
+        this.lazy = lazy;
+    }
+
+    func answer(callable call): any {
+        try {
+            return this.text(call() as string);
+        } catch (Error e) {
+            return this.text("error: " + e.message);
+        }
+    }
+
+    @Get("/configured")
+    func configured(): any {
+        return this.answer(func(): string {
+            return gebweb.httpClient(served["app"], "catalog").get("/").status() as string;
+        });
+    }
+
+    @Get("/made")
+    func made(): any {
+        let lazy = this.lazy;
+        return this.answer(func(): string {
+            let client = lazy.keep("made", func(): any { return gebweb.newHttpClient("lazy", {"baseUrl": upstream}); }) as gebweb.HttpClient;
+            return client.get("/").status() as string;
+        });
+    }
+
+    @Get("/oidc")
+    func signOn(): any {
+        let lazy = this.lazy;
+        return this.answer(func(): string {
+            let provider = lazy.keep("oidc", func(): any {
+                return oidc.generic({
+                    "name": "kept",
+                    "authEndpoint": upstream + "/auth",
+                    "tokenEndpoint": upstream + "/token",
+                    "clientId": "id",
+                });
+            }) as oidc.OidcProvider;
+            return oidc.exchangeCode(provider, "code", "http://127.0.0.1/cb", "verifier")["token"] as string;
+        });
+    }
+
+    @Get("/webhook")
+    func webhook(): any {
+        let lazy = this.lazy;
+        return this.answer(func(): string {
+            let cfg = lazy.keep("webhook", func(): any { return webhooks.newConfig({"allowPrivateNetworks": true}); }) as webhooks.WebhookConfig;
+            let subscription = webhooks.WebhookSubscription(
+                "made",
+                upstream + "/hook",
+                "test-only-hmac-secret-0123456789abcdef"
+            );
+            return webhooks.deliverNow(cfg, subscription, "made", {}).status() as string;
+        });
+    }
+}
+
+class HttpClientLifetimeTest extends test.Test {
+    ?http.ServerHandle target = null;
+
+    ?http.ServerHandle server = null;
+
+    func setUp(): void {
+        this.target = http.listen("127.0.0.1:0", func(dict<string, any> request): any {
+            return {
+                "status": 200,
+                "headers": {"Content-Type": "application/json"},
+                "body": "{\"token\": \"ok\"}",
+            };
+        });
+        upstream = "http://" + http.serverAddr(this.target);
+    }
+
+    func tearDown(): void {
+        for (handle in [this.server, this.target]) {
+            if (handle != null) {
+                http.close(handle);
+            }
+        }
+        this.server = null;
+    }
+
+    func threeRequests(gebweb.GebwebApp app, string path): list<string> {
+        this.server = gebweb.listen(app, "127.0.0.1:0");
+        string url = "http://" + http.serverAddr(this.server) + path;
+        return [http.get(url).text(), http.get(url).text(), http.get(url).text()];
+    }
+
+    func controllerApp(): gebweb.GebwebApp {
+        return gebweb.app([LifetimeController], {"docs": false, "services": [LazyClients]});
+    }
+
+    @test
+    func clientMadeInARequestServesLaterRequests(): void {
+        this.assertEquals(
+            ["200", "200", "200"],
+            this.threeRequests(this.controllerApp(), "/lifetime/made")
+        );
+    }
+
+    @test
+    func signOnProviderMadeInARequestServesLaterRequests(): void {
+        this.assertEquals(
+            ["ok", "ok", "ok"],
+            this.threeRequests(this.controllerApp(), "/lifetime/oidc")
+        );
+    }
+
+    @test
+    func webhookConfigMadeInARequestServesLaterRequests(): void {
+        this.assertEquals(
+            ["200", "200", "200"],
+            this.threeRequests(this.controllerApp(), "/lifetime/webhook")
+        );
+    }
+
+    @test
+    func clientFromServicesYamlServesEveryRequest(): void {
+        let dir = io.tempDir("gebweb-client-lifetime-");
+        defer io.remove(dir);
+        let config = path.join(dir, "services.yaml");
+        io.writeText(config, "httpClients:\n  catalog:\n    baseUrl: " + upstream + "\n");
+        let app = this.controllerApp();
+        gebweb.loadConfig(app, config);
+        served["app"] = app;
+        this.assertEquals(["200", "200", "200"], this.threeRequests(app, "/lifetime/configured"));
+    }
+}

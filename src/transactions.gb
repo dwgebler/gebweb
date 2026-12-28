@@ -12,7 +12,63 @@ module gebweb.transactions;
 import async;
 import db;
 import async.sync as sync;
+import gebweb.decorators as deco;
+import gebweb.routepattern as routepattern;
 import sys;
+
+/* The routes gebweb mounted, in order, and which of them carry `@NoTransaction`. */
+export class TransactionRoutes {
+    list<routepattern.RoutePattern> mounted = [];
+
+    list<routepattern.RoutePattern> exempt = [];
+
+    func add(string method, string path, bool withoutTransaction): void {
+        let route = routepattern.RoutePattern(method, path);
+        this.mounted.push(route);
+        if (withoutTransaction) {
+            this.exempt.push(route);
+        }
+    }
+
+    /** True when the route the router will serve carries `@NoTransaction`. */
+    func exempts(dict<string, any> request): bool {
+        if (this.exempt.isEmpty()) {
+            return false;
+        }
+        string method = ((request["method"] ?? "GET") as string).upper();
+        string path = (request["path"] ?? "/") as string;
+        if (first(this.exempt, method, path) == null) {
+            return false;
+        }
+        let served = first(this.mounted, method, path);
+        return this.exempt.any(func(routepattern.RoutePattern route): bool { return route is served; });
+    }
+}
+
+func first(list<routepattern.RoutePattern> routes, string method, string path): ?routepattern.RoutePattern {
+    ?routepattern.RoutePattern best = null;
+    for (route in routes) {
+        if (route.serves(method, path) && (best == null || route.key < (best as routepattern.RoutePattern).key)) {
+            best = route;
+        }
+    }
+    return best;
+}
+
+/** The decorator that decides a route's transaction, `"Transactional"`, `"NoTransaction"` or `""`; one on the handler beats one on the class. */
+export func routeDecision(any cls, any handler, string className, string where): string {
+    string own = decisionOn(handler, where);
+    return own.isEmpty() ? decisionOn(cls, className) : own;
+}
+
+func decisionOn(any target, string name): string {
+    bool joins = deco.hasDecorator(target, "Transactional");
+    bool optsOut = deco.hasDecorator(target, "NoTransaction");
+    if (joins && optsOut) {
+        throw RuntimeError(name + " has both @Transactional and @NoTransaction; keep one");
+    }
+    return joins ? "Transactional" : (optsOut ? "NoTransaction" : "");
+}
 
 /* Frames are keyed by goroutine id: one request runs on one goroutine. */
 export class TransactionContext {

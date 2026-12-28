@@ -1,5 +1,25 @@
 # Gebweb changelog
 
+## 1.19.3
+
+Requires Geblang 1.55.2 or later.
+
+### Added
+
+- `@NoTransaction` runs a route outside the request-wide transaction of
+  `{"all": true}`, for a method, a controller or an `@ApiResource` class. Use it for
+  routes that wait for another service, which otherwise hold a database connection
+  all that time. See
+  [Routes without a transaction](docs/06c-transactions.md#routes-without-a-transaction).
+
+### Fixed
+
+- A client declared under `httpClients:` in `services.yaml` works for every
+  request. It served one request and then failed with `client handle not found`.
+  The same applies to a client made with `gebweb.newHttpClient`, a single sign-on
+  provider or a webhook configuration created while serving a request. Geblang
+  1.55.2 contains the fix.
+
 ## 1.19.2
 
 Requires Geblang 1.54.0 or later. Geblang 1.55.1 also makes the JWT and

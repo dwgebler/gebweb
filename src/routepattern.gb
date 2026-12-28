@@ -1,0 +1,45 @@
+module gebweb.routepattern;
+
+/** A mounted route's methods and path pattern, matched as the router matches: `:name` or `{name}` stands for one segment. */
+export class RoutePattern {
+    list<string> methods;
+    list<string> segments;
+    /* Sorts fixed segments before parameters, left to right; the router serves the lowest key. */
+    string key;
+
+    func RoutePattern(string method, string pattern) {
+        string m = method.upper();
+        this.methods = m == "GET" ? ["GET", "HEAD"] : [m];
+        this.segments = routeSegments(pattern);
+        this.key = this.segments.map(func(string s): string { return isParamSegment(s) ? "1" : "0"; }).join(
+            ""
+        );
+    }
+
+    func serves(string method, string path): bool {
+        if (!this.methods.contains(method)) {
+            return false;
+        }
+        let parts = routeSegments(path);
+        if (parts.length() != this.segments.length()) {
+            return false;
+        }
+        for (let int i = 0; i < parts.length(); i++) {
+            string seg = this.segments[i];
+            if (isParamSegment(seg) ? (parts[i] as string).isEmpty() : seg != parts[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+export func isParamSegment(string s): bool {
+    return s.startsWith(":") || (s.startsWith("{") && s.endsWith("}"));
+}
+
+/** Splits as the router splits, so `@Controller("/")` + `/import` matches `/import`. */
+export func routeSegments(string path): list<string> {
+    string inner = path.trim("/");
+    return inner.isEmpty() ? [] : inner.split("/");
+}

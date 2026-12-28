@@ -264,7 +264,7 @@ A decorator that works on a controller class works on an `@ApiResource`
 class too, and applies to every generated route: `@Auth`, `@RequiresRole`,
 `@RequiresPermission`, `@Can`, `@RequiresVerified`, `@RateLimit`,
 `@MaxBody`, `@Cors`, `@Waf`, `@Middleware`, `@CsrfExempt`,
-`@ValidSignature`, `@Transactional`, `@Feature`, `@Cache`, `@Deprecated`,
+`@ValidSignature`, `@Transactional`, `@NoTransaction`, `@Feature`, `@Cache`, `@Deprecated`,
 `@ApiVersion` and `@Tag`. `@ApiVersion("v2")` moves the routes under `/v2`.
 `@Cache` stores only the GET routes; creating, replacing, updating or
 deleting a row does not clear it, so give it a short `ttl` or clear its tags

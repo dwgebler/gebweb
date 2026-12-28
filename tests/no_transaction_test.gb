@@ -1,0 +1,311 @@
+/**
+ * @title Routes that opt out of request-wide transactions
+ * @summary With `{"all": true}`, a route marked `@NoTransaction` and its
+ * middleware run without the request transaction, and hold no connection
+ * while they wait.
+ */
+import async.channel as channel;
+import async;
+import db;
+import gebweb;
+import http;
+import no_transaction_donor as donor;
+import test;
+
+func newConn(): db.Connection {
+    let conn = db.Connection("sqlite", ":memory:");
+    conn.exec("create table items (name text not null)");
+    return conn;
+}
+
+func names(db.Connection conn): list<any> {
+    list<any> out = [];
+    for (row in conn.query("select name from items order by name")) {
+        out.push(row["name"]);
+    }
+    return out;
+}
+
+@Controller("/mixed")
+class MixedController extends donor.CallbackBase {
+    func MixedController(gebweb.Database database) {
+        parent(database);
+    }
+
+    @Get("/plain")
+    func plain(): gebweb.Response {
+        return this.write();
+    }
+
+    @Get("/free")
+    @NoTransaction
+    func free(): gebweb.Response {
+        return this.write();
+    }
+
+    @Post("/failed")
+    @NoTransaction
+    func failed(): gebweb.Response {
+        return this.write(422);
+    }
+
+    @Get("/{id}")
+    @NoTransaction
+    func byId(string id): gebweb.Response {
+        return this.write();
+    }
+
+    @Get("/{id}/deep")
+    func deep(string id): gebweb.Response {
+        return this.write();
+    }
+}
+
+@Controller("/off")
+@NoTransaction
+class OffController extends donor.CallbackBase {
+    func OffController(gebweb.Database database) {
+        parent(database);
+    }
+
+    @Get("/free")
+    func free(): gebweb.Response {
+        return this.write();
+    }
+
+    @Get("/joined")
+    @Transactional
+    func joined(): gebweb.Response {
+        return this.write();
+    }
+}
+
+@Controller("/on")
+@Transactional
+class OnController extends donor.CallbackBase {
+    func OnController(gebweb.Database database) {
+        parent(database);
+    }
+
+    @Get("/joined")
+    func joined(): gebweb.Response {
+        return this.write();
+    }
+
+    @Get("/free")
+    @NoTransaction
+    func free(): gebweb.Response {
+        return this.write();
+    }
+}
+
+@Controller("/off-sub")
+class OffSubController extends OffController {
+    func OffSubController(gebweb.Database database) {
+        parent(database);
+    }
+
+    @Get("/own")
+    func own(): gebweb.Response {
+        return this.write();
+    }
+}
+
+class BothOnMethod extends gebweb.Controller {
+    @Get("/both")
+    @Transactional
+    @NoTransaction
+    func run(): string {
+        return "never";
+    }
+}
+
+@NoTransaction
+@Transactional
+class BothOnClass extends gebweb.Controller {
+    @Get("/both-class")
+    func run(): string {
+        return "never";
+    }
+}
+
+class SlowGate {
+    channel.Channel<bool> started = channel.Channel<bool>(1);
+
+    channel.Channel<bool> finish = channel.Channel<bool>(1);
+}
+
+@Controller("/slow")
+class SlowController extends donor.CallbackBase {
+    SlowGate gate;
+
+    func SlowController(gebweb.Database database, SlowGate gate) {
+        parent(database);
+        this.gate = gate;
+    }
+
+    @Get("/callback")
+    @NoTransaction
+    func callback(): gebweb.Response {
+        this.gate.started.send(true);
+        this.gate.finish.recv();
+        return this.write();
+    }
+
+    @Get("/other")
+    func other(): gebweb.Response {
+        return this.write();
+    }
+}
+
+@ApiResource("/tags", {"writeGroups": "all", "readGroups": "all"})
+@Public
+@NoTransaction
+@Entity("tags")
+class Tag {
+    @Id
+    ?int id = null;
+
+    string label = "";
+
+    static func repositoryClass(): any {
+        return TagRepository;
+    }
+}
+
+class TagRepository extends gebweb.SqlRepository<Tag> {
+    gebweb.Database store;
+
+    func TagRepository(gebweb.Database database) {
+        parent(database, Tag);
+        this.store = database;
+    }
+
+    func save(Tag entity): Tag {
+        entity.label = "inTx=${this.store.inTransaction()}";
+        return parent.save(entity);
+    }
+}
+
+class NoTransactionTest extends test.Test {
+    func app(db.Connection conn, list<any> controllers, dict<string, any> opts = {"all": true}): gebweb.GebwebApp {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useTransactions(app, conn, opts);
+        gebweb.addControllers(app, controllers);
+        return app;
+    }
+
+    func inTransaction(gebweb.TestClient client, string path): bool {
+        let response = client.get(path);
+        response.assertStatus(200);
+        return response.json()["inTx"] as bool;
+    }
+
+    @test
+    func onlyTheMarkedRoutesRunWithoutATransaction(): void {
+        let client = gebweb.TestClient(this.app(newConn(), [MixedController, donor.DonorCallbacks]));
+        this.assertTrue(this.inTransaction(client, "/mixed/plain"));
+        this.assertFalse(this.inTransaction(client, "/mixed/free"));
+        this.assertFalse(this.inTransaction(client, "/mixed/free/"));
+        this.assertFalse(this.inTransaction(client, "/mixed/42"));
+        this.assertTrue(this.inTransaction(client, "/mixed/42/deep"));
+        this.assertFalse(this.inTransaction(client, "/mixed/inherited"));
+        this.assertFalse(this.inTransaction(client, "/donor/inherited"));
+        this.assertTrue(this.inTransaction(client, "/donor/own"));
+    }
+
+    @test
+    func aMethodDecoratorBeatsTheOneOnItsClass(): void {
+        for (opts in [{"all": true}, {"all": false}]) {
+            let client = gebweb.TestClient(this.app(newConn(), [OffController, OnController], opts));
+            this.assertFalse(this.inTransaction(client, "/off/free"));
+            this.assertTrue(this.inTransaction(client, "/off/joined"));
+            this.assertTrue(this.inTransaction(client, "/on/joined"));
+            this.assertFalse(this.inTransaction(client, "/on/free"));
+        }
+    }
+
+    @test
+    func aSubclassTakesItFromMethodsButNotFromItsParentClass(): void {
+        let client = gebweb.TestClient(this.app(newConn(), [OffSubController]));
+        this.assertTrue(this.inTransaction(client, "/off-sub/own"));
+        this.assertTrue(this.inTransaction(client, "/off-sub/free"));
+        this.assertFalse(this.inTransaction(client, "/off-sub/inherited"));
+    }
+
+    @test
+    func writesOfAnErrorResponseStay(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(this.app(conn, [MixedController]));
+        client.post("/mixed/failed", {}).assertStatus(422);
+        this.assertEquals(["route"], names(conn));
+    }
+
+    @test
+    func middlewareOfAnExemptRouteHasNoTransactionEither(): void {
+        let app = this.app(newConn(), [MixedController]);
+        let database = gebweb.database(app);
+        list<bool> seen = [];
+        gebweb.before(app, func(gebweb.Request request): any {
+            seen.push(database.inTransaction());
+            return request;
+        });
+        let client = gebweb.TestClient(app);
+        client.get("/mixed/free").assertStatus(200);
+        client.get("/mixed/plain").assertStatus(200);
+        this.assertEquals([false, true], seen);
+    }
+
+    @test
+    func aWaitingExemptRouteLeavesTheOnlyConnectionFree(): void {
+        let app = this.app(newConn(), [SlowController]);
+        let gate = SlowGate();
+        gebweb.registerInstance(app, SlowGate, gate);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        defer http.close(server);
+        string base = "http://" + http.serverAddr(server) + "/slow/";
+        let waiting = async.run(func(): any { return http.get(base + "callback").json(); });
+        gate.started.recv();
+        let other = http.get(base + "other", {}, {"timeoutMs": 5000});
+        gate.finish.send(true);
+        this.assertEquals(200, other.status());
+        this.assertTrue(other.json()["inTx"] as bool);
+        this.assertFalse(async.await(waiting)["inTx"] as bool);
+    }
+
+    @test
+    func aResourceClassCanOptOut(): void {
+        let conn = newConn();
+        conn.exec("create table tags (id integer primary key, label text not null)");
+        let app = this.app(conn, [Tag]);
+        let client = gebweb.TestClient(app);
+        let created = client.post("/tags", {"label": "x"});
+        created.assertStatus(201);
+        this.assertEquals("inTx=false", created.json()["label"]);
+    }
+
+    @test
+    func aTestTransactionStillDiscardsItsWrites(): void {
+        let conn = newConn();
+        let client = gebweb.TestClient(this.app(conn, [MixedController]), {"transaction": true});
+        client.get("/mixed/free").assertStatus(200);
+        client.rollback();
+        this.assertEquals([], names(conn));
+    }
+
+    @test
+    func bothDecoratorsOnOneTargetStopTheApp(): void {
+        this.assertThrows(
+            func(): void {
+                this.app(newConn(), [BothOnMethod]);
+            },
+            "BothOnMethod.run has both @Transactional and @NoTransaction; keep one"
+        );
+        this.assertThrows(
+            func(): void {
+                this.app(newConn(), [BothOnClass]);
+            },
+            "BothOnClass has both @Transactional and @NoTransaction; keep one"
+        );
+    }
+}

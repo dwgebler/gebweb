@@ -22,6 +22,7 @@ import gebweb.bans as bansmod;
 import gebweb.metrics as metricsmod;
 import gebweb.rejection as rejection;
 import gebweb.request as reqmod;
+import gebweb.routepattern as routepattern;
 
 /** Whether ip is inside cidr (or equal to a bare address); a malformed ip or cidr never matches. */
 export func ipInCidr(string ip, string cidr): bool {
@@ -983,53 +984,18 @@ class WafPolicy {
     }
 }
 
-/** A route carrying @Waf: its methods and path pattern, `{name}` matching one segment. */
-class WafRoute {
+/** A route the WAF knows: one carrying @Waf, or any mounted route with the key of its @Waf in `link`. */
+class WafRoute extends routepattern.RoutePattern {
     int id;
-    list<string> methods;
-    list<string> segments;
-    string key;
     string link;
     ?callable bindsBody;
 
     func WafRoute(int id, string method, string pattern, string link = "", ?callable bindsBody = null) {
+        parent(method, pattern);
         this.id = id;
         this.link = link;
         this.bindsBody = bindsBody;
-        string m = method.upper();
-        this.methods = m == "GET" ? ["GET", "HEAD"] : [m];
-        this.segments = routeSegments(pattern);
-        this.key = this.segments.map(func(string s): string { return isParamSegment(s) ? "1" : "0"; }).join(
-            ""
-        );
     }
-
-    func serves(string method, string path): bool {
-        if (!this.methods.contains(method)) {
-            return false;
-        }
-        let parts = routeSegments(path);
-        if (parts.length() != this.segments.length()) {
-            return false;
-        }
-        for (let int i = 0; i < parts.length(); i++) {
-            string seg = this.segments[i];
-            if (isParamSegment(seg) ? (parts[i] as string).isEmpty() : seg != parts[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
-}
-
-func isParamSegment(string s): bool {
-    return s.startsWith(":") || (s.startsWith("{") && s.endsWith("}"));
-}
-
-/* Split as the router splits, so `@Controller("/")` + `/import` matches `/import`. */
-func routeSegments(string path): list<string> {
-    string inner = path.trim("/");
-    return inner.isEmpty() ? [] : inner.split("/");
 }
 
 func requestHeaders(any request): dict<string, any> {

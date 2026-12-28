@@ -143,7 +143,7 @@ fails startup with a message naming it.
 | Option | Default | Effect |
 |--------|---------|--------|
 | `connection` | `default` | The name of a connection declared in the `database` section. |
-| `all` | `false` | Run every routed request in a transaction, not only `@Transactional` routes. |
+| `all` | `false` | Run every routed request in a transaction, not only `@Transactional` routes. A route can opt out with [`@NoTransaction`](#routes-without-a-transaction). |
 | `methods` | all methods | With `all`, only these HTTP methods, such as `["POST", "PUT", "PATCH", "DELETE"]`. |
 | `timeoutMs` | none | A deadline for the whole transaction, passed to `conn.begin`. |
 | `isolation` | driver default | `readCommitted`, `repeatableRead` or `serializable`, passed to `conn.begin`. |
@@ -210,6 +210,38 @@ A request has at most one transaction:
 - With `{"all": true}`, a `@Transactional` route joins the request-wide one.
 - The decorator is inherited with the method, including from a base controller
   in another module.
+
+## Routes without a transaction
+
+With `{"all": true}`, `@NoTransaction` runs a route outside the request-wide
+transaction. Use it for a route that waits for another service, such as a payment
+or sign-in provider's callback, because the open transaction would hold a pooled
+connection for the whole wait. On SQLite, which has one connection, every other
+request that needs the database would wait too.
+
+<!-- doctest:fragment context=script -->
+```gb
+@Controller("/payments")
+class PaymentController extends gebweb.Controller {
+    @Post("/callback")
+    @NoTransaction
+    func callback(): gebweb.Response {
+        # Call the provider here, then write what it answered.
+        return this.json({"received": true});
+    }
+}
+```
+
+- The route's middleware runs without the transaction as well. Each statement
+  commits on its own, so an error does not undo earlier writes. Use
+  `conn.begin()` for writes that must commit together.
+- On a controller or an `@ApiResource` class it applies to every route. A
+  `@Transactional` method in that class still gets a transaction, and
+  `@NoTransaction` on a method takes it out of a `@Transactional` class.
+- Both decorators on the same method, or on the same class, stop the app at
+  startup with an error naming it.
+- A subclass does not inherit it from the class it extends, only from the methods
+  it inherits.
 
 ## The middleware form
 

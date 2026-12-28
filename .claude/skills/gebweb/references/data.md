@@ -188,6 +188,8 @@ or any exception, rolls back. Only statements through `gebweb.Database` (and
 `SqlRepository`, framework stores and `gebweb.enqueue`) join it.
 An `async` action runs in the request and joins the transaction; a task it
 starts itself does not. `async.call(fn, ...)` runs an `async` method inside it.
+With `all: true`, `@NoTransaction` on a handler or controller opts out; use it for
+routes that wait for another service. A method decorator beats the class one.
 
 <!-- doctest:run -->
 ```gb

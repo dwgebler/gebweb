@@ -690,7 +690,7 @@ In a controller hierarchy:
   `@Cors` and `@ValidSignature` from the nearest class it extends that
   carries them, in any module and at any depth. The subclass's own instance
   replaces the parent's, and a method decorator still replaces the class one.
-- Other class policy decorators, such as `@Transactional`, `@CsrfExempt`,
+- Other class policy decorators, such as `@Transactional`, `@NoTransaction`, `@CsrfExempt`,
   `@Middleware`, `@Deprecated` and `@Feature`, are not inherited; a subclass
   repeats them.
 - Auth gates (`@Auth`, `@RequiresRole` and the others) are inherited; see

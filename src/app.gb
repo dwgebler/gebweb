@@ -212,6 +212,7 @@ class GebwebApp {
     ?txmod.TransactionConfig transactionConfig;
     /* A useTransactions call whose connection resolves at startup or first use. */
     ?dict<string, any> transactionRequest;
+    txmod.TransactionRoutes transactionRoutes;
     syncmod.Mutex transactionLock;
     ?signedmod.SignedUrlConfig signedUrlConfig;
     /* The AuthFlows service from gebweb.authFlows; typed any because that module imports this one. */
@@ -357,6 +358,7 @@ class GebwebApp {
         this.endpointRoutes = [] as set<string>;
         this.transactionConfig = null;
         this.transactionRequest = null;
+        this.transactionRoutes = txmod.TransactionRoutes();
         this.transactionLock = syncmod.Mutex();
         this.signedUrlConfig = null;
         this.authFlows = null;
@@ -1796,6 +1798,7 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending, 
                     "cors": corsOpts,
                     "waf": wafKey,
                     "bindsBody": routeBindsBody(app, handler, pathParamNames),
+                    "withoutTransaction": wrapped["withoutTransaction"],
                 });
                 if (record && !wafSpecs.isEmpty()) {
                     addWafRoute(app, {
@@ -1864,7 +1867,8 @@ func wrapRoutePolicies(GebwebApp app, callable adapter, any cls, any handler, st
     if (deco.hasDecorator(handler, "RequiresVerified") || authmod.classGate(gateCls, handler, "RequiresVerified")) {
         adapter = wrapRequiresVerified(app, adapter, where);
     }
-    if (deco.policySource(cls, handler, "Transactional") != null) {
+    string transaction = txmod.routeDecision(cls, handler, className, where);
+    if (transaction == "Transactional") {
         adapter = txmod.wrapRouteTransaction(adapter, makeTransactionLookup(app), where);
     }
     let maxBodySource = classPolicySource(cls, handler, "MaxBody", inherit);
@@ -1909,7 +1913,7 @@ func wrapRoutePolicies(GebwebApp app, callable adapter, any cls, any handler, st
     adapter = wrapRouteFeatures(app, adapter, featuresmod.featureNames(cls, handler));
     adapter = metricsmod.wrapRouteMetrics(adapter, makeMetricsLookup(app), method, path);
     adapter = profilingmod.wrapRoute(adapter, method, path, className, where);
-    return {"adapter": adapter, "cors": corsOpts, "deprecated": deprecated, "sunset": sunset};
+    return {"adapter": adapter, "cors": corsOpts, "deprecated": deprecated, "sunset": sunset, "withoutTransaction": transaction == "NoTransaction"};
 }
 
 /* Controller subclasses take a policy from the nearest class that declares it; resource classes only from their own. */
@@ -2315,7 +2319,8 @@ func routeKey(string nativePath): string {
 }
 
 /* Every route gebweb mounts goes through here, so the WAF sees routes in the router's order. HEAD mirrors GET; the HTTP layer drops the body. */
-func mountRoute(GebwebApp app, string method, string path, any handler, string wafKey = "", ?callable bindsBody = null): void {
+func mountRoute(GebwebApp app, string method, string path, any handler, string wafKey = "", ?callable bindsBody = null, bool withoutTransaction = false): void {
+    app.transactionRoutes.add(method, path, withoutTransaction);
     let entry = routePathEntry(app, path);
     if (method == "OPTIONS" && entry["auto"] == true) {
         entry["explicit"] = handler;
@@ -2370,7 +2375,8 @@ func mountRoutes(GebwebApp app, list<any> pending): void {
             path,
             r["adapter"],
             (r["waf"] ?? "") as string,
-            r["bindsBody"] ?? null
+            r["bindsBody"] ?? null,
+            r["withoutTransaction"] == true
         );
         /* Browsers preflight a @Cors route with OPTIONS, which would otherwise match no route. */
         if (r["cors"] != null && !optionsPaths.contains(path)) {
@@ -2534,6 +2540,7 @@ func registerResourceRoutes(GebwebApp app, any resourceClass): void {
             "cors": wrapped["cors"],
             "waf": wafKey,
             "bindsBody": resourceBindsBody(method),
+            "withoutTransaction": wrapped["withoutTransaction"],
         });
         if (!wafSpecs.isEmpty()) {
             addWafRoute(app, {
@@ -7850,7 +7857,7 @@ func dispatchRequest(GebwebApp app, dict<string, any> request): dict<string, any
             }
         }
     }
-    if (app.transactionConfig != null && (app.transactionConfig as txmod.TransactionConfig).coversRequest(request)) {
+    if (app.transactionConfig != null && (app.transactionConfig as txmod.TransactionConfig).coversRequest(request) && !app.transactionRoutes.exempts(request)) {
         return withoutDataMarker(txmod.runInTransaction(app.transactionConfig as txmod.TransactionConfig, func(): dict<string, any> {
             return webrouter.handle(app.router, request) as dict<string, any>;
         }) as dict<string, any>);
