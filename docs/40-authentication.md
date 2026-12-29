@@ -10,6 +10,17 @@ part of that process. This guide builds a JWT API with one configured account,
 then shows asymmetric keys and extension hooks. See
 [Authentication and roles](08-auth.md) for the API reference.
 
+| You want to | See |
+|---|---|
+| Build a JWT login step by step | [The application](#the-application) |
+| Understand what the login route does | [What happens at login](#what-happens-at-login) |
+| Check the account behind a token | [Verification is followed by account lookup](#verification-is-followed-by-account-lookup) |
+| Choose between a shared secret and a key pair | [Shared secrets versus asymmetric keys](#shared-secrets-versus-asymmetric-keys) |
+| Decide between sessions and tokens | [Sessions, token storage and logout](#sessions-token-storage-and-logout) |
+| Look up the `auth` section | [Configuration](#configuration) |
+| Add password reset, two-factor or lockout | [Account flows](40a-account-flows.md) |
+| Sign in with Google or GitHub | [OIDC](33-oidc.md) |
+
 ## The application
 
 The application has a login route that verifies a password and issues a
@@ -243,11 +254,12 @@ GET /me HTTP/1.1
 Authorization: Bearer <access_token>
 ```
 
-The example uses `@RateLimit(2, 5)`: a bucket with two tokens per second and
-a burst of five, keyed by IPv4 address or IPv6 /64 network. IPv6 clients sharing
-a /64 consume the same bucket. This is an in-process limit. In production, combine request
-and account-aware limits using shared storage when there are several app instances. Use HTTPS;
-a password or bearer token sent over unencrypted HTTP can be stolen.
+The example uses `@RateLimit(2, 5)`: a bucket with two tokens per second and a
+burst of five, keyed by IPv4 address or IPv6 /64 network. IPv6 clients sharing a
+/64 consume the same bucket. This is an in-process limit. In production, combine
+request and account-aware limits using shared storage when there are several app
+instances. Use HTTPS; a password or bearer token sent over unencrypted HTTP can
+be stolen.
 
 ## Verification is followed by account lookup
 
@@ -262,12 +274,16 @@ verification policy is explicit:
 | `requiredClaims` | Default `["sub", "exp"]` | Require identity and expiry; keep these defaults for this flow. |
 | `leewaySeconds` | Default `0` | Tolerance for expiry and not-before checks. |
 
-For HS256, `key` is the same random secret used to sign. The
-allow-list, signature, claim types, issuer, audience, expiry and optional `nbf`
-checks run before the resolver. `iat` must be an integer if present; checking
-its age requires `maxAgeSeconds`, which this example does not configure. Expiry and subject are required by
-default. The resolver class loads the account using `sub`, returns `null` for a deleted or disabled account, and returns
-an instance of `CurrentUser` otherwise.
+For HS256, `key` is the same random secret used to sign. The allow-list,
+signature, claim types, issuer, audience, expiry and optional `nbf` checks run
+before the resolver:
+
+- Expiry and subject are required by default.
+- `iat` must be an integer if present. Checking its age requires
+  `maxAgeSeconds`, which this example does not configure.
+
+The resolver class loads the account using `sub`, returns `null` for a deleted
+or disabled account, and returns an instance of `CurrentUser` otherwise.
 
 The example recognizes its configured account and obtains its roles from server
 code. In an application, load those roles from trusted account data. Accepting
@@ -351,14 +367,18 @@ purposes and must not be accepted interchangeably just because both are JWTs.
 ## Sessions, token storage and logout
 
 For browser-rendered applications, server-side sessions are often simpler than
-JWTs. Set HttpOnly, Secure and appropriate SameSite cookie attributes, rotate
-session identifiers at login with `session.regenerate` (Gebweb also rotates a
-plain save that changes the signed-in user), invalidate server-side
-sessions at logout with `store.clear` (the encrypted cookie store only expires
-the cookie in that browser; use a short `ttl` or a server-side store when a
-session must be revocable), and
-validate CSRF tokens on state-changing requests. See [CSRF](23-csrf.md) and
-the [event-booking tutorial](38-tutorial-event-booking.md).
+JWTs:
+
+- Set HttpOnly, Secure and appropriate SameSite cookie attributes.
+- Rotate session identifiers at login with `session.regenerate`. Gebweb also
+  rotates a plain save that changes the signed-in user.
+- Invalidate server-side sessions at logout with `store.clear`. The encrypted
+  cookie store only expires the cookie in that browser; use a short `ttl` or a
+  server-side store when a session must be revocable.
+- Validate CSRF tokens on state-changing requests.
+
+See [CSRF](23-csrf.md) and the
+[event-booking tutorial](38-tutorial-event-booking.md).
 
 A signed JWT is readable, not encrypted. Keep passwords, secrets and unnecessary
 personal data out of it. Avoid putting tokens in URLs, logs or JavaScript-accessible
@@ -381,8 +401,9 @@ lockout.
 ## Hook into authentication and request handling
 
 Use a custom `Authenticator` class for another credential format, and list it
-under the `auth` section's `authenticators` to compose it with the built-ins. Explicitly distinguish
-absent credentials from rejected ones. See the [custom authenticator contract](08-auth.md#custom-authenticators).
+under the `auth` section's `authenticators` to compose it with the built-ins.
+Explicitly distinguish absent credentials from rejected ones. See the
+[custom authenticator contract](08-auth.md#custom-authenticators).
 
 Use `gebweb.authenticate(app, request)` when middleware or a public handler needs
 an optional identity. Repeated calls and protected route gates share the same
@@ -395,7 +416,8 @@ the request, so indiscriminate logging would expose credentials.
 
 Middleware controls request admission and response transformation. Lifecycle
 events provide shared extension points for plugins and application listeners.
-For event names, ordering and failure behavior, see [Events](19-events.md#framework-lifecycle-events).
+For event names, ordering and failure behavior, see
+[Events](19-events.md#framework-lifecycle-events).
 
 ## Configuration
 
@@ -444,11 +466,11 @@ built through DI at startup, so a lookup class can take a repository or a
 attach a `PermissionExtractor`, `RoleExtractor` or `UserScopeExtractor`
 class the same way.
 
-`useAuth`, `useAuthenticator`, `useApiKeyAuth` and `useSessionAuth` replace
-the section, and `gebweb doctor` reports the section they override. `apiKeyAuthenticator`, `jwtAuthenticator`,
-`sessionAuthenticator`, `useApiKeyAuth` and `useSessionAuth` also take an
-instance of the interface in place of the callable. See
-[Hook sections](29-services-yaml.md#hook-sections).
+`useAuth`, `useAuthenticator`, `useApiKeyAuth` and `useSessionAuth` replace the
+section, and `gebweb doctor` reports the section they override.
+`apiKeyAuthenticator`, `jwtAuthenticator`, `sessionAuthenticator`,
+`useApiKeyAuth` and `useSessionAuth` also take an instance of the interface in
+place of the callable. See [Hook sections](29b-configuration-sections.md#hook-sections).
 
 ## Verify and extend the application
 
@@ -457,16 +479,17 @@ no-store responses, identity/role gates, malformed signatures,
 issuer/audience/time policy failures, unknown accounts and incomplete
 configuration; run them with `geblang test tests/` and
 `geblang test --runtime=evaluator tests/`. Its `verify.sh` additionally tests
-real HTTP on the VM and evaluator, a second
-VM launch, imported custom authenticators and standalone binaries with source
-files removed. It requires Bash and Python 3, uses temporary credentials and
-storage, and cleans up its server processes.
+real HTTP on the VM and evaluator, a second VM launch, imported custom
+authenticators and standalone binaries with source files removed. It requires
+Bash and Python 3, uses temporary credentials and storage, and cleans up its
+server processes.
 
 Keep account activation, role lookup and credential storage in a repository as
 the application grows. Controllers and registered services are shared; retain
 request identity on the request rather than in a shared service field. For the
-full construction and lifetime rules, see [dependency injection](06a-dependency-injection.md)
-and [concurrency](35-concurrency.md).
+full construction and lifetime rules, see
+[dependency injection](06a-dependency-injection.md) and
+[concurrency](35-concurrency.md).
 
 ## Reference
 

@@ -9,6 +9,22 @@ are converted to the declared types first, so the handler never parses
 strings. A value that cannot be converted is answered with a 400 before the
 handler runs.
 
+| You want to | See |
+|---|---|
+| See every source in one application | [A complete example](#a-complete-example) |
+| Know where a parameter's value comes from | [How a parameter's source is chosen](#how-a-parameters-source-is-chosen) |
+| Name the source yourself | [Explicit binding decorators](#explicit-binding-decorators) |
+| Read `/posts/{id}` | [Path parameters](#path-parameters) |
+| Read `?page=2`, with a default or a list | [Query parameters](#query-parameters) |
+| Read a header | [Headers](#headers) |
+| Know which text an `int`, `bool` or enum accepts | [Conversion rules](#conversion-rules) |
+| Receive JSON or a form as an object | [Request bodies](#request-bodies) |
+| Understand a 400 about the body | [Body errors](#body-errors) |
+| Read cookies, the client address or the raw body | [Reading the request](03a-reading-requests.md) |
+| Accept XML, YAML or CSV | [Other formats](03a-reading-requests.md#other-formats-xml-yaml-csv) |
+| Limit the size of a body | [Body size limits](03a-reading-requests.md#body-size-limits) |
+| Receive files | [File uploads](12-file-uploads.md) |
+
 ## A complete example
 
 <!-- doctest:run -->
@@ -88,13 +104,8 @@ the body anyway. Writing it only makes the intent plain. See
 Gebweb looks at each parameter in turn and uses the first rule that applies:
 
 1. A parameter decorated `@PathParam`, `@QueryParam`, `@Header` or `@Body`
-   takes its value from that source, whatever its name or type. An `@Body`
-   parameter named like a `{name}` path segment, or typed as the
-   authenticated user class, still receives the body. `@Body` on a
-   `gebweb.Request`, `gebweb.Locale`, `gebweb.Translator`, `gebweb.Tenant` or
-   `dict<string, gebweb.UploadedFile>` parameter stops the app when it starts;
-   see [Types a body cannot bind](#types-a-body-cannot-bind).
-   See [Explicit binding decorators](#explicit-binding-decorators).
+   takes its value from that source, whatever its name or type. See
+   [Explicit binding decorators](#explicit-binding-decorators).
 2. A parameter whose name matches a `{name}` path segment takes that segment.
 3. A parameter whose type is the authenticated user class receives the
    signed-in user; see [Authentication](08-auth.md).
@@ -104,7 +115,7 @@ Gebweb looks at each parameter in turn and uses the first rule that applies:
    [Multi-tenancy](31-multi-tenancy.md#tenant-injection).
 5. A `gebweb.Request` parameter receives the request object. A parameter named
    `request` and typed `dict<string, any>`, `dict` or `any` receives the raw
-   request dictionary. See [The request itself](#the-request-itself).
+   request dictionary. See [The request itself](03a-reading-requests.md).
 6. A `dict<string, gebweb.UploadedFile>` parameter receives the uploaded
    files; see [File uploads](12-file-uploads.md).
 7. A parameter typed as one of your classes, or a `list` or `set` of one, is
@@ -114,14 +125,26 @@ Gebweb looks at each parameter in turn and uses the first rule that applies:
 Path, query and header values are text, converted to the parameter's type as
 described in [Conversion rules](#conversion-rules).
 
-A handler whose only parameter is typed `dict<string, any>`, `dict` or `any`
-receives the raw request dictionary whatever the parameter is called; a lone
-`gebweb.Request` parameter receives the request object.
+The rules are applied when the app starts, not on each request, so a handler
+with two body parameters fails at startup.
 
-Any other `dict<string, any>` or `dict` parameter, one that is not named
-`request`, not marked `@Body` and not the only parameter, stops the app when
-it starts, because no path, query or header text can fill it. The error names
-the controller, method and parameter:
+### Special cases
+
+- **`@Body` wins over the name and the user class.** An `@Body` parameter named
+  like a `{name}` path segment, or typed as the authenticated user class, still
+  receives the body.
+- **`@Body` on a framework type.** On a `gebweb.Request`, `gebweb.Locale`,
+  `gebweb.Translator`, `gebweb.Tenant` or `dict<string, gebweb.UploadedFile>`
+  parameter it stops the app when it starts; see
+  [Types a body cannot bind](#types-a-body-cannot-bind).
+- **A single parameter.** A handler whose only parameter is typed
+  `dict<string, any>`, `dict` or `any` receives the raw request dictionary
+  whatever the parameter is called; a lone `gebweb.Request` parameter receives
+  the request object.
+- **A dict with no source.** Any other `dict<string, any>` or `dict` parameter,
+  one that is not named `request`, not marked `@Body` and not the only
+  parameter, stops the app when it starts, because no path, query or header text
+  can fill it. The error names the controller, method and parameter:
 
 ```text
 parameter 'opts' of SearchController.search has type dict<string, any>,
@@ -129,9 +152,6 @@ which cannot be read from the path, query or a header; name it 'request' for
 the raw request dictionary, declare it as gebweb.Request, or mark it @Body for
 the request body
 ```
-
-The rules are applied when the app starts, not on each request, so a handler
-with two body parameters fails at startup.
 
 ## Explicit binding decorators
 
@@ -197,12 +217,14 @@ value to the element type; one bad element is a 400 for the whole request.
 When a key appears more than once for a parameter that is not a list, the last
 value is used.
 
-A key that is present with an empty value (`?page=`) counts as absent when
-the parameter has a default, so `int page = 1` gets `1`. Without a default, a
-`?T` parameter binds `null`, a `string` binds `""`, and any other type is a
-400 such as `query parameter 'page' expects int, got ''`. A `list` parameter
-with a default counts as absent when every occurrence is empty (`?page=` or
-`?page=&page=`); an empty occurrence beside others is converted like them.
+A key that is present with an empty value (`?page=`) depends on the declaration:
+
+- **With a default**, it counts as absent, so `int page = 1` gets `1`.
+- **Without a default**, a `?T` parameter binds `null`, a `string` binds `""`, and
+  any other type is a 400 such as `query parameter 'page' expects int, got ''`.
+- **A `list` with a default** counts as absent when every occurrence is empty
+  (`?page=` or `?page=&page=`); an empty occurrence beside others is converted
+  like them.
 
 ## Headers
 
@@ -354,10 +376,12 @@ Gebweb chooses the decoder from the `Content-Type` header:
 - Anything else, or no `Content-Type` at all: the body is parsed as JSON,
   including nested class-typed fields. A body in another format, such as XML,
   is therefore a 400 `invalid JSON body`; read it yourself as shown in
-  [Other formats](#other-formats-xml-yaml-csv).
+  [Other formats](03a-reading-requests.md#other-formats-xml-yaml-csv).
 
 An empty body is a 400 `request body is required`. A nullable body parameter
 (`?NewComment`) accepts a JSON `null`, not an empty body.
+
+Size limits apply to every body; see [Body size limits](03a-reading-requests.md#body-size-limits).
 
 ### Input classes
 
@@ -461,7 +485,7 @@ strings. Such a body is not validated, so check its keys before use.
 `decimal`, `bool`, `?T`, `list<T>`, `set<T>` and `dict<string, T>`, nested to
 any depth, with `T` one of those, `any` or a class. `@Body string` expects a
 JSON string such as `"hello"`; for the raw text of the body, use
-[`request.text()`](#reading-the-body).
+[`request.text()`](03a-reading-requests.md#reading-the-body).
 
 - Every element is checked against its type. A `float` or `decimal` accepts
   any JSON number.
@@ -527,6 +551,11 @@ method:
 dict<int, string>, which a request body cannot bind
 ```
 
+Change the parameter to a bindable type, such as `dict<string, string>` with
+the keys converted in the handler. For the raw body, read it from the request
+(see [Reading the body](03a-reading-requests.md#reading-the-body)), or take files as
+[uploads](12-file-uploads.md).
+
 `@Body` on a `gebweb.Request`, `gebweb.Locale`, `gebweb.Translator`,
 `gebweb.Tenant` or `dict<string, gebweb.UploadedFile>` parameter also stops
 the app, since those receive the request object, the request's locale,
@@ -538,306 +567,6 @@ translator or tenant, and the uploaded files rather than the body. Drop
 gebweb.request.Request, which is the request object, not its body; drop @Body
 to receive the request object
 ```
-
-Change the parameter to a bindable type, such as `dict<string, string>` with
-the keys converted in the handler. For the raw body, read it from the request
-(see [Reading the body](#reading-the-body)), or take files as
-[uploads](12-file-uploads.md).
-
-## The request itself
-
-Binding covers the common cases. Take the request itself when a handler needs
-something binding does not give it:
-
-- data no parameter rule reads, such as cookies, the client address, the
-  scheme or the matched path;
-- the body in a format other than JSON or a form, such as XML, YAML or CSV;
-- a choice made at run time, such as reading the body differently by
-  `Content-Type`.
-
-Declare a `gebweb.Request` parameter. It can sit beside any other parameters:
-
-<!-- doctest:fragment context=controller -->
-```gb
-@Get("/widgets/{id}/audit")
-func audit(int id, gebweb.Request req): dict<string, any> {
-    return {"id": id, "ip": req.clientIp(), "agent": req.header("User-Agent")};
-}
-```
-
-### Reading request data
-
-| Method | Returns |
-|--------|---------|
-| `method()` | The HTTP method, such as `"GET"`. `isMethod("post")` compares in any case. |
-| `path()` | The decoded, cleaned path, without the query string. |
-| `rawPath()` | The path as the client sent it, still percent-encoded; for logging and inspection, never routing. |
-| `scheme()`, `isSecure()`, `host()` | `"http"` or `"https"`, whether it is `https`, and the host. |
-| `clientIp()` | The client address, without a port. |
-| `header(name)` | A header value, matched in any case, or `null`. |
-| `cookie(name)` | A cookie value from the `Cookie` header, or `null`. |
-| `query(name)` | The first value of a query key, or `null`. |
-| `queryAll(name)` | Every value of a repeated query key, in order. |
-| `queryInt(name)`, `queryBool(name)` | The first value converted by the [conversion rules](#conversion-rules), or `null` when absent; a value that does not convert is a 400. |
-| `routeParam(name)`, `routeParams()` | A matched path parameter as text, or all of them. |
-| `isJson()` | Whether the `Content-Type` mentions JSON. |
-| `text()`, `bytes()`, `json()` | The body as a string, as raw bytes, or parsed as JSON; see [Reading the body](#reading-the-body). |
-| `user()`, `locale()`, `tenant()` | The signed-in user, locale and tenant, or `null`. |
-| `requestId()` | The request's correlation id; see [Middleware](09-middleware.md#request-ids-and-correlation). |
-| `csrfToken()`, `cspNonce()` | The CSRF token and CSP nonce for the response, or `null`. |
-| `rejection()` | Why the request was refused, or `null`; see [Middleware](09-middleware.md#finding-out-why-a-request-was-refused). |
-| `toDict()` | The raw request dictionary. |
-
-Behind a reverse proxy, `scheme()`, `host()` and `clientIp()` follow the
-`X-Forwarded-*` headers only from addresses listed in `trustedProxies`; see
-[Deployment](37-deployment.md#options-and-precedence). The htmx helpers, such
-as `isHtmx()`, are covered in [Views](04a-views.md#htmx).
-
-<!-- doctest:run -->
-```gb
-import gebweb;
-import io;
-
-@Controller("/inspect")
-class InspectController {
-    @Get("/{id}")
-    func show(gebweb.Request req): dict<string, any> {
-        return {
-            "method": req.method(),
-            "path": req.path(),
-            "id": req.routeParam("id"),
-            "agent": req.header("User-Agent"),
-            "session": req.cookie("sid"),
-            "q": req.query("q"),
-            "page": req.queryInt("page"),
-            "tags": req.queryAll("tag"),
-            "ip": req.clientIp(),
-        };
-    }
-}
-
-let client = gebweb.TestClient(gebweb.app());
-let response = client.request("GET", "/inspect/42?q=lamp&page=2&tag=a&tag=b", null, {
-    "User-Agent": "docs-client",
-    "Cookie": "sid=abc123; theme=dark",
-});
-io.println(response.text());
-io.println(client.get("/inspect/42?page=two").json()["detail"]);
-```
-
-Output:
-
-```text
-{"method":"GET","path":"/inspect/42","id":"42","agent":"docs-client","session":"abc123","q":"lamp","page":2,"tags":["a","b"],"ip":"127.0.0.1"}
-query parameter 'page' expects int, got 'two'
-```
-
-### Reading the body
-
-- `request.text()` is the body as a string, exactly as sent. A body that is
-  not valid UTF-8 still reads: the string holds the bytes as received.
-- `request.bytes()` is the body's raw bytes, for a signature check or a
-  binary format.
-- `request.json()` parses the body as JSON and returns a dict, list or scalar.
-  Malformed JSON, or JSON with more values than `maxBodyValues` allows, throws
-  a 400 `BadRequestError` with the detail `invalid JSON body: ...`, answered
-  like a malformed `@Body`. It parses whatever the `Content-Type` says; check
-  `request.isJson()` first if the type matters.
-- Form fields: declare an `@Body dict<string, any>` parameter beside the
-  request, or bind a class (see [Request bodies](#request-bodies)). Either
-  reads a urlencoded or a multipart form.
-- Uploaded files: declare a `dict<string, gebweb.UploadedFile>` parameter; see
-  [File uploads](12-file-uploads.md).
-
-<!-- doctest:run -->
-```gb
-import gebweb;
-import io;
-
-@Controller("/echo")
-class EchoController {
-    @Post("/text")
-    func text(gebweb.Request req): dict<string, any> {
-        return {"chars": req.text().length(), "bytes": req.bytes().length()};
-    }
-
-    @Post("/json")
-    func json(gebweb.Request req): dict<string, any> {
-        if (!req.isJson()) {
-            return {"error": "expected JSON"};
-        }
-        let data = req.json() as dict<string, any>;
-        return {"keys": data.keys()};
-    }
-
-    @Post("/form")
-    func form(@Body dict<string, any> fields): dict<string, any> {
-        return {"fields": fields};
-    }
-}
-
-let client = gebweb.TestClient(gebweb.app());
-let accented = "h\u{e9}llo";
-io.println(client.request("POST", "/echo/text", accented, {"Content-Type": "text/plain"}).text());
-io.println(client.post("/echo/json", {"a": 1, "b": 2}).text());
-let bad = client.request("POST", "/echo/json", "{oops", {"Content-Type": "application/json"});
-io.println("${bad.status} ${bad.json()["detail"]}");
-io.println(client.form("/echo/form", {"name": "ada", "age": "36"}).text());
-```
-
-Output:
-
-```text
-{"chars":5,"bytes":6}
-{"keys":["a","b"]}
-400 invalid JSON body: expected string key in object
-{"fields":{"name":"ada","age":"36"}}
-```
-
-### Other formats: XML, YAML, CSV
-
-Gebweb decodes JSON and forms itself. For any other format, read
-`request.text()` and parse it with the matching Geblang module:
-
-| Format | Parse with | Gives |
-|--------|-----------|-------|
-| XML | `xml.parseAs(text, Class)`, or `xml.parse(text)` | an instance, or an element dict (`name`, `attributes`, `children`, `text`) |
-| YAML | `yaml.parseAs(text, Class)`, or `yaml.parse(text)` | an instance, or dicts and lists |
-| TOML | `toml.parseAs(text, Class)`, or `toml.parse(text)` | an instance, or dicts and lists |
-| CSV | `csv.parseDict(text)`, or `csv.parse(text)` | a dict per row keyed by the header row, or a list of cells per row |
-
-`parseAs` fills a class from the document, converting values to the field
-types, and throws when a value does not fit. The bound instance is not
-validated against its `@Assert` rules the way an `@Body` class is, so check
-the values before use. The modules are described in the Geblang manual's data
-formats chapter.
-
-Check the `Content-Type` to decide how to read the body, and answer a type
-you do not accept with `415 Unsupported Media Type`. Catch parse errors and
-answer them with a 400, or they become a 500:
-
-<!-- doctest:run -->
-```gb
-import csv;
-import gebweb;
-import gebweb.errors as errors;
-import io;
-import xml;
-import yaml;
-
-class Part {
-    string sku;
-    int qty;
-}
-
-class PartList {
-    list<Part> part = [];
-}
-
-@Controller("/parts")
-class PartController extends gebweb.Controller {
-    @Post("/upload")
-    func upload(gebweb.Request req): dict<string, any> {
-        string contentType = (req.header("Content-Type") ?? "").lower();
-        list<Part> parts = [];
-        try {
-            parts = this.decode(contentType, req.text());
-        } catch (errors.HttpException e) {
-            throw e;
-        } catch (Error e) {
-            this.badRequest("invalid body: ${e.message}");
-        }
-        int total = 0;
-        for (p in parts) {
-            total += p.qty;
-        }
-        return {"parts": parts.length(), "total": total};
-    }
-
-    func decode(string contentType, string text): list<Part> {
-        if (contentType.startsWith("application/xml")) {
-            return (xml.parseAs(text, PartList) as PartList).part;
-        }
-        list<Part> parts = [];
-        if (contentType.startsWith("text/csv")) {
-            for (row in csv.parseDict(text)) {
-                parts.push(this.part(row["sku"], row["qty"].toInt()));
-            }
-            return parts;
-        }
-        if (contentType.startsWith("application/yaml")) {
-            for (item in yaml.parse(text) as list<any>) {
-                let entry = item as dict<string, any>;
-                parts.push(this.part(entry["sku"] as string, entry["qty"] as int));
-            }
-            return parts;
-        }
-        throw errors.HttpException(415, "send XML, CSV or YAML", "Unsupported Media Type");
-    }
-
-    func part(string sku, int qty): Part {
-        let p = Part();
-        p.sku = sku;
-        p.qty = qty;
-        return p;
-    }
-}
-
-let client = gebweb.TestClient(gebweb.app());
-for (sample in [
-    [
-        "application/xml",
-        "<parts><part><sku>A1</sku><qty>2</qty></part><part sku=\"B2\"><qty>3</qty></part></parts>",
-    ],
-    ["text/csv", "sku,qty\nA1,2\nB2,5\n"],
-    ["application/yaml", "- {sku: A1, qty: 4}\n"],
-    ["application/xml", "<parts><part><sku>A1</sku><qty>two</qty></part></parts>"],
-    ["text/plain", "A1 2"],
-]) {
-    let r = client.request("POST", "/parts/upload", sample[1], {"Content-Type": sample[0]});
-    string shown = r.status == 200 ? r.text() : r.json()["detail"] as string;
-    io.println("${r.status} ${shown}");
-}
-```
-
-Output:
-
-```text
-200 {"parts":2,"total":5}
-200 {"parts":2,"total":7}
-200 {"parts":1,"total":4}
-400 invalid body: xml.parseAs: field qty expects int, got "two"
-415 send XML, CSV or YAML
-```
-
-In the XML document, repeated `<part>` elements fill the `list<Part>` field
-named `part`, and an attribute (`sku="B2"`) fills a field like a child element
-does.
-
-### Body size limits
-
-Every body is held to the app's limits before your code reads it:
-
-- A body over `maxBodyBytes` (10 MiB by default) is answered 413.
-- A JSON or urlencoded body that Gebweb parses, through `@Body`, a bound class
-  or `request.json()`, has a lower limit, `maxJsonBytes` (1 MiB by default),
-  and is answered 413 above it.
-- JSON with more than `maxBodyValues` values (1000000 by default) is a 400.
-
-`request.text()` is held only to `maxBodyBytes`, so an XML, YAML or CSV body
-you parse yourself can be up to 10 MiB unless you lower the limit. `@MaxBody`
-sets a lower limit for one route. See
-[Request body limits](27-security.md#request-body-limits) and
-[Per-route overrides](09-middleware.md#per-route-overrides).
-
-### The raw request dictionary
-
-A parameter named `request` and typed `dict<string, any>`, `dict` or `any`,
-or the only parameter of a handler with one of those types, receives the raw
-request dictionary instead of a `Request`. It holds `method`, `path`,
-`query`, `headers`, `body`, `params` and the client address keys, and is
-mostly useful when porting code written against it. `request.toDict()` gives
-the same dictionary from a `gebweb.Request`.
 
 ## OpenAPI
 

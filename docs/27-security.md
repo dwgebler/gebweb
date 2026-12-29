@@ -2,14 +2,28 @@
 
 <!-- doctest:strict -->
 
-Security setup combines independent controls. Browser headers constrain how a
-page is used, authentication identifies a caller, authorization controls access,
-and request limits bound resource use. A [WAF](27a-waf.md) adds signature and
-request filtering; it does not replace those controls or input validation.
+This chapter covers the settings that protect every response and request: the
+security headers Gebweb sends to browsers, the Content Security Policy that
+limits which scripts a page may run, HTTPS enforcement, and the limits on
+request body size. The defaults apply without any configuration; read on to
+tighten or relax them.
+
+They are one layer among several. Authentication identifies a caller,
+authorization controls access, and a [WAF](27a-waf.md) adds signature and
+request filtering. None of them replaces the others, or input validation.
+
+| You want to | See |
+|---|---|
+| Know which headers are sent, or change them | [Defaults](#defaults) |
+| Limit upload or JSON size | [Request body limits](#request-body-limits) |
+| Allow a script, style or other origin | [Content Security Policy](#content-security-policy) |
+| Try a policy without enforcing it | [Report-only mode](#report-only-mode) |
+| Make browsers use HTTPS | [HSTS](#hsts) |
+| Use different headers for some routes | [Per-route policies](#per-route-policies) |
 
 The [Security overview](27-security-overview.md) lists what Gebweb protects
 against by default, attack by attack, with what is left to your application
-and a production checklist.
+and a production checklist. Other controls have their own chapters:
 
 | Concern | Guide |
 |---------|-------|
@@ -19,7 +33,7 @@ and a production checklist.
 | Expiring links in emails and downloads | [Signed URLs](27b-signed-urls.md) |
 | Verification, password reset, remember-me, two-factor sign-in and lockout | [Account flows](40a-account-flows.md) |
 | Payload filtering, IP rules and bans | [Web application firewall](27a-waf.md) |
-| Rate limits, probe blocking and admission | [Middleware](09-middleware.md) |
+| Rate limits, probe blocking and admission | [Built-in middleware](09a-built-in-middleware.md) |
 | Static files and untrusted uploads | [Assets](26-assets.md), [Storage](21-storage.md) |
 | TLS, trusted proxies and server limits | [Deployment](37-deployment.md) |
 
@@ -68,8 +82,9 @@ false
 ```
 
 The baseline policy, with `<nonce>` the request's nonce and `<swagger>` the
-pinned Swagger UI distribution on `https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/`
-that the `/docs` page loads outside a built binary, is:
+pinned Swagger UI distribution on
+`https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/` that the `/docs` page
+loads outside a built binary, is:
 
 ```text
 default-src 'self';
@@ -82,14 +97,14 @@ base-uri 'self';
 frame-ancestors 'none'
 ```
 
-It is sent as one line. `frame-ancestors` follows `frameOptions`: `'none'`
-for `DENY`, `'self'` for `SAMEORIGIN`, and left out when `frameOptions` is
-empty or another value. Inline scripts run only with
-`nonce="{{ cspNonce }}"`; inline styles and `style` attributes are allowed.
-Gebweb's own pages (the `/docs` page, the profiler bar and pages, error responses and
-the account-flow pages) work with it. The baseline HSTS header is
-`max-age=31536000`. It is sent only on HTTPS requests, that is TLS or, from a
-trusted proxy, `X-Forwarded-Proto: https`, and not when `GEBWEB_ENV` is `dev`.
+It is sent as one line. `frame-ancestors` follows `frameOptions`: `'none'` for
+`DENY`, `'self'` for `SAMEORIGIN`, and left out when `frameOptions` is empty or
+another value. Inline scripts run only with `nonce="{{ cspNonce }}"`; inline
+styles and `style` attributes are allowed. Gebweb's own pages (the `/docs` page,
+the profiler bar and pages, error responses and the account-flow pages) work
+with it. The baseline HSTS header is `max-age=31536000`. It is sent only on
+HTTPS requests, that is TLS or, from a trusted proxy,
+`X-Forwarded-Proto: https`, and not when `GEBWEB_ENV` is `dev`.
 
 | Option | Default | Meaning |
 |--------|---------|---------|
@@ -101,29 +116,35 @@ trusted proxy, `X-Forwarded-Proto: https`, and not when `GEBWEB_ENV` is `dev`.
 | `hsts` | Omitted | HSTS settings. A dictionary is sent on every response, in every environment and over plain HTTP too. Omitted or `true` sends the baseline only on HTTPS requests outside `dev`; `false` sends none. |
 | `enabled` | `true` | `false` sends none of these headers. |
 
-The options are the section's keys. Suppressing a header stops Gebweb
-adding it; it does not remove a header already supplied elsewhere. A header
-the response already carries, in any letter case, is kept, with one
-exception: a
-returned plain response dict cannot set `X-Content-Type-Options`,
-`X-Frame-Options`, `Strict-Transport-Security`, `Referrer-Policy` or the
-Content-Security-Policy header Gebweb sends for that route, because the dict
-may hold client data. Gebweb replaces those with its own values, and removes
-a `Strict-Transport-Security` from such a dict on a request it sends no HSTS
-header on: with the baseline, a plain-HTTP request or any request in
-`dev`; with `hsts: false`, every request. To send a different value for one route, return a `Response`, for example
+The options are the section's keys. Suppressing a header stops Gebweb adding it;
+it does not remove a header already supplied elsewhere.
+
+**Headers a response already carries** are kept, in any letter case. The one
+exception is a returned plain response dict, because the dict may hold client
+data. It cannot set `X-Content-Type-Options`, `X-Frame-Options`,
+`Strict-Transport-Security`, `Referrer-Policy` or the Content-Security-Policy
+header Gebweb sends for that route:
+
+- Gebweb replaces those with its own values.
+- It removes a `Strict-Transport-Security` from such a dict on a request it
+  sends no HSTS header on: with the baseline, a plain-HTTP request or any
+  request in `dev`; with `hsts: false`, every request.
+
+**To send a different value for one route,** return a `Response`, for example
 `this.html(body, 200, {"X-Frame-Options": "SAMEORIGIN"})` or
-`http.response(...).withHeader(...)`, or set the header in your own
-`gebweb.use` middleware. The 500 response that `dev` returns for an unhandled exception
-carries the same headers. To send none of the headers:
+`http.response(...).withHeader(...)`, or set the header in your own `gebweb.use`
+middleware.
+
+The 500 response that `dev` returns for an unhandled exception carries the same
+headers. To send none of the headers:
 
 ```yaml
 security:
   enabled: false
 ```
 
-or `gebweb.useSecurity(app, {"enabled": false})` in code.
-For example, a same-origin framing policy:
+or `gebweb.useSecurity(app, {"enabled": false})` in code. For example, a
+same-origin framing policy:
 
 ```yaml
 security:
@@ -132,14 +153,17 @@ security:
 ```
 
 A test or a policy computed at runtime can pass the same options to
-`gebweb.useSecurity(app, opts)` instead. A call given options wins over the
-section, a bare `gebweb.useSecurity(app)` reads it, and `gebweb doctor`
-reports a section that code overrides. The headers go on last wherever the
-call is; the section's `priority` (900 by default) only sets where in the
-request phase the `cspNonce` value becomes visible to before-middleware, as
-listed under [middleware order](29-services-yaml.md#middleware-order).
-`req.skipMiddleware("security")` in before-middleware sends no security
-headers for that request:
+`gebweb.useSecurity(app, opts)` instead:
+
+- **Precedence.** A call given options wins over the section, a bare
+  `gebweb.useSecurity(app)` reads it, and `gebweb doctor` reports a section that
+  code overrides.
+- **Order.** The headers go on last wherever the call is. The section's
+  `priority` (900 by default) only sets where in the request phase the
+  `cspNonce` value becomes visible to before-middleware, as listed under
+  [middleware order](29b-configuration-sections.md#middleware-order).
+- **Skipping.** `req.skipMiddleware("security")` in before-middleware sends no
+  security headers for that request.
 
 <!-- doctest:fragment context=app -->
 ```gb
@@ -158,9 +182,10 @@ maxBodyBytes:
 ```
 
 In code, `gebweb.useMaxBodyBytes(app, 1024)` does the same and wins over the
-section. `0` removes the limit. The limit is also passed to the HTTP server unless
-server options override it. The server limit protects buffering at the transport boundary;
-route-level checks run after the request is available to the framework.
+section. `0` removes the limit. The limit is also passed to the HTTP server
+unless server options override it. The server limit protects buffering at the
+transport boundary; route-level checks run after the request is available to the
+framework.
 
 A body that is parsed as JSON (`@Body`, `Request.json()`, `@ApiResource`) or as
 a urlencoded form has a lower limit, `maxJsonBytes`, of 1024 * 1024 bytes by
@@ -202,13 +227,16 @@ io.println(client.request("POST", "/upload", "larger", {}).status);
 413
 ```
 
-`maxBytes: 0` disables the app cap. A route cap can tighten a
-positive app/server cap; it cannot make an already rejected request acceptable.
-The WAF's optional body limit is separate and produces a WAF match/403; use
-server limits to bound the bytes accepted from a connection. In-process
-app/route cap checks inspect string bodies. A raw `bytes` body passed directly
-to `TestClient` does not exercise those checks; live HTTP supplies a string.
-Use string test bodies and real HTTP tests to verify those caps.
+How the caps combine:
+
+- `maxBytes: 0` disables the app cap. A route cap can tighten a positive
+  app/server cap; it cannot make an already rejected request acceptable.
+- The WAF's optional body limit is separate and produces a WAF match/403. Use
+  server limits to bound the bytes accepted from a connection.
+- **In tests,** app and route cap checks inspect string bodies. A raw `bytes`
+  body passed directly to `TestClient` does not exercise those checks; live HTTP
+  supplies a string. Use string test bodies and real HTTP tests to verify those
+  caps.
 
 ## Content Security Policy
 
@@ -284,9 +312,10 @@ empty directive lists; they do not emit a bare directive such as `sandbox`.
 ### Using the nonce in templates
 
 The `cspNonce` context value is available to templates rendered through the
-application view engine. It is empty when the policy in force (the baseline
-or a configured `csp`) does not request a nonce, or with `csp: false`. Put `nonce="{{ cspNonce }}"` on inline scripts or styles authorized
-by the corresponding directive.
+application view engine. It is empty when the policy in force (the baseline or a
+configured `csp`) does not request a nonce, or with `csp: false`. Put
+`nonce="{{ cspNonce }}"` on inline scripts or styles authorized by the
+corresponding directive.
 
 ### Report-only mode
 
@@ -436,8 +465,8 @@ the `security` section when configuring CSP or HSTS.
 ## Configuration
 
 The `security:` section of `config/services.yaml` sets the options of the
-security headers that startup mounts (`enabled: false` mounts none), and `maxBodyBytes:` sets the body
-cap with `maxBytes`:
+security headers that startup mounts (`enabled: false` mounts none), and
+`maxBodyBytes:` sets the body cap with `maxBytes`:
 
 ```yaml
 security:
@@ -447,8 +476,9 @@ maxBodyBytes:
   maxBytes: 1048576
 ```
 
-A `useSecurity` call with options, or any `useMaxBodyBytes` call, replaces
-the section, and `gebweb doctor` reports the section it overrides. See [Feature sections](29-services-yaml.md#feature-sections).
+A `useSecurity` call with options, or any `useMaxBodyBytes` call, replaces the
+section, and `gebweb doctor` reports the section it overrides. See
+[Feature sections](29b-configuration-sections.md#feature-sections).
 
 ## Reference
 

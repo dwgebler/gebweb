@@ -116,7 +116,7 @@ class BillingController extends gebweb.Controller {
 
 `@Scheduled(..., withoutOverlapping: true)` runs a task under the lock
 `scheduler:<id>`, so a run is skipped while an earlier one is still going on
-any instance. See [Background jobs](18-background-jobs.md#runs-that-must-not-overlap).
+any instance. See [Background jobs](18b-scheduled-tasks.md#runs-that-must-not-overlap).
 
 ## Stores
 
@@ -165,7 +165,7 @@ locks:
 | Driver | Options |
 |--------|---------|
 | `database` (default) | `connection` (a declared connection name or `@service-id`; defaults to the default connection), `table` (`gebweb_locks`), `install` (`true`) |
-| `redis` | `client` (a client of the [`redis` section](29-services-yaml.md#redis-clients), or `@service-id` of a Redis client) or `address` with `password`, `db`, `poolSize` and `tls`; `prefix` (`gebweb:lock:`); with neither, the default client of the `redis` section |
+| `redis` | `client` (a client of the [`redis` section](29c-backend-sections.md#redis-clients), or `@service-id` of a Redis client) or `address` with `password`, `db`, `poolSize` and `tls`; `prefix` (`gebweb:lock:`); with neither, the default client of the `redis` section |
 | `memory` | none |
 
 `pollMs` applies to every driver. With no `driver` the database driver is

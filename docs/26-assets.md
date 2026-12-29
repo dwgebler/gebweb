@@ -2,11 +2,22 @@
 
 <!-- doctest:strict -->
 
-A `staticAssets` section in `config/services.yaml` serves a public directory
-and registers the
-template `asset` filter. By default, setup hashes each file and indexes its URL once.
-A changed file gets a new URL after the application is rebuilt or restarted,
-so browsers can cache the old URL without checking it again.
+Assets are the files a page loads besides its HTML: stylesheets, scripts, images
+and fonts. A `staticAssets` section in `config/services.yaml` serves them from a
+public directory and adds the template filter `asset`, which writes their URLs.
+By default each URL contains a hash of the file's content, so browsers can cache
+it without checking again: a changed file gets a new URL when the app is rebuilt
+or restarted.
+
+| You want to | See |
+|---|---|
+| Serve CSS, scripts and images | [Serve a stylesheet](#serve-a-stylesheet) |
+| Change the URL prefix, caching or hashing | [Options](#options) |
+| See edits without a restart | [Options](#options), with `dev: true` |
+| Serve assets behind a login gate | [Middleware](#middleware) |
+| Know which files are never served | [File delivery and containment](#file-delivery-and-containment) |
+| Serve gzip files made in advance | [Precompressed files](#precompressed-files) |
+| Compile TypeScript or Sass, or embed files in a binary | [Build pipeline and bundling](#build-pipeline-and-bundling) |
 
 ## Serve a stylesheet
 
@@ -132,8 +143,8 @@ or Sass, and it does not change the template reload policy.
 
 ## Middleware
 
-Assets run app-level before middleware in registration order, stopping at the
-first response, then after middleware in reverse order. Login gates, rate
+Assets run the app's before middleware in registration order, stopping at the
+first response, then its after middleware in reverse order. Login gates, rate
 limits and WAF checks therefore also cover CSS and JavaScript. For a public
 asset directory, a login gate can explicitly allow its prefix:
 
@@ -170,10 +181,10 @@ io.println(client.get("/assets/missing.css").headers["X-Asset-Policy"]);
 applied
 ```
 
-Set `middleware: false` to bypass those app middleware chains for assets. That also bypasses their security headers, rate limits and
-WAF checks. Request lifecycle hooks still apply. Middleware registered directly
-on the underlying stdlib router does not apply to assets. See
-[Middleware](09-middleware.md).
+Set `middleware: false` to bypass those app middleware chains for assets. That
+also bypasses their security headers, rate limits and WAF checks. Request
+lifecycle hooks still apply. Middleware registered directly on the underlying
+stdlib router does not apply to assets. See [Middleware](09-middleware.md).
 
 ## File delivery and containment
 
@@ -279,15 +290,22 @@ assets:
 | `templatesDir` | `templates` | Templates to stage and embed when present. |
 | `publicDir` | `public` | Additional files to embed unchanged when present. |
 
-JavaScript/JSX/TypeScript/TSX entries are bundled and minified by esbuild into
-`outDir/<basename>.js`. CSS is bundled and minified into `<basename>.css`.
-Sass entries require `sass` or `dart-sass` on PATH, then their CSS is minified.
+What happens to each kind of file:
+
+- **JavaScript, JSX, TypeScript and TSX** entries are bundled and minified by
+  esbuild into `outDir/<basename>.js`.
+- **CSS** is bundled and minified into `<basename>.css`.
+- **Sass** entries require `sass` or `dart-sass` on PATH, then their CSS is
+  minified.
+- **HTML templates** are minified in a staging copy; the originals are left
+  alone. A template whose view tags minification would change, for example a
+  loop of options in a `<select>` or a condition inside an HTML tag, is embedded
+  as written. Quotes around attribute values are always kept, and so are the
+  `<html>`, `<head>` and `<body>` tags and every end tag, such as `</body>` and
+  `</li>`.
+- **Other template files** are copied.
+
 Output uses the entry's basename, so give entries distinct output names.
-HTML templates are minified in a staging copy; the originals are left alone. A
-template whose view tags minification would change, for example a loop of
-options in a `<select>` or a condition inside an HTML tag, is embedded as
-written. Quotes around attribute values are always kept. Minification keeps the `<html>`, `<head>` and
-`<body>` tags and every end tag, such as `</body>` and `</li>`. Other template files are copied.
 
 `--no-minify` disables asset and template minification. `--no-sass` permits
 skipping Sass when no compiler is installed; an installed compiler still runs.
@@ -323,10 +341,10 @@ staticAssets:
 ```
 
 In code, `gebweb.useStaticAssets(app, dir, opts)` takes the same options and
-replaces the section; `gebweb doctor` reports the overridden section. Assets
-and views may be set up in either order: `useViews` after `useStaticAssets`
-keeps the `asset()` helper.
-See [Feature sections](29-services-yaml.md#feature-sections).
+replaces the section; `gebweb doctor` reports the overridden section. Assets and
+views may be set up in either order: `useViews` after `useStaticAssets` keeps
+the `asset()` helper. See
+[Feature sections](29b-configuration-sections.md#feature-sections).
 
 ## Reference
 

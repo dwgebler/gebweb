@@ -10,6 +10,18 @@ Two ways to push data to clients:
 - **WebSockets** keep a two-way connection open. Use them when the client
   also sends messages: chat, collaborative editing, games.
 
+| You want to | See |
+|---|---|
+| Send events from the server | [Server-Sent Events](#server-sent-events) |
+| Hold a two-way conversation | [WebSockets](#websockets) |
+| Change message size or timeouts | [Limits and timeouts](#limits-and-timeouts) |
+| Connect from a page on another origin | [Allowed origins](#allowed-origins) |
+| Send one message to many clients | [Broadcasting with a hub](#broadcasting-with-a-hub) |
+| Require a login | [Authentication](#authentication) |
+| Do other work while a socket is open | [Concurrent work in a handler](#concurrent-work-in-a-handler) |
+| Broadcast from several app instances | [Broadcasting across instances](#broadcasting-across-instances) |
+| Test either kind | [Testing](#testing) |
+
 ## Server-Sent Events
 
 A route marked `@Sse` returns a list of event frames, built with `web.sse`,
@@ -131,11 +143,11 @@ class EchoController {
 | `webSocketIdleTimeoutMs` | 60000 | A read with no message or pong for this long fails. |
 | `webSocketWriteTimeoutMs` | 10000 | A send that cannot complete in this time fails. |
 
-Set them in the `server` options of `gebweb.cli` (or the options of `serve`
-and `listen`), or in the `server` section of `config/services.yaml`; `0`
-disables a timeout. A timeout raises `TimeoutError`, which
-is an `IOError`, so the read loops in this chapter end cleanly. Each open
-WebSocket holds a server slot for its whole life; see
+Set them in the `server` options of `gebweb.cli` (or the options of `serve` and
+`listen`), or in the `server` section of `config/services.yaml`; `0` disables a
+timeout. A timeout raises `TimeoutError`, which is an `IOError`, so the read
+loops in this chapter end cleanly. Each open WebSocket holds a server slot for
+its whole life; see
 [Database connections](06b-database-connections.md#server-limit).
 
 ### Allowed origins
@@ -251,12 +263,12 @@ using a `store.Store` so concurrent handlers can create rooms safely.
 
 ### Live SSE from a hub
 
-`gebweb.sseHub(hub, opts)` returns a streaming `text/event-stream` response
-that joins `hub` and sends each broadcast as an SSE frame until the client
+`gebweb.sseHub(hub, opts)` returns a streaming `text/event-stream` response that
+joins `hub` and sends each broadcast as an SSE frame until the client
 disconnects or the hub closes. `gebweb.shutdown` closes the app's shared hub
 before it drains the listeners, so open feeds end at once instead of holding
-shutdown until its timeout. Browsers that cannot hold a WebSocket open, or only need to
-listen, read the same hub with `EventSource`:
+shutdown until its timeout. Browsers that cannot hold a WebSocket open, or only
+need to listen, read the same hub with `EventSource`:
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -330,15 +342,18 @@ tasks started with `async.run`, under these rules:
 
 A send blocks once the client's network buffer is full, until the write timeout
 fails it. So that one slow client cannot stall everyone, the hub gives each
-subscriber a bounded send queue drained by its own writer task: `broadcast`
-only queues and returns the number of subscribers it queued for. A subscriber
-whose queue is full (64 messages by default) is dropped: it leaves the hub, its
-pending messages are discarded and the hub calls its `close()`, so the read loop
-of a dropped WebSocket raises and its `finally` runs. A subscriber whose send
-fails is dropped the same way. `leave` and `hub.close()` (which leaves every
-subscriber) wait for messages already queued to be delivered; `hub.close()`
-then calls each subscriber's `close()`, and closes any connection that joins
-afterwards straight away.
+subscriber a bounded send queue drained by its own writer task:
+
+- **`broadcast`** only queues, and returns the number of subscribers it queued
+  for.
+- **A full queue** (64 messages by default) drops the subscriber: it leaves the
+  hub, its pending messages are discarded and the hub calls its `close()`, so
+  the read loop of a dropped WebSocket raises and its `finally` runs. A
+  subscriber whose send fails is dropped the same way.
+- **`leave` and `hub.close()`** (which leaves every subscriber) wait for
+  messages already queued to be delivered. `hub.close()` then calls each
+  subscriber's `close()`, and closes any connection that joins afterwards
+  straight away.
 
 Set the queue length with `queueSize` in the `broadcast` section (see
 [Configuring the shared hub](#configuring-the-shared-hub)).
@@ -430,7 +445,7 @@ overrides.
 |--------|---------|---------|
 | `backplane` | `local` | `local` (no backplane), `memory` (hubs in this process), `messaging` (with `topic`), `redis` (with `redis`), a `gebweb.Backplane`, or `"@service-id"`. |
 | `topic` | none | For `messaging`: options for `messaging.topic`, a topic handle, or `"@service-id"`. |
-| `redis` | none | For `redis`: a `host:port` address, `gebweb.redisBackplane` options, or `"@service-id"` of a `gebweb.redisPool`. With neither `redis` nor `client`, the default client of the [`redis` section](29-services-yaml.md#redis-clients). |
+| `redis` | none | For `redis`: a `host:port` address, `gebweb.redisBackplane` options, or `"@service-id"` of a `gebweb.redisPool`. With neither `redis` nor `client`, the default client of the [`redis` section](29c-backend-sections.md#redis-clients). |
 | `client` | none | For `redis`: a client of the `redis` section, instead of `redis`. |
 | `channel` | `gebweb.broadcast` | The backplane channel the hub publishes and listens on. |
 | `instanceId` | random | This instance's id; echoes carrying it are dropped. Keep it unique per instance. |
@@ -457,24 +472,29 @@ broadcast:
   instanceId: "%env(HOSTNAME)%"
 ```
 
-Like the messaging backplane, it carries every hub channel over one Redis
-channel (`channel`, default `gebweb.broadcast`) and each hub keeps the
-messages for its own channel. Publishing goes through a connection pool;
-listening uses a dedicated connection, because a subscribed Redis
-connection cannot run other commands. The first hub to attach subscribes
-before `useBroadcast` returns, so a message published straight away is not
-missed. If Redis drops the listening connection, the backplane reconnects
-after `restartDelayMs` and resubscribes; messages published while it was
-disconnected are not replayed. When Redis is unreachable at startup, local
-delivery still works, a warning is logged and the backplane keeps retrying.
+How it behaves:
 
-With a `redis` section the backplane publishes through its default client,
-or the client named by `client`. The `redis` setting instead takes `address`
-with `password`, `db`, `poolSize` and `tls`, or `pool`: a `gebweb.redisPool` (also accepted as `"@service-id"`) shared with
-the Redis cache store and rate limiter. In code, build one with
-`gebweb.redisBackplane({"address": "localhost:6379"})`; `isListening()`
-reports whether its subscription is live, and `close()` stops listening
-without closing a shared pool.
+- **Channels.** Like the messaging backplane, it carries every hub channel over
+  one Redis channel (`channel`, default `gebweb.broadcast`), and each hub keeps
+  the messages for its own channel.
+- **Connections.** Publishing goes through a connection pool. Listening uses a
+  dedicated connection, because a subscribed Redis connection cannot run other
+  commands.
+- **Startup.** The first hub to attach subscribes before `useBroadcast` returns,
+  so a message published straight away is not missed. When Redis is unreachable
+  at startup, local delivery still works, a warning is logged and the backplane
+  keeps retrying.
+- **Lost connections.** If Redis drops the listening connection, the backplane
+  reconnects after `restartDelayMs` and resubscribes. Messages published while
+  it was disconnected are not replayed.
+
+With a `redis` section the backplane publishes through its default client, or
+the client named by `client`. The `redis` setting instead takes `address` with
+`password`, `db`, `poolSize` and `tls`, or `pool`: a `gebweb.redisPool` (also
+accepted as `"@service-id"`) shared with the Redis cache store and rate limiter.
+In code, build one with `gebweb.redisBackplane({"address": "localhost:6379"})`;
+`isListening()` reports whether its subscription is live, and `close()` stops
+listening without closing a shared pool.
 
 ### Rooms
 
@@ -523,9 +543,8 @@ as the hub has exactly `count` subscribers and throws `TimeoutError` after
   fed by a hub; see [Live SSE from a hub](#live-sse-from-a-hub).
 - `gebweb.Hub`: `join(subscriber)`, `leave(sub)`, `broadcast(message)`,
   `broadcastExcept(message, sub)`, `size()`, `waitForSize(count, timeoutMs)`,
-  `withChannel(name)`, `close()`
-  (which also stops receiving from the backplane); also
-  `gebweb.newHub({queueSize, backplane, channel, instanceId})`.
+  `withChannel(name)`, `close()` (which also stops receiving from the
+  backplane); also `gebweb.newHub({queueSize, backplane, channel, instanceId})`.
 - `gebweb.useBroadcast(app, opts)` / `gebweb.broadcastHub(app)`: the shared
   hub, configured from the `broadcast:` section.
 - `gebweb.memoryBackplane()`, `gebweb.messagingBackplane(topic, opts)`,

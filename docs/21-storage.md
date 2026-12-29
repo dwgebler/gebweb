@@ -2,11 +2,22 @@
 
 <!-- doctest:strict -->
 
-Storage separates application object names from their persistence backend.
-Choose one backend in the `storage` section of `config/services.yaml`, then
-use the same `put`, `get`, existence, delete and URL
-helpers from controllers or services. Memory storage suits tests, local storage
-writes files, and S3 storage sends signed requests to an object service.
+Storage keeps files for your app, such as avatars, uploads and generated
+reports, under names you choose. The same calls (`put`, `get`, exists, delete
+and URL helpers) work whether the files live in memory, in a directory or in an
+S3 bucket, so moving from one to another is a change to the `storage` section of
+`config/services.yaml`. Memory suits tests, a directory suits a server with a
+persistent disk, and S3 suits several servers or compatible object services.
+
+| You want to | See |
+|---|---|
+| Save and read a file | [Reading and writing](#reading-and-writing) |
+| Choose where files live | [Choosing a backend](#choosing-a-backend) |
+| Use a directory | [Local files and URLs](#local-files-and-urls) |
+| Keep an uploaded file | [Saving uploaded files](#saving-uploaded-files) |
+| Know which names are allowed | [Names and path safety](#names-and-path-safety) |
+| Use S3 or MinIO | [S3 and compatible services](#s3-and-compatible-services) |
+| Write your own backend | [Custom backends](#custom-backends) |
 
 ## Reading and writing
 
@@ -78,7 +89,7 @@ storage:
   urlPrefix: /uploads
 ```
 
-See [Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
+See [Configuration](29c-backend-sections.md#mail-storage-cache-and-idempotency).
 The factories below build the same backends in code, for
 `gebweb.useStorage(app, backend)`, which replaces the section;
 `gebweb doctor` reports a section that code overrides:
@@ -239,7 +250,7 @@ server-side identity, or generate a unique object name. Do not trust the
 client's filename, declared content type or extension as proof of content.
 Validate the permitted size and actual format before writing. `@MaxBody` limits
 the whole multipart request, including its overhead; it is not an exact maximum
-for the file alone. See [Parameter binding](03-parameter-binding.md) and
+for the file alone. See [Body size limits](03a-reading-requests.md#body-size-limits) and
 [Security](27-security.md).
 
 Uploads and `get` materialize complete byte values. S3 removes the HTTP client's
@@ -270,24 +281,29 @@ try {
 storage: name segment '..' is not allowed: ../outside.txt
 ```
 
-Local storage `put` also rejects, on every operating system, names that a
-Windows host would misread: a control character, a colon, any of
-`< > | ? * "`, a segment ending in
-`.` or a space, and a segment that is a Windows device name (`CON`, `PRN`,
-`AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0` to `COM9`, `LPT0` to `LPT9`, and
-`COM` or `LPT` followed by a superscript 1, 2 or 3, in any case, with or
-without an extension, so `con.txt` is rejected too). Local `get`, `exists`
-and `delete` still reach a file already stored under such a name, and the
-memory and S3 backends accept these names, so a key such as
+Local storage `put` also rejects names that a Windows host would misread, on
+every operating system:
+
+- a control character, a colon, or any of `< > | ? * "`;
+- a segment ending in `.` or a space;
+- a segment that is a Windows device name, in any case, with or without an
+  extension, so `con.txt` is rejected too. The names are `CON`, `PRN`, `AUX`,
+  `NUL`, `CONIN$`, `CONOUT$`, `COM0` to `COM9`, `LPT0` to `LPT9`, and `COM` or
+  `LPT` followed by a superscript 1, 2 or 3.
+
+Local `get`, `exists` and `delete` still reach a file already stored under such
+a name. The memory and S3 backends accept these names, so a key such as
 `reports/2026-12-01T10:00:00.csv` works there.
 
-Local, S3 and memory existence/delete operations perform the same validation
-as `put` and `get` above. URL builders do not apply those path checks. Local storage URLs percent-encode each name segment, so
-`my docs/a#1.txt` becomes `/uploads/my%20docs/a%231.txt`; the memory and S3
-builders concatenate names as given. Validate keys at the application
-boundary instead of treating a successful `storageUrl` call as a
-path-validation check. Prefer simple URL-safe object names when exposing
-generated locations.
+Existence and delete operations on the local, S3 and memory backends validate
+names as `put` and `get` above do. URL builders do not, so validate keys at the
+application boundary instead of treating a successful `storageUrl` call as a
+path-validation check.
+
+Local storage URLs percent-encode each name segment, so `my docs/a#1.txt`
+becomes `/uploads/my%20docs/a%231.txt`; the memory and S3 builders concatenate
+names as given. Prefer simple URL-safe object names when exposing generated
+locations.
 
 Local storage also resolves symbolic links. A read, existence check or delete
 whose path resolves outside the root, and a write whose directory or existing
@@ -344,11 +360,11 @@ http://127.0.0.1:9000/uploads/avatars/u-1.bin
 
 Without `accessKey` and `secretKey`, the `storage` section reads the AWS
 environment variables; `gebweb.s3Storage(opts)`, which takes these options in
-code, needs them explicitly. Neither discovers an SDK credential chain.
-Keep credentials in the environment or the secrets vault. A local MinIO service can use a custom HTTP endpoint;
-remote services should use the HTTPS endpoint and signing region they require.
-Compatibility depends on support for these path-style SigV4 operations rather
-than on a provider name alone.
+code, needs them explicitly. Neither discovers an SDK credential chain. Keep
+credentials in the environment or the secrets vault. A local MinIO service can
+use a custom HTTP endpoint; remote services should use the HTTPS endpoint and
+signing region they require. Compatibility depends on support for these
+path-style SigV4 operations rather than on a provider name alone.
 
 | S3 operation | Response behavior |
 |--------------|-------------------|
@@ -429,7 +445,7 @@ individually safe methods do not make a read-modify-write sequence transactional
 | API | Contract |
 |-----|----------|
 | `gebweb.StorageContract` | `put(string, any): void`, `get(string): ?bytes`, `exists(string): bool`, `delete_(string): void`, `url(string): string`. |
-| `storage` section | Choose the backend; see [Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency). |
+| `storage` section | Choose the backend; see [Configuration](29c-backend-sections.md#mail-storage-cache-and-idempotency). |
 | `gebweb.useStorage(app, backend = null)` | Configure a storage instance in code, or with none the `storage` section's. |
 | `gebweb.memoryStorage()` | In-memory backend, with backend-specific `keys()`. |
 | `gebweb.localStorage(dir)` | Filesystem backend; optional `.withUrlPrefix(prefix)`. |

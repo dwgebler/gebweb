@@ -76,9 +76,13 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 |---------|--------|
 | [Getting started](01-getting-started.md) | Installation, a first API and application construction. |
 | [Project layout](01a-project-layout.md) | One file, flat modules, namespaced modules by concern, discovery and tests. |
-| [Configuration](29-services-yaml.md) | `config/services.yaml` sections, environment files, parameters, services, bindings and secrets. |
+| [Configuration](29-services-yaml.md) | How `config/services.yaml` works: parameters, environment files, services, bindings, overlays and typed settings. |
+| [Secrets](29a-secrets.md) | Encrypted secrets for each environment and the `gebweb secrets` command. |
+| [Configuration sections](29b-configuration-sections.md) | Every section you can write, by what it sets up. |
+| [Backend configuration](29c-backend-sections.md) | Logging, mail, storage, caching, Redis and message brokers. |
 | [Routing and decorators](02-routing.md) | HTTP methods, prefixes, path parameters and route metadata. |
 | [Parameter binding](03-parameter-binding.md) | Typed path, query, body and header inputs. |
+| [Reading the request](03a-reading-requests.md) | The request object, raw bodies, XML, YAML and CSV input, and body limits. |
 | [Responses](04-responses.md) | Typed JSON output, response builders, HTML, files and streams. |
 | [Validation](05-validation.md) | Field assertions, custom validators and failure responses. |
 | [Dependency injection](06a-dependency-injection.md) | Constructor wiring, lifetimes, interfaces, parameters and test dependencies. |
@@ -116,9 +120,13 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | Chapter | Covers |
 |---------|--------|
 | [Security overview](27-security-overview.md) | What is protected by default, by attack, with the options, the limits and a production checklist. |
-| [Authentication, JWTs and authorization](08-auth.md) | Authenticators, user injection, signed tokens, roles and policies. |
+| [Authentication, JWTs and authorization](08-auth.md) | Authenticators, user injection, signed tokens and roles. |
+| [Authorization policies](08a-authorization-policies.md) | Rules that decide who may act on which record. |
 | [Security](27-security.md) | Browser headers, CSP, HSTS, request limits and related security guides. |
-| [Web application firewall and abuse guard](27a-waf.md) | Request guards: rolling out, tuning, custom rules, bans and the abuse guard. |
+| [Web application firewall and abuse guard](27a-waf.md) | What the request guards check, rolling them out and every WAF option. |
+| [Tuning the WAF](27e-waf-tuning.md) | Letting legitimate requests through: exclusions, scopes, route policies and large bodies. |
+| [Custom WAF rules](27c-waf-custom-rules.md) | Your own signatures and checks, and the built-in lists. |
+| [Bans and the abuse guard](27d-bans-abuse-guard.md) | Refusing repeat offenders and scanners, managing bans and sharing them between instances. |
 | [Signed URLs](27b-signed-urls.md) | Expiring HMAC-signed links, `@ValidSignature`, key rotation and absolute links. |
 | [Multi-tenancy](31-multi-tenancy.md) | Trusted tenant resolution, injection and repository scoping. |
 | [Feature flags](31a-feature-flags.md) | `@Feature` gating, rollout percentages, allow-lists, environment overrides, stores and the view helper. |
@@ -130,13 +138,15 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 
 | Chapter | Covers |
 |---------|--------|
-| [Middleware](09-middleware.md) | Request/response hooks, ordering, compression, rate limits and timing. |
+| [Middleware](09-middleware.md) | Writing middleware, ordering, per-route overrides and finding out why a request was refused. |
+| [Built-in middleware](09a-built-in-middleware.md) | CORS, request ids, compression, ETags, timing, rate limits and admission control. |
 | [Caching and idempotency](10-caching.md) | Response stores, locale-aware keys, tags, invalidation and idempotent writes. |
 | [WebSockets and SSE](11-websockets-and-sse.md) | Upgrades, broadcasts, streaming and connection ownership. |
 | [File uploads](12-file-uploads.md) | Multipart inputs, typed uploads and storage boundaries. |
 | [OpenAPI and SwaggerUI](13-openapi.md) | Generated schemas, metadata, protected docs and interactive requests. |
 | [Plugins](16-plugins.md) | Typed plugins, setup order and application extension points. |
 | [Background jobs](18-background-jobs.md) | Durable jobs, retry policy, workers, schedules and ownership. |
+| [Scheduled tasks](18b-scheduled-tasks.md) | Cron expressions, direct and queued runs, and runs that must not overlap. |
 | [Distributed locks](18a-distributed-locks.md) | Owner-token leases, `withLock`, database, Redis and memory stores, and non-overlapping scheduled tasks. |
 | [Events](19-events.md) | Synchronous subscribers, lifecycle hooks and error handling. |
 | [Mailer](20-mailer.md) | Typed mail, test transports, provider setup and queued delivery. |
@@ -152,11 +162,15 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | Chapter | Covers |
 |---------|--------|
 | [Testing](14-testing.md) | TestClient, OpenAPI contract tests, cookies, multipart bodies, client identity and both runtimes. |
-| [The `gebweb` CLI](15-cli.md) | Project creation, dev, build, routes, generators, migrations, seeding, workers and secrets. |
+| [The `gebweb` CLI](15-cli.md) | Every command, with dev, doctor, build, Docker, routes, migrations, seeding, workers and secrets. |
+| [Creating a project](15a-new-projects.md) | `gebweb new`, its project types and the services it can set up. |
+| [Generators](15b-generators.md) | Controllers, entities, jobs and tests from `gebweb generate`, and typed clients from an OpenAPI document. |
 | [Health checks](32-health-checks.md) | Liveness/readiness, the ops bundle, metrics and graceful drain. |
 | [Concurrency and shared state](35-concurrency.md) | Shared lifetimes, Store operations, snapshots and transaction limits. |
 | [Profiler](36-profiler-bar.md) | Per-request profiles of queries, HTTP calls, templates, logs and more; the bar, the `/_profiler` pages and their access rules, and `response.profile()` in tests. |
 | [Deployment: the standard server entrypoint](37-deployment.md) | CLI options, HTTPS, trusted proxies, logging and shutdown. |
+| [Logging](37a-logging.md) | Levels, JSON output, several destinations, file rotation and request lines. |
+| [Serving with `geblang serve`](37b-geblang-serve.md) | Running an app under the language's own server command. |
 
 ## Conventions
 

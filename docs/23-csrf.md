@@ -2,16 +2,28 @@
 
 <!-- doctest:strict -->
 
-Cross-Site Request Forgery protection checks that a browser submitting a
-state-changing request also supplies the application's CSRF token. Enable it
-with a `csrf` section in `config/services.yaml`. It is opt-in: without it, the
-CSRF wrapper passes requests through.
+Cross-site request forgery (CSRF) is an attack in which another website makes a
+visitor's browser submit a request to your app, using the cookies of their
+signed-in session. The protection is a token: your pages include it in every
+form, and a request that changes something is refused without it. Turn it on for
+any app where browsers sign in with a cookie, with a `csrf` section in
+`config/services.yaml`. It is opt-in: until you configure it, nothing is
+checked.
 
 Gebweb controller routes and generated resource routes check every method
 except GET, HEAD, OPTIONS and TRACE unless marked `@CsrfExempt`, so custom
 verbs registered with `@Route` (such as `PURGE` or WebDAV methods) need a token
 too. The four safe methods do not require a submitted token. Keep state
 changes out of them.
+
+| You want to | See |
+|---|---|
+| Protect a form | [A protected form](#a-protected-form) |
+| Send the token from JavaScript | [JSON requests and JavaScript](#json-requests-and-javascript) |
+| Protect an upload form | [Multipart upload forms](#multipart-upload-forms) |
+| Accept a webhook or another service's callback | [Exempt routes](#exempt-routes) |
+| Change the cookie or the token lifetime | [Configuration](#configuration) |
+| Know why a token was refused | [Token flow and validation](#token-flow-and-validation) |
 
 ## A protected form
 
@@ -105,10 +117,9 @@ The later examples in this chapter use the same configuration.
 
 For ordinary form tests, use `TestClient(app, {"cookieJar": true})` and
 `client.cookie("geb_csrf")`; see [Testing](14-testing.md). The examples here
-inspect the cookie explicitly to demonstrate the CSRF protocol. Extract only
-the CSRF cookie's `name=value` pair from `Set-Cookie`.
-This helper handles both string and list response headers; put it in
-`src/csrf_test_helpers.gb`:
+inspect the cookie explicitly to demonstrate the CSRF protocol. Extract only the
+CSRF cookie's `name=value` pair from `Set-Cookie`. This helper handles both
+string and list response headers; put it in `src/csrf_test_helpers.gb`:
 
 <!-- doctest:file csrf_test_helpers.gb -->
 ```gb
@@ -173,9 +184,10 @@ Notebook
    current session. The token is available to that request as the
    view-context value `csrf`, and a successful wrapped response sets the new
    cookie.
-3. For any method other than GET, HEAD, OPTIONS and TRACE, validation requires that existing cookie to be
-   valid for the current session, and a submitted token that verifies, has not
-   expired and carries the same nonce. Comparisons are constant-time.
+3. For any method other than GET, HEAD, OPTIONS and TRACE, validation requires
+   that existing cookie to be valid for the current session, and a submitted
+   token that verifies, has not expired and carries the same nonce. Comparisons
+   are constant-time.
 4. A non-empty `X-CSRF-Token` header takes precedence. Otherwise validation
    reads `_csrf` from an URL-encoded or multipart form. A `_csrf` key in a JSON
    body is not a form token.
@@ -186,20 +198,21 @@ minted cookie, so start by loading a successful protected GET page rather than
 expecting an initial failed POST to establish the token.
 
 A valid cookie is reused on subsequent requests, not rotated on every GET.
-Ordinary session saves (flash messages, form state) keep the session id, so
-the token stays bound to it and a token already rendered into a page, in this
-tab or another, stays valid. When a response sets the session cookie, the
-framework re-issues the CSRF cookie for that id with the same nonce, which also
-keeps rendered tokens working with a custom store that issues new ids. Sign-in
-and sign-out change the session id (see [Flash messages](24-flash.md)); they
-get a new nonce bound to the new id, and tokens rendered before them stop
+Ordinary session saves (flash messages, form state) keep the session id, so the
+token stays bound to it and a token already rendered into a page, in this tab or
+another, stays valid. When a response sets the session cookie, the framework
+re-issues the CSRF cookie for that id with the same nonce, which also keeps
+rendered tokens working with a custom store that issues new ids.
+
+Sign-in and sign-out change the session id (see [Flash messages](24-flash.md)).
+They get a new nonce bound to the new id, and tokens rendered before them stop
 working:
 
 - sign-out is a response that deletes the session cookie;
-- sign-in is a request with a method other than GET, HEAD and OPTIONS whose new session holds different data
-  from the old one, ignoring flash messages and form state, a successful
-  `useOidc` callback, or any request whose save Gebweb rotated because the
-  signed-in identity changed (see
+- sign-in is any of these: a request with a method other than GET, HEAD and
+  OPTIONS whose new session holds different data from the old one, ignoring
+  flash messages and form state; a successful `useOidc` callback; or any request
+  whose save Gebweb rotated because the signed-in identity changed (see
   [Session stores](24a-session-stores.md#rotation-when-the-signed-in-user-changes)).
 
 Tokens issued before this binding existed carry no session hash or expiry and
@@ -423,15 +436,15 @@ Changing `cookieName` does not rename `_csrf` or `X-CSRF-Token`. Keep the signin
 secret separate from other token protocols. Avoid widening the cookie domain
 across hosts that do not share the same trust boundary.
 
-CSRF tokens complement authentication, authorization and XSS prevention; they
-do not replace them. SameSite cookies are an additional browser defense, not a
+CSRF tokens complement authentication, authorization and XSS prevention; they do
+not replace them. SameSite cookies are an additional browser defense, not a
 reason to remove checks from cookie-authenticated writes. For the wider threat
 model and alternative token designs, see the
 [OWASP CSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
 
 In code, `gebweb.useCsrf(app, opts)` takes the same options and replaces the
 section; `gebweb doctor` reports the section it overrides. See
-[Feature sections](29-services-yaml.md#feature-sections).
+[Feature sections](29b-configuration-sections.md#feature-sections).
 
 ## OpenAPI and SwaggerUI
 

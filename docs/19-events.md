@@ -2,14 +2,25 @@
 
 <!-- doctest:strict -->
 
-Gebweb events are synchronous, in-process notifications. A publisher supplies
-an event name and payload; registered listeners run before `gebweb.publish`
-returns. Use them for application extension points and notifications that belong
-in the current operation. Use a durable job when work needs retries or must
-survive process failure.
+Events let one part of your app announce that something happened, such as "a
+user was created", without knowing who reacts to it. Other classes listen for
+the event by name. Listeners run in the same process, one after another, before
+`gebweb.publish` returns, so use events for notifications and extension points
+that belong in the current operation. Use a
+[background job](18-background-jobs.md) when work needs retries or must survive
+process failure.
 
-An `events` section in `config/services.yaml` attaches the event bus; it has
-no keys:
+| You want to | See |
+|---|---|
+| Publish an event and react to it | [Publishing from a controller](#publishing-from-a-controller) |
+| Listen with a class | [Subscriber registration and event data](#subscriber-registration-and-event-data) |
+| Listen with a function, or control the order | [Callable listeners and ordering](#callable-listeners-and-ordering) |
+| Know what a failing listener does | [When a listener fails](#when-a-listener-fails) |
+| React to startup, requests, sign-ins or failed jobs | [Framework lifecycle events](#framework-lifecycle-events) |
+| Choose between events, middleware and jobs | [Events, middleware and durable jobs](#events-middleware-and-durable-jobs) |
+
+An `events` section in `config/services.yaml` turns events on. It attaches the
+event bus, the object that delivers events to listeners, and has no keys:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
@@ -112,8 +123,9 @@ serves with `gebweb.cli`, as in [Getting started](01-getting-started.md).
 ## Subscriber registration and event data
 
 With the `events` section, the first `gebweb.publish` or
-`gebweb.registerEventSubscribers` attaches the bus. A publish with no matching listeners is a no-op once
-the bus exists; publishing without a configured bus raises an error.
+`gebweb.registerEventSubscribers` attaches the bus. A publish with no matching
+listeners is a no-op once the bus exists; publishing without a configured bus
+raises an error.
 
 Alternatively, pass already-constructed subscriber instances to
 `gebweb.registerEventSubscribers(app, instances)`. This is useful for explicit
@@ -474,7 +486,7 @@ An `events:` section (`events: {}`) in `config/services.yaml` attaches the
 event bus at startup, as `gebweb.useEvents(app)` does; it has no other keys,
 and `enabled: false` leaves the bus off. Subscribers registered before startup
 or discovered with `@Tag("event.subscriber")` attach to it. See
-[Feature sections](29-services-yaml.md#feature-sections).
+[Feature sections](29b-configuration-sections.md#feature-sections).
 
 ## Reference
 

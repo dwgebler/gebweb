@@ -101,7 +101,7 @@ same user in different buckets. A request without a user only passes
 `gebweb.flags(app).enabled(name, user, context)` takes the user as an object,
 a dictionary or an id. The id is the user's `id` field, or what the
 `userScope` extractor returns; roles come from the user's `roles` field, or
-from the `roleExtractor` (see [Hook sections](29-services-yaml.md#hook-sections)).
+from the `roleExtractor` (see [Hook sections](29b-configuration-sections.md#hook-sections)).
 `context` may give a `tenant` (a `gebweb.Tenant` or an id) and `roles`, which
 replace the user's. The first `gebweb.flags(app)` applies the `features`
 section, so no setup call is needed:
@@ -203,7 +203,7 @@ The `driver` key of the `features:` section chooses where definitions live:
 |--------|---------|
 | `config` (default) | `flags`: the definitions above |
 | `database` | `connection` (a connection of the `database` section, or `@service-id`; defaults to the default connection), `table` (`gebweb_feature_flags`), `install` (`true`) |
-| `redis` | `client` (a client of the [`redis` section](29-services-yaml.md#redis-clients), or `@service-id` of a Redis client), `address` (`host:port`) with `password`, `db`, `poolSize` and `tls`, and `key` (`gebweb:features`); with no `client` or `address`, the default client of the `redis` section |
+| `redis` | `client` (a client of the [`redis` section](29c-backend-sections.md#redis-clients), or `@service-id` of a Redis client), `address` (`host:port`) with `password`, `db`, `poolSize` and `tls`, and `key` (`gebweb:features`); with no `client` or `address`, the default client of the `redis` section |
 
 ```yaml
 features:

@@ -230,7 +230,7 @@ with `500`.
 
 **Configure.** See [Gating routes](08-auth.md#gating-routes),
 [Public routes](08-auth.md#public-routes) and
-[Authorization policies](08-auth.md#authorization-policies).
+[Authorization policies](08a-authorization-policies.md#authorization-policies).
 
 **Not covered.** There is no app-wide default-deny switch for controller
 routes. Checking that a user owns the object they ask for is your policy's
@@ -258,7 +258,7 @@ class's own component schema. Instance policies (`view`, `create`, `update`,
 [Who may call the routes](06-repositories.md#who-may-call-the-routes),
 [Decorators on the resource class](06-repositories.md#decorators-on-the-resource-class),
 [Write groups and resources](07-serialization-groups.md#write-groups-and-resources)
-and [Policies on `@ApiResource` routes](08-auth.md#policies-on-apiresource-routes).
+and [Policies on `@ApiResource` routes](08a-authorization-policies.md#policies-on-apiresource-routes).
 
 **Not covered.** A generated action with no instance policy is allowed for
 every caller the gate admits. In a class with no `@Groups` at all, every
@@ -279,8 +279,8 @@ them.
 
 **Configure.** The `rateLimit`, `waf`, `abuseGuard`, `bans` and
 `admissionControl` sections, and per-route `@RateLimit`, `@Waf` and
-`@MaxBody`. See [Rate limiting](09-middleware.md#rate-limiting),
-[Admission control](09-middleware.md#admission-control) and
+`@MaxBody`. See [Rate limiting](09a-built-in-middleware.md#rate-limiting),
+[Admission control](09a-built-in-middleware.md#admission-control) and
 [Web application firewall and abuse guard](27a-waf.md).
 
 **Not covered.** Rate limits kept in memory are per process. A Redis-backed
@@ -289,7 +289,7 @@ The WAF matches known attack patterns; it does not sanitize HTML or parse
 SQL. It parses multipart fields only for `body:NAME` targets, field exclusions and
 `quoted-printable` parts. A body over `maxScanBytes` (256 KiB) is not
 scanned, apart from the form fields and file names of an upload; a JSON or urlencoded one, or one an `@Body` or `@ApiResource` route
-binds, gets 403 in every `mode` (see [Large bodies](27a-waf.md#large-bodies) and
+binds, gets 403 in every `mode` (see [Large bodies](27e-waf-tuning.md#large-bodies) and
 [What the guards do and do not do](27a-waf.md#what-the-guards-do-and-do-not-do)).
 
 ### Vulnerability scanners
@@ -305,8 +305,8 @@ visitors banned. One of those destinations with another mode, or with no
 `Sec-Fetch-Mode`, counts.
 
 **Configure.** `threshold`, `windowSeconds`, `banSeconds`, `badPaths` and
-`allowIps`; see [The abuse guard](27a-waf.md#the-abuse-guard) and
-[Abuse guard options](27a-waf.md#abuse-guard-options).
+`allowIps`; see [The abuse guard](27d-bans-abuse-guard.md#the-abuse-guard) and
+[Abuse guard options](27d-bans-abuse-guard.md#abuse-guard-options).
 
 **Not covered.** Probes below the threshold reach routing; the guard bans
 repeat offenders, it does not hide a file you serve. The client sets the
@@ -377,7 +377,7 @@ user-controlled files on that origin safe. A configured `hsts` dictionary is
 sent on every response without checking the scheme. `Permissions-Policy` and
 the cross-origin isolation headers are not sent; add them with the
 `securityHeaders` middleware's extra headers (see
-[Security headers](09-middleware.md#security-headers)).
+[Security headers](09a-built-in-middleware.md#security-headers)).
 
 ## Cross-origin requests (CORS)
 
@@ -390,7 +390,7 @@ matching `Origin` and adds `Vary: Origin`. Only an `OPTIONS` request carrying bo
 `Access-Control-Request-Method` gets the preflight `204`; any other `OPTIONS`
 request is routed as it would be without CORS.
 
-**Configure.** See [CORS](09-middleware.md#cors) and
+**Configure.** See [CORS](09a-built-in-middleware.md#cors) and
 [Per-route overrides](09-middleware.md#per-route-overrides).
 
 **Not covered.** CORS limits which sites may read responses in a browser; it
@@ -398,7 +398,7 @@ does not stop requests from being sent. Use CSRF protection for that.
 `gebweb new` for `api` and `agent` projects writes a `cors` section (with the
 `standard` or `strict` profile) that is off until `CORS_ENABLED=true`, with `origin: "%env(CORS_ORIGIN)%"`, so a new
 project sends no CORS headers until you set both
-([Project types](15-cli.md#project-types)).
+([Project types](15a-new-projects.md#project-types)).
 
 ## Open redirects
 
@@ -534,7 +534,7 @@ literals and comments, so a hostile spec cannot inject code; it percent-encodes
 path and query values, keeps `.` and `..` values inside their segment, and
 refuses a spec path that does not start with `/`.
 
-**Configure.** See [`gebweb generate client`](15-cli.md#gebweb-generate-client-spec-name).
+**Configure.** See [`gebweb generate client`](15b-generators.md#gebweb-generate-client-spec-name).
 
 **Not covered.** Header parameter values are passed as given, and responses
 are decoded as data; validate them like any other input.
@@ -592,7 +592,7 @@ scheme and host followed by `/xxxxx`. Database, Redis and broker errors mask
 the URL password.
 
 **Configure.** See [`gebweb config`](15-cli.md#gebweb-config) and
-[Rules for secrets](29-services-yaml.md#rules-for-secrets).
+[Rules for secrets](29a-secrets.md#rules-for-secrets).
 
 **Not covered.** Values under other key names print in clear. The 5xx detail
 that is hidden from clients is logged in full, and the logging layer does not

@@ -5,9 +5,20 @@
 Gebweb's data access stays close to SQL. You can always write the query
 yourself and let the `db` row mapper turn rows into objects. For the common
 cases, an `@Entity` class and a `SqlRepository<T>` write the inserts, updates,
-lookups and paging for you, using the same mapper. There is no lazy loading,
-identity map or unit of work: every query runs when you call a method, and
-related rows load only when you ask for them.
+lookups and paging for you, using the same mapper. Every query runs when you
+call a method, and related rows load only when you ask for them: there is no
+lazy loading, identity map or unit of work.
+
+| You want to | See |
+|---|---|
+| Map your own SQL to objects | [Raw SQL mapped to classes](#raw-sql-mapped-to-classes) |
+| Describe a table as a class | [Declaring an entity](#declaring-an-entity) |
+| Find, save, delete and page rows | [SqlRepository](#sqlrepository) |
+| Filter rows | [Criteria](#criteria) |
+| Load related rows | [Relations](#relations) |
+| Use a repository in handlers | [In an application](#in-an-application) |
+| Serve an entity as a REST API | [With `@ApiResource`](#with-apiresource) |
+| Create the tables | [Generating a migration from entities](17-migrations.md#generating-a-migration-from-entities) |
 
 ## Raw SQL mapped to classes
 
@@ -297,15 +308,18 @@ few queries rather than one.
 ## In an application
 
 A constructor can ask for `gebweb.SqlRepository<Author>` for any `@Entity`
-class, with no registration: the app builds the repository the first time it
-is needed and shares it after that. It fails with a clear error when no
-`@Entity` class has that name, or when entities in two modules share it; call
-`gebweb.useRepository(app, Entity)` to register the one you mean. A subclass
-such as `BookRepository` also needs no registration: it is built like any
-other class and gets `gebweb.Database` injected.
-`gebweb.repositoryFor(app, Entity)` returns the app's repository for an
-entity. Repositories use the app's `gebweb.Database`, so the app needs a
-default connection from its `database` section.
+class, with no registration: the app builds the repository the first time it is
+needed and shares it after that.
+
+- **Subclasses.** `BookRepository` also needs no registration: it is built like
+  any other class and gets `gebweb.Database` injected.
+- **Errors.** Asking for a repository fails with a clear error when no `@Entity`
+  class has that name, or when entities in two modules share it. Call
+  `gebweb.useRepository(app, Entity)` to register the one you mean.
+- **From code.** `gebweb.repositoryFor(app, Entity)` returns the app's
+  repository for an entity.
+- **Connection.** Repositories use the app's `gebweb.Database`, so the app needs
+  a default connection from its `database` section.
 
 Repositories run every statement through `gebweb.Database`, so their writes
 join a `@Transactional` request and roll back with it:
@@ -441,12 +455,11 @@ io.println(client.get("/products?sort=secret").status);
 
 `sort` and `filter` name entity fields that the read groups expose, and any
 other name is a 400. A filtered list runs `findPage` and `count(criteria)`, so
-the database returns only the requested page. The
-generated routes use the entity's `id` field for the path id, so name the
-`@Id` field `id` on a resource.
+the database returns only the requested page. The generated routes use the
+entity's `id` field for the path id, so name the `@Id` field `id` on a resource.
 
-For cursor pagination, return a subclass that adds `listCursor`, which
-switches the list route to `?after=` paging (see
+For cursor pagination, return a subclass that adds `listCursor`, which switches
+the list route to `?after=` paging (see
 [Cursor pagination](06-repositories.md#cursor-pagination)):
 
 <!-- doctest:fragment context=script -->
@@ -486,7 +499,9 @@ rewritten to match. Placeholders are always `?`. Generated ids use
 
 ## Reference
 
-- `@Entity("table")`, `@Id`, `@Column("name", insertable: bool, updatable: bool, length: int, precision: int, scale: int, sqlType: string)`, `@Transient`.
+- `@Entity("table")`, `@Id`,
+  `@Column("name", insertable: bool, updatable: bool, length: int, precision: int, scale: int, sqlType: string)`,
+  `@Transient`.
 - `gebweb.SqlRepository<T>(database, EntityClass)` and the methods above;
   `entityClass()`, `table()`.
 - `gebweb.repositoryFor(app, Entity)`; `gebweb.useRepository(app, Entity)`
@@ -500,7 +515,7 @@ rewritten to match. Placeholders are always `?`. Generated ids use
   dicts, which `gebweb migrate diff` reads.
 
 To create the tables from the entities, see `gebweb migrate diff` in
-[Database migrations](17-migrations.md#generating-a-migration-from-entities).
-To fill them with test or demo rows, see
-[Factories and seeders](06e-factories-and-seeders.md). To rank rows by a
-search text, see [Full-text search](06f-full-text-search.md).
+[Database migrations](17-migrations.md#generating-a-migration-from-entities). To
+fill them with test or demo rows, see
+[Factories and seeders](06e-factories-and-seeders.md). To rank rows by a search
+text, see [Full-text search](06f-full-text-search.md).

@@ -2,10 +2,16 @@
 
 <!-- doctest:strict -->
 
-A `webhooks` section in `config/services.yaml` adds an in-memory subscription registry and a dispatcher backed by the
-[job queue](18-background-jobs.md). Dispatch writes one job per matching
-subscription. A worker later signs and POSTs each delivery; the HTTP request
-that enqueues it still pays for the database writes.
+An outbound webhook tells another system that something happened in your app, by
+sending an HTTP POST to a URL that system registered. Use it to let customers or
+partner services react to your events, such as a new order. (To receive
+webhooks, see the verification example under [Signatures](#signatures).)
+
+A `webhooks` section in `config/services.yaml` turns this on. Your app keeps a
+list of subscriptions in memory, and dispatching an event writes one job per
+matching subscription to the [job queue](18-background-jobs.md). A worker later
+signs and POSTs each delivery, so the HTTP request that triggered the event
+waits only for the database writes.
 
 ## Wiring
 
@@ -69,8 +75,9 @@ try {
 In code, `gebweb.useJobs(app, conn, {"maxAttempts": 5})` and
 `gebweb.useWebhooks(app, {"maxAttempts": 5})` set up the same; a call given
 options wins over its section, and `gebweb doctor` reports the section it
-overrides. For a continuously running worker, omit `drainOnce`. See the jobs chapter for
-worker shutdown, queue migrations, concurrency and operational configuration.
+overrides. For a continuously running worker, omit `drainOnce`. See the jobs
+chapter for worker shutdown, queue migrations, concurrency and operational
+configuration.
 
 ## Subscriptions
 
@@ -85,9 +92,8 @@ authorization.
 The registry is local to the app process. Persist subscriptions in your own
 model and replay them at startup, or pass `seed: list<WebhookSubscription>` to
 `useWebhooks` (a list of instances has no configuration key). There is no
-built-in persistent subscription store. Configure
-subscriptions before serving concurrent requests, or provide your own
-synchronization for changes.
+built-in persistent subscription store. Configure subscriptions before serving
+concurrent requests, or provide your own synchronization for changes.
 
 `unsubscribeWebhook(app, event, url)` removes all exact event/URL matches and
 returns whether anything was removed. Already queued jobs retain their URL,
@@ -95,12 +101,13 @@ secret and payload; removing a subscription does not cancel them.
 
 ## Dispatch
 
-`dispatchWebhook(app, event, payload)` returns the number of enqueued deliveries.
-It returns zero when webhooks are unconfigured or no subscription matches; with
-webhooks configured but no job queue it throws. The delivery handler joins the
-queue whichever of `useWebhooks` and `useJobs` comes first. Fan-out consists of separate
-enqueues: a later failure can leave earlier deliveries queued. Application
-writes and webhook enqueues do not form an automatic transaction or outbox.
+`dispatchWebhook(app, event, payload)` returns the number of enqueued
+deliveries. It returns zero when webhooks are unconfigured or no subscription
+matches; with webhooks configured but no job queue it throws. The delivery
+handler joins the queue whichever of `useWebhooks` and `useJobs` comes first.
+Fan-out consists of separate enqueues: a later failure can leave earlier
+deliveries queued. Application writes and webhook enqueues do not form an
+automatic transaction or outbox.
 
 Each POST contains JSON with this shape:
 
@@ -204,11 +211,10 @@ signature format, without freshness or replay protection. It returns `false`
 when the secret or the header value is empty, so a receiver with no configured
 secret rejects every request instead of accepting unsigned ones. A nonempty
 secret that breaks the secret rule makes `verifyWebhookSignature` and
-`webhooks.defaultSign` throw `ValueError`.
-The timestamp header is not part of the HMAC input. `timestampSkewSeconds` is
-stored configuration but is not enforced by either delivery or verification.
-Implement a receiver policy using authenticated event data and durable replay
-tracking when required.
+`webhooks.defaultSign` throw `ValueError`. The timestamp header is not part of
+the HMAC input. `timestampSkewSeconds` is stored configuration but is not
+enforced by either delivery or verification. Implement a receiver policy using
+authenticated event data and durable replay tracking when required.
 
 Custom `signatureHeader` and `timestampHeader` options change outgoing names.
 A `signer(body, secret): string` replaces the default signer for nonempty-secret
@@ -218,10 +224,11 @@ does not invoke custom signers.
 ## Retries and dead-lettering
 
 A final 2xx response succeeds. A non-2xx response or network error throws and
-lets the job queue retry; the [HTTP client](34a-http-client.md#gebwebs-own-outbound-calls)
-makes one attempt per delivery. The HTTP client follows redirects, so the final
-response determines success. Queue configuration controls retry count and
-backoff; by default there are five attempts, with retry delays drawn from
+lets the job queue retry; the
+[HTTP client](34a-http-client.md#gebwebs-own-outbound-calls) makes one attempt
+per delivery. The HTTP client follows redirects, so the final response
+determines success. Queue configuration controls retry count and backoff; by
+default there are five attempts, with retry delays drawn from
 `[1000, 5000, 30000, 120000, 600000]` milliseconds. The fifth failed attempt
 ends the job, so the last delay is not used by that default limit.
 
@@ -251,7 +258,7 @@ webhooks:
 `signer`, `deadLetter` and `seed` take values only code can supply, so pass
 them to `useWebhooks`, which replaces the section.
 
-See [Feature sections](29-services-yaml.md#feature-sections).
+See [Feature sections](29b-configuration-sections.md#feature-sections).
 
 ## Reference
 

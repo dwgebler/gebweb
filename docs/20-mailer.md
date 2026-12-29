@@ -2,15 +2,27 @@
 
 <!-- doctest:strict -->
 
-A `Mailable` describes a recipient, subject and template context. A transport
-receives the rendered message and delivers it. `gebweb.send(app, mail)` delivers
-synchronously unless a job queue is configured, in which case it enqueues the
-rendered message for a worker.
+The mailer sends email from your app. You write a small class for each kind of
+message, a `Mailable`, that names the recipient, the subject and the template
+for the body. `gebweb.send(app, mail)` renders it and hands it to a transport,
+the part that delivers it: SMTP, AWS SES, or one that only records messages for
+tests.
 
 The `mailer` section of `config/services.yaml` builds the transport, and the
-`views` section the template engine. Use the memory transport to test email content without an
-SMTP server or an external provider. The same mailable can then use SMTP, SES
-or a custom transport in the application.
+`views` section the template engine. Without a job queue, `send` delivers before
+it returns; with one, it queues the rendered message for a worker. Use the
+memory transport to test email content without an SMTP server or an external
+provider: the same mailable then works with SMTP, SES or a custom transport.
+
+| You want to | See |
+|---|---|
+| Send a first message | [A mailable and its template](#a-mailable-and-its-template) |
+| Send in the background | [Synchronous and queued delivery](#synchronous-and-queued-delivery) |
+| Choose how mail is delivered | [Choosing a transport](#choosing-a-transport) |
+| Set up SMTP | [SMTP](#smtp) |
+| Set up Amazon SES | [AWS SES](#aws-ses) |
+| Use another provider | [Custom transports](#custom-transports) |
+| Test mail, or know what is guaranteed | [Delivery guarantees and testing](#delivery-guarantees-and-testing) |
 
 ## A mailable and its template
 
@@ -183,17 +195,17 @@ other render failures occur in the producer's `send` call; transport failures
 occur in the worker and follow the job queue's retry/backoff policy.
 
 A separate worker process must load the same configuration before calling
-`gebweb.workerCli(app, args)`. The payload does not carry SMTP passwords
-or a provider client: the worker uses its own configured transport. An embedded
-worker is another option; see [Background jobs](18-background-jobs.md#in-process-worker).
-A worker restricted by job name must select `_gebweb_mailer_deliver` to deliver
-these messages.
+`gebweb.workerCli(app, args)`. The payload does not carry SMTP passwords or a
+provider client: the worker uses its own configured transport. An embedded
+worker is another option; see
+[Background jobs](18-background-jobs.md#in-process-worker). A worker restricted
+by job name must select `_gebweb_mailer_deliver` to deliver these messages.
 
-The framework closes the database it opened at shutdown. Keep
-provider credentials in configuration (`%env()%` or `%secret()%` markers)
-rather than a mailable or queued payload. See
-[Getting started](01-getting-started.md), [Configuration](29-services-yaml.md)
-and the module worker example in [Background jobs](18-background-jobs.md).
+The framework closes the database it opened at shutdown. Keep provider
+credentials in configuration (`%env()%` or `%secret()%` markers) rather than a
+mailable or queued payload. See [Getting started](01-getting-started.md),
+[Configuration](29-services-yaml.md) and the module worker example in
+[Background jobs](18-background-jobs.md).
 
 ## Choosing a transport
 
@@ -209,7 +221,7 @@ mailer:
 `memory:` (or `driver` with that transport's keys), `from` sets the default
 sender, and `MAILER_URL` overrides the URL. `gebweb.mailer(app)` returns the
 transport in use. See
-[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
+[Configuration](29c-backend-sections.md#mail-storage-cache-and-idempotency).
 
 Each transport also has a factory. A transport built in code, such as a
 [custom transport](#custom-transports), is passed to
@@ -288,7 +300,7 @@ false
 
 `url: "smtp://user:pass@host:port"` (or `smtps://` for implicit TLS) carries
 the same settings; see
-[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
+[Configuration](29c-backend-sections.md#mail-storage-cache-and-idempotency).
 `gebweb.smtpMailer(opts)` takes these options in code. Select the TLS mode and
 port required by your SMTP service; the port alone does not choose the mode.
 Configure a sender default or a per-message override before delivering.
@@ -334,10 +346,11 @@ Team <noreply@example.test>
 | `sessionToken` | `""` | Security token of temporary credentials, sent with the signed request. |
 
 A `mailer` section with `url: "ses://REGION"` reads `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` unless it sets `accessKey`
-and `secretKey`, as above; `endpoint` and `sessionToken` are keys too. The
-`gebweb.sesMailer` factory does not discover credentials; pass them explicitly. Provision sender identities and service permissions
-separately; the transport only performs the signed send request.
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` unless it sets `accessKey` and
+`secretKey`, as above; `endpoint` and `sessionToken` are keys too. The
+`gebweb.sesMailer` factory does not discover credentials; pass them explicitly.
+Provision sender identities and service permissions separately; the transport
+only performs the signed send request.
 
 Each delivery sends UTF-8 subject and HTML data in the SES v2 JSON shape.
 A non-2xx result throws `RuntimeError` containing the status and response body;
@@ -423,7 +436,7 @@ client you choose.
 |-----|----------|
 | `gebweb.Mailable` | Base message: recipient, sender override, subject, template and context. |
 | `gebweb.MailerContract` | Transport interface for four rendered string fields. |
-| `mailer` section | Build the transport; see [Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency). |
+| `mailer` section | Build the transport; see [Configuration](29c-backend-sections.md#mail-storage-cache-and-idempotency). |
 | `gebweb.useMailer(app, transport = null)` | Configure one transport in code, or with none the `mailer` section's; register the mail job when jobs are already configured. |
 | `gebweb.mailer(app)` | The transport in use, applying the `mailer` section on first use, or null. |
 | `gebweb.send(app, mail)` | Render then deliver or enqueue; returns `void`. |

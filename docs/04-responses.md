@@ -11,6 +11,17 @@ A handler answers a request in one of three ways:
 - **Throw an HTTP exception** such as `this.notFound(...)` for an expected
   failure. Gebweb turns it into an RFC 9457 Problem Details response.
 
+| You want to | See |
+|---|---|
+| Return data as JSON | [Returning data](#returning-data) |
+| Set the status or headers | [Building a response](#building-a-response) |
+| Report an expected failure | [Errors](#errors) |
+| Know what a client sees after a crash | [Unexpected errors](#unexpected-errors) |
+| Send an HTML page | [HTML](#html), [Views and templates](04a-views.md) |
+| Send a file or a download | [Files](#files) |
+| Write a body as it is produced | [Streaming](#streaming) |
+| Offer CSV or XML as well as JSON | [Content negotiation with @Produces](#content-negotiation-with-produces) |
+
 ## Returning data
 
 <!-- doctest:run -->
@@ -303,9 +314,9 @@ factory's exception extends it.
 
 Any other exception escaping a handler is a 500 that reveals nothing about the
 error. In the dev environment (`--dev`, or `GEBWEB_ENV=dev` or `development`)
-the 500 is a Problem Details response carrying the exception, and the error
-and its stack trace are logged through the
-[framework logger](37-deployment.md#logging):
+the 500 is a Problem Details response carrying the exception, and the error and
+its stack trace are logged through the
+[framework logger](37a-logging.md#logging):
 
 ```json
 {
@@ -325,16 +336,19 @@ and its stack trace are logged through the
 ```
 
 When the request prefers HTML, as a browser's does, the dev 500 is an HTML
-page instead, showing the status, exception class, message, request method and
-path, and the stack trace as a table (with module and file columns when the
-frames carry them). A request prefers HTML when its `Accept` header lists
-`text/html` (or `text/*`) at a quality no lower than `application/json` and
-`application/problem+json`; a missing `Accept`, `*/*` or a JSON-first header
-keeps the Problem Details body. The page holds no inline script or style, so it
-renders under the default nonce policy and under any custom `csp`, and it is
-sent with the request's security headers, nonce included. When the
-[profiler](36-profiler-bar.md) is on, the page uses its stylesheet and links
-the request's profile at `/_profiler`.
+page instead:
+
+- **When it is used.** The `Accept` header lists `text/html` (or `text/*`) at a
+  quality no lower than `application/json` and `application/problem+json`. A
+  missing `Accept`, `*/*` or a JSON-first header keeps the Problem Details body.
+- **What it shows.** The status, exception class, message, request method and
+  path, and the stack trace as a table (with module and file columns when the
+  frames carry them).
+- **Security headers.** The page is sent with the request's security headers,
+  nonce included. It holds no inline script or style, so it renders under the
+  default nonce policy and under any custom `csp`.
+- **Profiler.** When the [profiler](36-profiler-bar.md) is on, the page uses its
+  stylesheet and links the request's profile at `/_profiler`.
 
 Every other environment, including an unset `GEBWEB_ENV`, keeps the generic
 500.
@@ -353,11 +367,10 @@ In the dev environment the detail is sent as written. Responses for 4xx
 
 ## HTML
 
-`this.html(body, status, headers)` and `gebweb.html(body, status, headers)`
-send HTML with `Content-Type: text/html; charset=utf-8`, merging any extra
-headers. For pages, render templates with `this.view` instead, which escapes
-values and adds the CSRF token and flash messages; see
-[Views and templates](04a-views.md).
+`this.html(body, status, headers)` and `gebweb.html(body, status, headers)` send
+HTML with `Content-Type: text/html; charset=utf-8`, merging any extra headers.
+For pages, render templates with `this.view` instead, which escapes values and
+adds the CSRF token and flash messages; see [Views and templates](04a-views.md).
 
 ## Files
 

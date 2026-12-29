@@ -2,12 +2,24 @@
 
 <!-- doctest:strict -->
 
-Migrations bring a database schema up to the version the application needs.
-Gebweb applications can apply migrations in process through the connection of
-their `database` section, or use the `gebweb migrate` CLI to operate on
-versioned SQL files, as a generated project does. Choose one
-owner for each schema change: the two runners have different file formats and
-independent migration ledgers.
+A migration is a small, ordered change to a database schema, such as creating a
+table. Each one is recorded once applied, so every database can be brought up to
+the version the application needs. Gebweb applications can apply migrations in
+process through the connection of their `database` section, or use the
+`gebweb migrate` CLI to operate on versioned SQL files, as a generated project
+does. Choose one owner for each schema change: the two runners have different
+file formats and independent migration ledgers.
+
+| You want to | See |
+|---|---|
+| Work with SQL files from the command line | [CLI quickstart](#cli-quickstart) |
+| Write a migration file | [SQL file format](#sql-file-format) |
+| Look up a command or option | [CLI commands and options](#cli-commands-and-options) |
+| Generate a migration from `@Entity` classes | [Generating a migration from entities](#generating-a-migration-from-entities) |
+| Keep migrations in application code | [Applying application migrations in process](#applying-application-migrations-in-process) |
+| Apply the SQL files from a test or at startup | [Applying the files from code](#applying-the-files-from-code) |
+| Tell the CLI which database to use | [Database configuration](#database-configuration) |
+| Migrate a live system safely | [Deployment and recovery](#deployment-and-recovery) |
 
 ## Applying application migrations in process
 
@@ -280,8 +292,9 @@ version, after the earlier files have been applied.
 
 `gebweb migrate diff` compares the app's `@Entity` classes (see
 [Entities and repositories](06d-entities.md)) with the live schema of the
-database (the default connection, or `--connection NAME`) and writes a new migration in the format above. It
-never applies it: read the file, then run `gebweb migrate up` yourself.
+database (the default connection, or `--connection NAME`) and writes a new
+migration in the format above. It never applies it: read the file, then run
+`gebweb migrate up` yourself.
 
 ```sh
 gebweb migrate diff --name add_orders
@@ -436,16 +449,20 @@ proposed for `DROP TABLE`, and the `search_vector` column is never proposed for
 
 ## Database configuration
 
-The CLI finds the database the way the app does. Existing process values win,
-followed by `.env.local` (`.env.test` when `GEBWEB_ENV` is `test`), then
-`.env`; file values never overwrite an existing process variable, including an
-empty one, and a malformed line is an error naming the file and line. As in
-the app, a file cannot set `GEBWEB_ENV`. The CLI
-does not run the app factory to obtain its connection; it reads only the
-`database` section of `config/services.yaml`, with that file's imports and the
-`services_<GEBWEB_ENV>.yaml` overlay (lower-cased). Unlike the app, which creates connections
-only when the section exists, the CLI also works without it: `DATABASE_URL`
-alone is enough for `gebweb migrate`.
+The CLI finds the database the way the app does:
+
+- **Environment.** Existing process values win, followed by `.env.local`
+  (`.env.test` when `GEBWEB_ENV` is `test`), then `.env`. File values never
+  overwrite an existing process variable, including an empty one, and a
+  malformed line is an error naming the file and line. As in the app, a file
+  cannot set `GEBWEB_ENV`.
+- **Configuration.** The CLI does not run the app factory to obtain its
+  connection. It reads only the `database` section of `config/services.yaml`,
+  with that file's imports and the `services_<GEBWEB_ENV>.yaml` overlay
+  (lower-cased).
+- **No section.** Unlike the app, which creates connections only when the
+  section exists, the CLI also works without it: `DATABASE_URL` alone is enough
+  for `gebweb migrate`.
 
 | Source | Used for |
 |--------|----------|
@@ -455,16 +472,20 @@ alone is enough for `gebweb migrate`.
 | Pool and SQLite keys of the section | Applied like the same URL options below. |
 | `DB_DRIVER` | The driver for a URL without a scheme: `sqlite`, `postgres` (or `postgresql`), `mysql`. |
 
-`%env(...)%` markers in the section resolve as in the app, including typed
-markers, defaults and `NAME_FILE`, against the same environment. `%secret()%`
-markers resolve through the same order as the app's default store: the `NAME`
-variable or `NAME_FILE`, then `config/secrets/<env>/NAME.enc` with
-`GEBWEB_SECRETS_KEY` or `config/secrets/<env>.key`, then the legacy
-`config/secrets.enc`. The CLI does not see a provider registered in code or a
-`secrets` section that moves the vault; give such a database URL an `%env()%`
-marker instead. `%parameter%` markers need the running app, so the CLI rejects
-them. `gebweb worker dlq` (without
-`--entry`) uses the same connection, and takes `--connection NAME` too.
+Markers in the section resolve as follows:
+
+- **`%env(...)%`** works as in the app, including typed markers, defaults and
+  `NAME_FILE`, against the same environment.
+- **`%secret()%`** uses the same order as the app's default store: the `NAME`
+  variable or `NAME_FILE`, then `config/secrets/<env>/NAME.enc` with
+  `GEBWEB_SECRETS_KEY` or `config/secrets/<env>.key`, then the legacy
+  `config/secrets.enc`. The CLI does not see a provider registered in code or a
+  `secrets` section that moves the vault; give such a database URL an `%env()%`
+  marker instead.
+- **`%parameter%`** needs the running app, so the CLI rejects it.
+
+`gebweb worker dlq` (without `--entry`) uses the same connection, and takes
+`--connection NAME` too.
 
 | URL form | CLI driver / interpretation |
 |----------|-----------------------------|
@@ -475,20 +496,24 @@ them. `gebweb worker dlq` (without
 | `postgresql://user:pass@host:5432/dbname` | Same PostgreSQL driver. |
 | `mysql://user:pass@host:3306/dbname` | MySQL URL translated into the driver's connection string; percent-encoded user names and passwords are decoded and `parseTime=true` is added unless set. |
 
-The URL rules are the same as Geblang's `db.connect(url)`. A path after
-`sqlite:` names the file literally, and `sqlite:////var/db/app.db` is the same
-absolute path. Query parameters are checked the same way: the pool options
-(`maxOpenConns`, `maxIdleConns`, `connMaxLifetimeMs`, `connMaxIdleTimeMs`) and
-the SQLite tuning options (`busyTimeoutMs`, `wal`, `synchronous`,
-`foreignKeys`, `cacheSizeKb`, `mmapSizeMb`, `tempStoreMemory`, `txLock`) must
-have valid values, and any other parameter on a `sqlite:` URL is an error. The
-CLI applies the SQLite options to its own connection the same way the app does,
-so `foreignKeys=true` is enforced while migrations run, and a file database
-gets WAL, `synchronous(NORMAL)` and a five-second busy timeout unless the URL
-changes them. Pool options are validated but not applied, since the CLI makes a
-short-lived connection; one `DATABASE_URL` serves both the app and its
-migrations. PostgreSQL and other MySQL parameters reach the driver unchanged.
-Error messages mask the URL password.
+The URL rules are the same as Geblang's `db.connect(url)`:
+
+- **Paths.** A path after `sqlite:` names the file literally, and
+  `sqlite:////var/db/app.db` is the same absolute path.
+- **Query parameters** are checked the same way: the pool options
+  (`maxOpenConns`, `maxIdleConns`, `connMaxLifetimeMs`, `connMaxIdleTimeMs`) and
+  the SQLite tuning options (`busyTimeoutMs`, `wal`, `synchronous`,
+  `foreignKeys`, `cacheSizeKb`, `mmapSizeMb`, `tempStoreMemory`, `txLock`) must
+  have valid values, and any other parameter on a `sqlite:` URL is an error.
+  PostgreSQL and other MySQL parameters reach the driver unchanged.
+- **SQLite options** apply to the CLI's own connection the same way the app
+  applies them, so `foreignKeys=true` is enforced while migrations run, and a
+  file database gets WAL, `synchronous(NORMAL)` and a five-second busy timeout
+  unless the URL changes them.
+- **Pool options** are validated but not applied, since the CLI makes a
+  short-lived connection; one `DATABASE_URL` serves both the app and its
+  migrations.
+- **Error messages** mask the URL password.
 
 A generated project keeps a scheme-prefixed URL in `DATABASE_URL`, such as
 `sqlite:./app.db`, so the app and the CLI read one value. A connection string
@@ -532,7 +557,8 @@ queue's schema.
 | `gebweb migrate diff` | `@Entity` classes against the live schema | Writes a file for `up` | Generated `down` block. |
 
 Related chapters: [Getting started](01-getting-started.md),
-[Repositories](06-repositories.md), [Entities and repositories](06d-entities.md),
-[Factories and seeders](06e-factories-and-seeders.md), [Database connections](06b-database-connections.md),
-[The CLI](15-cli.md), [Background jobs](18-background-jobs.md), and
-[Deployment](37-deployment.md).
+[Repositories](06-repositories.md),
+[Entities and repositories](06d-entities.md),
+[Factories and seeders](06e-factories-and-seeders.md),
+[Database connections](06b-database-connections.md), [The CLI](15-cli.md),
+[Background jobs](18-background-jobs.md), and [Deployment](37-deployment.md).

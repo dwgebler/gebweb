@@ -2,11 +2,21 @@
 
 <!-- doctest:strict -->
 
-Gebweb handles HTTP requests concurrently. Controllers and singleton services
-are reused across requests, so their mutable fields can be accessed by several
-requests at once. Keep those services stateless, or protect shared state with
-synchronized operations. A local variable is private to its call; an object it
-references may still be shared.
+Gebweb handles many HTTP requests at the same time, and reuses one instance of
+each controller and singleton service for all of them. Two requests can
+therefore read and change the same field at once. Keep those services stateless,
+or protect shared state with synchronized operations. This chapter shows what is
+shared and how to share it safely. A local variable is private to its call; an
+object it references may still be shared.
+
+| You want to | See |
+|---|---|
+| Keep a counter or a small cache | [Sharing mutable state safely](#sharing-mutable-state-safely) |
+| Know what requests share | [What is shared, and what is not](#what-is-shared-and-what-is-not) |
+| Compare with PHP | [Coming from Laravel or Symfony](#coming-from-laravel-or-symfony) |
+| Share a list or an object | [Shared lists and objects](#shared-lists-and-objects) |
+| Change a value based on its old value | [Atomic operations and snapshots](#atomic-operations-and-snapshots) |
+| Share state between app instances | [Beyond one process](#beyond-one-process) |
 
 ## Sharing mutable state safely
 
@@ -62,10 +72,10 @@ export func build(dict<string, any> opts = {}): gebweb.GebwebApp {
 }
 ```
 
-The container builds one `Metrics` and injects it into the controller.
-This runnable check resolves that same instance, exercises the route and then
-calls the service from several tasks. Only the parent task modifies the task-handle list,
-and it observes every task's result before reading the final count:
+The container builds one `Metrics` and injects it into the controller. This
+runnable check resolves that same instance, exercises the route and then calls
+the service from several tasks. Only the parent task modifies the task-handle
+list, and it observes every task's result before reading the final count:
 
 <!-- doctest:run -->
 ```gb
@@ -121,9 +131,10 @@ controller field.
 
 A per-request service injected into a controller at construction can remain
 captured for the controller's lifetime. Resolve request-scoped dependencies
-within the active request instead; see [DI lifetimes](06a-dependency-injection.md#lifetimes).
-A shallow collection copy also keeps links to nested objects. It does not
-isolate everything a handler can reach.
+within the active request instead; see
+[DI lifetimes](06a-dependency-injection.md#lifetimes). A shallow collection copy
+also keeps links to nested objects. It does not isolate everything a handler can
+reach.
 
 ## Coming from Laravel or Symfony
 
@@ -172,8 +183,8 @@ per-request data here instead:
   the signed-in user and a `gebweb.Request` parameter belong to the call that
   receives them. Pass them to the services that need them; see
   [Parameter binding](03-parameter-binding.md).
-- **The session.** Data that must last across one visitor's requests goes in
-  the session store; see
+- **The session.** Data that must last across one visitor's requests goes in the
+  session store; see
   [Session stores](24a-session-stores.md#using-the-store-in-your-code).
 - **A per-request service.** A class registered with
   `gebweb.registerPerRequest(app, T, factory)` gets one instance per request.
@@ -181,9 +192,9 @@ per-request data here instead:
   constructor; see [DI lifetimes](06a-dependency-injection.md#lifetimes).
 
 Data shared by every request, such as counters or a cache, goes in a
-`store.Store` or a database, as the sections above and below show. Each
-`Store` operation is atomic, but several of them, even when each is safe on
-its own, do not form a transaction; see
+`store.Store` or a database, as the sections above and below show. Each `Store`
+operation is atomic, but several of them, even when each is safe on its own, do
+not form a transaction; see
 [Atomic operations and snapshots](#atomic-operations-and-snapshots) and
 [Request transactions](06c-transactions.md).
 
@@ -191,7 +202,7 @@ The same rules hold however the app is started. `gebweb.cli`,
 `gebweb.serve` and `gebweb.listen` share one app across requests, and so does
 a `geblang serve` entry that exports `gebweb.serveHandler(app)` as `handle`
 and `gebweb.serveOptions(app)` from `serverOptions()`; see
-[Serving with `geblang serve`](37-deployment.md#serving-with-geblang-serve).
+[Serving with `geblang serve`](37b-geblang-serve.md#serving-with-geblang-serve).
 
 ## The one rule
 

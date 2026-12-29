@@ -328,7 +328,7 @@ func TestRunWorkerRejectsUnknownFlag(t *testing.T) {
 
 func TestCLIManualShowsCurrentScaffold(t *testing.T) {
 	_, framework := scaffoldToolchain(t)
-	manual := readFile(t, filepath.Join(framework, "docs", "15-cli.md"))
+	manual := readFile(t, filepath.Join(framework, "docs", "15a-new-projects.md"))
 	opts := newOptions{name: "myapp", namespace: "myapp", typ: "app", db: "sqlite", port: 8080, security: securityProfile("standard", "app")}
 	for _, block := range []string{
 		"```gb\n" + mainContent(opts) + "```",

@@ -9,6 +9,17 @@ renders a page with `this.view(request, name, context)`, which also adds the
 per-request values every page needs, such as the CSRF token and flash
 messages.
 
+| You want to | See |
+|---|---|
+| Render your first page | [A page with a layout](#a-page-with-a-layout) |
+| Look up the template syntax | [Template syntax](#template-syntax) |
+| Print HTML or JSON safely | [Escaping](#escaping) |
+| Format a value, or add your own filter | [Filters](#filters) |
+| Give every page the same value | [Values for every template](#values-for-every-template) |
+| Render outside a controller, such as an email | [Rendering functions](#rendering-functions) |
+| Answer htmx requests with fragments | [HTMX](#htmx) |
+| Find broken templates at startup | [Compilation, caching and reloading](#compilation-caching-and-reloading) |
+
 ## A page with a layout
 
 A typical app has one layout and a template per page. These two templates sit
@@ -137,15 +148,18 @@ Includes and blocks see the variables in scope where they appear.
 ## Escaping
 
 Every printed value is HTML-escaped, so stored text can never become markup.
-When a value is HTML you produced and trust, print it with the `raw` (or
-`safe`) filter. The `json` filter writes a value as JSON for a script, with
-`<`, `>`, `&`, `'`, U+2028, U+2029 and the double quotes inside strings
-written as `\u` escapes, so the data cannot end the `<script>` element. Its
-output is not escaped again. JSON still needs its structural quotes, so in an
-HTML attribute write `data-config="{{ config | json | e }}"`: `e` (`escape`)
-turns every quote into `&#34;`, which the browser decodes back to the JSON
-text. A bare `{{ value | json }}` inside an attribute lets a string value add
-attributes of its own. For example:
+Two filters change that:
+
+- **`raw` (or `safe`)** prints a value as it is. Use it when the value is HTML
+  you produced and trust.
+- **`json`** writes a value as JSON for a script. It writes `<`, `>`, `&`, `'`,
+  U+2028, U+2029 and the double quotes inside strings as `\u` escapes, so the
+  data cannot end the `<script>` element. Its output is not escaped again.
+
+In an HTML attribute, write `data-config="{{ config | json | e }}"`. JSON needs
+its structural quotes, so a bare `{{ value | json }}` inside an attribute lets a
+string value add attributes of its own. `e` (`escape`) turns every quote into
+`&#34;`, which the browser decodes back to the JSON text. For example:
 
 <!-- doctest:file templates/comment.html -->
 ```html
@@ -278,8 +292,8 @@ Library: signed in as ada
 ```
 
 A key passed in the context wins over an injector of the same name. The
-framework registers injectors itself when you turn features on: `csrf` with
-the `csrf` section, `flashes` with sessions, `errors` and `old` for
+framework registers injectors itself when you turn features on: `csrf` with the
+`csrf` section, `flashes` with sessions, `errors` and `old` for
 [form rehydration](25-forms.md), `cspNonce` with
 [security headers](27-security.md), and `asset` with the
 [asset pipeline](26-assets.md). Injectors run only when the render has the
@@ -287,18 +301,17 @@ request, which is why handlers pass it to `this.view`.
 
 ## Context helpers
 
-A named callable in view context can be invoked as `helper(value)`. Calls
-resolve the helper from the current render's context, including through loops,
-includes and layouts.
-This supports the request-bound [`t(key, args)` translation helper](30-i18n.md).
-Returned strings use normal HTML escaping unless the helper explicitly returns
+A function in the view context can be called from a template as
+`helper(value)`, including inside loops, includes and layouts. The
+request-bound [`t(key, args)` translation helper](30-i18n.md) works this way.
+Returned strings are HTML-escaped as usual unless the helper explicitly returns
 a safe value.
 
-`safe(...)` remains reserved. A call whose name is a filter, built in or
-registered with `addFilter`, always runs the filter, so a context value named
-`upper` or `date` cannot replace it; pick a helper name that is not a filter.
-Other call names resolve to the context callable. Pipe filters such as
-`value | upper` always use the registered filter.
+`safe(...)` is reserved. A call whose name is a filter, built in or registered
+with `addFilter`, always runs the filter, so a context value named `upper` or
+`date` cannot replace it; pick a helper name that is not a filter. Other call
+names use the function in the context. Pipe filters such as `value | upper`
+always use the registered filter.
 
 ## Rendering functions
 
@@ -482,7 +495,7 @@ The `views` section in `config/services.yaml` attaches the view engine at
 startup, with `dir` (default `templates`) and `reload`. The code alternative,
 `gebweb.useViews(app, dir, options)`, replaces the section, and
 `gebweb doctor` reports the section it overrides; with no arguments it reads
-the section. See [Feature sections](29-services-yaml.md#feature-sections).
+the section. See [Feature sections](29b-configuration-sections.md#feature-sections).
 
 ## Reference
 

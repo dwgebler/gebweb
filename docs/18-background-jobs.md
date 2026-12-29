@@ -2,17 +2,30 @@
 
 <!-- doctest:strict -->
 
-Background jobs move work out of an HTTP request into a durable database queue.
-A producer enqueues a JSON payload, then a worker calls the registered
-`@Job("name")` handler. SQLite, PostgreSQL and MySQL queues use the language's
-versioned job engine; no separate message broker is required.
+A background job is work a request leaves for later, such as sending a welcome
+mail. The request puts the job in a queue in your database and answers at once. A
+separate process, the worker, passes it to the method you marked `@Job("name")`.
+SQLite, PostgreSQL and MySQL all work, and no message broker is needed.
 
-Delivery is at least once. The queue fences stale claims and records outcomes,
-but an external effect can succeed before the worker records completion. Make
-handlers idempotent and keep request latency independent of that work.
+A job can run more than once (delivery is at least once): the queue records
+outcomes and rejects stale workers, but a worker can crash after sending the mail
+and before recording it. Write handlers so that repeating one does no harm
+(idempotent), and do not make a request wait for the job.
 
-The `jobs` section of `config/services.yaml` turns the queue on; see
-[Queue configuration](#queue-configuration) for its keys.
+| You want to | See |
+|---|---|
+| See a complete example with a test | [A runnable application](#a-runnable-application) |
+| Turn the queue on | [Queue configuration](#queue-configuration) |
+| Put work in the queue and handle it | [Enqueuing and handlers](#enqueuing-and-handlers) |
+| Avoid queueing the same work twice | [Unique jobs](#unique-jobs) |
+| Retry failures, or limit how long a job may take | [Retries and deadlines](#retries-and-deadlines) |
+| Start a worker | [Running a worker](#running-a-worker) |
+| Run some jobs before others | [Worker options and priorities](#worker-options-and-priorities) |
+| Run jobs inside the web server | [In-process worker](#in-process-worker) |
+| Stop a worker, or know what a crash does | [Graceful shutdown and crash recovery](#graceful-shutdown-and-crash-recovery) |
+| Find and retry failed jobs | [Inspection and dead-letter recovery](#inspection-and-dead-letter-recovery) |
+| Run work at set times | [Scheduled tasks](18b-scheduled-tasks.md) |
+| Move from the old `gebweb_jobs` table | [Maintenance migration](#maintenance-migration) |
 
 ## A runnable application
 
@@ -152,6 +165,8 @@ Welcome, Ada
 1
 ```
 
+### Enqueuing inside a transaction
+
 Inside a Gebweb request transaction on the queue's connection,
 `gebweb.enqueue` joins that transaction: application rows and the queued job
 commit or roll back together. Use `@Transactional` with transaction-aware
@@ -160,6 +175,8 @@ transaction, enqueue commits independently. A different queue connection or an
 external broker cannot join it; use an outbox for those boundaries, or
 `enqueueIn` with an explicit transaction on the queue's connection. See
 [Request transactions](06c-transactions.md).
+
+<a id="configuration"></a>
 
 ## Queue configuration
 
@@ -173,13 +190,17 @@ jobs:
   maxAttempts: 3
 ```
 
-The queue runs on the connection that `connection` names, declared in the
-[database section](29-services-yaml.md#databases), else on the default
-connection. The connection resolves at startup, where new queues initialize
-versioned `geblang_jobs_*` tables; `enqueue` and the workers resolve it first if
-they run before startup. An unknown name or a missing default fails startup
-with a message naming it. Producers and workers must use the same database,
-namespace and table prefix.
+- **Same place.** Producers and workers must use the same database, namespace and
+  table prefix.
+- **Connection.** The queue runs on the connection that `connection` names,
+  declared in the [database section](29b-configuration-sections.md#databases), else on the
+  default connection. An unknown name or a missing default fails startup with a
+  message naming it.
+- **Tables.** The connection resolves at startup, where new queues initialize
+  versioned `geblang_jobs_*` tables; `enqueue` and the workers resolve it first if
+  they run before startup.
+- **Handlers.** Handlers registered before startup, and discovered
+  `@Tag("job.handler")` classes, bind to the configured queue.
 
 | Key | Default | Effect |
 |-----|---------|--------|
@@ -198,9 +219,10 @@ Use a non-empty list of non-negative retry delays. A populated legacy
 `gebweb_jobs` table requires the explicit [maintenance migration](#maintenance-migration)
 before the queue starts; an empty legacy table is ignored.
 
-`gebweb.useJobs(app, conn, opts)` configures the queue in code on a
-connection the app opened itself, with the same options; it replaces the
-section, and `gebweb doctor` reports the section it overrides.
+`gebweb.useJobs(app, conn, opts)` configures the queue in code on a connection
+the app opened itself, with the same options. Given options or a connection it
+replaces the section, and `gebweb doctor` reports the section it overrides. See
+[Feature sections](29b-configuration-sections.md#feature-sections).
 
 ## Enqueuing and handlers
 
@@ -233,6 +255,8 @@ in an explicit `db.Transaction` on the queue's connection.
 
 Register the `report` handler before starting its worker. A missing handler
 causes a claimed job to fail; enqueueing alone does not validate its existence.
+
+### Writing a handler
 
 `@Job` handlers receive one `gebweb.Job` argument and return `void`. Normal
 return completes the job; an exception triggers retry or terminal failure.
@@ -278,13 +302,19 @@ deduplication: these mechanisms protect different failure windows.
 | `timeoutMs` | `0` | Cooperative execution deadline; `0` disables it. |
 
 A retry dictionary accepts `maxAttempts` (queue default), `baseMs` (default
-`1000`) and `backoff`: `"fixed"` returns `baseMs`, `"linear"` returns
-`baseMs * attempt`, and `"exponential"` returns `baseMs * 2 ** (attempt - 1)`.
-Without a curve it uses the queue's `backoffMs` list. Unknown curves fail
-registration. A callable such as `(int attempt) => attempt * 2000` supplies a
-delay in milliseconds and retains the queue-wide attempt ceiling. It is
-resolved when attempts are claimed, including the final attempt; keep it fast
-and free of side effects.
+`1000`) and `backoff`:
+
+| `backoff` | Delay before the next attempt |
+|-----------|-------------------------------|
+| `"fixed"` | `baseMs` |
+| `"linear"` | `baseMs * attempt` |
+| `"exponential"` | `baseMs * 2 ** (attempt - 1)` |
+| None | The queue's `backoffMs` list |
+
+Unknown curves fail registration. A callable such as
+`(int attempt) => attempt * 2000` supplies a delay in milliseconds and retains the
+queue-wide attempt ceiling. It is resolved when attempts are claimed, including
+the final attempt; keep it fast and free of side effects.
 
 This deterministic example fails once, retries immediately and completes on
 attempt 2. Like the test above, it replaces the database with an in-memory
@@ -319,11 +349,11 @@ completed
 2
 ```
 
-Timeout does not kill a handler. The worker requests cancellation, retains its
-slot and renews the lease until the handler stops. Long loops should poll
-`isCancellationRequested()` or call `throwIfCancelled()`. Use a supervised
-process when hard termination is required. A normal return after a shutdown
-cancellation request can still be recorded as completed.
+**A timeout does not kill a handler.** The worker requests cancellation, retains
+its slot and renews the lease until the handler stops. Long loops should poll
+`isCancellationRequested()` or call `throwIfCancelled()`. Use a supervised process
+when hard termination is required. A normal return after a shutdown cancellation
+request can still be recorded as completed.
 
 ## Running a worker
 
@@ -461,9 +491,9 @@ control. Its main options are:
 
 An unknown option raises `ValueError`, here and under `inProcessWorker`.
 `pollIntervalMs` and lease/heartbeat settings come from the `jobs` section,
-rather than worker-option overrides. `GEBWEB_WORKER_JOBS` supplies a comma-separated name
-filter only when `names` is absent. The module CLI's `--job` selections override
-its environment-derived default.
+rather than worker-option overrides. `GEBWEB_WORKER_JOBS` supplies a
+comma-separated name filter only when `names` is absent. The module CLI's `--job`
+selections override its environment-derived default.
 
 Queue order is admission priority, not preemption: a newly arrived high-priority
 job does not interrupt running low-priority work. This example selects a custom
@@ -535,36 +565,43 @@ between scheduler and jobs. `runWorker` installs signal handlers only when
 neither `drainOnce` nor `maxJobs` is supplied. Finite test runs leave process
 signal handling alone. The CLI forwards termination signals to its child.
 
-`gebweb.shutdown` waits for every worker running in the process, whichever call
-started it, before it runs shutdown hooks and closes connections and the logger.
-A job, scheduled task or message handler still running when the drain part of the
-[shutdown budget](37-deployment.md#shutdown-and-drain) ends is reported as a
-problem and loses its connections. On SIGTERM `runWorker` uses that 10-second
-budget, so jobs get at most 7.5 seconds to finish. A job that never returns
-does not keep `runWorker` waiting: it returns when the shutdown is over.
+**What shutdown waits for.** `gebweb.shutdown` waits for every worker running in
+the process, whichever call started it, before it runs shutdown hooks and closes
+connections and the logger. A job, scheduled task or message handler still running
+when the drain part of the [shutdown budget](37-deployment.md#shutdown-and-drain)
+ends is reported as a problem and loses its connections. On SIGTERM `runWorker`
+uses that 10-second budget, so jobs get at most 7.5 seconds to finish. A job that
+never returns does not keep `runWorker` waiting: it returns when the shutdown is
+over.
+
+**After a crash.** A claim, a worker's hold on a job, carries a fresh token and a
+renewable lease. Heartbeats extend it while the handler is alive, including while
+cancellation is pending. After a crash, expired claims are recovered using their
+persisted attempt ceiling and delay; a stale owner cannot finalize a replacement
+claim. Size the lease comfortably above database latency and heartbeat intervals.
+`reclaimAfterMs: 0` disables recovery and logs a warning; it does not make
+external effects exactly once.
+
+### Shutting down from a handler
 
 A job, scheduled task or message handler may call `gebweb.shutdown` itself: it
-waits for the other jobs, not for itself. The call returns after the shutdown
-hooks, and its result covers the phases up to there. Connections and the logger
-stay open until the handler has returned and its outcome is recorded: the job is
-completed or retried, the message acknowledged. The last tenth of the budget is
-kept for this; a handler that is still running when it ends loses its
-connections. A problem in this last step is logged, and the `runWorker`,
-`runMessageWorker`, `workerCli` or `gebweb.serve` call that was waiting for the
-shutdown throws a `RuntimeError`, so the process does not exit with 0.
+waits for the other jobs, not for itself.
 
-Call it on the handler's own task. A shutdown started in another task, through
-`await helper(app)` with an `async` helper, `async.run` or `tasks.map`, cannot
-tell which handler it belongs to: it waits for that handler until the drain time
-is over, reports a problem and closes the connections under it. To use an `async`
-helper, write `async.call(helper, app)`, which runs it on the handler's task.
-
-A claim carries a fresh token and a renewable lease. Heartbeats extend it while
-the handler is alive, including while cancellation is pending. After a crash,
-expired claims are recovered using their persisted attempt ceiling and delay;
-a stale owner cannot finalize a replacement claim. Size the lease comfortably
-above database latency and heartbeat intervals. `reclaimAfterMs: 0` disables
-recovery and logs a warning; it does not make external effects exactly once.
+- **What the call returns.** It returns after the shutdown hooks, and its result
+  covers the phases up to there.
+- **What stays open.** Connections and the logger stay open until the handler has
+  returned and its outcome is recorded: the job is completed or retried, the
+  message acknowledged. The last tenth of the budget is kept for this; a handler
+  that is still running when it ends loses its connections.
+- **Problems in this last step** are logged, and the `runWorker`,
+  `runMessageWorker`, `workerCli` or `gebweb.serve` call that was waiting for the
+  shutdown throws a `RuntimeError`, so the process does not exit with 0.
+- **Call it on the handler's own task.** A shutdown started in another task,
+  through `await helper(app)` with an `async` helper, `async.run` or `tasks.map`,
+  cannot tell which handler it belongs to: it waits for that handler until the
+  drain time is over, reports a problem and closes the connections under it. To
+  use an `async` helper, write `async.call(helper, app)`, which runs it on the
+  handler's task.
 
 ## Inspection and dead-letter recovery
 
@@ -641,176 +678,6 @@ failed
 pending
 ```
 
-## Scheduled tasks
-
-A `scheduler` section turns the scheduler on at startup (see
-[Configuration](#configuration)). It runs on the connection that `connection`
-names, else on the job queue's connection when jobs are configured, else on
-the default connection.
-Like the queue, it resolves the connection and creates its tables at startup,
-so the queue and the scheduler may be set up in either order. Queued execution
-needs the job queue and the queue's connection. The `conn` option of earlier
-versions is rejected; use `connection`. A scheduled method takes no
-arguments; use constructor injection for its dependencies. Cron expressions
-have five numeric fields and run in UTC:
-
-| Field | Range |
-|-------|-------|
-| Minute | `0..59` |
-| Hour | `0..23` |
-| Day of month | `1..31` |
-| Month | `1..12` |
-| Day of week | `0..6`, Sunday `0`; `7` also maps to Sunday. |
-
-Fields accept `*`, an integer, comma-separated values, a range, `*/N` or a
-stepped range such as `1-10/2`. Gebweb retains **AND** matching when both day
-of month and day of week are restricted: `0 0 1 * 1` means midnight on a
-Monday that is also the first of the month.
-
-### Direct scheduling
-
-The default `execution: "direct"` invokes the method in the scheduler. It
-coordinates through database leader and occurrence records, logs callback
-exceptions and continues, but does not retry or recover a callback lost after
-dispatch. Add the `scheduler` section, and a `locks` section for the
-[runs that must not overlap](#runs-that-must-not-overlap) below:
-
-<!-- doctest:file config/services.yaml -->
-```yaml
-database:
-  url: "sqlite:welcome.db"
-  txLock: immediate
-jobs:
-  pollIntervalMs: 1
-scheduler: {}
-locks:
-  driver: database
-```
-
-This one-tick example uses an always-matching expression:
-
-<!-- doctest:run -->
-```gb
-import gebweb;
-import io;
-
-class Maintenance {
-    @Scheduled("* * * * *")
-    func sweep(): void {
-        io.println("maintenance");
-    }
-}
-
-let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
-gebweb.registerScheduledTasks(app, [Maintenance()]);
-gebweb.tickScheduler(app);
-```
-
-```text
-maintenance
-```
-
-### Queued scheduled handlers
-
-Use `execution: queued` when scheduled work should run through durable job
-claims, retries and worker concurrency. Publication and cursor advancement
-commit together; the worker executes the generated scheduled job later.
-
-```yaml
-jobs: {}
-scheduler:
-  execution: queued
-```
-
-<!-- doctest:fragment context=app -->
-```gb
-class Reports {
-    @Scheduled("0 * * * *", id: "reports.hourly", priority: "reports", missed: "latest", overlap: "skip")
-    func generate(): void {
-        io.println("generate hourly report");
-    }
-}
-
-gebweb.registerScheduledTasks(app, [Reports()]);
-```
-
-Select the `reports` queue in the worker that runs this handler. Alternatively,
-mark a service with `@Tag("scheduled")` and let discovery construct/register it
-once. Queued scheduling requires the **same connection instance** as the job
-queue. Register scheduled handlers before starting either scheduler or worker.
-
-| Scheduler option | Default | Effect |
-|------------------|---------|--------|
-| `execution` | `"direct"` | Direct callbacks or durable queued publication. |
-| `connection` | Job queue's connection | Declared connection used by scheduling; queued mode must use the queue's connection. |
-| `tickIntervalMs` | `30000` | Positive interval between checks. |
-| `leaseSec` | `60` | Direct scheduler's leader lease in seconds. |
-| `workerId` | `<hostname>:<pid>` | Direct scheduler's leader identity. |
-
-| Queued `@Scheduled` argument | Default | Effect |
-|------------------------------|---------|--------|
-| `id` | Bare `Class.method` | Stable persisted schedule identity; specify an explicit unique ID across modules and class renames. |
-| `priority` | `"default"` | Generated job's queue. |
-| `retry`, `timeoutMs` | Job defaults | Execution policy for the generated job. |
-| `missed` | `"skip"` | `skip`, `latest` or `all` missed-run policy. |
-| `overlap` | `"allow"` | `skip` avoids publication while an earlier occurrence remains pending/running. |
-| `batchSize` | `100` | Catch-up publication bound per schedule tick. |
-| `maxAgeMs` | `86400000` | Catch-up age bound in milliseconds. |
-
-Default schedule IDs do not include the declaring module. Use explicit stable
-IDs when classes in different modules can share a name, and keep the ID when
-renaming or moving a task.
-
-Changing a queued definition updates its stored schedule at startup, re-enables
-it and logs the change. An old instance stops publishing a schedule whose stored
-definition no longer matches its own. Finish rolling deployments rather than
-leaving old and new definitions active indefinitely. Use a dedicated publisher
-when saturated workers could delay schedule checks:
-
-```sh
-gebweb worker --entry welcome_worker --scheduler-only
-```
-
-That command requires the entry module's app to have a scheduler: add a
-`scheduler` section and register the scheduled handlers first.
-
-### Runs that must not overlap
-
-`withoutOverlapping: true` holds a [distributed lock](18a-distributed-locks.md)
-named `scheduler:<id>` while the task runs, in either execution mode. A run
-that finds the lock held by an earlier run, on this instance or another, is
-skipped and logged. The lock expires after `lockTtl` seconds (default `3600`)
-even if its holder crashes, so set it above the longest expected run:
-
-<!-- doctest:run -->
-```gb
-import gebweb;
-import io;
-
-class Rebuild {
-    @Scheduled("* * * * *", withoutOverlapping: true, lockTtl: 600)
-    func run(): void {
-        io.println("rebuilding");
-    }
-}
-
-let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
-gebweb.registerScheduledTasks(app, [Rebuild()]);
-let busy = gebweb.locks(app).acquire("scheduler:Rebuild.run", 60);
-gebweb.tickScheduler(app);
-io.println(busy != null);
-```
-
-```text
-gebweb: scheduled task Rebuild.run skipped: a previous run still holds its lock
-true
-```
-
-The run was skipped because the lock was already held. The lock comes from
-the `locks` section when the app has one, and otherwise from a database store
-on the scheduler's connection. The `id` argument, when given, replaces
-`Class.method` in the lock name in both modes.
-
 ## Maintenance migration
 
 Migration from `gebweb_jobs` is an operator step, not normal request startup.
@@ -851,31 +718,11 @@ records are not invented. Incomplete migrations block queue startup. Never run
 old and new workers together. Keep the backup until counts and terminal states
 have been checked.
 
-## Configuration
-
-The `jobs` and `scheduler` sections of `config/services.yaml` turn the queue
-and the scheduler on at startup, with the options above as keys
-(`connection` names a declared database connection):
-
-```yaml
-jobs:
-  pollIntervalMs: 500
-  maxAttempts: 3
-  inProcessWorker: true
-scheduler:
-  tickIntervalMs: 1000
-```
-
-`gebweb.useJobs` and `gebweb.useScheduler` given options or a connection
-replace the sections in code. Handlers
-registered before startup, and discovered `@Tag("job.handler")` classes, bind
-to the configured queue. See [Feature sections](29-services-yaml.md#feature-sections).
-
 ## Reference
 
 | API | Purpose |
 |-----|---------|
-| `jobs`, `scheduler` sections | Configure the queue and the scheduler. |
+| `jobs` section | Configure the queue. |
 | `gebweb.useJobs(app, conn = null, opts = {})` | The `jobs` section in code, on `conn`, `opts.connection` or the default connection. |
 | `gebweb.registerJobHandlers(app, instances)` | Register decorated methods on supplied instances. |
 | `gebweb.enqueue(app, name, payload, opts = {})` | Enqueue work or return an active deduplicated ID. |
@@ -883,15 +730,13 @@ to the configured queue. See [Feature sections](29-services-yaml.md#feature-sect
 | `gebweb.workerCli(app, args)` | Worker/operator command surface; returns an exit code. |
 | `gebweb.Job` | Handler context, attempt number and cancellation access. |
 | `jobsmod.get(config, id)`, `jobsmod.stats(config)` | Compatibility inspection dictionaries. |
-| `gebweb.useScheduler(app, opts = {})` | The `scheduler` section in code. |
-| `gebweb.registerScheduledTasks(app, instances)` | Register decorated no-argument scheduled methods. |
-| `gebweb.tickScheduler(app)` | Execute one scheduler check. |
-| `locks` section | The locks `withoutOverlapping` uses; see [Distributed locks](18a-distributed-locks.md). |
-| `gebweb.scheduler.parseCron(text)` | Parse a supported numeric five-field expression. |
 | `gebweb.migrateJobs(conn, opts = {})` | Validate or migrate the legacy job table during maintenance. |
 
+The scheduler's functions are listed under
+[Scheduled tasks](18b-scheduled-tasks.md#reference).
+
 Related chapters: [Dependency injection](06a-dependency-injection.md),
-[Testing](14-testing.md), [The CLI](15-cli.md),
+[Testing](14-testing.md), [The CLI](15-cli.md#gebweb-worker),
 [Database migrations](17-migrations.md), [Events](19-events.md),
 [Message brokers](22-messaging.md), [Concurrency](35-concurrency.md), and
 [Deployment](37-deployment.md).

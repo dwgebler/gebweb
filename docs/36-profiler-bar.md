@@ -10,6 +10,19 @@ keeps the most recent profiles in memory, shows a summary bar at the bottom
 of HTML pages, and serves every stored profile at `/_profiler`. Use it during
 development and in tests; it never runs in production.
 
+| You want to | See |
+|---|---|
+| Turn the profiler on | [Turning it on](#turning-it-on) |
+| Know why it is off, or why the app refuses to start | [When it runs](#when-it-runs) |
+| Change how much it keeps | [Configuration](#configuration) |
+| Inspect a JSON or HTMX response | [Debug headers](#debug-headers) |
+| Open it from another machine | [Who can open the pages](#who-can-open-the-pages) |
+| Find repeated queries | [Database](#database) |
+| Time your own code | [The timeline](#the-timeline) |
+| Hide more values | [Masking](#masking) |
+| Check queries in a test | [Using it in tests](#using-it-in-tests) |
+| Upgrade from the older profiler bar | [Upgrading from the profiler bar](#upgrading-from-the-profiler-bar) |
+
 ## Turning it on
 
 Add a `profiler` section to `config/services.yaml`. `enabled` takes a marker,
@@ -172,14 +185,14 @@ try {
 true
 ```
 
-A section without `enabled`, or a `useProfiler` call without it, stays off
-in production without an error. `gebweb dev` (when `GEBWEB_ENV` is not
-already set) and the `--dev` flag set `GEBWEB_ENV=dev`, so a `profiler: {}` section is on locally; see
-[Development mode](37-deployment.md#development-mode).
+A section without `enabled`, or a `useProfiler` call without it, stays off in
+production without an error. `gebweb dev` (when `GEBWEB_ENV` is not already set)
+and the `--dev` flag set `GEBWEB_ENV=dev`, so a `profiler: {}` section is on
+locally; see [Development mode](37-deployment.md#development-mode).
 
-The environment is read when the profiler is mounted at startup. Every request the app
-dispatches is profiled, including requests that end in an error or a `404`,
-except:
+The environment is read when the profiler is mounted at startup. Every request
+the app dispatches is profiled, including requests that end in an error or a
+`404`, except:
 
 - requests to `/_profiler` itself;
 - files served by [`useStaticAssets`](26-assets.md), including a
@@ -208,7 +221,7 @@ error naming the key.
 
 In code, `gebweb.useProfiler(app, opts)` takes the same keys. A call with
 options replaces the section, and `gebweb doctor` reports the section it
-overrides. See [Feature sections](29-services-yaml.md#feature-sections).
+overrides. See [Feature sections](29b-configuration-sections.md#feature-sections).
 
 Profiles live in the app's memory only. They are lost when the process
 restarts, including a `gebweb dev` reload, and each process keeps its own.
@@ -229,8 +242,8 @@ The bar is added to a response when all of these hold:
   (`HX-History-Restore-Request: true`).
 
 The bar is inserted before the last `</body>`, and the response's `ETag` and
-`Content-Length` headers are dropped. The status
-does not matter: an HTML error page also gets a bar.
+`Content-Length` headers are dropped. The status does not matter: an HTML error
+page also gets a bar.
 
 The bar shows Time, Memory and Request segments on every page, Route when a
 route matched, Exceptions when any were recorded, and DB, HTTP, Views, Logs,
@@ -240,12 +253,11 @@ The DB, HTTP, Views, Logs, Cache, Mail and Events popups list the first 10
 entries: each statement with its masked parameters, time and any error; each
 HTTP call's method, masked URL, status and time; each template and its time;
 each log entry's level, message and time; each cache operation and key; each
-mail's subject and recipients; and each event, job or message. When there
-are more, a `N more` link opens the full panel, and every such popup links to
-its panel on the profile page. The
-AJAX segment lists the `fetch`, `XMLHttpRequest` and HTMX requests the page
-makes afterwards whose responses carry `X-Debug-Token`, each linking to its
-profile.
+mail's subject and recipients; and each event, job or message. When there are
+more, a `N more` link opens the full panel, and every such popup links to its
+panel on the profile page. The AJAX segment lists the `fetch`, `XMLHttpRequest`
+and HTMX requests the page makes afterwards whose responses carry
+`X-Debug-Token`, each linking to its profile.
 
 ## Debug headers
 
@@ -270,16 +282,18 @@ other response without a bar.
 A token whose profile has been replaced answers `404`. The pages themselves
 are not profiled. In development mode, the HTML error page for an unhandled
 error links to the request's profile; see
-[Responses](04-responses.md#server-error-details).
+[Responses](04-responses.md#unexpected-errors).
 
 ### Who can open the pages
 
-By default only loopback clients (`127.0.0.1` and `::1`) can open the pages.
-`allowIps` adds addresses and ranges. With `token` set, a request from any
-address that sends the token in an `X-Profiler-Token` header or a `token`
-query parameter can also open them; links on a page opened with the query
-parameter, and the bar on such a page, carry it on. A query token can end up
-in server logs and browser history.
+By default only loopback clients (`127.0.0.1` and `::1`) can open the pages. Two
+options let others in:
+
+- **`allowIps`** adds addresses and ranges.
+- **`token`** lets in a request from any address that sends the token in an
+  `X-Profiler-Token` header or a `token` query parameter. Links on a page opened
+  with the query parameter, and the bar on such a page, carry it on. A query
+  token can end up in server logs and browser history.
 
 In development (`GEBWEB_ENV=dev`), a profile's link also works on its own:
 any client that requests `/_profiler/TOKEN`, `/_profiler/TOKEN.json` or a
@@ -329,7 +343,7 @@ true
 ```
 
 The client address is the request's `clientIp()`, which follows the trusted
-proxies (see [Behind a proxy](03-parameter-binding.md)). A browser on another
+proxies (see [Trusted proxies](37-deployment.md#trusted-proxies)). A browser on another
 machine, or reaching the app through an untrusted proxy, is not loopback.
 Every other request to the pages gets `404`. For example:
 
@@ -398,14 +412,14 @@ JSON bodies are not shown.
 
 Panels record only what Gebweb itself does or calls during the request:
 
-- Database statements and HTTP calls are recorded for every call the
-  request's own task makes through the `db` and `http` modules, including
-  Gebweb repositories, connections and HTTP clients. This includes the body of
-  an `async` action or middleware. Calls made by tasks the handler starts, by
-  the asynchronous `http.Client` methods (`getAsync`, `postAsync`,
-  `requestAsync`), by `http.fetchAll` and `http.fetchStream`, or by `http.listen` handlers are not recorded. The
-  Geblang manual's observability reference lists, under "Call capture",
-  which `db` and `http` calls are recorded.
+- Database statements and HTTP calls are recorded for every call the request's
+  own task makes through the `db` and `http` modules, including Gebweb
+  repositories, connections and HTTP clients. This includes the body of an
+  `async` action or middleware. Calls made by tasks the handler starts, by the
+  asynchronous `http.Client` methods (`getAsync`, `postAsync`, `requestAsync`),
+  by `http.fetchAll` and `http.fetchStream`, or by `http.listen` handlers are
+  not recorded. The Geblang manual's observability reference lists, under "Call
+  capture", which `db` and `http` calls are recorded.
 - Templates are recorded when they render through the app's view engine.
 - Cache entries cover only the `@Cache` response cache and
   `gebweb.cacheInvalidate`; code that reads or writes a cache store directly

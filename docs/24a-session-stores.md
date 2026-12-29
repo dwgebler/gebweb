@@ -2,11 +2,20 @@
 
 <!-- doctest:strict -->
 
-A `session` section in `config/services.yaml` gives the app a session: the
-store that flash messages, form
-state, session authentication and OIDC sign-in read and write. This chapter
-covers the stores Geblang provides, how to choose one in configuration, and
-what a custom store must implement.
+A session is data your app keeps about one visitor between requests, such as who
+is signed in or what is in the cart. The browser sends a cookie with each
+request, and the session store finds the data that belongs to it. A `session`
+section in `config/services.yaml` turns sessions on and chooses the store:
+files, Redis, a database, memory or an encrypted cookie. Flash messages, form
+state, session authentication and OIDC sign-in all use it.
+
+| You want to | See |
+|---|---|
+| Compare the stores | [The built-in stores](#the-built-in-stores) |
+| Turn sessions on | [Choosing the store in configuration](#choosing-the-store-in-configuration) |
+| Read and write session data in a handler | [Using the store in your code](#using-the-store-in-your-code) |
+| Sign users in safely | [Rotation when the signed-in user changes](#rotation-when-the-signed-in-user-changes) |
+| Write your own store | [Custom stores](#custom-stores) |
 
 ## The built-in stores
 
@@ -43,10 +52,9 @@ this store; it is still a `session.DatabaseSessionStore`. See
 `session.memorySessionStore(ttl = 3600, maxSessions = 10000)` keeps sessions in
 the process. It is safe for concurrent requests, expires each session `ttl`
 seconds after its last save, removes expired sessions during saves at most once
-a minute, and
-evicts the oldest session when a new one would exceed `maxSessions`. Sessions
-are lost on restart and each instance has its own, so a load-balanced
-deployment needs sticky sessions or another store.
+a minute, and evicts the oldest session when a new one would exceed
+`maxSessions`. Sessions are lost on restart and each instance has its own, so a
+load-balanced deployment needs sticky sessions or another store.
 
 ### Encrypted cookie store
 
@@ -110,16 +118,16 @@ depend on the driver:
 |--------|---------|
 | `file` | `directory` (required) |
 | `memory` | `maxSessions` (10000), `sweepIntervalSeconds` (60) |
-| `redis` | `client` (a client of the [`redis` section](29-services-yaml.md#redis-clients), or `@service-id` of a Redis client) or `address` (`host:port`) with `tls` and `timeoutMs`, `prefix` (`session:`); with neither, the default client of the `redis` section |
+| `redis` | `client` (a client of the [`redis` section](29c-backend-sections.md#redis-clients), or `@service-id` of a Redis client) or `address` (`host:port`) with `tls` and `timeoutMs`, `prefix` (`session:`); with neither, the default client of the `redis` section |
 | `database` | `connection` (`@service-id`; defaults to the registered `db.Connection`), `table` (`sessions`), `install` (`false`) |
 | `cookie` | `keys` (required), `maxBytes` (4096) |
 
-Values may use the usual markers, for example
-`keys: ["%secret(session.key)%"]` (see [Configuration](29-services-yaml.md#secrets)).
-A key no driver accepts, or a value of the wrong type, fails when the file
-loads, naming the file, section and key. An unknown driver, an option the
-chosen driver does not accept or a missing required option raises an error
-naming it when the store is built, at startup or in `useSession`.
+Values may use the usual markers, for example `keys: ["%secret(session.key)%"]`
+(see [Configuration](29a-secrets.md#secrets)). A key no driver accepts, or
+a value of the wrong type, fails when the file loads, naming the file, section
+and key. An unknown driver, an option the chosen driver does not accept or a
+missing required option raises an error naming it when the store is built, at
+startup or in `useSession`.
 
 In code, `gebweb.useSession(app, store, opts)` registers a store, such as a
 [custom store](#custom-stores), and replaces the section entirely;
@@ -153,12 +161,14 @@ the handler chose (such as a longer `maxAge`) and rotates the
 
 This login handler only calls `save`, and still gets a new id. It uses the
 configured store, injected as described in
-[Using the store in your code](#using-the-store-in-your-code). A store writes
-only the cookie options it is given plus `Path=/`, `Max-Age`, `HttpOnly` and
-`SameSite=Lax`, so with an empty options dictionary, `{}`, the cookie has no
-`Secure` flag, even over HTTPS, and the `session` section's `cookie` keys are
-not applied. The handlers here pass `gebweb.sessionCookieOptions(app,
-request)`, which adds `Secure` over HTTPS and then those keys:
+[Using the store in your code](#using-the-store-in-your-code).
+
+A store writes only the cookie options it is given plus `Path=/`, `Max-Age`,
+`HttpOnly` and `SameSite=Lax`. With an empty options dictionary, `{}`, the
+cookie has no `Secure` flag, even over HTTPS, and the `session` section's
+`cookie` keys are not applied. The handlers here pass
+`gebweb.sessionCookieOptions(app, request)`, which adds `Secure` over HTTPS and
+then those keys:
 
 <!-- doctest:run -->
 ```gb
@@ -339,14 +349,17 @@ export class AuditedSessions implements session.SessionStore {
 }
 ```
 
-`useSession` checks the store when it is registered. Stores written before the
-interface existed, with only `load(request)` and
-`save(response, data, options)` methods, are still accepted: without
-`regenerate`, a sign-in calls the store's `clear`, when it has one, and then
-`save`. Automatic rotation uses the same path, so it needs a store with
-`regenerate`, or with `clear` and a `save` that issues a new id once the old
-record is gone. A store with neither cannot rotate: the response keeps its id
-and Gebweb logs a warning. Anything
-else, such as a dictionary or an object missing `save`, is rejected with an
-error naming what is missing. The cookie name is read from a `cookieName`
-field, `geb_sid` when there is none.
+`useSession` checks the store when it is registered:
+
+- **Older stores.** Stores written before the interface existed, with only
+  `load(request)` and `save(response, data, options)` methods, are still
+  accepted. Without `regenerate`, a sign-in calls the store's `clear`, when it
+  has one, and then `save`.
+- **Automatic rotation** uses the same path, so it needs a store with
+  `regenerate`, or with `clear` and a `save` that issues a new id once the old
+  record is gone. A store with neither cannot rotate: the response keeps its id
+  and Gebweb logs a warning.
+- **Anything else**, such as a dictionary or an object missing `save`, is
+  rejected with an error naming what is missing.
+- **The cookie name** is read from a `cookieName` field, `geb_sid` when there is
+  none.

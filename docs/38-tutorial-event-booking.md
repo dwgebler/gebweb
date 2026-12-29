@@ -108,7 +108,7 @@ CSRF_SECRET=replace-with-the-random-value-gebweb-new-wrote-0123456789
 
 Keep `.env` out of version control; the template's `.gitignore` already does.
 See [Configuration](29-services-yaml.md) for every section and the
-[secrets](29-services-yaml.md#secrets) options.
+[secrets](29a-secrets.md#secrets) options.
 
 ## Create the schema
 

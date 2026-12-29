@@ -127,7 +127,7 @@ passed, the request fails with the commit error and nothing is written.
 ## Choosing the connection
 
 Transactions use the default connection of the
-[database section](29-services-yaml.md#databases), set up the first time they
+[database section](29b-configuration-sections.md#databases), set up the first time they
 are needed. A `transactions` section chooses a different connection or any of
 the options below:
 
@@ -326,4 +326,4 @@ transactions:
 The code alternative, `gebweb.useTransactions(app, conn = null, opts = {})`,
 takes the same options or a `db.Connection` and replaces the section;
 `gebweb doctor` reports the section it overrides. With no arguments it reads
-the section. See [Feature sections](29-services-yaml.md#feature-sections).
+the section. See [Feature sections](29b-configuration-sections.md#feature-sections).

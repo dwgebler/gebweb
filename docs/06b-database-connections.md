@@ -13,6 +13,19 @@ The pool is Geblang's `db.Connection`; its options and statistics are
 described in the Geblang manual's database reference, under "Pool sizing and
 concurrency".
 
+| You want to | See |
+|---|---|
+| Declare the database | [Configuring connections](#configuring-connections) |
+| Size the pool | [One pool per process](#one-pool-per-process), [Choosing the numbers](#choosing-the-numbers) |
+| Use the connection in a repository | [Giving the pool to the app](#giving-the-pool-to-the-app) |
+| Open the pool yourself | [Opening the pool in code](#opening-the-pool-in-code) |
+| Run several statements as one unit | [Transactions](#transactions), [Request transactions](06c-transactions.md) |
+| Decide what happens under too much load | [Requests, connections and queues](#requests-connections-and-queues) |
+| Count connections across apps and workers | [Workers and the connection budget](#workers-and-the-connection-budget) |
+| Use a second database | [Multiple databases](#multiple-databases) |
+| See whether the pool is too small | [Watching the pool](#watching-the-pool) |
+| Run on SQLite | [SQLite](#sqlite) |
+
 ## Configuring connections
 
 Declare the connections in `config/services.yaml`:
@@ -27,16 +40,21 @@ database:
 ```
 
 `DATABASE_URL` overrides the default connection's `url` and
-`DATABASE_REPORTS_URL` supplies the `reports` URL. The section is what turns
-connections on: `database: {}` with `DATABASE_URL` set creates the default
-connection, while `DATABASE_URL` without a section creates none. The default injects as
-`db.Connection`; a parameter marked `@Connection("reports")` receives the named
-one, and `gebweb.connection(app, "reports")` returns it. The startup phase of
-`gebweb.cli`, `serve`, `listen`, `TestClient` and the workers opens every
-declared connection, so a bad URL fails before the app serves, and
-`gebweb.shutdown` closes them after the shutdown hooks. The full key list,
-precedence rules and a runnable example are in
-[Configuration](29-services-yaml.md#databases).
+`DATABASE_REPORTS_URL` supplies the `reports` URL. The rules:
+
+- **The section turns connections on.** `database: {}` with `DATABASE_URL` set
+  creates the default connection, while `DATABASE_URL` without a section creates
+  none.
+- **Injection.** The default injects as `db.Connection`. A parameter marked
+  `@Connection("reports")` receives the named one, and
+  `gebweb.connection(app, "reports")` returns it.
+- **Opening.** The startup phase of `gebweb.cli`, `serve`, `listen`,
+  `TestClient` and the workers opens every declared connection, so a bad URL
+  fails before the app serves.
+- **Closing.** `gebweb.shutdown` closes them after the shutdown hooks.
+
+The full key list, precedence rules and a runnable example are in
+[Configuration](29b-configuration-sections.md#databases).
 
 Registering `db.Connection` from code replaces the configured default; the
 framework never opens the default then, and never closes a connection it did
@@ -122,9 +140,9 @@ Output:
 pool size 1
 ```
 
-The repository is shared by every request, which is safe because its only
-state is the pool. Never keep per-request state, such as "the current user" or
-"the open transaction", in a repository's fields; see
+The repository is shared by every request, which is safe because its only state
+is the pool. Never keep per-request state, such as "the current user" or "the
+open transaction", in a repository's fields; see
 [Give database resources an owner](39-best-practices.md#give-database-resources-an-owner).
 The `TestClient` starts the app, which opens the connection, and
 `gebweb.shutdown` closes it.
@@ -275,13 +293,17 @@ reaches the app. A WebSocket connection holds a slot for its whole life.
 
 An `admissionControl` section with `maxConcurrent: N` counts requests inside
 the app. Above `N`, a request gets an immediate 503 with `Retry-After: 1`
-before any middleware or handler runs; an `onOverload` callable returning a
-response replaces that answer, and since it is a callable it is passed in
-code only, to `gebweb.useAdmissionControl`. It never queues. Use it to shed load with your
-own response, or when a platform you do not control sets the server limit.
-When you set both, keep the admission limit below the server's
-`maxConcurrent`, or it never triggers. See
-[Middleware](09-middleware.md#admission-control).
+before any middleware or handler runs. It never queues.
+
+- **When to use it.** To shed load with your own response, or when a platform
+  you do not control sets the server limit.
+- **Your own response.** An `onOverload` callable returning a response replaces
+  the 503. Since it is a callable, it is passed in code only, to
+  `gebweb.useAdmissionControl`.
+- **With a server limit.** Keep the admission limit below the server's
+  `maxConcurrent`, or it never triggers.
+
+See [Middleware](09a-built-in-middleware.md#admission-control).
 
 ### Waiting for the pool
 
@@ -341,11 +363,10 @@ clients would rather wait.
 
 ## Workers and the connection budget
 
-A `jobs` section keeps the job table in the default database. An in-process worker (`inProcessWorker: true`) shares the
-app's pool, so its
-jobs compete with requests for connections. A worker run as its own process
-(`gebweb worker`) opens its own pool. Count every pool against the database's
-limit:
+A `jobs` section keeps the job table in the default database. An in-process
+worker (`inProcessWorker: true`) shares the app's pool, so its jobs compete with
+requests for connections. A worker run as its own process (`gebweb worker`)
+opens its own pool. Count every pool against the database's limit:
 
 ```text
 total connections = (app instances x app maxOpenConns)
@@ -354,8 +375,8 @@ total connections = (app instances x app maxOpenConns)
                   <= database connection limit
 ```
 
-A worker usually runs far fewer queries at once than a web process, so give it
-a smaller pool sized from its job concurrency. See
+A worker usually runs far fewer queries at once than a web process, so give it a
+smaller pool sized from its job concurrency. See
 [Background jobs](18-background-jobs.md).
 
 ## Multiple databases
@@ -434,7 +455,7 @@ analytics pool 2
 - **Features.** The job queue, the scheduler, account flows, transactions and
   the `database` drivers of the session, feature-flag and lock stores take a
   `connection` key naming the pool they use, so the job table can live apart
-  from the application data; see [Configuration](29-services-yaml.md#databases).
+  from the application data; see [Configuration](29b-configuration-sections.md#databases).
 - **Budget.** Every pool counts against its database's connection limit in
   every process, as in [the budget above](#workers-and-the-connection-budget).
   Size each pool from the queries that use it: a reporting pool serving a few
@@ -447,8 +468,8 @@ analytics pool 2
   migrate; keep a database whose schema differs in its own project, or manage
   its schema outside `gebweb migrate`. See [Migrations](17-migrations.md).
 - **Tests.** The `connections` option of `gebweb.app` replaces any URL, so a
-  test can point every pool at `sqlite::memory:` (an in-memory database
-  always has a one-connection pool):
+  test can point every pool at `sqlite::memory:` (an in-memory database always
+  has a one-connection pool):
   `gebweb.app([], {"connections": {"default": "sqlite::memory:", "analytics": "sqlite::memory:"}})`.
 
 ## Watching the pool
@@ -484,9 +505,8 @@ SQLite allows one writer at a time, whatever the pool size:
 Tests build the same app as the entry point with
 `{"connections": {"default": "sqlite::memory:"}}` passed through to
 `gebweb.app`, or with `database: {url: "sqlite::memory:"}` in the test
-configuration, so the wiring is exercised exactly as in production. An
-in-memory pool
-has a single connection, so a test that holds a cursor or transaction open
+configuration, so the wiring is exercised exactly as in production. An in-memory
+pool has a single connection, so a test that holds a cursor or transaction open
 while issuing another query through the pool waits forever. Close cursors and
 finish transactions before the next query, which is the same discipline
 production code needs.
@@ -494,7 +514,7 @@ production code needs.
 ## Reference
 
 - The `database` section: `url`, the pool and SQLite options below, and
-  `connections`; see [Configuration](29-services-yaml.md#databases).
+  `connections`; see [Configuration](29b-configuration-sections.md#databases).
 - `gebweb.connection(app, name = "default")`: a configured connection.
 - `db.Connection({...})` options: `driver`, `dsn`, `maxOpenConns`,
   `maxIdleConns`, `connMaxLifetimeMs`, `connMaxIdleTimeMs`; for SQLite also

@@ -168,7 +168,7 @@ io.println(client.get("/products").json());
 `gebweb generate` follows the same layout when the manifest name is a
 namespace: `gebweb generate controller Invoice` writes
 `src/web/invoice_controller.gb` with `module shop.web.invoice_controller;`.
-The [CLI chapter](15-cli.md#gebweb-generate-kind-name) lists where each kind
+The [CLI chapter](15b-generators.md#gebweb-generate-kind-name) lists where each kind
 goes. `gebweb new --namespace acme.shop` picks a dotted namespace; the default
 comes from the project name, with `my-app` becoming `my_app`.
 

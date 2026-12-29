@@ -203,7 +203,7 @@ way:
 
 - an `@Options` route on the path answers instead;
 - a CORS preflight (with `Origin` and `Access-Control-Request-Method`) still
-  goes to `gebweb.cors` or `@Cors`; see [Middleware](09-middleware.md#cors).
+  goes to `gebweb.cors` or `@Cors`; see [Middleware](09a-built-in-middleware.md#cors).
 
 To answer `OPTIONS` with 405 instead, turn `autoOptions` off in one of these
 places; a later one wins over an earlier one:

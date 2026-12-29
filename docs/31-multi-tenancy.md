@@ -2,10 +2,21 @@
 
 <!-- doctest:strict -->
 
-Gebweb resolves a tenant per request and injects it into handlers. It does not
-automatically authorize the caller for that tenant, filter every database
-query or partition every cache. Keep those decisions explicit at the request
-and storage boundaries.
+A multi-tenant app serves several customers (tenants) from one deployment, and
+each must see only its own data. Gebweb works out which tenant a request is for,
+for example from the host name, and passes it to your handlers.
+
+The rest stays your decision, at the request and storage boundaries: Gebweb does
+not automatically authorize the caller for that tenant, filter every database
+query or partition every cache. This chapter shows each of those steps.
+
+| You want to | See |
+|---|---|
+| Work out the tenant and check membership | [Wiring](#wiring) |
+| Use the tenant in a handler | [Tenant injection](#tenant-injection) |
+| Keep all tenants in the same tables | [Shared-schema helpers](#shared-schema-helpers) |
+| Give each tenant its own database | [Per-tenant DB connections](#per-tenant-db-connections) |
+| Avoid leaks through caches and jobs | [Caches, idempotency and background work](#caches-idempotency-and-background-work) |
 
 ## Wiring
 
@@ -369,9 +380,9 @@ true
 2
 ```
 
-Call these methods only after the handler's membership/authorization check.
-For storage operations, put ownership predicates in SQL rather than reading
-an unscoped row and checking it later. Scope counts, joins, relation lookups,
+Call these methods only after the handler's membership/authorization check. For
+storage operations, put ownership predicates in SQL rather than reading an
+unscoped row and checking it later. Scope counts, joins, relation lookups,
 exports and bulk operations too. Multi-step invariants need transactions and
 constraints; `tenantOwns` alone cannot make a read-then-write sequence atomic.
 See [Repositories](06-repositories.md) and
@@ -380,10 +391,11 @@ See [Repositories](06-repositories.md) and
 ## Caches, idempotency and background work
 
 The example puts the selected tenant on a fresh per-request `Member` value and
-configures the `userScope` section beside the `auth` section. The composite user/tenant scope
-partitions authenticated `@Cache` entries and `@Idempotent` records. The scope
-extractor receives the user, not the request: populate that value through
-trusted authentication/resolution logic, not a shared mutable user object.
+configures the `userScope` section beside the `auth` section. The composite
+user/tenant scope partitions authenticated `@Cache` entries and `@Idempotent`
+records. The scope extractor receives the user, not the request: populate that
+value through trusted authentication/resolution logic, not a shared mutable user
+object.
 
 A cache hit can skip handler-level membership checks. Before adding `@Cache`
 to protected tenant data, enforce membership before cache lookup through the
@@ -405,12 +417,12 @@ connection or rely on a process-global current tenant.
 ## Configuration
 
 The `tenant` section takes `resolver`, a class implementing
-`gebweb.TenantResolver` (`resolve(Request request): ?Tenant`), and
-`required`, as in [Wiring](#wiring). DI builds the class at startup, so it
-can take a repository or a `db.Connection` in its constructor.
+`gebweb.TenantResolver` (`resolve(Request request): ?Tenant`), and `required`,
+as in [Wiring](#wiring). DI builds the class at startup, so it can take a
+repository or a `db.Connection` in its constructor.
 `gebweb.useTenant(app, resolver, opts)` with a callable or a `TenantResolver`
 instance replaces the section. See
-[Hook sections](29-services-yaml.md#hook-sections).
+[Hook sections](29b-configuration-sections.md#hook-sections).
 
 ## Per-tenant DB connections
 
@@ -436,5 +448,6 @@ for every tenant.
 | `gebweb.tenantOwns(entity, tenant)` | Compare entity ownership. |
 | `gebweb.scopedQuery(query, tenant)` | Add `tenant_id` equality to the existing query predicate. |
 
-See [Middleware](09-middleware.md), [Dependency injection](06a-dependency-injection.md),
+See [Middleware](09-middleware.md),
+[Dependency injection](06a-dependency-injection.md),
 [Authentication](40-authentication.md) and [Security](27-security.md).

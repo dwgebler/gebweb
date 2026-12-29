@@ -2,11 +2,28 @@
 
 <!-- doctest:strict -->
 
-An `oidc` section in `config/services.yaml` mounts authorization-code
-callbacks with PKCE. The callback exchanges a code, resolves provider claims,
-calls your user resolver and saves its dictionary through the app's session
-store. OIDC sign-in and session-backed route authentication are separate
-pieces of setup.
+Use this chapter to let people sign in with an account they already have, such
+as Google, GitHub or your company's identity provider. OAuth2 and OpenID Connect
+(OIDC), which adds identity to it, are the standards behind such buttons: your
+app sends the browser to the provider, and the provider sends it back with proof
+of who signed in.
+
+An `oidc` section in `config/services.yaml` names the providers and adds the
+route they send the browser back to, the callback. The callback checks the
+answer, passes the provider's facts about the person (claims) to a class you
+write, the user resolver, and saves what it returns in the session. Recognising
+the signed-in user on later requests is a separate setting, in the `auth`
+section. The flow is the authorization-code flow with PKCE.
+
+| You want to | See |
+|---|---|
+| Set up a provider and a login route | [Wiring](#wiring) |
+| Send the user back to the page they wanted | [Starting the flow](#starting-the-flow) |
+| Look up a key | [Options](#options), [Configuration](#configuration) |
+| Use a provider other than Google or GitHub | [Provider presets](#provider-presets) |
+| Show why a sign-in failed | [Failed sign-in](#failed-sign-in) |
+| Know which token checks are made | [ID token validation](#id-token-validation) |
+| Know what is not covered | [Limitations](#limitations) |
 
 ## Wiring
 
@@ -184,21 +201,22 @@ the identity provider: by default `/auth/<provider.name>/callback` at your
 public origin.
 
 A `return_to` query parameter on that request is where the browser goes after
-signing in, instead of `successRedirect`: link to `/login/google?return_to=/reports`.
-It must be a URL-encoded path on the same site, starting with a single `/` and
-at most 2000 characters long; anything else is ignored. The address travels in
-the signed state cookie. To choose it yourself, set `query` in the request
-dictionary.
+signing in, instead of `successRedirect`: link to
+`/login/google?return_to=/reports`. It must be a URL-encoded path on the same
+site, starting with a single `/` and at most 2000 characters long; anything else
+is ignored. The address travels in the signed state cookie. To choose it
+yourself, set `query` in the request dictionary.
 
 Set `publicBaseUrl` (for example `"https://app.example.test"`) to build the
-`redirect_uri` from that origin on every login and code exchange. It is
-required unless `GEBWEB_ENV` is `dev` or `test`: in any other environment,
-including the default `prod`, configuring OIDC without it raises `ValueError`.
-In dev and test, login and code exchange without it use the engine-resolved
-request scheme/host, which is the client's `Host` header unless the request
-came through a proxy listed in `trustedProxies`; only then do forwarding
-headers set the origin. See
-[Deployment](37-deployment.md#options-and-precedence).
+`redirect_uri` from that origin on every login and code exchange:
+
+- **Outside `dev` and `test`** it is required. In any other `GEBWEB_ENV`,
+  including the default `prod`, configuring OIDC without it raises `ValueError`.
+- **In `dev` and `test`,** login and code exchange without it use the
+  engine-resolved request scheme/host, which is the client's `Host` header
+  unless the request came through a proxy listed in `trustedProxies`; only then
+  do forwarding headers set the origin. See
+  [Deployment](37-deployment.md#options-and-precedence).
 
 A successful callback saves the session with the framework's session cookie
 defaults (HttpOnly, SameSite=Lax, Secure over HTTPS) under a new session id,
@@ -231,9 +249,9 @@ from request input.
 In production the same configuration reads the real credentials from the
 environment or the secrets vault, and a missing one fails startup, naming the
 variable. Serve `oidc_app.build()` through the
-[standard entry point](01-getting-started.md), with persistent
-application-owned session storage and appropriate shutdown/resource ownership.
-See [Session cookie policy](24-flash.md) and [Authentication](40-authentication.md).
+[standard entry point](01-getting-started.md), with persistent application-owned
+session storage and appropriate shutdown/resource ownership. See
+[Session cookie policy](24-flash.md) and [Authentication](40-authentication.md).
 
 ## Configuration
 
@@ -280,7 +298,7 @@ same options with `providers` as a list of provider values (from
 `oidcGoogle`, `oidcGithub` or `oidcGeneric`) and `userResolver` as an
 `OidcUserResolver` instance or a function; it replaces the section and its
 routes, and `gebweb doctor` reports the overridden section. See
-[Hook sections](29-services-yaml.md#hook-sections).
+[Hook sections](29b-configuration-sections.md#hook-sections).
 
 ## Failed sign-in
 
@@ -443,9 +461,11 @@ expired claims rejected
 - Successful callbacks save the user resolver's dictionary. Tokens are not
   passed to that resolver or automatically persisted. There is no built-in
   refresh-token, provider logout or account-linking workflow.
-- `TestClient` has no browser cookie jar. Carry updated `Set-Cookie` values
-  explicitly in integration tests; do not assume a redirect signs in the next
-  request without a session cookie.
+- `TestClient` keeps no cookies unless you pass `{"cookieJar": true}`. In an
+  integration test, turn the
+  [cookie jar](14-testing.md#browser-flows-with-cookies-and-redirects) on or
+  carry updated `Set-Cookie` values yourself; do not assume a redirect signs in
+  the next request without a session cookie.
 
 ## Reference
 

@@ -93,7 +93,7 @@ The file and database stores, or one of your own, have no section: register
 them in code with `gebweb.useCacheStore(app, store)`, which replaces the
 section, as `gebweb.useIdempotencyStore(app, store)` does for idempotency.
 `gebweb doctor` reports a section that code replaces. See
-[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
+[Configuration](29c-backend-sections.md#mail-storage-cache-and-idempotency).
 
 `gebweb.redisCacheStore` takes `address`, `ttl` (default 300), `poolSize`,
 `password`, `db`, `tls` (the `tls` option of the stdlib `redis.connect`),

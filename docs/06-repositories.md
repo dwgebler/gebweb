@@ -11,6 +11,19 @@ further: give the entity class the decorator and a repository that implements
 `Repository<T>`, and Gebweb generates the REST routes, request binding,
 validation, field filtering, paging and OpenAPI documentation for it.
 
+| You want to | See |
+|---|---|
+| Generate a REST API for an entity | [A resource backed by SQLite](#a-resource-backed-by-sqlite) |
+| Skip writing the repository | [Entities and repositories](06d-entities.md#with-apiresource) |
+| See, limit or replace the routes | [The generated routes](#the-generated-routes) |
+| Require a login or a role | [Who may call the routes](#who-may-call-the-routes) |
+| Choose which fields clients read and write | [Options](#options) |
+| Write your own repository | [The repository interface](#the-repository-interface) |
+| Page, sort and filter a list | [Paging](#paging) |
+| Use a repository from a controller | [Repositories without `@ApiResource`](#repositories-without-apiresource) |
+| Build SQL without joining strings | [Query builder](#query-builder) |
+| Keep deleted rows | [Soft delete](#soft-delete) |
+
 ## A resource backed by SQLite
 
 The entity declares its fields, which of them clients may read and write, and
@@ -234,8 +247,8 @@ than `maxBodyValues`, is answered 400.
 To expose fewer operations, list them:
 `@ApiResource("/products", {"operations": ["LIST", "READ"]})`. An unknown name
 stops the app with the list of valid names. A controller route on the same
-method and path replaces the generated one, so you can keep the generated
-routes and write one by hand:
+method and path replaces the generated one, so you can keep the generated routes
+and write one by hand:
 
 <!-- doctest:fragment context=script -->
 ```gb
@@ -250,28 +263,36 @@ class ProductSearch {
 
 ## Who may call the routes
 
-A resource carries either a gate (`@Auth`, `@RequiresRole`,
-`@RequiresPermission`, `@Can` or `@RequiresVerified`), which applies to every
-generated route, or `@Public`, which serves them to anyone; either may come
-from a class the resource class extends, and the nearest one decides. When `GEBWEB_ENV`
-is not `dev` or `test`, a resource with neither stops `gebweb.app` with an
-error naming the class and its path; `dev` and `test` log a warning at startup.
-See [Policies on `@ApiResource` routes](08-auth.md#policies-on-apiresource-routes).
+Every resource must say who may call it:
+
+- **A gate** (`@Auth`, `@RequiresRole`, `@RequiresPermission`, `@Can` or
+  `@RequiresVerified`) applies to every generated route.
+- **`@Public`** serves the routes to anyone.
+
+Either may come from a class the resource class extends, and the nearest one
+decides. When `GEBWEB_ENV` is not `dev` or `test`, a resource with neither stops
+`gebweb.app` with an error naming the class and its path; `dev` and `test` log a
+warning at startup. See
+[Policies on `@ApiResource` routes](08a-authorization-policies.md#policies-on-apiresource-routes).
 
 ### Decorators on the resource class
 
-A decorator that works on a controller class works on an `@ApiResource`
-class too, and applies to every generated route: `@Auth`, `@RequiresRole`,
-`@RequiresPermission`, `@Can`, `@RequiresVerified`, `@RateLimit`,
-`@MaxBody`, `@Cors`, `@Waf`, `@Middleware`, `@CsrfExempt`,
-`@ValidSignature`, `@Transactional`, `@NoTransaction`, `@Feature`, `@Cache`, `@Deprecated`,
-`@ApiVersion` and `@Tag`. `@ApiVersion("v2")` moves the routes under `/v2`.
-`@Cache` stores only the GET routes; creating, replacing, updating or
-deleting a row does not clear it, so give it a short `ttl` or clear its tags
-after writes. A class-level `@RateLimit` gives each generated route its own
-limit, as it does on a controller. Auth gates also come from the classes the
-resource class extends; `@RateLimit`, `@AuthRateLimit`, `@MaxBody`, `@Cors`
-and `@Waf` apply only from the resource class itself.
+A decorator that works on a controller class works on an `@ApiResource` class
+too, and applies to every generated route: `@Auth`, `@RequiresRole`,
+`@RequiresPermission`, `@Can`, `@RequiresVerified`, `@RateLimit`, `@MaxBody`,
+`@Cors`, `@Waf`, `@Middleware`, `@CsrfExempt`, `@ValidSignature`,
+`@Transactional`, `@NoTransaction`, `@Feature`, `@Cache`, `@Deprecated`,
+`@ApiVersion` and `@Tag`. Some details:
+
+- **`@ApiVersion("v2")`** moves the routes under `/v2`.
+- **`@Cache`** stores only the GET routes. Creating, replacing, updating or
+  deleting a row does not clear it, so give it a short `ttl` or clear its tags
+  after writes.
+- **`@RateLimit`** on the class gives each generated route its own limit, as it
+  does on a controller.
+- **Inheritance.** Auth gates also come from the classes the resource class
+  extends. `@RateLimit`, `@AuthRateLimit`, `@MaxBody`, `@Cors` and `@Waf` apply
+  only from the resource class itself.
 
 ## Options
 
@@ -284,16 +305,16 @@ The second argument of `@ApiResource` is an options dict:
 | `writeGroups` | `["write"]` | Groups a request body may set, or `"all"`; other fields are ignored. |
 
 A request body can set only the fields tagged with one of the write groups;
-untagged fields are never written, and are left out of responses when any
-field of the class has `@Groups`. A resource that
-creates or updates entities and has no field in a write group fails at
-startup. Tag fields the server controls, such as `id` or timestamps, with
-read groups only. See [Serialization groups](07-serialization-groups.md).
+untagged fields are never written, and are left out of responses when any field
+of the class has `@Groups`. A resource that creates or updates entities and has
+no field in a write group fails at startup. Tag fields the server controls, such
+as `id` or timestamps, with read groups only. See
+[Serialization groups](07-serialization-groups.md).
 
 `"writeGroups": "all"` also accepts every untagged field from a request body.
-Outside the dev environment, startup logs a warning for each such resource
-that tags no field for writing. A `create` policy (see
-[Policies on `@ApiResource` routes](08-auth.md#policies-on-apiresource-routes))
+Outside the dev environment, startup logs a warning for each such resource that
+tags no field for writing. A `create` policy (see
+[Policies on `@ApiResource` routes](08a-authorization-policies.md#policies-on-apiresource-routes))
 can also check each new entity.
 
 ## Field types
@@ -348,11 +369,10 @@ Gebweb also uses these methods when the repository has them:
 ## Paging
 
 A list request takes `offset` (default 0), `limit` (default 25, at most 100),
-`sort` and `direction` (`asc` or `desc`). A `limit` outside 1 to 100, a
-negative `offset` or a non-number is a 400, so a client cannot ask for an
-unbounded page. The response is
-`{"items": [...], "offset": 0, "size": 25, "total": 3}`, with `total` present
-when the repository has `count` or the request was filtered.
+`sort` and `direction` (`asc` or `desc`). A `limit` outside 1 to 100, a negative
+`offset` or a non-number is a 400, so a client cannot ask for an unbounded page.
+The response is `{"items": [...], "offset": 0, "size": 25, "total": 3}`, with
+`total` present when the repository has `count` or the request was filtered.
 
 `filter` and `sort` (also `-field` with cursor paging) may name only fields
 the resource's read groups expose. Any other name, including a field that
@@ -403,12 +423,12 @@ class ProductRepository {
 }
 ```
 
-The response is `{"items": [...], "nextCursor": "..."}`, with `nextCursor`
-null on the last page. `limit` sets `cursor.size`; `offset`,
-`direction` and `count` are not used. A filtered request still goes to
-`findPage` or `findBy`. The repository decodes and validates the cursor, and clients must
-treat it as opaque. The [cursor resources example](examples/cursor_resources.html)
-shows validation of a malformed cursor.
+The response is `{"items": [...], "nextCursor": "..."}`, with `nextCursor` null
+on the last page. `limit` sets `cursor.size`; `offset`, `direction` and `count`
+are not used. A filtered request still goes to `findPage` or `findBy`. The
+repository decodes and validates the cursor, and clients must treat it as
+opaque. The [cursor resources example](examples/cursor_resources.html) shows
+validation of a malformed cursor.
 
 ## Repositories without `@ApiResource`
 
@@ -513,14 +533,12 @@ including `find`, so keep them in the repository.
 
 ## Testing
 
-Tests build the app with an in-memory database and the real repository, so
-the SQL is exercised too: pass
-`{"connections": {"default": "sqlite::memory:"}}` to `gebweb.app`, or declare
-that URL in the test environment's configuration; see
-[Testing](14-testing.md). To isolate a
-controller from storage, register a hand-written stub with
-`gebweb.registerInstance(app, ProductRepository, stub)` before the first
-request.
+Tests build the app with an in-memory database and the real repository, so the
+SQL is exercised too: pass `{"connections": {"default": "sqlite::memory:"}}` to
+`gebweb.app`, or declare that URL in the test environment's configuration; see
+[Testing](14-testing.md). To isolate a controller from storage, register a
+hand-written stub with `gebweb.registerInstance(app, ProductRepository, stub)`
+before the first request.
 
 ## Reference
 

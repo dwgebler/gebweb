@@ -9,18 +9,26 @@ caller may do. Gebweb separates the two:
   a session cookie) into your user object, or reject them.
 - **Gates** on routes (`@Auth`, `@RequiresRole`, `@RequiresPermission`, `@Can`)
   stop a request before the handler runs.
-- **Policies** decide actions that depend on application data, such as "only
-  the owner may edit this document".
+- **[Policies](08a-authorization-policies.md)** decide actions that depend on
+  application data, such as "only the owner may edit this document".
 
-Choose the credential to fit the client: sessions for a browser app, JWT
-bearer tokens for an API whose tokens come from an issuer, API keys for
-service accounts. An application declares its authenticators in the `auth`
-section of `config/services.yaml` ([Authenticators](#authenticators)). For a
-complete password-login application, see
-[Building authentication](40-authentication.md); for verification, password
-reset, remember-me and two-factor sign-in, see [Account flows](40a-account-flows.md).
+| You want to | See |
+|---|---|
+| Require a signed-in user on a route | [Protecting a route](#protecting-a-route) |
+| Accept or issue JWT bearer tokens | [Signed tokens](#signed-tokens-jwt) |
+| Accept API keys, session cookies or several kinds of credentials | [Authenticators](#authenticators) |
+| Accept a credential of your own | [Custom authenticators](#custom-authenticators) |
+| Send signed-out browsers to a login page | [Failure responses](#failure-responses) |
+| Require a role or a permission | [Gating routes](#gating-routes) |
+| Open one route of a gated controller | [Public routes](#public-routes) |
+| Decide by the object, such as its owner | [Authorization policies](08a-authorization-policies.md) |
+| Sign browsers in and out safely | [Browser sessions and CSRF](#browser-sessions-and-csrf) |
+| Build a complete password login | [Building authentication](40-authentication.md) |
+| Add verification, password reset, remember-me or two-factor sign-in | [Account flows](40a-account-flows.md) |
 
-Protecting a route takes three steps:
+## Protecting a route
+
+It takes three steps:
 
 1. Configure at least one authenticator in the `auth` section, as in the
    examples below. Without one, a protected route answers 500.
@@ -30,6 +38,11 @@ Protecting a route takes three steps:
    routes](#gating-routes)).
 3. Declare a parameter of your user class to receive the caller. The
    parameter alone does not protect the route; the gate does.
+
+Choose the credential to fit the client: sessions for a browser app, JWT
+bearer tokens for an API whose tokens come from an issuer, API keys for
+service accounts. An application declares its authenticators in the `auth`
+section of `config/services.yaml` ([Authenticators](#authenticators)).
 
 ## Signed tokens (JWT)
 
@@ -143,25 +156,31 @@ PEM **contents**: read key files with `io.readText`.
 ### Issuing tokens
 
 `gebweb.jwtIssue(key, claims, ttlSeconds, opts = {})` signs the claims and adds
-`iat` and, for a positive TTL, `exp`. Claims you pass override those. The
-algorithm defaults to HS256 even with an RSA key, so pass `{"alg": "RS256"}`
-explicitly; supported algorithms are HS256/384/512 (a random shared secret),
-RS256/384/512, ES256/384/512 and EdDSA (a private PEM). Unsigned `none` tokens
-are never accepted. `kid` labels the key for rotation.
+`iat` and, for a positive TTL, `exp`. Claims you pass override those.
 
-A string key that is not in PEM form is an HS shared secret when the
-algorithm is HS256/384/512, or when `jwtVerify` has no `allowedAlgs`. It must
-have at least 32 characters, with at least 8 different characters, or
-`jwtIssue`, `jwtVerify`, `jwtAuthenticator` and the `auth.jwt` section throw
-`ValueError`. This is the [CSRF secret rule](23-csrf.md). A `bytes` key used
-the same way must have at least 32 bytes, with at least 8 different byte
-values, or the same calls throw `ValueError`; a key of 32 zero bytes, as an
-unset buffer gives, is refused. Generate one with `secrets.randomBytes(32)`.
+- **Check first.** Issue a token only after checking credentials and loading an
+  active account, and use that account's id as `sub`. Never expose an endpoint
+  that signs whatever subject or roles the caller asks for.
+- **Claims are readable.** A token is signed, not encrypted: anyone holding it can
+  read its claims, so keep secrets out of them.
+- **Algorithm.** It defaults to HS256 even with an RSA key, so pass
+  `{"alg": "RS256"}` explicitly. Supported algorithms are HS256/384/512 (a random
+  shared secret), RS256/384/512, ES256/384/512 and EdDSA (a private PEM). Unsigned
+  `none` tokens are never accepted.
+- **`kid`** labels the key for [rotation](#publishing-keys-jwks).
 
-Issue a token only after checking credentials and loading an active account,
-and use that account's id as `sub`. Never expose an endpoint that signs
-whatever subject or roles the caller asks for. A token is signed, not
-encrypted: anyone holding it can read its claims, so keep secrets out of them.
+A string key that is not in PEM form is an HS shared secret when the algorithm is
+HS256/384/512, or when `jwtVerify` has no `allowedAlgs`. A shared secret must be
+long and varied enough, or `jwtIssue`, `jwtVerify`, `jwtAuthenticator` and the
+`auth.jwt` section throw `ValueError`:
+
+| Key | At least | Different values |
+|-----|----------|------------------|
+| string | 32 characters | 8 different characters |
+| `bytes` | 32 bytes | 8 different byte values |
+
+This is the [CSRF secret rule](23-csrf.md). A key of 32 zero bytes, as an unset
+buffer gives, is refused. Generate one with `secrets.randomBytes(32)`.
 
 ### Verifying tokens
 
@@ -184,14 +203,17 @@ so a misspelt option cannot silently turn a check off. `jwtAuthenticator`
 checks its options when it is built, and the `auth.jwt` section rejects an
 unknown key when the configuration loads.
 
-A token without `exp` is rejected unless `requireExp` is `false`, and an `exp` in
-the past is always rejected. A token issued with a TTL of 0 has no `exp`, so it
-only verifies with `{"requireExp": false}`. A valid signature alone does not
-show the token was meant for your API, which is why `issuer` and `audience`
-matter. The authenticator reads the `Authorization: Bearer` header only, never
-a URL or query parameter.
-`gebweb.jwt.decode` reads a token without verifying it; never treat decoded
-claims as proof of anything.
+- **Expiry.** A token without `exp` is rejected unless `requireExp` is `false`, and
+  an `exp` in the past is always rejected. A token issued with a TTL of 0 has no
+  `exp`, so it only verifies with `{"requireExp": false}`.
+- **Issuer and audience.** A valid signature alone does not show the token was
+  meant for your API, which is why `issuer` and `audience` matter.
+- **Header only.** The authenticator reads the `Authorization: Bearer` header only,
+  never a URL or query parameter.
+- **Decoding is not verifying.** `gebweb.jwt.decode` reads a token without
+  verifying it; never treat decoded claims as proof of anything.
+
+#### Why a token was rejected
 
 `gebweb.jwtVerify` does not say why it rejected a token. When the reason
 matters, for example to tell a client to refresh an expired token rather than
@@ -263,8 +285,15 @@ auth:
 
 The chain runs the listed `authenticators`, then `apiKey`, `jwt` and
 `session`; [Building authentication](40-authentication.md#configuration)
-lists every key. Each authenticator reports one of three outcomes for a
-request:
+lists every key.
+
+Each resolver returns your user class or `null`, loads the account itself, and
+rejects disabled or deleted accounts. Store API keys hashed and look the
+account up by key. Never log the raw credentials a resolver receives.
+
+### How the chain decides
+
+Each authenticator reports one of three outcomes for a request:
 
 | Outcome | Meaning | Chain |
 |---------|---------|-------|
@@ -277,15 +306,10 @@ rejected when any authenticator rejected, and absent otherwise. A rejected
 credential never grants anything, so an expired token does not block a valid
 API key in the same request.
 
-Each resolver returns your user class or `null`, loads the account itself, and
-rejects disabled or deleted accounts. Store API keys hashed and look the
-account up by key. Never log the raw credentials a resolver receives.
-
-`gebweb.useAuth(app, UserClass, authenticators, opts = {})` builds the chain in
-code from authenticator values (`jwtAuthenticator`, `apiKeyAuthenticator`,
-`sessionAuthenticator`, see the [Reference](#reference)) in any order. It
-replaces the `auth` section, and `gebweb doctor` reports the section it
-overrides.
+Authentication runs when a protected route needs it. On a public route, call
+`gebweb.authenticate(app, request)` to resolve an optional user;
+`request.user()` then returns it or `null`. The decision is made once per
+request and shared by every gate and policy check in it.
 
 [Account flows](40a-account-flows.md) add their own authenticator, which reads
 the session they sign users into and the remember-me cookie. Once the flows
@@ -293,10 +317,21 @@ are configured it joins the chain without being listed: after the listed
 `authenticators` of the `auth` section, or on its own when the app configures
 no other authentication.
 
-Authentication runs when a protected route needs it. On a public route, call
-`gebweb.authenticate(app, request)` to resolve an optional user;
-`request.user()` then returns it or `null`. The decision is made once per
-request and shared by every gate and policy check in it.
+<a id="older-registration-helpers"></a>
+
+### Authenticators in code
+
+`gebweb.useAuth(app, UserClass, authenticators, opts = {})` builds the chain in
+code from authenticator values (`jwtAuthenticator`, `apiKeyAuthenticator`,
+`sessionAuthenticator`, see the [Reference](#reference)) in any order. It
+replaces the `auth` section, and `gebweb doctor` reports the section it
+overrides.
+
+The older helpers `useAuthenticator(app, UserClass, fromClaims)`,
+`useSessionAuth(app, store, UserClass, fromSession)` and
+`useApiKeyAuth(app, UserClass, fromKey)` each register a single strategy in code
+and replace the `auth` section. They remain supported; prefer the section.
+`useApiKeyAuth` also accepts `Authorization: Bearer <key>`.
 
 ### Custom authenticators
 
@@ -337,25 +372,20 @@ class DeviceTokens implements auth.Authenticator {
 ```
 
 For a `useAuth` list in code, `auth.CallbackAuthenticator(name, callable)`
-wraps a function instead. Names must be unique within a chain. Return `rejected` for bad credentials,
-and throw for an infrastructure failure such as an unreachable database, so an
-outage can never be mistaken for "try the next authenticator".
+wraps a function instead. Names must be unique within a chain.
+
+Return `rejected` for bad credentials, and throw for an infrastructure failure
+such as an unreachable database, so an outage can never be mistaken for "try the
+next authenticator".
 
 ### Failure responses
 
 A protected route that fails authentication answers 401 Problem Details, with
 `WWW-Authenticate: Bearer` when a JWT authenticator is in the chain. The
-`auth` section's `challenge` key replaces that header. The `loginPath` key
-sends browsers to the sign-in page instead: a request that prefers HTML gets a
-303 redirect to that local path, and API clients keep the 401.
+`auth` section's `challenge` key replaces that header. 
 
-The redirect names the page the browser asked for, so that sign-in can return
-to it: a signed-out request for `/account?tab=2` goes to
-`/auth/login?return_to=%2Faccount%3Ftab%3D2`. Only a full-page `GET` is named;
-a form post, an htmx fragment or an address over 2000 characters goes to plain
-`loginPath`. The [account flow routes](40a-account-flows.md#returning-to-the-page-that-was-wanted)
-use the address for you. A sign-in page of your own must check that `return_to`
-is a path on your site before redirecting to it.
+The `loginPath` key sends browsers to the sign-in page instead: a request that
+prefers HTML gets a 303 redirect to that local path, and API clients keep the 401.
 
 ```yaml
 auth:
@@ -364,6 +394,14 @@ auth:
     loader: SessionAccounts
   loginPath: /auth/login
 ```
+
+The redirect names the page the browser asked for, so that sign-in can return
+to it: a signed-out request for `/account?tab=2` goes to
+`/auth/login?return_to=%2Faccount%3Ftab%3D2`. Only a full-page `GET` is named;
+a form post, an htmx fragment or an address over 2000 characters goes to plain
+`loginPath`. The [account flow routes](40a-account-flows.md#returning-to-the-page-that-was-wanted)
+use the address for you. A sign-in page of your own must check that `return_to`
+is a path on your site before redirecting to it.
 
 The `onFailure` option replaces the response entirely; it is a callable, so it
 is the one case for building the chain in code:
@@ -388,14 +426,6 @@ gebweb.useAuth(gebweb.app(), CurrentUser, [], {"onFailure": toLogin});
 a policy still gets 403, never a login redirect. `loginPath` must start with a
 single `/`; redirect only to fixed or validated local paths.
 
-### Older registration helpers
-
-`useAuthenticator(app, UserClass, fromClaims)`, `useSessionAuth(app, store,
-UserClass, fromSession)` and `useApiKeyAuth(app, UserClass, fromKey)` each
-register a single strategy in code and replace the `auth` section. They remain
-supported; prefer the section. `useApiKeyAuth` also accepts
-`Authorization: Bearer <key>`.
-
 ## Gating routes
 
 | Gate | Question | Example |
@@ -404,7 +434,7 @@ supported; prefer the section. `useApiKeyAuth` also accepts
 | `@RequiresRole("admin", "owner")` | Does the user have at least one of these roles? | Administrators or owners may enter an admin area. |
 | `@RequiresPermission("docs.write", "docs.publish")` | Does the user have every one of these permissions? | Publishing needs both. |
 | `@Can("create", "Doc")` | Does the type-level policy allow it? | The user may create documents. |
-| `gebweb.authorize(app, request, "update", doc)` | Does the policy allow it on this object? | The user owns this document. |
+| `gebweb.authorize(app, request, "update", doc)` | Does the [policy](08a-authorization-policies.md) allow it on this object? | The user owns this document. |
 
 Gates go on a handler or on the controller class, where they apply to every
 route in it. A gate on the handler adds to the class gates.
@@ -498,7 +528,7 @@ class MembersController {
 ```
 
 On an `@ApiResource` class, `@Public` serves every generated route to anyone;
-see [Policies on `@ApiResource` routes](#policies-on-apiresource-routes).
+see [Policies on `@ApiResource` routes](08a-authorization-policies.md#policies-on-apiresource-routes).
 
 ### Roles and permissions
 
@@ -550,224 +580,6 @@ startup fails, naming the section, when it has none.
 | No policy matches a `@Can` or `authorize` check | 403 |
 | The handler finds no such object | 404 |
 | Protected route, no authenticator configured | 500 |
-
-## Authorization policies
-
-A policy is a method returning `bool`, marked `@Policy("Type")`. The string
-names the subject type and the method name names the action. This app
-authenticates API keys:
-
-<!-- doctest:file config/services.yaml -->
-```yaml
-auth:
-  user: CurrentUser
-  apiKey:
-    resolver: AccessKeys
-```
-
-<!-- doctest:run -->
-```gb
-import gebweb;
-import io;
-
-class CurrentUser {
-    string id;
-    list<string> roles;
-
-    func CurrentUser(string id, list<string> roles) {
-        this.id = id;
-        this.roles = roles;
-    }
-}
-
-class Doc {
-    string id;
-    string ownerId;
-    string title;
-
-    func Doc(string id, string ownerId, string title) {
-        this.id = id;
-        this.ownerId = ownerId;
-        this.title = title;
-    }
-}
-
-class DocInput {
-    @Assert.notBlank
-    string title;
-}
-
-class DocPolicy {
-    @Policy("Doc")
-    func create(CurrentUser user): bool {
-        return user.roles.contains("editor");
-    }
-
-    @Policy("Doc")
-    func update(CurrentUser user, Doc doc): bool {
-        return user.id == doc.ownerId;
-    }
-}
-
-class DocRepository {
-    dict<string, Doc> docs = {
-        "d1": Doc("d1", "ada", "Ada's plan"),
-        "d2": Doc("d2", "lin", "Lin's notes"),
-    };
-
-    func find(string id): ?Doc {
-        return this.docs[id] ?? null;
-    }
-}
-
-@Controller("/docs")
-class DocController extends gebweb.Controller {
-    gebweb.GebwebApp app;
-    DocRepository docs;
-
-    func DocController(gebweb.GebwebApp app, DocRepository docs) {
-        parent();
-        this.app = app;
-        this.docs = docs;
-    }
-
-    func load(string id): Doc {
-        let doc = this.docs.find(id);
-        if (doc == null) {
-            this.notFound("no document ${id}");
-        }
-        return doc as Doc;
-    }
-
-    @Get("/{id}")
-    @Auth
-    func show(gebweb.Request request, string id): dict<string, any> {
-        let doc = this.load(id);
-        return {"title": doc.title, "canEdit": gebweb.can(this.app, request, "update", doc)};
-    }
-
-    @Patch("/{id}")
-    @Auth
-    func rename(gebweb.Request request, string id, @Body DocInput input): dict<string, any> {
-        let doc = this.load(id);
-        gebweb.authorize(this.app, request, "update", doc);
-        doc.title = input.title;
-        return {"title": doc.title};
-    }
-
-    @Post("")
-    @Can("create", "Doc")
-    func create(CurrentUser user, @Body DocInput input): gebweb.Response {
-        return this.created({"title": input.title, "ownerId": user.id}, "/docs/d3");
-    }
-}
-
-class AccessKeys implements gebweb.ApiKeyResolver {
-    func findByKey(string key): ?any {
-        if (key == "ada-key") {
-            return CurrentUser("ada", ["editor"]);
-        }
-        return key == "rex-key" ? CurrentUser("rex", ["reader"]) : null;
-    }
-}
-
-let app = gebweb.app();
-let client = gebweb.TestClient(app);
-let ada = {"X-API-Key": "ada-key"};
-let rex = {"X-API-Key": "rex-key"};
-io.println("ada reads d2:     ${client.request("GET", "/docs/d2", null, ada).text()}");
-io.println(
-    "ada renames d1:   ${client.request("PATCH", "/docs/d1", {"title": "Plan v2"}, ada).status}"
-);
-io.println(
-    "ada renames d2:   ${client.request("PATCH", "/docs/d2", {"title": "Mine"}, ada).status}"
-);
-io.println("ada creates:      ${client.request("POST", "/docs", {"title": "New"}, ada).status}");
-io.println("rex creates:      ${client.request("POST", "/docs", {"title": "New"}, rex).status}");
-io.println("anonymous reads:  ${client.get("/docs/d1").status}");
-io.println("ada reads zz:     ${client.request("GET", "/docs/zz", null, ada).status}");
-```
-
-Output:
-
-```text
-ada reads d2:     {"title":"Lin's notes","canEdit":false}
-ada renames d1:   200
-ada renames d2:   403
-ada creates:      201
-rex creates:      403
-anonymous reads:  401
-ada reads zz:     404
-```
-
-| Check | Policy method called | Arguments |
-|-------|----------------------|-----------|
-| `@Can("create", "Doc")` | `create` | the user |
-| `gebweb.authorize(app, request, "update", doc)` | `update` | the user and the loaded document |
-| `gebweb.can(app, request, "update", doc)` | `update` | the same, returning the decision |
-
-- **Type-level checks** (`@Can`) run before the handler, with no object yet:
-  use them for actions such as creating.
-- **Instance checks** (`authorize`) run in the handler after the object is
-  loaded, so they can compare its owner, tenant or status. Load first, so a
-  missing object is a 404, then authorize, then change it.
-- `can` answers a question, for example to show an edit button; it does not
-  enforce anything. The write handler must still call `authorize`, because a
-  client can send the request without the button.
-- `authorize` answers 403 when the policy returns false or no policy matches.
-
-Policy classes are found by discovery when their module is loaded, and built
-by the container, so they can take repositories in their constructor. They
-are shared across requests: keep request data in method arguments. To register
-policies explicitly, use `gebweb.registerPolicies(app, [DocPolicy()])`. The
-controller gets the app through its constructor, as
-[Dependency injection](06a-dependency-injection.md#lifetimes) describes.
-
-A cached handler can skip its body on a cache hit, and with it any `authorize`
-call inside. Leave handlers with instance checks uncached, or invalidate the
-cache when ownership changes.
-
-### Policies on `@ApiResource` routes
-
-Class-level gates on an `@ApiResource` entity, `@RequiresVerified` included,
-protect all its generated routes, as do the gates of every class it extends,
-in its own module or another, with the same rules as for a controller
-subclass.
-
-Every resource must carry a gate or `@Public`, its own or an inherited one.
-When `GEBWEB_ENV` is not `dev` or `test`, a resource with neither stops
-`gebweb.app` with an error naming the class and its path; in `dev` and `test`
-startup logs a warning instead.
-
-As for controllers, the nearest class in the chain, starting at the resource
-class, that carries `@Public` or a gate decides:
-
-- `@Public`: the routes are open, and the gates of classes further up do not
-  apply.
-- A gate: the routes are gated as above.
-- Both on the deciding class, the resource class included: the app stops at
-  startup.
-
-In addition, generated routes call instance policies on a loaded entity:
-
-| Generated operation | Policy method |
-|---------------------|---------------|
-| GET one entity | `view(user, entity)` |
-| GET the list | `view(user, entity)` for each item |
-| POST, or PUT to an id with no row | `create(user, entity)` |
-| PUT or PATCH an existing row | `update(user, entity)` |
-| DELETE | `delete(user, entity)` |
-
-Each is optional: a missing `view` policy leaves GET unrestricted even if
-`update` exists. The list leaves out the items `view` denies and then omits
-`total`; see [Paging](06-repositories.md#paging). `create` receives the new
-entity with the request body applied, before validation and before `save`, so
-it can check fields such as an owner id. Generated routes call `create` only
-when it takes the entity as well as the user: a one-argument `create(user)` is
-the type-level rule that `@Can("create", "Doc")` runs, so the two shapes do not
-conflict. A class-level `@Can("create", "Doc")` applies to every generated
-route, not only POST. The policy is looked up by the entity's
-class name; a policy for a base class does not cover subclasses.
 
 ## Browser sessions and CSRF
 
@@ -822,7 +634,7 @@ scheme, protected operations carry `x-authentication-required: true`. See
 
 | API | Purpose |
 |-----|---------|
-| `auth`, `permissions`, `roleExtractor`, `userScope`, `jwks`, `securitySchemes` sections | Configure authentication; see [Hook sections](29-services-yaml.md#hook-sections). |
+| `auth`, `permissions`, `roleExtractor`, `userScope`, `jwks`, `securitySchemes` sections | Configure authentication; see [Hook sections](29b-configuration-sections.md#hook-sections). |
 | `gebweb.useAuth(app, UserClass, authenticators, opts = {})` | The `auth` section in code; `opts`: `onFailure`, `challenge`, `securitySchemes`, `defaultScheme`. |
 | `gebweb.jwtAuthenticator(key, fromClaims, opts)` | Bearer JWT; options as in the verification table. |
 | `gebweb.apiKeyAuthenticator(fromKey, opts = {})` | API key; `opts`: `header`, `bearer`. |
@@ -832,9 +644,10 @@ scheme, protected operations carry `x-authentication-required: true`. See
 | `gebweb.useJwks(app, keys, opts = {})` | Publish public keys. |
 | `gebweb.usePermissions(app, fn)` / `gebweb.useRoleExtractor(app, fn)` | Read permissions and roles from your user. |
 | `gebweb.useUserScope(app, fn)` | The user id used to partition caches; see [Caching](10-caching.md#authenticated-routes). |
-| `gebweb.can(app, request, action, subject)` / `gebweb.authorize(...)` | Ask or enforce a policy. |
-| `gebweb.registerPolicies(app, policies)` | Register policy instances explicitly. |
 | `gebweb.useSecurityScheme(app, name, definition, setAsDefault)` | Add an OpenAPI security scheme. |
 | `@Auth`, `@RequiresRole(...)`, `@RequiresPermission(...)`, `@Can(action, type)`, `@Policy(type)` | Gates and policy methods. |
 | `@Public` | Opens a handler in a gated controller, every handler of a controller class, or every route of an `@ApiResource`. |
 | `@RequiresVerified` | Implies `@Auth`; 403 for a user whose email address is unverified. Needs [account flows](40a-account-flows.md#email-verification). |
+
+The functions that ask or enforce a policy are listed under
+[Authorization policies](08a-authorization-policies.md#reference).

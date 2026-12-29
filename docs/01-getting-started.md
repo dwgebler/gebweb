@@ -304,7 +304,7 @@ database:
 
 `DATABASE_URL` in the environment or `.env` replaces the URL, so production
 points the same app at another database without a code change. The
-[Configuration](29-services-yaml.md#databases) chapter lists the URL forms and
+[Configuration](29b-configuration-sections.md#databases) chapter lists the URL forms and
 pool options, and
 [Database connections](06b-database-connections.md#configuring-connections)
 covers named connections.
@@ -564,7 +564,7 @@ geblang serve src/serve.gb
 `gebweb.serveHandler` starts the app, which opens the database from
 `config/services.yaml` once. Every request's `NoteRepository` uses that one
 connection pool, and `gebweb.stopServing` closes it when the server stops.
-[Serving with `geblang serve`](37-deployment.md#serving-with-geblang-serve)
+[Serving with `geblang serve`](37b-geblang-serve.md#serving-with-geblang-serve)
 covers the options and flags.
 
 ## Reference

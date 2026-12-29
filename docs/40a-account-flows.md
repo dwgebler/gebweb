@@ -13,12 +13,25 @@ auth flows kit supplies them as services over your own user store:
 - TOTP two-factor sign-in (RFC 6238) with recovery codes;
 - lockout after repeated failed sign-ins, per account and per client address.
 
-An `auth_flows` section in `config/services.yaml` configures them, and they
-can also mount ready-made `/auth/...` routes that answer
-JSON to API clients and HTML forms to browsers. Read
-[Building authentication](40-authentication.md) and [Authentication and roles](08-auth.md)
-first; this chapter builds on sessions, [signed URLs](27b-signed-urls.md),
-[CSRF](23-csrf.md) and the [mailer](20-mailer.md).
+An `auth_flows` section in `config/services.yaml` configures them, and they can
+also mount ready-made `/auth/...` routes that answer JSON to API clients and
+HTML forms to browsers. Read [Building authentication](40-authentication.md) and
+[Authentication and roles](08-auth.md) first; this chapter builds on sessions,
+[signed URLs](27b-signed-urls.md), [CSRF](23-csrf.md) and the
+[mailer](20-mailer.md).
+
+| You want to | See |
+|---|---|
+| Add the flows to your app | [Connect your user store](#connect-your-user-store) |
+| See the pages and JSON endpoints | [Routes](#routes) |
+| Use your own page templates | [Routes](#routes), the `views` option |
+| Require a verified address | [Email verification](#email-verification) |
+| Let people reset a password | [Password reset](#password-reset) |
+| Keep people signed in | [Sessions and remember-me](#sessions-and-remember-me) |
+| Add authenticator codes | [Two-factor authentication](#two-factor-authentication) |
+| Slow down password guessing | [Lockout](#lockout) |
+| Record sign-ins and changes | [Account events](#account-events) |
+| Change lifetimes, limits or mail | [Configuration](#configuration) |
 
 ## Connect your user store
 
@@ -331,11 +344,13 @@ spent or expired reset token.
 With `gebweb.useCsrf`, every `POST` above needs a CSRF token, as for any other
 route; the built-in forms include the `_csrf` field, and JSON clients send the
 `X-CSRF-Token` header. Sign-in, the second step and sign-out rotate the session
-id and the CSRF token. Every `POST` route except sign-out and enrolment carries
-`@AuthRateLimit`, in addition to the lockout below: outside the `dev` and
-`test` environments each client address may make 10 requests a minute to each
-route, and the next one gets 429 with `Retry-After`. The `rateLimit` option
-changes or removes that limit:
+id and the CSRF token.
+
+Every `POST` route except sign-out and enrolment carries `@AuthRateLimit`, in
+addition to the lockout below: outside the `dev` and `test` environments each
+client address may make 10 requests a minute to each route, and the next one
+gets 429 with `Retry-After`. The `rateLimit` option changes or removes that
+limit:
 
 ```yaml
 auth_flows:
@@ -377,14 +392,13 @@ so a reset token in the address bar is not leaked to linked sites.
 
 ## Email verification
 
-`flows.sendVerification(user)` mails a signed link to
-`/auth/verify-email/{id}`, unless the user is already verified; it returns
-whether it sent one. Send it after sign-up. The link is a
-[signed URL](27b-signed-urls.md), so it needs `useSignedUrls` (or `useCsrf`, whose
-secret signs links by default), and it lasts `verifyTtl` seconds (24 hours). It
-also carries a keyed hash of the address, so a link stops working when the user
-changes their address. Opening the link calls `markVerified`; opening it again
-is harmless.
+`flows.sendVerification(user)` mails a signed link to `/auth/verify-email/{id}`,
+unless the user is already verified; it returns whether it sent one. Send it
+after sign-up. The link is a [signed URL](27b-signed-urls.md), so it needs
+`useSignedUrls` (or `useCsrf`, whose secret signs links by default), and it
+lasts `verifyTtl` seconds (24 hours). It also carries a keyed hash of the
+address, so a link stops working when the user changes their address. Opening
+the link calls `markVerified`; opening it again is harmless.
 
 `@RequiresVerified` on a route or controller implies `@Auth`: a signed-out
 request gets 401 and a signed-in, unverified user gets 403. It needs
@@ -395,20 +409,25 @@ request gets 401 and a signed-in, unverified user gets 403. It needs
 
 `flows.requestPasswordReset(email)` returns at once and does its work in the
 background, so the response takes the same time whether or not the address
-belongs to an account. For an unknown address nothing happens. For an account,
-it replaces any earlier reset token and mails a signed link to
-`/auth/password/reset` lasting `resetTtl` seconds (one hour). A failure in that
-work is logged at error level as `password reset request failed`.
-`flows.drain()` waits for reset requests still running; shutdown calls it
-before any `onShutdown` hook, so a hook that closes the database or mailer
-runs after the mail is sent, and tests call it before reading the mailer. The token in the
-link is a random selector and validator; only a SHA-256 hash of the validator
-is stored, and it is compared in constant time. `flows.resetPassword(token,
-password)` deletes the token as it is used, so a token works once even under
-concurrent requests, then:
+belongs to an account:
+
+- **Unknown address.** Nothing happens.
+- **An account.** It replaces any earlier reset token and mails a signed link to
+  `/auth/password/reset` lasting `resetTtl` seconds (one hour).
+- **Failures** in that work are logged at error level as
+  `password reset request failed`.
+- **`flows.drain()`** waits for reset requests still running. Shutdown calls it
+  before any `onShutdown` hook, so a hook that closes the database or mailer
+  runs after the mail is sent, and tests call it before reading the mailer.
+
+The token in the link is a random selector and validator; only a SHA-256 hash of
+the validator is stored, and it is compared in constant time.
+`flows.resetPassword(token, password)` deletes the token as it is used, so a
+token works once even under concurrent requests, then:
 
 - stores `crypt.passwordHash(password)` through the provider;
-- ends every session of the user on every device and revokes their remember-me tokens;
+- ends every session of the user on every device and revokes their remember-me
+  tokens;
 - clears the account's sign-in and two-factor lockouts.
 
 The reset request needs a mailer and fails loudly without one, for every
@@ -417,14 +436,16 @@ delivery is logged without the link and the response stays the same. When the
 app uses [background jobs](18-background-jobs.md), mail goes through the queue,
 and the queued payload contains the link until the job completes.
 
-`flows.changePassword(user, current, password, clientIp = "")` is the
-signed-in variant; it returns false for a wrong current password, and while
-the account or the client address is locked out. A wrong current password
-counts toward the [lockout](#lockout) like a failed sign-in, and a right one
-clears the account counter. `POST /auth/password/change` passes the client
-address and answers 429 with `Retry-After` while locked out. Both throw `ValueError` for a
-password shorter than `passwordMinLength`; `flows.passwordProblem(password)`
-returns that message, or null, for form validation.
+`flows.changePassword(user, current, password, clientIp = "")` is the signed-in
+variant. It returns false for a wrong current password, and while the account or
+the client address is locked out. A wrong current password counts toward the
+[lockout](#lockout) like a failed sign-in, and a right one clears the account
+counter. `POST /auth/password/change` passes the client address and answers 429
+with `Retry-After` while locked out.
+
+Both `resetPassword` and `changePassword` throw `ValueError` for a password
+shorter than `passwordMinLength`; `flows.passwordProblem(password)` returns that
+message, or null, for form validation.
 
 ## Sessions and remember-me
 
@@ -456,12 +477,13 @@ device.
 
 ## Two-factor authentication
 
-Enrolment is two steps. `flows.beginTotpEnrollment(user)` returns `secret` (base32)
-and `uri`, an `otpauth://totp/` URI to show as a QR code. The secret is stored
-encrypted with AES-GCM under a key derived from `opts.secret`. The user confirms
-with a first code: `flows.confirmTotpEnrollment(user, code, clientIp = "")`
-returns ten recovery codes such as `k3vqa-7xh2m`, or null for a wrong code. Show the codes
-once; only keyed HMAC-SHA256 hashes are stored.
+Enrolment is two steps. `flows.beginTotpEnrollment(user)` returns `secret`
+(base32) and `uri`, an `otpauth://totp/` URI to show as a QR code. The secret is
+stored encrypted with AES-GCM under a key derived from `opts.secret`. The user
+confirms with a first code:
+`flows.confirmTotpEnrollment(user, code, clientIp = "")` returns ten recovery
+codes such as `k3vqa-7xh2m`, or null for a wrong code. Show the codes once; only
+keyed HMAC-SHA256 hashes are stored.
 
 After the password, an enrolled user is not signed in. Sign-in stores a pending
 state in the session (for `pendingTtl` seconds, five minutes) and answers
@@ -473,15 +495,18 @@ and the hyphen.
 
 Wrong codes count towards the same lockout policy as passwords: per user
 (`lockoutMaxFailures`) and per client address (`ipMaxFailures`, shared with
-sign-in). That holds for sign-in with a code or a recovery code, for
-confirming enrolment, for replacing recovery codes and for turning two-factor
-off; `flows.verifySecondFactor`, `confirmTotpEnrollment`,
-`regenerateRecoveryCodes` and `disableTwoFactor` take an optional `clientIp`
-last argument for the address count, which the routes pass. While locked out
-these return false or null even for a right code, and the routes answer 429
-with `Retry-After`. A right code clears the user's counter.
-`flows.twoFactorLockRemaining(user, clientIp = "")` and
-`flows.signInLockRemaining(user, clientIp = "")` give the seconds left.
+sign-in).
+
+- **Where it applies.** Sign-in with a code or a recovery code, confirming
+  enrolment, replacing recovery codes and turning two-factor off.
+- **In code.** `flows.verifySecondFactor`, `confirmTotpEnrollment`,
+  `regenerateRecoveryCodes` and `disableTwoFactor` take an optional `clientIp`
+  last argument for the address count, which the routes pass.
+- **While locked out,** these return false or null even for a right code, and
+  the routes answer 429 with `Retry-After`. A right code clears the user's
+  counter.
+- **Time left.** `flows.twoFactorLockRemaining(user, clientIp = "")` and
+  `flows.signInLockRemaining(user, clientIp = "")` give the seconds left.
 
 Authenticator apps expect HMAC-SHA1, six digits and 30 seconds, which are the
 `totpAlgorithm`, `totpDigits` and `totpPeriod` defaults. `"SHA256"` and
@@ -516,9 +541,9 @@ The first line is the RFC 6238 SHA-1 test vector.
 `two_factor`, `invalid` or `locked` (with `retryAfter` seconds). It counts
 failures under two keys:
 
-- the address, whether or not an account uses it, so lockout does not reveal accounts:
-  `lockoutMaxFailures` failures (5) within `lockoutWindow` seconds (900) lock it
-  for `lockoutSeconds` (900);
+- the address, whether or not an account uses it, so lockout does not reveal
+  accounts: `lockoutMaxFailures` failures (5) within `lockoutWindow` seconds
+  (900) lock it for `lockoutSeconds` (900);
 - the client address from `request.clientIp()` (see trusted proxies in
   [deployment](37-deployment.md)): `ipMaxFailures` failures (20) in the same
   window lock it for the same time. An IPv4 address counts on its own; an
@@ -665,15 +690,15 @@ Without an `auth` section the flows authenticate on their own: `@Auth`,
 handlers cannot receive the user as a typed parameter until `auth` names its
 class. The `auth_flows` section applies before the `auth` section at startup.
 
-A `gebweb.authFlows(app, provider, opts)` call ignores the whole section:
-the flows use only `opts`, and the section mounts no routes. A bare
+A `gebweb.authFlows(app, provider, opts)` call ignores the whole section: the
+flows use only `opts`, and the section mounts no routes. A bare
 `gebweb.authFlows(app)` reads the section. A `gebweb.useAuthFlows(app, opts)`
 call replaces the section's routes. See
-[Hook sections](29-services-yaml.md#hook-sections).
+[Hook sections](29b-configuration-sections.md#hook-sections).
 
 | Option | Default | Meaning |
 |--------|---------|---------|
-| `connection` | the default connection | The `db.Connection`, or the name of a connection declared in the [database section](29-services-yaml.md#databases), holding the flow tables. An unknown name or a missing default fails startup. |
+| `connection` | the default connection | The `db.Connection`, or the name of a connection declared in the [database section](29b-configuration-sections.md#databases), holding the flow tables. An unknown name or a missing default fails startup. |
 | `secret` | the CSRF secret | At least 32 characters, with at least 8 different characters, or `ValueError`; derives the sealing and hashing keys. |
 | `clock` | system time | A callable returning Unix seconds; inject one in tests. |
 | `issuer` | the app title | The issuer shown in authenticator apps. |
@@ -696,9 +721,10 @@ An unknown option is an error. A mail template receives `url` and `email`, plus
 
 Inject a clock to test expiry, lockout and TOTP steps without waiting, and use
 `gebweb.memoryMailer()` to read the links that would be mailed. Run the tests
-with an in-memory SQLite database on both runtimes. `TestClient` does not keep
-cookies, so carry `geb_sid`, `geb_remember` and `geb_csrf` between requests
-yourself; see [testing](14-testing.md).
+with an in-memory SQLite database on both runtimes. By default
+`TestClient` does not keep cookies. Pass `{"cookieJar": true}`, or carry
+`geb_sid`, `geb_remember` and `geb_csrf` between requests yourself; see
+[testing](14-testing.md#browser-flows-with-cookies-and-redirects).
 
 ## Reference
 

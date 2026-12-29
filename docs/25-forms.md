@@ -2,10 +2,22 @@
 
 <!-- doctest:strict -->
 
-Typed body parameters use the same validation pipeline for browser forms and
-JSON requests. When an `@Assert` rule fails, HTML clients with a session store
-get a 303 redirect with submitted fields and errors saved for the next view.
-JSON clients get a 422 Problem Details response without that session write.
+When a visitor submits a form with a mistake in it, they expect to see the form
+again with their text still filled in and a message beside the wrong field.
+Gebweb does this for HTML forms: when an `@Assert` rule fails, it saves the
+submitted fields and the errors in the session, redirects back with a 303, and
+gives both to the template. The same route still answers JSON clients with a 422
+Problem Details response, without that session write.
+
+| You want to | See |
+|---|---|
+| Build a form that redisplays input and errors | [A complete form round trip](#a-complete-form-round-trip) |
+| Know who gets a redirect and who gets a 422 | [Validation and response selection](#validation-and-response-selection) |
+| Show old values in the template | [Old input, errors and templates](#old-input-errors-and-templates) |
+| Report a rule your handler checks | [Business-rule errors and flash composition](#business-rule-errors-and-flash-composition) |
+| Accept files | [Multipart forms](#multipart-forms) |
+| Save input and errors yourself | [Manual helpers and scope](#manual-helpers-and-scope) |
+| Write the validation rules | [Validation](05-validation.md) |
 
 ## A complete form round trip
 
@@ -101,7 +113,7 @@ export func build(): gebweb.GebwebApp {
 ```
 
 In deployment, use an application-owned persistent session directory and set
-`CSRF_SECRET`; the fallback secret is only for these tests. See
+a real `CSRF_SECRET`; the value in `.env` above is only for these tests. See
 [Session stores](24a-session-stores.md#choosing-the-store-in-configuration) for
 the session cookie policy and [CSRF](23-csrf.md) for token configuration.
 
@@ -113,8 +125,9 @@ when a test only needs the final page. See [Testing](14-testing.md).
 Submitted values are kept only for a visitor who already has a session (with
 data in it), such as a signed-in user, so an anonymous request cannot make the
 server store an arbitrary body. The test stands in for a sign-in by saving a
-session through the app's store (`gebweb.sessionStore(app)`), then loads the form to obtain its CSRF
-cookie, submits invalid data and follows the redirect with the updated cookies:
+session through the app's store (`gebweb.sessionStore(app)`), then loads the
+form to obtain its CSRF cookie, submits invalid data and follows the redirect
+with the updated cookies:
 
 <!-- doctest:run -->
 ```gb
@@ -211,7 +224,8 @@ turn every failed request into a redirect.
 | HTML preferred, no session configured | Normal 422 Problem Details. |
 | JSON preferred, no Accept header or no HTML media type | Normal 422 Problem Details; no automatic form-state save. |
 
-When the request body is JSON that is malformed or over `maxBodyValues`, the redirect saves only the errors and clears any earlier old input.
+When the request body is JSON that is malformed or over `maxBodyValues`, the
+redirect saves only the errors and clears any earlier old input.
 
 The current Accept check searches for the literal `text/html` and
 `application/json` strings. HTML wins when it appears before JSON, or when HTML

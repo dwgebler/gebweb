@@ -2,10 +2,24 @@
 
 <!-- doctest:strict -->
 
-Gebweb builds an OpenAPI 3.1 document from registered routes, handler types and
-metadata. Use it to inspect an API in SwaggerUI, generate a client, or check
-that a response change has not silently changed the public contract. The JSON
-is served at `/openapi.json`; the interactive page is at `/docs` when enabled.
+OpenAPI is a standard way to describe an HTTP API as a JSON document. Gebweb
+builds an OpenAPI 3.1 document from your routes, handler types and decorators,
+so you do not write it by hand. Use it to try an API in the browser with
+SwaggerUI, generate a client, or check that a response change has not silently
+changed the public contract. The JSON is served at `/openapi.json`; the
+interactive page is at `/docs` when enabled.
+
+| You want to | See |
+|---|---|
+| Get a document from your handlers | [Start with typed handlers](#start-with-typed-handlers) |
+| Set the title, version and description | [Customising the spec](#customising-the-spec) |
+| Describe one operation | [Operation-level metadata](#operation-level-metadata) |
+| Know which schema a type produces | [Schema inference](#schema-inference) |
+| Declare error responses | [Documenting error responses](#documenting-error-responses) |
+| Turn `/docs` on or off | [Choosing which routes to mount](#choosing-which-routes-to-mount) |
+| Protect the docs | [Hiding the docs in production](#hiding-the-docs-in-production) |
+| Describe API keys or tokens | [Security schemes](#security-schemes) |
+| Write the document to a file | [Spec access from code](#spec-access-from-code), [`gebweb openapi`](15-cli.md#gebweb-openapi) |
 
 ## Start with typed handlers
 
@@ -165,8 +179,9 @@ constraint in the spec; see [Validation](05-validation.md).
 
 A `void` handler infers a 204 response. Other handlers infer 200; a typed class
 or primitive return documents its body, while `gebweb.Response` (or any other
-built-in class), `any` and dict returns leave the body schema unspecified. Use `@ApiResponse` when returning a
-response object with a known body, as the 201 example above does.
+built-in class), `any` and dict returns leave the body schema unspecified. Use
+`@ApiResponse` when returning a response object with a known body, as the 201
+example above does.
 
 Without `schema`, an annotation changes the description and preserves an
 inferred body schema at that status. An explicit class replaces that status's
@@ -203,16 +218,19 @@ Options belong to `gebweb.app(controllers, opts)`, not to `setInfo`:
 | `openapi` | `bool` | `docs`, then environment policy | Whether `/openapi.json` is mounted. |
 | `swaggerUi` | `bool` | `docs`, then environment policy | Whether `/docs` is mounted; always disabled when OpenAPI is disabled. |
 
-An explicit option wins over `docs`, which wins over the environment default.
-`GEBWEB_DOCS=off`, `false`, `no` or `0` disables the routes; another nonempty
-value enables them. Without that override, the routes are mounted only when
-`GEBWEB_ENV` is explicitly `dev` (or `development`) or `test`. An unset
-`GEBWEB_ENV`, which the configuration treats as production, does not mount
-them, nor does `prod` or any other value; pass `{"docs": true}` to mount them
-anyway. `gebweb dev` sets `GEBWEB_ENV=dev` for the app unless it is already
-set, so the routes are mounted in the local loop
-([CLI](15-cli.md#gebweb-dev)). An enabled spec is public unless protected with
-a docs guard.
+An explicit option wins over `docs`, which wins over the environment default:
+
+- **`GEBWEB_DOCS`** set to `off`, `false`, `no` or `0` disables the routes;
+  another nonempty value enables them.
+- **`GEBWEB_ENV`** decides without that override. The routes are mounted only
+  when it is explicitly `dev` (or `development`) or `test`. An unset
+  `GEBWEB_ENV`, which the configuration treats as production, does not mount
+  them, nor does `prod` or any other value; pass `{"docs": true}` to mount them
+  anyway.
+- **`gebweb dev`** sets `GEBWEB_ENV=dev` for the app unless it is already set,
+  so the routes are mounted in the local loop ([CLI](15-cli.md#gebweb-dev)).
+
+An enabled spec is public unless protected with a docs guard.
 
 <!-- doctest:run -->
 ```gb
@@ -322,11 +340,11 @@ a response dict to deny access, like a `DocsGuard`'s `deny`.
 
 ### SwaggerUI with CSRF protection
 
-With CSRF protection on (a `csrf` section), a successful
-`/docs` request issues the CSRF cookie and embeds its token in the page's
-request interceptor. SwaggerUI sends
-`X-CSRF-Token` on "Try it out" requests; it does not need to read the HttpOnly
-cookie in JavaScript. A rejected docs guard does not issue the token.
+With CSRF protection on (a `csrf` section), a successful `/docs` request issues
+the CSRF cookie and embeds its token in the page's request interceptor.
+SwaggerUI sends `X-CSRF-Token` on "Try it out" requests; it does not need to
+read the HttpOnly cookie in JavaScript. A rejected docs guard does not issue the
+token.
 
 The in-process client does not keep a browser cookie jar, so this test sends
 both the cookie and header explicitly:
@@ -465,16 +483,17 @@ marks gated operations with `x-authentication-required` instead.
 ### Configuration
 
 The `securitySchemes` section of `config/services.yaml` maps scheme names to
-their definitions, as `useSecurityScheme` takes them; `default: true` marks
-the default scheme, and more than one default fails when the file loads. The
-schemes are checked when the file loads and registered on the
-authenticator at startup, so the section needs an authenticator from the
-`auth` section or code. In code, `useSecurityScheme(app, name, definition,
-setAsDefault)` registers one scheme and replaces the whole section. See [Hook sections](29-services-yaml.md#hook-sections).
+their definitions, as `useSecurityScheme` takes them; `default: true` marks the
+default scheme, and more than one default fails when the file loads. The schemes
+are checked when the file loads and registered on the authenticator at startup,
+so the section needs an authenticator from the `auth` section or code. In code,
+`useSecurityScheme(app, name, definition, setAsDefault)` registers one scheme
+and replaces the whole section. See
+[Hook sections](29b-configuration-sections.md#hook-sections).
 
 Role, permission and policy gates mark an operation as requiring authentication;
-the required roles are not expressed as bearer scopes. The injected user is
-not documented as a client-supplied parameter. For the full authentication
+the required roles are not expressed as bearer scopes. The injected user is not
+documented as a client-supplied parameter. For the full authentication
 contracts, see [Authentication](40-authentication.md) and
 [Auth and permissions](08-auth.md).
 
@@ -514,15 +533,23 @@ command line, as JSON or YAML.
 
 ## Serialization contracts
 
-Declared field aliases and class naming strategies appear in schema property
-names. An explicit `@WriteGroups` context produces a request schema containing
-only permitted tagged fields; a handler's output `@Groups` produces a separate
-response view for its success responses. `@ApiResponse` schemas for error
-statuses, such as `errors.Problem`, stay ungrouped because error bodies are not
-filtered. Method write contexts override controller defaults. Nested and inherited fields
-follow the same contract. Resource read/write contexts are also represented,
-and resource PATCH request fields are optional. The full component schema
-named after a class that tags any field with `@Groups` leaves out its fields
-without `@Groups`, as every group view does. A handler without `@Groups` that
-returns such a class still sends those fields, so give it a group set. See
-[Serialization groups](07-serialization-groups.md) for a complete example.
+[Serialization groups](07-serialization-groups.md) choose which fields a handler
+sends or accepts. The document follows them:
+
+- **Names.** Declared field aliases and class naming strategies appear in schema
+  property names.
+- **Requests.** An explicit `@WriteGroups` context produces a request schema
+  containing only permitted tagged fields. Method write contexts override
+  controller defaults.
+- **Responses.** A handler's output `@Groups` produces a separate response view
+  for its success responses. `@ApiResponse` schemas for error statuses, such as
+  `errors.Problem`, stay ungrouped because error bodies are not filtered.
+- **Nested and inherited fields** follow the same contract.
+- **Resources.** Resource read/write contexts are also represented, and resource
+  PATCH request fields are optional.
+- **Untagged fields.** The full component schema named after a class that tags
+  any field with `@Groups` leaves out its fields without `@Groups`, as every
+  group view does. A handler without `@Groups` that returns such a class still
+  sends those fields, so give it a group set.
+
+See [Serialization groups](07-serialization-groups.md) for a complete example.

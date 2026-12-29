@@ -135,7 +135,7 @@ independently of outstanding links. With neither keys nor CSRF configured,
 `signedUrl` raises an error.
 
 Keep keys with your other secrets, in the environment or as a `%secret(...)%`
-marker (see [Configuration](29-services-yaml.md#secrets)).
+marker (see [Configuration](29a-secrets.md#secrets)).
 
 ### Rotating keys
 

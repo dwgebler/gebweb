@@ -17,6 +17,12 @@ Requires Geblang 1.55.2 or later.
 
 ### Changed
 
+- The longest chapters of the manual are split into shorter pages, for example
+  [Creating a project](docs/15a-new-projects.md),
+  [Secrets](docs/29a-secrets.md) and
+  [Tuning the WAF](docs/27e-waf-tuning.md). Longer pages open with a table of
+  what you might want to do and where to find it. Old addresses in the online
+  manual still work.
 - The `loginPath` redirect has a query string, so a test that compares its
   `Location` with the bare path needs updating. This includes `AccountsTest` in
   projects that `gebweb new` created with accounts, which should expect
@@ -142,7 +148,7 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
   `log` mode too: `"ban": {"burst": {}}` bans after 20 traversal, null byte or
   control character matches in a minute, for 15 minutes, then an hour, then a
   day. It is off by default
-  ([Burst bans](docs/27a-waf.md#burst-bans)).
+  ([Burst bans](docs/27d-bans-abuse-guard.md#burst-bans)).
 - Per-route security policies: `routes` in the `security` section maps path
   prefixes, and `@Security({...})` on a controller or handler takes the
   section's keys. Each merges over the app-wide settings, `false` (`null` in
@@ -181,7 +187,7 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
 - `gebweb.useLogger` also takes an object implementing `log.LogInterface`. Its
   `flush()`, if it has one, runs after the last shutdown message and from
   `gebweb.flushLogger`, so a logger that queues entries loses none at exit
-  ([Logging](docs/37-deployment.md#logging)).
+  ([Logging](docs/37a-logging.md)).
 - `request.rejection()` says why a request was refused: a `gebweb.Rejection`
   with a stable `source` and `code`, recorded by CSRF protection, the WAF,
   the abuse guard, rate limits, body limits, authentication gates, signed
@@ -198,7 +204,7 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
 - The abuse guard counts every `..` path segment the WAF reports. A path that
   ended in `/..`, or was encoded more than once, was missed, and so was any
   traversal sent with the `Sec-Fetch-*` headers of an embedded image
-  ([The abuse guard](docs/27a-waf.md#the-abuse-guard)).
+  ([The abuse guard](docs/27d-bans-abuse-guard.md#the-abuse-guard)).
 - `@Transactional` requests that arrive together on a small connection pool wait
   for each other. Some failed with `would wait forever` and a 500.
 - An `async` function works wherever Gebweb calls application code: controller
@@ -254,7 +260,7 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
 - `gebweb.serveHandler` emits `app.start` and starts the in-process job
   worker, as `gebweb.listen` does; a failing startup or `app.start` listener
   now stops `geblang serve` with status 1 instead of serving requests
-  ([Serving with `geblang serve`](docs/37-deployment.md#serving-with-geblang-serve)).
+  ([Serving with `geblang serve`](docs/37b-geblang-serve.md)).
 - `gebweb build` keeps character references to `{`, `}`, `%` and `#` (such
   as `&#123;`) as written when it minifies templates, so escaped view syntax
   is shown as text instead of failing to render with a 500
@@ -290,7 +296,7 @@ earlier Gebweb versions run `@Policy` methods on a copy of the policy object.
 - The WAF scans the form fields, file names and content types of an upload over
   `maxScanBytes`; only the files' contents pass unscanned. When that text alone
   is over the limit and the route binds the fields, the upload gets 403
-  ([Large bodies](docs/27a-waf.md#large-bodies)).
+  ([Large bodies](docs/27e-waf-tuning.md#large-bodies)).
 - `SqlRepository` stores a set field as a JSON array and reads it back; it
   wrote text that could not be read. `gebweb migrate diff` gives such a column
   `'[]'` as its default when it adds one.

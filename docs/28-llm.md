@@ -2,11 +2,23 @@
 
 <!-- doctest:strict -->
 
-The `llm` section of `config/services.yaml` builds a stdlib `llm.Client` and
-registers it for constructor injection. Services depend on that interface,
-so application tests can supply a deterministic implementation without API
-keys or provider traffic. Provider selection does not make every operation or
-model interchangeable; the supported combinations are listed below.
+Use this when your app calls a large language model (LLM), for example to
+summarise text, answer a question or create embeddings. The `llm` section of
+`config/services.yaml` names a provider (OpenAI, Anthropic or Amazon Bedrock)
+and its key, and your services receive an `llm.Client` through their
+constructor. Tests replace that client with a fixed one, so they need no API key
+and send no traffic. Providers differ in what they support; the combinations are
+listed under [Client operations](#client-operations).
+
+| You want to | See |
+|---|---|
+| Configure a provider | [Wiring](#wiring) |
+| Call a model from a service | [Using the client in handlers](#using-the-client-in-handlers) |
+| Test without a key | [Test without credentials](#test-without-credentials) |
+| See the options of each provider | [Picking a provider](#picking-a-provider) |
+| Chat, stream, embed or work with images | [Client operations](#client-operations) |
+| Handle timeouts and provider failures | [Errors](#errors) |
+| Offer your app's functions to an AI assistant | [MCP](28a-mcp.md) |
 
 ## Wiring
 
@@ -52,7 +64,7 @@ true
 ```
 
 `gebweb.llm(app)` returns the client, applying the section on first use. See
-[Configuration](29-services-yaml.md#mail-storage-cache-and-idempotency).
+[Configuration](29c-backend-sections.md#mail-storage-cache-and-idempotency).
 
 ## Using the client in handlers
 
@@ -310,12 +322,15 @@ supports that model.
 | `generateImage(prompt, opts)` | Returns `images` (dictionaries with `bytes` and `format`) and `model`; provider-specific options differ. |
 | `chatStream(messages, opts, callback)` | Calls the callback with incremental text and returns the assembled chat-shaped result. |
 
-The streaming callback is not automatically an HTTP stream to your browser.
-Adapt it deliberately to your response protocol. Streaming is not covered by
-the client's non-streaming `timeoutMs` deadline; do not assume a total stream
-deadline or request-disconnect cancellation. Tool calls are returned as data:
-the framework does not execute them. Validate names/arguments and apply the
-caller's authorization before invoking any application capability.
+Two things to handle yourself:
+
+- **Streaming.** The callback is not automatically an HTTP stream to your
+  browser; adapt it deliberately to your response protocol. Streaming is not
+  covered by the client's non-streaming `timeoutMs` deadline, so do not assume a
+  total stream deadline or request-disconnect cancellation.
+- **Tool calls** are returned as data: the framework does not execute them.
+  Validate names and arguments and apply the caller's authorization before
+  invoking any application capability.
 
 ## Errors
 

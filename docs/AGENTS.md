@@ -224,7 +224,8 @@ then the legacy `config/secrets.enc`; never give a secret a `:-` default or a
 literal value in `config/`. In a built binary each config file falls back to
 the embedded copy when the working directory lacks it; `gebweb build` embeds
 `config/` without key files or the legacy vault. See
-[configuration](29-services-yaml.md).
+[configuration](29-services-yaml.md), [secrets](29a-secrets.md) and the
+[section list](29b-configuration-sections.md).
 
 ## Auth
 
@@ -242,7 +243,7 @@ accounts or provide revocation. Do not pass client claims directly to it.
 `@Auth`, `@RequiresRole`, `@RequiresPermission` and `@Can` gate routes. User
 injection uses the registered type identity, including imported aliases.
 Session auth needs cookie policy and a `csrf` section for browser writes. See
-[auth APIs](08-auth.md), [the login application](40-authentication.md) and
+[auth APIs](08-auth.md), [policies](08a-authorization-policies.md), [the login application](40-authentication.md) and
 [OIDC](33-oidc.md). The `session` section picks the store (file, Redis,
 database, memory or encrypted cookie); see
 [session stores](24a-session-stores.md).
@@ -263,7 +264,8 @@ gates on a verified address. See [account flows](40a-account-flows.md).
 response hooks, which run in reverse order. Keep streamed/upgraded responses
 intact when changing headers. Per-route/controller `@RateLimit`, `@Cors` and
 `@MaxBody` configure their documented policies. Limiters group IPv6 clients by
-/64. See [middleware](09-middleware.md).
+/64. See [middleware](09-middleware.md) and
+[built-in middleware](09a-built-in-middleware.md).
 
 Use [security](27-security.md) as the security overview. The `security` section
 configures browser headers and CSP nonces; the separate [WAF](27a-waf.md) covers inspection,
@@ -287,7 +289,7 @@ handler classes with `@Tag("job.handler")`; `@Job("name")` marks methods.
 Throw to retry, configure queue limits/backoff, and make external effects
 idempotent. Workers need the same bootstrap/configuration as producers. Use
 `runWorker(app, {"drainOnce": true})` for deterministic drains in tests.
-See [jobs](18-background-jobs.md) and [webhooks](34-webhooks.md).
+See [jobs](18-background-jobs.md), [schedules](18b-scheduled-tasks.md) and [webhooks](34-webhooks.md).
 
 ## Events
 
@@ -440,7 +442,7 @@ and 130 on a second signal. Keep a timeout budget for cleanup.
 Framework logs use the app logger; the `logger` section (or
 `GEBWEB_LOG_FORMAT=json`) sets level and format, its `sinks` choose destinations (stdout, stderr, file, syslog, database, s3, cloudwatch), and `useLogger` supplies a `log` handle, or a `log.LogInterface` object whose `flush()` runs last at shutdown, in code. Development requests are logged by default
 unless request logging middleware is already installed.
-See [deployment](37-deployment.md) and [health/ops](32-health-checks.md).
+See [logging](37a-logging.md), [deployment](37-deployment.md) and [health/ops](32-health-checks.md).
 
 ## Lifecycle hooks
 

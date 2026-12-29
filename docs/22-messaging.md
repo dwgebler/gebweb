@@ -2,10 +2,24 @@
 
 <!-- doctest:strict -->
 
-Messaging connects named broker handles to `@OnMessage` methods. Use it when
-work arrives through RabbitMQ, STOMP, SQS, Kafka or another service's broker.
-The framework dispatches each delivery to its registered handlers and
-supervises the selected consumer tasks; the backend owns the broker protocol.
+A message broker, such as RabbitMQ or Kafka, passes messages between programs,
+so one service can hand work to another without calling it directly. Gebweb
+connects your app to a broker's queue or topic: a method marked `@OnMessage`
+runs for each message that arrives, and `gebweb.publishMessage` sends one. Use
+this when work arrives from other services through RabbitMQ, STOMP, SQS, Kafka
+or another broker. For work your own app queues for itself,
+[background jobs](18-background-jobs.md) need only a database.
+
+| You want to | See |
+|---|---|
+| Receive messages from a broker | [Connect a broker and declare a handler](#connect-a-broker-and-declare-a-handler) |
+| Try or test a handler without a broker | [A runnable consumer without a broker](#a-runnable-consumer-without-a-broker) |
+| Configure RabbitMQ, STOMP, Kafka, SQS or SNS | [Handles, queues and topics](#handles-queues-and-topics) |
+| Send a message | [Publishing](#publishing) |
+| Know what happens when a handler fails | [Handler dispatch and acknowledgement](#handler-dispatch-and-acknowledgement) |
+| Run the consumer as its own process | [Running a module worker](#running-a-module-worker) |
+| Set retries, reconnects or the shutdown deadline | [Supervision and worker options](#supervision-and-worker-options) |
+| Choose between messages, jobs and events | [Inspection and choosing an abstraction](#inspection-and-choosing-an-abstraction) |
 
 ## Connect a broker and declare a handler
 
@@ -54,12 +68,15 @@ messaging:
     queue: orders
 ```
 
-The handle opens when the app starts and closes at shutdown, and
-`MESSAGING_ORDERS_URL` overrides its URL; [Handles, queues and
-topics](#handles-queues-and-topics) lists the keys. Then start a dedicated worker with `gebweb.runMessageWorker(app)`, or the
+A handle is your app's named connection to one queue or topic. It opens when the
+app starts and closes at shutdown, and `MESSAGING_ORDERS_URL` overrides its URL;
+[Handles, queues and topics](#handles-queues-and-topics) lists the keys.
+
+Then start a dedicated worker with `gebweb.runMessageWorker(app)`, or the
 [CLI worker command](15-cli.md). The worker prepares discovery, consumes
-messages, acknowledges successful handling and closes its selected handles
-when it stops. Keep business effects idempotent because deliveries may repeat.
+messages, acknowledges successful handling and closes its selected handles when
+it stops. Keep business effects idempotent (safe to repeat), because deliveries
+may repeat.
 
 Keep broker credentials in the environment or the secrets vault. Configure a managed
 consumer and a shutdown deadline for a long-running deployment; the later
@@ -181,7 +198,7 @@ The `messaging` section declares the handles: each entry takes a URL
 (`amqp://`, `amqps://`, `stomp://`, `stomp+ssl://`, `kafka://`) or a `driver`
 with its keys, and `kind: topic` makes it a topic. `MESSAGING_<NAME>_URL`
 overrides a handle's URL. See
-[Configuration](29-services-yaml.md#message-broker-handles).
+[Configuration](29c-backend-sections.md#message-broker-handles).
 
 In code, for handles a section cannot describe such as the fixture above:
 
@@ -229,11 +246,11 @@ The handle requires a running RabbitMQ service when the app starts. Provision
 credentials, broker permissions and the intended queue/exchange topology for
 your environment. Do not put real connection secrets in source examples.
 
-An SNS `topic` name alone is not sufficient: the factory requires
-`topicArn`, `region`, `accessKey` and `secretKey` (plus `sessionToken` for
-temporary credentials). A topic handle without a
-`queueUrl` can publish but cannot subscribe. Provision the SNS-to-SQS
-subscription separately; creating a handle does not create that subscription.
+An SNS `topic` name alone is not sufficient: the factory requires `topicArn`,
+`region`, `accessKey` and `secretKey` (plus `sessionToken` for temporary
+credentials). A topic handle without a `queueUrl` can publish but cannot
+subscribe. Provision the SNS-to-SQS subscription separately; creating a handle
+does not create that subscription.
 
 ## Publishing
 

@@ -2,11 +2,24 @@
 
 <!-- doctest:strict -->
 
-`gebweb.TestClient` sends requests through the app's router in the current
-process. It exercises binding, dependency injection, validation, auth,
-middleware and response formatting without opening a socket. Use your real
-app factory and controllers in application tests; replace only the external
-collaborators that the test is not meant to exercise.
+`gebweb.TestClient` lets a test send requests to your app without starting a
+server. Each request goes through the real router in the current process, so it
+exercises binding, dependency injection, validation, auth, middleware and
+response formatting without opening a socket. Use your real app factory and
+controllers in application tests; replace only the external collaborators that
+the test is not meant to exercise.
+
+| You want to | See |
+|---|---|
+| Write a first test | [A first route test](#a-first-route-test) |
+| Send bodies, headers or another client address | [Request methods and bodies](#request-methods-and-bodies) |
+| Swap a service for a fake | [Replacing collaborators](#replacing-collaborators) |
+| Check errors and response fields | [Errors, response shapes and redirects](#errors-response-shapes-and-redirects) |
+| Check responses against the API document | [Contract tests against OpenAPI](#contract-tests-against-openapi) |
+| Test a form or a signed-in browser | [Browser flows with cookies and redirects](#browser-flows-with-cookies-and-redirects) |
+| Test an upload | [Multipart and binary bodies](#multipart-and-binary-bodies) |
+| Use a real database | [A database for each test](#a-database-for-each-test) |
+| Know what this client cannot test | [What needs a real server](#what-needs-a-real-server) |
 
 ## A first route test
 
@@ -234,8 +247,9 @@ Ada
 For a class-typed dependency, use
 `gebweb.registerInstance(app, DependencyClass, fakeInstance)` instead. Import
 and export the actual classes used by the app; a same-named class from another
-module is a different type. See [Dependency injection](06a-dependency-injection.md)
-for qualified interface names and scope rules.
+module is a different type. See
+[Dependency injection](06a-dependency-injection.md) for qualified interface
+names and scope rules.
 
 Assert on behavior, such as the response or stored record, rather than a
 fake's invocation count. A service fake isolates an unavailable external
@@ -450,20 +464,24 @@ io.println(client.cookie("theme"));
 dark
 ```
 
-`cookieJar` accepts `true` for a private jar or an existing
-`http.newCookieJar()` to share one. `baseUrl` defaults to
-`http://localhost/`; choose HTTPS when testing Secure cookies.
-`client.cookie(name, path = "/")` reads a cookie matching that URL.
-`client.cookieJar()` returns the native jar, creating one when needed.
-`client.form(path, fields, headers = {})` sends URL-encoded fields; supply
-CSRF tokens deliberately, rather than bypassing protection.
+- **`cookieJar`** accepts `true` for a private jar or an existing
+  `http.newCookieJar()` to share one.
+- **`baseUrl`** defaults to `http://localhost/`; choose HTTPS when testing
+  Secure cookies.
+- **`client.cookie(name, path = "/")`** reads a cookie matching that URL.
+- **`client.cookieJar()`** returns the native jar, creating one when needed.
+- **`client.form(path, fields, headers = {})`** sends URL-encoded fields; supply
+  CSRF tokens deliberately, rather than bypassing protection.
 
 `followRedirects` follows same-origin 301/302/303/307/308 responses, up to
-`maxRedirects` (default 10). A POST becomes GET for 301/302; 303 becomes GET
-except for HEAD. 307/308 preserve method and body. External redirects are
-returned without dispatching another application, and direct foreign-origin
-URLs are rejected. This in-process client never makes outbound network calls.
-Schema checking, when enabled, checks intermediate responses too.
+`maxRedirects` (default 10):
+
+- A POST becomes GET for 301/302; 303 becomes GET except for HEAD. 307/308
+  preserve method and body.
+- External redirects are returned without dispatching another application, and
+  direct foreign-origin URLs are rejected. This in-process client never makes
+  outbound network calls.
+- Schema checking, when enabled, checks intermediate responses too.
 
 ## Cookies and headers by hand
 
@@ -696,15 +714,15 @@ for connection examples.
 
 ## Reference
 
-- `gebweb.TestClient(app, opts = {}): TestClient`, where `opts.clientIp` defaults
-  to `127.0.0.1` and `opts.transaction: true` runs the client's requests in a
-  test transaction that `client.rollback()` discards (see
+- `gebweb.TestClient(app, opts = {}): TestClient`, where `opts.clientIp`
+  defaults to `127.0.0.1` and `opts.transaction: true` runs the client's
+  requests in a test transaction that `client.rollback()` discards (see
   [Request transactions](06c-transactions.md#testing-with-rollback)), and
-  `opts.validateSchemas: true` checks every response against the app's
-  OpenAPI document. Build
-  test rows with factories and seeders; see
+  `opts.validateSchemas: true` checks every response against the app's OpenAPI
+  document. Build test rows with factories and seeders; see
   [Factories and seeders](06e-factories-and-seeders.md).
 - Requests: `get`, `post`, `put`, `patch`, `delete`, `request`, `send`, `multipart`.
 - Results: `TestResponse.status`, `headers`, `body`, `json()`, `text()`,
   `header(name)`, `assertStatus(want)`, `assertMatchesSchema()` and `profile()`.
-- Runner: `geblang test tests/`; repeat with `--runtime=evaluator` to run on both runtimes.
+- Runner: `geblang test tests/`; repeat with `--runtime=evaluator` to run on
+  both runtimes.

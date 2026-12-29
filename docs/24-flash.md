@@ -2,14 +2,22 @@
 
 <!-- doctest:strict -->
 
-Flash messages are session-backed notifications for a post-redirect-get flow:
-a handler adds a message to its response, the browser follows the redirect,
-and a request-aware view renders the queued messages. The response then saves
-session state without those messages, so a later request using the updated
-cookie does not show them again.
+A flash message is a notice shown once, on the next page: a form handler saves
+the data, redirects, and the page that follows shows "Saved". Gebweb keeps the
+message in the visitor's session until a page shows it, then removes it, so a
+later request using the updated cookie does not show it again.
 
-They are for notices such as "Saved" or "Please check your input", not durable
-business events or an exactly-once delivery mechanism.
+Use them for notices such as "Saved" or "Please check your input". They are not
+durable business events or an exactly-once delivery mechanism.
+
+| You want to | See |
+|---|---|
+| Show a message after a redirect | [A complete redirect flow](#a-complete-redirect-flow) |
+| Add a message from a controller | [Setup and controller helpers](#setup-and-controller-helpers) |
+| Add one elsewhere, or set cookie attributes | [The facade API and cookie options](#the-facade-api-and-cookie-options) |
+| Know when a message is removed | [Rendering and consumption](#rendering-and-consumption) |
+| Choose where sessions are stored | [Session stores](24a-session-stores.md) |
+| Read messages without a view | [Session backends and lower-level access](#session-backends-and-lower-level-access) |
 
 ## A complete redirect flow
 
@@ -40,12 +48,12 @@ session:
 
 Use a persistent, application-owned directory in deployment. Over HTTPS the
 session cookie the framework writes gets `Secure` automatically; a direct
-`store.save` or `session.regenerate` writes only the options you pass, so
-pass `gebweb.sessionCookieOptions(app, request)` there. When TLS ends at a proxy the app
-does not trust, add `cookie: {secure: true}` to the section; its keys apply to
-every save the framework makes, including the later flash consumption. See
-[Session stores](24a-session-stores.md#choosing-the-store-in-configuration)
-for the other drivers.
+`store.save` or `session.regenerate` writes only the options you pass, so pass
+`gebweb.sessionCookieOptions(app, request)` there. When TLS ends at a proxy the
+app does not trust, add `cookie: {secure: true}` to the section; its keys apply
+to every save the framework makes, including the later flash consumption. See
+[Session stores](24a-session-stores.md#choosing-the-store-in-configuration) for
+the other drivers.
 
 This application acknowledges a submitted name and redirects with two
 notifications. Put it in `src/notice_app.gb`:
@@ -162,8 +170,8 @@ setup calls does not install the response middleware twice.
 For composed authentication with `sessionAuthenticator`, configure the session
 store (the `session` section or `useSession`) when the app also needs flash/form
 view state. Choose one store and cookie identity for the browser flow, set up
-before serving with `gebweb.cli`; see
-[Getting started](01-getting-started.md) and [Authentication](40-authentication.md).
+before serving with `gebweb.cli`; see [Getting started](01-getting-started.md)
+and [Authentication](40-authentication.md).
 
 | Controller helper | Result |
 |-------------------|--------|
@@ -232,24 +240,28 @@ Every session cookie the framework writes (flash, form state, their automatic
 consumption, OIDC sign-in) uses these defaults. The request scheme is the one
 the engine resolved, so behind a proxy listed in `trustedProxies` an
 `X-Forwarded-Proto: https` request gets `Secure`. For a persistent policy, set
-the `session` section's `cookie` mapping; those keys apply to every framework save, and a per-flash
-dictionary applies on top for that save only. In your own handlers, pass
-`gebweb.sessionCookieOptions(app, request)` as the options for the same
-attributes; a store given `{}` writes no `Secure` flag.
+the `session` section's `cookie` mapping; those keys apply to every framework
+save, and a per-flash dictionary applies on top for that save only. In your own
+handlers, pass `gebweb.sessionCookieOptions(app, request)` as the options for
+the same attributes; a store given `{}` writes no `Secure` flag.
 
-Flash and form-state saves keep the session id: the store overwrites the
-record in place and sets the same cookie again, so a request still in flight
-with that cookie (a second tab, a slow XHR) keeps the session and its flashes.
-A new id is issued only when there is no live session yet. The id changes when
-the signed-in identity does: sign in with
-`session.regenerate(store, response, data, gebweb.sessionCookieOptions(app, request), request)`,
-which saves under a new id and deletes the pre-login record, and sign out with
-`store.clear(response, request)`. OIDC sign-in does this for you, and a plain
-save that changes the signed-in user is moved to a new id automatically (see
-[Session stores](24a-session-stores.md#rotation-when-the-signed-in-user-changes)). See
-[Authentication](08-auth.md#browser-sessions-and-csrf). A custom store
-whose `save` takes only `(response, data, options)` still works; it decides
-its own ids.
+Flash and form-state saves keep the session id: the store overwrites the record
+in place and sets the same cookie again, so a request still in flight with that
+cookie (a second tab, a slow XHR) keeps the session and its flashes. A new id is
+issued only when there is no live session yet, or when the signed-in identity
+changes:
+
+- **Sign in** with
+  `session.regenerate(store, response, data, gebweb.sessionCookieOptions(app, request), request)`,
+  which saves under a new id and deletes the pre-login record.
+- **Sign out** with `store.clear(response, request)`.
+- **OIDC sign-in** does this for you, and a plain save that changes the
+  signed-in user is moved to a new id automatically (see
+  [Session stores](24a-session-stores.md#rotation-when-the-signed-in-user-changes)).
+
+See [Authentication](08-auth.md#browser-sessions-and-csrf). A custom store whose
+`save` takes only `(response, data, options)` still works; it decides its own
+ids.
 
 ## Rendering and consumption
 
@@ -305,12 +317,12 @@ For the normal one-shot browser flow, retain the response's latest session cooki
 
 ## Session backends and lower-level access
 
-The store implements `web.session.SessionStore` (`load`, `save`,
-`regenerate` and `clear`); `useSession` rejects a value that does not. The
-`web.session` module provides file, Redis, database, memory and encrypted
-cookie stores, and the `session` section's `driver` chooses one; a custom
-store is code-only, passed to `gebweb.useSession`.
-[Session stores](24a-session-stores.md) compares them.
+The store implements `web.session.SessionStore` (`load`, `save`, `regenerate`
+and `clear`); `useSession` rejects a value that does not. The `web.session`
+module provides file, Redis, database, memory and encrypted cookie stores, and
+the `session` section's `driver` chooses one; a custom store is code-only,
+passed to `gebweb.useSession`. [Session stores](24a-session-stores.md) compares
+them.
 
 | Store factory | Required configuration |
 |---------------|------------------------|

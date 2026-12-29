@@ -633,7 +633,7 @@ key-bob: 404
 
 Answering 404 rather than 403 avoids confirming that the record exists. For
 rules that are more than "the owner may", write an authorization policy; see
-[Authentication](08-auth.md#authorization-policies).
+[Authentication](08a-authorization-policies.md#authorization-policies).
 
 Browser requests carry cookies automatically, so a form or script on another
 site can make a signed-in user's browser send a write request. Turn on CSRF

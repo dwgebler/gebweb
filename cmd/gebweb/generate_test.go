@@ -375,7 +375,7 @@ func TestGenerateHelpListsEveryKind(t *testing.T) {
 
 func TestCLIManualShowsCurrentGeneratorOutput(t *testing.T) {
 	_, framework := scaffoldToolchain(t)
-	manual := readFile(t, filepath.Join(framework, "docs", "15-cli.md"))
+	manual := readFile(t, filepath.Join(framework, "docs", "15b-generators.md"))
 	l := projectLayout{ns: "myapp", source: "src"}
 	for _, block := range []struct {
 		lang, kind, name string

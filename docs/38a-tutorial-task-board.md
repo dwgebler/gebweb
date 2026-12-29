@@ -403,7 +403,7 @@ export class TeamPolicy {
 `TeamPolicy` holds the authorization rules. Each `@Policy("Team")` method
 answers one question about a member and a team, and the framework finds the
 class when its module is loaded; see
-[Authorization policies](08-auth.md#authorization-policies). Every member of
+[Authorization policies](08a-authorization-policies.md#authorization-policies). Every member of
 a team may `view` it; only its owner may `manage` it.
 
 <!-- doctest:file web/team_controller.gb -->
@@ -1330,7 +1330,7 @@ instead of `inProcessWorker`; see
 
 - [Building authentication](40-authentication.md): asymmetric keys, key
   rotation and why a bearer token cannot be revoked before it expires.
-- [Rate limiting](09-middleware.md) on `/auth/token` to slow password
+- [Rate limiting](09a-built-in-middleware.md#rate-limiting) on `/auth/token` to slow password
   guessing.
 - [Serialization groups](07-serialization-groups.md) to return different
   fields to owners and members.

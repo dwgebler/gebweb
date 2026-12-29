@@ -2,12 +2,23 @@
 
 <!-- doctest:strict -->
 
-A `health` section in `config/services.yaml` mounts GET endpoints for
-liveness and readiness. Each
-request runs the registered probes of that kind and aggregates their results:
-200 when all pass, 503 when any fail. Configure your deployment's monitor paths
-and response policy explicitly; the framework does not configure an
-orchestrator or load balancer.
+Health checks let a load balancer, an orchestrator or a monitor ask your app
+whether it is running (liveness) and whether it can serve traffic now
+(readiness). You write small methods, called probes, that test things such as
+the database connection. A `health` section in `config/services.yaml` mounts a
+GET endpoint for each kind, which runs its probes and answers 200 when all pass
+or 503 when any fail. Point your deployment's monitor at those paths yourself;
+the framework does not configure an orchestrator or load balancer.
+
+| You want to | See |
+|---|---|
+| Add the endpoints and a first check | [Wiring](#wiring) |
+| Write a check, or set its timeout | [Writing probes](#writing-probes) |
+| Read the JSON answer | [Response shape](#response-shape) |
+| Decide what belongs in each kind | [Liveness vs readiness](#liveness-vs-readiness) |
+| Count requests for Prometheus | [Metrics](#metrics) |
+| Mount health and metrics together | [The ops bundle](#the-ops-bundle) |
+| Stop traffic before a restart | [Graceful shutdown and drain](#graceful-shutdown-and-drain) |
 
 ## Wiring
 
@@ -153,15 +164,17 @@ repeated health polling must not accumulate permanently blocked work.
 
 ## Response shape
 
-Each matching check has `status` (`"ok"` or `"fail"`) and integer
-`duration_ms`. A nonempty `message` and nonempty `details` are included only
-when `GEBWEB_ENV` is `dev` or `test`. In any other environment, including an
-unset `GEBWEB_ENV`, the response carries no messages and no details, and each
-failing check with a message or details is logged at `warn` as
-`health check <name> failed: <message>` (or `health check <name> failed`
-when the message is empty), with `check` and `message` fields and a `details`
-field when the check supplied details. A passing check's message and details
-are not logged.
+Each matching check has `status` (`"ok"` or `"fail"`) and integer `duration_ms`.
+The rest depends on the environment:
+
+- **`dev` and `test`.** The response also includes a nonempty `message` and
+  nonempty `details`.
+- **Any other environment, including an unset `GEBWEB_ENV`.** The response
+  carries no messages and no details. Each failing check with a message or
+  details is logged at `warn` as `health check <name> failed: <message>` (or
+  `health check <name> failed` when the message is empty), with `check` and
+  `message` fields and a `details` field when the check supplied details. A
+  passing check's message and details are not logged.
 
 Timings vary, so this example asserts stable fields rather than exact JSON
 with a guessed duration. It runs without `GEBWEB_ENV`, so the message is left
@@ -418,9 +431,8 @@ health:
   readinessPath: /ready
 ```
 
-A `useHealth(app, probes)` or `useOps(app, probes)` call with probes or
-options replaces the section. See
-[Hook sections](29-services-yaml.md#hook-sections).
+A `useHealth(app, probes)` or `useOps(app, probes)` call with probes or options
+replaces the section. See [Hook sections](29b-configuration-sections.md#hook-sections).
 
 ## Reference
 
@@ -436,5 +448,6 @@ options replaces the section. See
 | `gebweb.shutdown(app, opts = {})` | Drain/shut down; return whether shutdown completed cleanly. |
 | `gebweb.isDraining(app)` | Read the app's drain state. |
 
-See [Middleware](09-middleware.md), [Resource ownership](39-best-practices.md#close-request-resources-and-observe-background-work),
+See [Middleware](09-middleware.md),
+[Resource ownership](39-best-practices.md#close-request-resources-and-observe-background-work),
 [Deployment](37-deployment.md) and [Testing](14-testing.md).
