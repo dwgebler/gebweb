@@ -68,6 +68,8 @@ Chapter filenames are stable URLs. Use the learning path above for a first
 application and the grouped reference below when adding a specific capability.
 Each chapter starts with a concrete flow, followed by its contract and API details.
 
+<!-- docsite:nav-groups -->
+
 ### Core application model
 
 | Chapter | Covers |

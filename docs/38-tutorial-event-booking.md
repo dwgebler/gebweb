@@ -37,8 +37,9 @@ controllers and middleware in `src/web/`, and tests in `tests/`; see
 [Project layout](01a-project-layout.md). This tutorial replaces its example
 `widget` code, so delete `src/domain/widget.gb`,
 `src/storage/widget_repository.gb`, `src/web/home_controller.gb`,
-`src/web/audit_middleware.gb`, `templates/page.html` and
-`migrations/001_create_widgets.sql`. It also leaves
+`src/web/audit_middleware.gb`, `templates/page.html`,
+`migrations/001_create_widgets.sql` and `migrations/002_create_sessions.sql`
+(its table is part of the schema below). It also leaves
 styling out: remove the `staticAssets` section from `config/services.yaml`,
 the `assets` block from `geblang.yaml` and the `assets/` directory, or keep
 them and link `app.css` from the layout later.
