@@ -3312,6 +3312,30 @@ func startInProcessWorker(GebwebApp app): void {
     });
 }
 
+/* Runs the scheduler in the serving process (`inProcess: true`), unless the in-process job worker already does. */
+func startInProcessScheduler(GebwebApp app): void {
+    if (app.schedulerRequest == null || (app.schedulerRequest as dict<string, any>)["inProcess"] != true) {
+        return;
+    }
+    if (app.opsStore.get("inProcessWorkerStarted") == true
+        || !app.opsStore.compareAndSet("inProcessSchedulerStarted", null, true)) {
+        return;
+    }
+    let config = scheduler(app) as schedmod.ScheduleConfig;
+    let tick = func(): void {
+        try {
+            schedmod.tick(config);
+        } catch (Error e) {
+            (config.logSink)("error", "scheduler check failed: " + e.message, {"error": e.message});
+        }
+    };
+    async.run(func(): void {
+        inflight.worker(app, "schedule", func(): void {
+            jobsmod.runTicks(app, tick, config.tickIntervalMs, func(): bool { return isDraining(app); });
+        });
+    });
+}
+
 /** Returns the registered job config or null. */
 export func jobs(GebwebApp app): ?jobsmod.JobConfig {
     applySection(app, "jobs");
@@ -3322,7 +3346,8 @@ export func jobs(GebwebApp app): ?jobsmod.JobConfig {
  * Attach a scheduler to the app. Its connection is `opts.connection` (a
  * db.Connection or connection name), else the job queue's, else the
  * default; it resolves at startup or first use. Options: `tickIntervalMs`,
- * `leaseSec`, `workerId`, `execution`.
+ * `leaseSec`, `workerId`, `execution`, and `inProcess: true` to run it in
+ * the web server without a worker.
  */
 export func useScheduler(GebwebApp app, dict<string, any> opts): GebwebApp {
     dict<string, any> settings = claimFeature(
@@ -8295,6 +8320,7 @@ export func beginServing(GebwebApp app): void {
         (app.eventConfig as eventsmod.EventConfig).frozen = true;
     }
     startInProcessWorker(app);
+    startInProcessScheduler(app);
 }
 
 /**
@@ -8379,7 +8405,7 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
         }
     }
     bool overran = false;
-    if (inflight.workers(app, "job") + inflight.workers(app, "message") + inflight.handlers(app) > 0) {
+    if (inflight.loops(app) + inflight.handlers(app) > 0) {
         string label = workerLabel(app);
         int phase = time.monotonic();
         bool drained = inflight.drain(app, drainDeadline);
@@ -8418,10 +8444,12 @@ export func shutdown(GebwebApp app, dict<string, any> opts = {}): bool {
 }
 
 func workerLabel(GebwebApp app): string {
-    if (inflight.workers(app, "job") == 0) {
-        return "message worker";
+    bool jobs = inflight.workers(app, "job") > 0;
+    bool messages = inflight.workers(app, "message") > 0;
+    if (jobs) {
+        return messages ? "job and message workers" : "job worker";
     }
-    return inflight.workers(app, "message") == 0 ? "job worker" : "job and message workers";
+    return !messages && inflight.workers(app, "schedule") > 0 ? "scheduler" : "message worker";
 }
 
 /* Workers record a handler's outcome after it returns, on what closing takes away. */

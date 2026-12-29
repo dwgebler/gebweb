@@ -14,7 +14,7 @@ func marker(): string {
     return "handlerTask:" + (sys.goroutineId() as string);
 }
 
-/** Runs a worker loop of `kind` ("job" or "message") that stops claiming work once the app drains. */
+/** Runs a worker loop of `kind` ("job", "message" or "schedule") that stops claiming work once the app drains. */
 export func worker(any app, string kind, callable loop): any {
     if (app == null) {
         return async.call(loop);
@@ -53,6 +53,11 @@ export func workers(any app, string kind): int {
     return (app.opsStore.get("workers:" + kind) ?? 0) as int;
 }
 
+/** How many worker loops of any kind are running. */
+export func loops(any app): int {
+    return workers(app, "job") + workers(app, "message") + workers(app, "schedule");
+}
+
 export func handlers(any app): int {
     return (app.opsStore.get("handlers") ?? 0) as int;
 }
@@ -62,7 +67,7 @@ func busy(any app, bool fromHandler): bool {
     if (fromHandler) {
         return handlers(app) > ((app.opsStore.get("handlersStopping") ?? 0) as int);
     }
-    return handlers(app) > 0 || workers(app, "job") + workers(app, "message") > 0;
+    return handlers(app) > 0 || loops(app) > 0;
 }
 
 /** Waits until every worker and handler is finished; false when `deadline` passes first. */

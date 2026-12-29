@@ -42,21 +42,21 @@ Choose another with `--entry PATH`. `build` takes the same option and writes
 
 ## Install
 
-Gebweb 1.19.4 requires Geblang 1.55.2 or later. Install the Geblang toolchain
+Gebweb 1.19.5 requires Geblang 1.55.2 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.19.4
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.19.5
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.19.4`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.19.5`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 

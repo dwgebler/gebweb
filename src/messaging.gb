@@ -54,6 +54,9 @@ import messaging.managed as managed;
 import gebweb.decorators as gwdec;
 import errors;
 
+/* The longest wait before a loop looks again at whether the app is shutting down. */
+const int IDLE_CHECK_MS = 100;
+
 /** Per-app messaging configuration: a registry of named broker
  *  handles plus the @OnMessage handler registry. */
 export class MessagingConfig {
@@ -294,7 +297,8 @@ func consumeAll(any app, MessagingConfig config, dict<string, any> opts, list<di
                         }
                         int deadline = time.monotonic() + delay;
                         while (state.get("stop") != true && time.monotonic() < deadline) {
-                            async.await(async.sleep(5));
+                            int left = deadline - time.monotonic();
+                            async.await(async.sleep(left > IDLE_CHECK_MS ? IDLE_CHECK_MS : (left < 1 ? 1 : left)));
                         }
                         if (state.get("stop") == true) {
                             return;
@@ -348,7 +352,15 @@ func consumeAll(any app, MessagingConfig config, dict<string, any> opts, list<di
             }
         }
         if (pending > 0) {
-            async.await(async.sleep(5));
+            list<Task<any>> open = [];
+            for (record in tasks) {
+                if (record["done"] != true) {
+                    open.push(record["task"] as Task<any>);
+                }
+            }
+            int left = deadline > 0 && !overdue ? deadline - time.monotonic() : IDLE_CHECK_MS;
+            async.waitAny(open, left > IDLE_CHECK_MS ? IDLE_CHECK_MS : (left < 1 ? 1 : left));
+            async.await(async.sleep(0));
         }
     }
     if (failures.length() > 0) {

@@ -1,5 +1,22 @@
 # Gebweb changelog
 
+## 1.19.5
+
+Requires Geblang 1.55.2 or later. Use Geblang 1.56.1 for the full effect of the
+idle worker fix.
+
+### Added
+
+- `inProcess: true` in the `scheduler` section, or in `gebweb.useScheduler`,
+  runs scheduled tasks inside the web server without a job queue or a worker.
+  See [In the web server, without a job queue](docs/18b-scheduled-tasks.md#in-the-web-server-without-a-job-queue).
+
+### Fixed
+
+- Job, scheduler and message workers no longer use CPU while they have nothing
+  to do. An app with an idle in-process worker and scheduler used over a quarter
+  of a CPU core, and now uses about 3%.
+
 ## 1.19.4
 
 Requires Geblang 1.55.2 or later.

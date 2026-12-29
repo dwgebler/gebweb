@@ -2,6 +2,7 @@ module gebweb.jobs;
 import db;
 import jobs as core;
 import async;
+import async.channel as channel;
 import datetime;
 import time;
 import store;
@@ -398,29 +399,50 @@ export func worker(any app, JobConfig config, dict<string, any> opts = {}): core
     return core.Worker(config.engine, effective);
 }
 
+/* The longest wait before a loop looks again at whether the app is shutting down. */
+const int IDLE_CHECK_MS = 100;
+
+/** Calls `tick` every `intervalMs` until `stopped` returns true; a finished `wake` task ends the wait early. */
+export func runTicks(any app, callable tick, int intervalMs, callable stopped, list<Task<any>> wake = []): void {
+    while (!(async.call(stopped) as bool)) {
+        inflight.handler(app, tick);
+        int deadline = time.monotonic() + intervalMs;
+        while (!(async.call(stopped) as bool)) {
+            int left = deadline - time.monotonic();
+            if (left <= 0) {
+                break;
+            }
+            async.waitAny(wake, left > IDLE_CHECK_MS ? IDLE_CHECK_MS : left);
+        }
+    }
+}
+
 export func runWorker(any app, JobConfig config, dict<string, any> opts): void {
     let runner = worker(app, config, opts);
     ?callable drain = opts["drainCheck"] as ?callable;
     ?callable tick = opts["schedulerTick"] as ?callable;
     let state = store.Store();
+    let stopping = channel.Channel<bool>(1);
     ?Task<any> scheduler = null;
     if (tick != null) {
         if (runner.drainOnce) {
             inflight.handler(app, tick as callable);
         } else {
             let callback = tick as callable;
+            int interval = (opts["schedulerIntervalMs"] ?? config.pollIntervalMs) as int;
+            let stopped = async.run(func(): any { return stopping.recv(); });
             scheduler = async.run(func(): void {
-                while (state.get("stop") != true) {
-                    inflight.handler(app, callback);
-                    int deadline = time.monotonic() + ((opts["schedulerIntervalMs"] ?? config.pollIntervalMs) as int);
-                    while (state.get("stop") != true && time.monotonic() < deadline) {
-                        async.await(async.sleep(5));
-                    }
-                }
+                runTicks(app, callback, interval, func(): bool { return state.get("stop") == true; }, [
+                    stopped,
+                ]);
             });
         }
     }
     let handle = runner.start();
+    list<Task<any>> running = [handle.task];
+    if (scheduler != null) {
+        running.push(scheduler as Task<any>);
+    }
     try {
         while (!async.done(handle.task)) {
             if (drain != null && (async.call(drain as callable) as bool)) {
@@ -430,12 +452,14 @@ export func runWorker(any app, JobConfig config, dict<string, any> opts): void {
                 async.await(scheduler);
                 throw RuntimeError("gebweb: scheduler stopped unexpectedly");
             }
-            async.await(async.sleep(5));
+            async.waitAny(running, IDLE_CHECK_MS);
+            async.await(async.sleep(0));
         }
         async.await(handle.task);
     } finally {
         handle.requestStop();
         state.set("stop", true);
+        stopping.trySend(true);
         try {
             if (scheduler != null) {
                 async.await(scheduler);

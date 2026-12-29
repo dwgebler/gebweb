@@ -1,0 +1,117 @@
+/**
+ * @title Scheduled tasks in the web server
+ * @summary `inProcess: true` runs scheduled tasks in the serving process
+ * without a job queue, from the first listen until shutdown.
+ */
+import db;
+import gebweb;
+import store;
+import test;
+import time;
+
+const seen = store.Store();
+
+class EveryMinute {
+    @Scheduled("* * * * *")
+    func run(): void {
+        seen.incr("runs");
+        if (seen.get("fail") == true) {
+            throw RuntimeError("broken task");
+        }
+    }
+}
+
+class SchedulerInProcessTest extends test.Test {
+    list<gebweb.GebwebApp> apps = [];
+
+    func setup(): void {
+        seen.clear();
+    }
+
+    func tearDown(): void {
+        for (app in this.apps) {
+            gebweb.shutdown(app, {"timeoutMs": 3000});
+        }
+    }
+
+    func scheduled(dict<string, any> options): gebweb.GebwebApp {
+        let app = gebweb.app([]);
+        gebweb.useScheduler(app, options.merge({"connection": db.Connection("sqlite", ":memory:")}));
+        gebweb.registerScheduledTasks(app, [EveryMinute()]);
+        this.apps.push(app);
+        return app;
+    }
+
+    func ranWithin(int ms): bool {
+        int limit = time.monotonic() + ms;
+        while (seen.get("runs") == null && time.monotonic() < limit) {
+            time.sleep(10);
+        }
+        return seen.get("runs") != null;
+    }
+
+    @test
+    func runsWithoutAJobQueueOnceTheAppListens(): void {
+        let app = this.scheduled({"inProcess": true});
+        time.sleep(100);
+        this.assertEquals(null, seen.get("runs"));
+        gebweb.listen(app, "127.0.0.1:0");
+        this.assertTrue(this.ranWithin(5000));
+    }
+
+    @test
+    func staysOffWithoutTheOption(): void {
+        let app = this.scheduled({"tickIntervalMs": 20});
+        gebweb.listen(app, "127.0.0.1:0");
+        this.assertFalse(this.ranWithin(300));
+    }
+
+    @test
+    func shutdownEndsTheLongWaitBetweenChecks(): void {
+        let app = this.scheduled({"inProcess": true, "tickIntervalMs": 60000});
+        gebweb.listen(app, "127.0.0.1:0");
+        this.assertTrue(this.ranWithin(5000));
+        this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 3000}));
+    }
+
+    @test
+    func aFailingTaskDoesNotStopTheScheduler(): void {
+        seen.set("fail", true);
+        let app = this.scheduled({"inProcess": true, "tickIntervalMs": 20});
+        gebweb.listen(app, "127.0.0.1:0");
+        this.assertTrue(this.ranWithin(5000));
+        this.assertTrue(gebweb.shutdown(app, {"timeoutMs": 3000}));
+    }
+
+    @test
+    func anInProcessWorkerDoesNotRunTasksTwice(): void {
+        let app = gebweb.app([]);
+        gebweb.useJobs(app, db.Connection("sqlite", ":memory:"), {"inProcessWorker": true});
+        gebweb.useScheduler(app, {"inProcess": true, "tickIntervalMs": 20});
+        gebweb.registerScheduledTasks(app, [EveryMinute()]);
+        this.apps.push(app);
+        gebweb.listen(app, "127.0.0.1:0");
+        this.assertTrue(this.ranWithin(5000));
+        this.assertEquals(null, app.opsStore.get("inProcessSchedulerStarted"));
+    }
+
+    @test
+    func theOptionMustBeABool(): void {
+        this.assertThrows(func(): void {
+            this.scheduled({"inProcess": "yes"});
+        }, "inProcess");
+    }
+
+    @test
+    func anIdleInProcessWorkerRestsBetweenLooks(): void {
+        let app = gebweb.app([]);
+        gebweb.useJobs(app, db.Connection("sqlite", ":memory:"), {"pollIntervalMs": 60000});
+        this.apps.push(app);
+        int limit = time.monotonic() + 600;
+        gebweb.runWorker(app, {"drainOnce": false, "drainCheck": func(): bool {
+            seen.incr("looks");
+            return time.monotonic() >= limit;
+        }});
+        this.assertTrue((seen.get("looks") as int) < 60);
+    }
+}

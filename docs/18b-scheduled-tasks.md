@@ -13,6 +13,7 @@ instance.
 |---|---|
 | Run a method on a schedule | [Direct scheduling](#direct-scheduling) |
 | Write the time expression | [Cron expressions](#cron-expressions) |
+| Run tasks inside the web server, without a queue | [In the web server](#in-the-web-server-without-a-job-queue) |
 | Retry failed runs, or catch up on missed ones | [Queued scheduled handlers](#queued-scheduled-handlers) |
 | Skip a run while the last one is still going | [Runs that must not overlap](#runs-that-must-not-overlap) |
 | Set the interval or the connection | [Scheduler options](#scheduler-options) |
@@ -61,8 +62,9 @@ maintenance
 
 **A worker checks the schedule.** Start one with `gebweb worker`, or run it inside
 the web server with [`inProcessWorker`](18-background-jobs.md#in-process-worker).
-It checks every 30 seconds by default. A web server without a worker runs no
-scheduled tasks.
+It checks every 30 seconds by default. If you have no job queue, the web server
+can [check it by itself](#in-the-web-server-without-a-job-queue). Without either,
+scheduled tasks do not run.
 
 Mark a service with `@Tag("scheduled")` and discovery constructs and registers it
 for you, so you do not need `registerScheduledTasks`.
@@ -71,6 +73,29 @@ The default `execution: "direct"` invokes the method in the scheduler. It
 coordinates through database leader and occurrence records, logs callback
 exceptions and continues, but does not retry or recover a callback lost after
 dispatch. Use [queued execution](#queued-scheduled-handlers) when that matters.
+
+### In the web server, without a job queue
+
+Set `inProcess` to run scheduled tasks inside the web server. You need a database
+connection, but no `jobs` section and no worker:
+
+```yaml
+database:
+  url: "sqlite:reports.db"
+scheduler:
+  inProcess: true
+```
+
+The scheduler starts when the app first listens and stops with
+[shutdown](37-deployment.md#shutdown-and-drain), which waits for a task that is
+running. Every instance of the server may use it: the database decides which one
+runs each task. A long task shares the server's CPU and memory, so prefer a
+separate worker for heavy work.
+
+The option does nothing when the server already runs an
+[in-process worker](18-background-jobs.md#in-process-worker), which checks the
+schedule itself. With `execution: queued` it only publishes the jobs, and a worker
+still has to run them.
 
 ## Cron expressions
 
@@ -210,6 +235,7 @@ scheduler:
 | `connection` | Job queue's connection | Declared connection used by scheduling; queued mode must use the queue's connection. |
 | `tickIntervalMs` | `30000` | Positive interval between checks. |
 | `leaseSec` | `60` | Direct scheduler's leader lease in seconds. |
+| `inProcess` | `false` | Run the scheduler [in the web server](#in-the-web-server-without-a-job-queue). |
 | `workerId` | `<hostname>:<pid>` | Direct scheduler's leader identity. |
 
 - **Connection.** The scheduler runs on the connection that `connection` names,
