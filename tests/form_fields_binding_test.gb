@@ -1,0 +1,179 @@
+/**
+ * @title Lists, nested fields and rows in a posted form
+ * @summary Repeated names, dotted names and numbered rows bind to an
+ *          input class; a wrong type sends a browser back to the form.
+ */
+import gebweb;
+import gebweb.formdata as formdata;
+import gebweb.forms as forms;
+import test;
+import web.session as wsess;
+
+const URLENCODED = "application/x-www-form-urlencoded";
+
+enum Plan: string {
+    Free = "free",
+    Pro = "pro"
+}
+
+class Address {
+    string city;
+    ?string postcode = null;
+}
+
+class Line {
+    @Assert.notBlank
+    string sku;
+    int quantity;
+}
+
+class BaseOrder {
+    list<string> tags = [];
+}
+
+class Order extends BaseOrder {
+    set<int> sizes = [] as set<int>;
+    list<Plan> plans = [];
+    ?Address address = null;
+    @Valid
+    list<Line> lines = [];
+}
+
+class Typed {
+    int age;
+    Plan plan;
+    string name;
+}
+
+@Controller("/")
+class OrderController extends gebweb.Controller {
+    @Post("order")
+    func order(Order body): dict<string, any> {
+        return {
+            "tags": body.tags,
+            "sizes": body.sizes.toList().sorted(),
+            "plans": body.plans.map((Plan p) => p.value),
+            "city": body.address == null ? null : body.address.city,
+            "lines": body.lines.map((Line l) => "${l.sku}x${l.quantity}"),
+        };
+    }
+
+    @Post("typed")
+    func typed(Typed body): string {
+        return body.name;
+    }
+}
+
+func post(any client, string path, string body, string accept = "application/json"): any {
+    return client.request("POST", path, body, {"Content-Type": URLENCODED, "Accept": accept});
+}
+
+class FormFieldsBindingTest extends test.Test {
+    func client(): any {
+        return gebweb.TestClient(gebweb.app([OrderController()]));
+    }
+
+    @test
+    func repeatedNamesFillLists(): void {
+        let data = post(this.client(), "/order", "tags=a&tags=b&tags=&sizes=3&sizes=1&sizes=3&plans=pro&plans=free").json();
+        this.assertEquals(["a", "b"], data["tags"]);
+        this.assertEquals([1, 3], data["sizes"]);
+        this.assertEquals(["pro", "free"], data["plans"]);
+    }
+
+    @test
+    func oneValueFillsAList(): void {
+        this.assertEquals(["solo"], post(this.client(), "/order", "tags=solo").json()["tags"]);
+    }
+
+    @test
+    func dottedNamesFillANestedClass(): void {
+        this.assertEquals("Leeds", post(this.client(), "/order", "address.city=Leeds").json()["city"]);
+        this.assertNull(post(this.client(), "/order", "address.city=&address.postcode=").json()["city"]);
+    }
+
+    @test
+    func numberedRowsFillAListInOrder(): void {
+        let data = post(this.client(), "/order", "lines[7].sku=late&lines[7].quantity=2&lines[0].sku=first&lines[0].quantity=1").json();
+        this.assertEquals(["firstx1", "latex2"], data["lines"]);
+    }
+
+    @test
+    func rowErrorsNameTheRow(): void {
+        let r = post(this.client(), "/order", "lines[0].sku=ok&lines[0].quantity=1&lines[4].sku=&lines[4].quantity=1");
+        this.assertEquals(422, r.status);
+        this.assertEquals("lines[1].sku", r.json()["errors"][0]["field"]);
+    }
+
+    @test
+    func aMissingFieldInARowIsReported(): void {
+        let r = post(this.client(), "/order", "lines[0].sku=ok");
+        this.assertEquals(422, r.status);
+        this.assertEquals("lines[0].quantity", r.json()["errors"][0]["field"]);
+    }
+
+    @test
+    func multipartFieldsRepeatAndNestToo(): void {
+        let r = this.client().request(
+            "POST",
+            "/order",
+            "--B\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\na\r\n--B\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nb\r\n--B\r\nContent-Disposition: form-data; name=\"address.city\"\r\n\r\nHull\r\n--B--\r\n",
+            {"Content-Type": "multipart/form-data; boundary=B"}
+        );
+        this.assertEquals(["a", "b"], r.json()["tags"]);
+        this.assertEquals("Hull", r.json()["city"]);
+    }
+
+    @test
+    func phpStyleNamesAreNotRead(): void {
+        this.assertEquals([], post(this.client(), "/order", "tags[]=a&tags[]=b").json()["tags"]);
+        this.assertNull(post(this.client(), "/order", "address[city]=Leeds").json()["city"]);
+    }
+
+    @test
+    func tooManyRowsOrLevelsAreRefused(): void {
+        list<string> rows = [];
+        for (i in 0..1000) {
+            rows.push("lines[${i}].sku=x");
+        }
+        this.assertEquals(400, post(this.client(), "/order", rows.join("&")).status);
+        this.assertEquals(400, post(this.client(), "/order", "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q=1").status);
+    }
+
+    @test
+    func aWrongTypeIsA400ForOtherClients(): void {
+        let r = post(this.client(), "/typed", "age=abc&plan=free&name=x");
+        this.assertEquals(400, r.status);
+        this.assertEquals("form field 'age' expects int, got 'abc'", r.json()["detail"]);
+        this.assertEquals(400, post(this.client(), "/typed", "age=abc&plan=free&name=x", "text/html").status);
+    }
+
+    @test
+    func aWrongTypeSendsABrowserBackWithEveryFieldError(): void {
+        let app = gebweb.app([OrderController()]);
+        let store = wsess.memorySessionStore();
+        gebweb.useSession(app, store);
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        let r = post(client, "/typed", "age=abc&plan=gold&name=x", "text/html");
+        this.assertEquals(303, r.status);
+        this.assertEquals("/typed", r.headers["Location"]);
+        string cookie = (r.headers["Set-Cookie"] as string).split(";")[0];
+        this.assertEquals({"age": ["must be a whole number"], "plan": ["is not one of the choices"]}, forms.currentErrors(store, {"headers": {"Cookie": cookie}}));
+    }
+
+    @test
+    func oldInputKeepsListsAndRowNumbers(): void {
+        this.assertEquals(
+            {"lines[0].sku": "a", "lines[1].sku": "b", "n": 1},
+            formdata.compactNames({"lines[3].sku": "a", "lines[9].sku": "b", "n": 1})
+        );
+    }
+
+    @test
+    func namesOutsideTheGrammarStayWhole(): void {
+        for (name in ["a[]", "a[x]", "a[1", ".a", "a..b", "a[-1]", "a]1[", "a[1]b"]) {
+            this.assertEquals([name], formdata.nameSegments(name));
+        }
+        this.assertEquals(["a", 1, 2, "b"], formdata.nameSegments("a[1][2].b"));
+    }
+}

@@ -83,6 +83,25 @@ class BlogTest extends test.Test {
     }
 
     @test
+    func aPostIsEditedThroughItsForm(): void {
+        publish(this.client, "Hello", "First & last");
+        let page = this.client.get("/posts/1/edit");
+        this.assertContains(page.text(), 'name="title" value="Hello"');
+        this.assertContains(page.text(), "First &amp; last</textarea>");
+
+        let failed = this.client.submitForm("/posts/1/edit", {"title": "", "body": "Changed"});
+        failed.assertStatus(422);
+        this.assertContains(failed.text(), "must not be blank");
+        this.assertContains(failed.text(), "Changed</textarea>");
+
+        this.client.submitForm("/posts/1/edit", {"title": "New", "body": "Changed"}).assertStatus(
+            303
+        );
+        this.assertContains(this.client.get("/").text(), "<h2>New</h2>");
+        this.client.get("/posts/9/edit").assertStatus(404);
+    }
+
+    @test
     func rejectsMissingCsrfWithoutWriting(): void {
         this.client.get("/");
         this.client.request("POST", "/posts", "title=Nope&body=Nope", formHeaders()).assertStatus(

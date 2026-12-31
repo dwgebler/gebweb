@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.19.5 with Geblang 1.55.2 or later. Consult the
+This manual documents Gebweb 1.20.0 with Geblang 1.57.0 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 
@@ -109,7 +109,10 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 | [CSRF protection](23-csrf.md) | Token cookies, form fields, request headers and route exemptions. |
 | [Flash messages](24-flash.md) | Session-backed messages, response-aware updates and one-shot rendering. |
 | [Session stores](24a-session-stores.md) | Built-in stores, the memory and encrypted cookie stores, configuration and custom stores. |
-| [Forms](25-forms.md) | Validation redirects, field errors, old input and multipart text fields. |
+| [Forms](25-forms.md) | `Form<T>`: a form drawn, checked and shown again from one input class, with lists, rows, choices and files. |
+| [Drawing forms](25a-drawing-forms.md) | Template helpers, field options, adding rows and replacing the markup. |
+| [Multi-step forms](25b-multi-step-forms.md) | `Wizard<T>`: one input class for each step, where steps are kept and what is checked. |
+| [Form redirects](25c-form-redirects.md) | Validation redirects for hand-written forms, field errors, old input and multipart text fields. |
 | [Asset pipeline](26-assets.md) | Fingerprints, manifests, templates, reload modes and root containment. |
 | [Internationalisation](30-i18n.md) | Locale negotiation, catalogs, translation helpers, formatting and caching. |
 | [Tutorial: an event-booking site](38-tutorial-event-booking.md) | A configured server-rendered site: accounts, forms, a transactional capacity rule, email and tests. |

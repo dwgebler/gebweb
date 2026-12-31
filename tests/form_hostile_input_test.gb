@@ -1,0 +1,323 @@
+/**
+ * @title Hostile and awkward form posts
+ * @summary Long names and many incomplete rows stay cheap, secrets are not
+ *          kept under any name, and cleared or unticked fields stay cleared.
+ */
+import gebweb;
+import gebweb.formdata as formdata;
+import gebweb.forms as forms;
+import gebweb.formview as formview;
+import math;
+import test;
+import time;
+import web.session as wsess;
+
+const HTML = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"};
+const PLAIN = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"};
+
+class Row {
+    @Assert.notBlank
+    string a;
+    int b;
+    int c;
+    string d;
+    string e;
+}
+
+class Rows {
+    @Valid
+    list<Row> one = [];
+    @Valid
+    list<Row> two = [];
+    @Valid
+    list<Row> three = [];
+}
+
+class Card {
+    string holder;
+    string pin;
+    string cvv;
+}
+
+class BaseSecrets {
+    @SerializedName("pw")
+    string password;
+}
+
+class Secrets extends BaseSecrets {
+    @Assert.notBlank
+    string name;
+    Card card;
+    list<Card> cards = [];
+    @Field(widget: "password")
+    string phrase = "";
+    ?string city = null;
+}
+
+class FlatSecrets {
+    @Assert.notBlank
+    string name;
+    @SerializedName("pw")
+    string password = "";
+    @Field(widget: "password")
+    string phrase = "";
+    @SerializedName("user.pw")
+    string secret = "";
+}
+
+class Channels {
+    bool sms = true;
+    list<string> topics = ["all"];
+}
+
+class Prefs {
+    bool newsletter = true;
+    Channels channels = Channels();
+}
+
+class Titled {
+    string title = "kept";
+    bool shown = true;
+}
+
+class Settings {
+    string name;
+    Prefs prefs = Prefs();
+    ?Prefs extra = Prefs();
+    Titled titled = Titled();
+    ?int max = 5;
+    ?bool flag = true;
+    ?string note = "n";
+    int size = 3;
+}
+
+class Limited {
+    @Field(choices: ["a", "b"])
+    string kind;
+}
+
+class Holder {
+    list<Limited> inner = [];
+}
+
+@Controller("/")
+class HostileController extends gebweb.Controller {
+    @Post("rows")
+    func rows(Rows body): string {
+        return "ok";
+    }
+
+    @Post("form-rows")
+    func formRows(gebweb.Form<Rows> form): int {
+        return form.errors().length();
+    }
+
+    @Post("secrets")
+    func secrets(Secrets body): string {
+        return "ok";
+    }
+
+    @Post("flat")
+    func flat(FlatSecrets body): string {
+        return "ok";
+    }
+
+    @Post("settings")
+    func settings(gebweb.Form<Settings> form): any {
+        return form.isValid() ? form.data() : form.errors();
+    }
+
+    @Post("limited")
+    func limited(list<Limited> body): int {
+        return body.length();
+    }
+
+    @Post("maybe")
+    func maybe(?list<Limited> body): int {
+        return body == null ? 0 : (body as list<Limited>).length();
+    }
+
+    @Post("holders")
+    func holders(list<Holder> body): int {
+        return body.length();
+    }
+}
+
+class HostileFormTest extends test.Test {
+    wsess.MemorySessionStore store = wsess.memorySessionStore();
+
+    func client(): any {
+        let app = gebweb.app([HostileController()]);
+        this.store = wsess.memorySessionStore();
+        gebweb.useSession(app, this.store);
+        return gebweb.TestClient(app);
+    }
+
+    func timed(string path, string body, dict<string, string> headers): list<int> {
+        let client = this.client();
+        let start = time.monotonic();
+        int status = client.request("POST", path, body, headers).status;
+        return [status, (time.monotonic() - start) as int];
+    }
+
+    @test
+    func aVeryLongIndexedNameIsRefusedQuickly(): void {
+        for (body in ["one" + "[0]".repeat(330000) + "=1", "one" + ".a".repeat(490000) + "=1"]) {
+            let took = this.timed("/rows", body, PLAIN);
+            this.assertEquals(400, took[0]);
+            this.assertLessThan(15000, took[1]);
+        }
+        this.assertTrue(formdata.nameSegments("a" + "[0]".repeat(100)).length() > 16);
+    }
+
+    func incompleteRows(int count): string {
+        list<string> parts = [];
+        for (name in ["one", "two", "three"]) {
+            for (i in 0..<count) {
+                parts.push("${name}[${i}].a=1");
+            }
+        }
+        return parts.join("&");
+    }
+
+    /* Five times the input took far more than 9 times as long when the work was quadratic; a busy machine gets three tries. */
+    func assertProportional(string path, string few, string many, dict<string, string> headers): void {
+        int small = 1000000;
+        for (i in 1..3) {
+            let took = this.timed(path, few, headers);
+            this.assertEquals(422, took[0]);
+            small = math.min(small, math.max(took[1], 1)) as int;
+        }
+        int large = 1000000;
+        for (i in 1..3) {
+            large = math.min(large, this.timed(path, many, headers)[1]) as int;
+            if (large < small * 9) {
+                break;
+            }
+        }
+        this.assertLessThan(small * 9, large);
+    }
+
+    @test
+    func incompleteRowsTakeTimeInProportion(): void {
+        this.assertProportional("/rows", this.incompleteRows(200), this.incompleteRows(1000), PLAIN);
+    }
+
+    func badChoices(int count): string {
+        return "[" + ('{"kind": "z"},'.repeat(count)).trimEnd(",") + "]";
+    }
+
+    @test
+    func badChoicesInAListBodyTakeTimeInProportion(): void {
+        this.assertProportional("/limited", this.badChoices(3000), this.badChoices(15000), {
+            "Content-Type": "application/json",
+        });
+    }
+
+    @test
+    func everyIncompleteRowIsReported(): void {
+        let form = this.client().request("POST", "/form-rows", this.incompleteRows(1000), HTML);
+        this.assertEquals("12000", form.text());
+    }
+
+    /* The old input kept for a visitor who already has a session. */
+    func kept(string path, string body): dict<string, any> {
+        let client = this.client();
+        let session = this.store.save({"status": 200, "headers": {}, "body": ""}, {"seen": 1}, {});
+        string cookie = ((session["headers"] as dict<string, any>)["Set-Cookie"] as string).split(";")[0];
+        let r = client.request("POST", path, body, HTML.merge({"Cookie": cookie}));
+        this.assertEquals(303, r.status);
+        return forms.currentOldInput(this.store, {"headers": {"Cookie": cookie}});
+    }
+
+    @test
+    func secretsAreNotKeptUnderAnyName(): void {
+        this.assertEquals(
+            {"name": "", "card.holder": "H", "cards[0].holder": "I", "city": "Leeds"},
+            this.kept(
+                "/secrets",
+                "name=&pw=hush1&phrase=hush2&card.holder=H&card.pin=hush3&card.cvv=hush4&cards[2].holder=I&cards[2].pin=hush5&cards[2].cvv=hush6&city=Leeds"
+            )
+        );
+        this.assertEquals(
+            {"name": ""},
+            this.kept("/flat", "name=&pw=hush1&phrase=hush2&user.pw=hush3")
+        );
+        this.assertEquals(
+            {"a.b": "1", "spin": "2"},
+            forms.oldInputFields({
+                "a.b": "1",
+                "spin": "2",
+                "a.pin": "x",
+                "a[0].card_pin": "x",
+                "pin[0]": "x",
+            })
+        );
+    }
+
+    @test
+    func aRenamedSecretIsDrawnAsAPasswordWithoutItsValue(): void {
+        let form = gebweb.Form(Secrets, {"body": ""});
+        let filled = Secrets();
+        filled.password = "hush";
+        form.fill(filled);
+        let model = formview.fieldModel(form, "pw");
+        this.assertEquals("password", model["type"]);
+        this.assertNull(model["value"]);
+    }
+
+    @test
+    func untickingAWholeGroupIsNotItsDefault(): void {
+        let data = this.client().request("POST", "/settings", "name=x&titled.title=t", HTML).json();
+        this.assertEquals(
+            {"newsletter": false, "channels": {"sms": false, "topics": []}},
+            data["prefs"]
+        );
+        this.assertNull(data["extra"]);
+        this.assertEquals({"title": "t", "shown": false}, data["titled"]);
+        this.assertEquals(
+            {"title": "kept", "shown": true},
+            this.client().request("POST", "/settings", "name=x", HTML).json()["titled"]
+        );
+        let json_ = this.client().request("POST", "/settings", '{"name": "x"}', {"Content-Type": "application/json"}).json();
+        this.assertTrue(json_["prefs"]["newsletter"]);
+    }
+
+    @test
+    func aClearedNullableFieldIsNull(): void {
+        let data = this.client().request("POST", "/settings", "name=x&max=&flag=&note=&size=", HTML).json();
+        this.assertNull(data["max"]);
+        this.assertNull(data["flag"]);
+        this.assertNull(data["note"]);
+        this.assertEquals(3, data["size"]);
+    }
+
+    @test
+    func aListBodyIsHeldToItsChoices(): void {
+        let as_ = {"Content-Type": "application/json"};
+        this.assertEquals(
+            200,
+            this.client().request("POST", "/limited", '[{"kind": "a"}]', as_).status
+        );
+        this.assertEquals(
+            200,
+            this.client().request("POST", "/maybe", '[{"kind": "a"}]', as_).status
+        );
+        this.assertEquals(
+            422,
+            this.client().request("POST", "/maybe", '[{"kind": "z"}]', as_).status
+        );
+        let refused = this.client().request(
+            "POST",
+            "/limited",
+            '[{"kind": "a"}, {"kind": "z"}]',
+            as_
+        );
+        this.assertEquals(422, refused.status);
+        this.assertEquals("[1].kind", refused.json()["errors"][0]["field"]);
+        this.assertEquals(
+            422,
+            this.client().request("POST", "/holders", '[{"inner": [{"kind": "z"}]}]', as_).status
+        );
+    }
+}

@@ -8,10 +8,12 @@ import gebweb;
 import migrations;
 
 export class Post {
+    int id;
     string title;
     string body;
 
-    func Post(string title, string body) {
+    func Post(int id, string title, string body) {
+        this.id = id;
         this.title = title;
         this.body = body;
     }
@@ -22,6 +24,7 @@ export class PostForm {
     @Assert.maxLength(120)
     string title;
 
+    @Field(widget: "textarea", attrs: {"rows": 4})
     @Assert.notBlank
     string body;
 
@@ -32,7 +35,7 @@ export class PostForm {
 }
 
 func toPost(dict<string, any> row): Post {
-    return Post(row["title"] as string, row["body"] as string);
+    return Post(row["id"] as int, row["title"] as string, row["body"] as string);
 }
 
 export class PostRepository {
@@ -43,7 +46,21 @@ export class PostRepository {
     }
 
     func all(): list<Post> {
-        return this.conn.query("SELECT title, body FROM posts ORDER BY id").all().map(toPost);
+        return this.conn.query("SELECT id, title, body FROM posts ORDER BY id").all().map(toPost);
+    }
+
+    func find(int id): ?Post {
+        let row = this.conn.queryOne("SELECT id, title, body FROM posts WHERE id = ?", id);
+        return row == null ? null : toPost(row as dict<string, any>);
+    }
+
+    func change(int id, PostForm form): void {
+        this.conn.exec(
+            "UPDATE posts SET title = ?, body = ? WHERE id = ?",
+            form.title,
+            form.body,
+            id
+        );
     }
 
     func add(PostForm form): void {
@@ -69,6 +86,30 @@ export class BlogController extends gebweb.Controller {
     func create(gebweb.Request request, @Body PostForm form): dict<string, any> {
         this.posts.add(form);
         return this.redirectWithFlash(request, "/", "success", "Post published.");
+    }
+
+    @Get("/posts/{id}/edit")
+    func edit(gebweb.Request request, int id, gebweb.Form<PostForm> form): any {
+        let post = this.found(id);
+        return this.view(request, "edit.html", {"form": form.fill(PostForm(post.title, post.body))});
+    }
+
+    @Post("/posts/{id}/edit")
+    func save(gebweb.Request request, int id, gebweb.Form<PostForm> form): any {
+        this.found(id);
+        if (!form.isValid()) {
+            return this.view(request, "edit.html", {"form": form});
+        }
+        this.posts.change(id, form.data());
+        return this.redirectWithFlash(request, "/", "success", "Post saved.");
+    }
+
+    func found(int id): Post {
+        let post = this.posts.find(id);
+        if (post == null) {
+            this.notFound("no post ${id}");
+        }
+        return post as Post;
     }
 }
 

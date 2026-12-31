@@ -62,6 +62,8 @@ import gebweb.errors as errorsmod;
 import gebweb.events as eventsmod;
 import gebweb.features as featuresmod;
 import gebweb.flash as flashmod;
+import gebweb.form as formmod;
+import gebweb.wizard as wizardmod;
 import gebweb.forms as formsmod;
 import gebweb.i18n as i18nmod;
 import gebweb.tenancy as tenancymod;
@@ -127,6 +129,28 @@ export type BanStore = bansmod.BanStore;
 export type MemoryBanStore = bansmod.MemoryBanStore;
 export type RedisBanStore = redisbk.RedisBanStore;
 export type UploadedFile = uploadsmod.UploadedFile;
+
+/** A submitted form as a handler parameter, `gebweb.Form<ContactInput>`. */
+export type Form = formmod.Form;
+
+/** A form split over several pages, as a handler parameter, `gebweb.Wizard<Signup>`. */
+export type Wizard = wizardmod.Wizard;
+
+/** Where unfinished wizards are kept; implement it to keep them somewhere other than the session. */
+export type WizardStore = wizardmod.WizardStore;
+
+/** Sets where unfinished wizards are kept, and `ttl` and `maxBytes`. */
+export func useWizards(appmod.GebwebApp app, ?wizardmod.WizardStore store = null, dict<string, any> options = {}): appmod.GebwebApp {
+    return appmod.useWizards(app, store, options);
+}
+
+/** Marks `html` as already escaped, for a template helper that returns markup. Escape the values in it yourself. */
+export func safeHtml(string html): any {
+    return viewsmod.safeHtml(html);
+}
+
+/** One option of a choice field, for a class named by `@Field(choices: ...)`. */
+export type Choice = formmod.Choice;
 export type Page = repomod.Page;
 export type Cursor = repomod.Cursor;
 export type CursorPage = repomod.CursorPage;
@@ -1721,18 +1745,23 @@ export func view(appmod.GebwebApp app, string name, dict<string, any> context = 
     return (engine as viewsmod.ViewEngine).render(name, context);
 }
 
+/** True for a path on this site, so a redirect to it cannot leave the site; false for `//host`, `/\\host` and full URLs. */
+export func isLocalPath(string path): bool {
+    return requestmod.isLocalPath(path);
+}
+
 /**
  * Render `name` against `context` with the request threaded through
- * for view-context injection, and wrap the result in a 200 HTML
- * response. The most common idiom for server-rendered handlers:
+ * for view-context injection, and wrap the result in an HTML response:
+ * 422 when `context` has a submitted form with errors, else 200. The most common idiom for server-rendered handlers:
  *
  *     return gebweb.htmlView(app, request, "page.html", {"user": user});
  *
  * Optional `status` + `headers` mirror `gebweb.html`.
  */
-export func htmlView(appmod.GebwebApp app, dict<string, any> request, string name, dict<string, any> context = {}, int status = 200, ?dict<string, any> headers = null): dict<string, any> {
+export func htmlView(appmod.GebwebApp app, dict<string, any> request, string name, dict<string, any> context = {}, ?int status = null, ?dict<string, any> headers = null): dict<string, any> {
     let body = view(app, name, context, request);
-    return html(body, status, headers);
+    return html(body, status ?? formmod.pageStatus(request, context), headers);
 }
 
 /**

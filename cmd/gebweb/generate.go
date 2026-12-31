@@ -17,7 +17,7 @@ type generatedFile struct {
 }
 
 var generateKinds = []string{
-	"controller", "dto", "repository", "resource", "entity", "migration", "test",
+	"controller", "form", "dto", "repository", "resource", "entity", "migration", "test",
 	"job", "listener", "scheduled", "message", "middleware", "plugin", "mail",
 	"seeder", "factory",
 }
@@ -66,6 +66,9 @@ func runGenerate(args []string) int {
 		}
 		fmt.Printf("wrote %s\n", f.path)
 	}
+	if kind == "form" && !hasViewsSection() {
+		fmt.Println("Next: add a `views:` section with `dir: templates` to config/services.yaml so the page can be rendered.")
+	}
 	if discovered[kind] {
 		spec := generatorSpecs[kind]
 		fmt.Printf("Next: add `import %s;` to %s so discovery can load it.\n", layout.module(spec[0], snakeCase(name)+spec[1]), filepath.Join(layout.source, "app.gb"))
@@ -74,7 +77,7 @@ func runGenerate(args []string) int {
 	return 0
 }
 
-var discovered = map[string]bool{"controller": true, "resource": true, "job": true, "listener": true, "scheduled": true, "message": true, "middleware": true}
+var discovered = map[string]bool{"controller": true, "form": true, "resource": true, "job": true, "listener": true, "scheduled": true, "message": true, "middleware": true}
 
 // projectLayout places generated modules: by concern under the package namespace, or flat in source when ns is empty.
 type projectLayout struct {
@@ -140,6 +143,7 @@ var namespacePattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)
 // generatorSpecs is where a kind's main module goes: its concern directory and file-name suffix.
 var generatorSpecs = map[string][2]string{
 	"controller": {"web", "_controller"},
+	"form":       {"web", "_form"},
 	"middleware": {"web", "_middleware"},
 	"plugin":     {"web", "_plugin"},
 	"resource":   {"web", ""},
@@ -184,6 +188,20 @@ func generatedFiles(kind, name string, now time.Time, l projectLayout) ([]genera
 	switch kind {
 	case "controller":
 		return []generatedFile{main(controllerTemplate, "")}, true
+	case "form":
+		tmpl := formTestTemplate
+		if l.testApp {
+			tmpl = formSharedTestTemplate
+		}
+		page := formHTMLTemplate
+		if hasMainLayout() {
+			page = formLayoutHTMLTemplate
+		}
+		return []generatedFile{
+			main(formTemplate, ""),
+			{filepath.Join("templates", snake+"_form.html"), fill(page, "", "")},
+			{l.testPath(file), fill(tmpl, "", module)},
+		}, true
 	case "dto":
 		return []generatedFile{main(dtoTemplate, "")}, true
 	case "repository":
@@ -219,6 +237,21 @@ func generatedFiles(kind, name string, now time.Time, l projectLayout) ([]genera
 		return []generatedFile{main(seederTemplate, "")}, true
 	}
 	return nil, false
+}
+
+// hasMainLayout reports whether pages can extend templates/layout.html, as new projects have it.
+func hasMainLayout() bool {
+	raw, err := os.ReadFile(filepath.Join("templates", "layout.html"))
+	return err == nil && strings.Contains(string(raw), "{% block main %}")
+}
+
+func hasViewsSection() bool {
+	raw, err := os.ReadFile(filepath.Join("config", "services.yaml"))
+	if err != nil {
+		return false
+	}
+	var sections map[string]any
+	return yaml.Unmarshal(raw, &sections) == nil && sections["views"] != nil
 }
 
 func lowerFirst(name string) string {
@@ -281,6 +314,135 @@ export class __NAME__Controller {
     }
 }
 `
+
+const formTemplate = `module __MODULE__;
+import gebweb;
+
+export class __NAME__Input {
+    @Assert.notBlank
+    @Assert.maxLength(100)
+    string name;
+    @Assert.email
+    string email;
+    @Field("Your message", widget: "textarea")
+    @Assert.notBlank
+    string message;
+}
+
+@Controller("/__KEBAB__")
+export class __NAME__FormController extends gebweb.Controller {
+    @Get("")
+    func show(gebweb.Request request, gebweb.Form<__NAME__Input> form, bool sent = false): any {
+        return this.view(request, "__SNAKE___form.html", {"form": form, "sent": sent});
+    }
+
+    @Post("")
+    func submit(gebweb.Request request, gebweb.Form<__NAME__Input> form): any {
+        if (!form.isValid()) {
+            return this.view(request, "__SNAKE___form.html", {"form": form, "sent": false});
+        }
+        /* Use form.data() here: save it, or send an email. */
+        return this.redirect("/__KEBAB__?sent=true", 303);
+    }
+}
+`
+
+const formLayoutHTMLTemplate = `{% extends "layout.html" %}
+
+{% block title %}__NAME__{% endblock %}
+
+{% block main %}
+  <h1>__NAME__</h1>
+  {% if sent %}<p role="status">Thank you. Your message has been received.</p>{% endif %}
+  {{ renderForm(form, "Send", "/__KEBAB__") }}
+{% endblock %}
+`
+
+const formHTMLTemplate = `<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>__NAME__</title>
+</head>
+<body>
+<h1>__NAME__</h1>
+{% if sent %}<p role="status">Thank you. Your message has been received.</p>{% endif %}
+{{ renderForm(form, "Send", "/__KEBAB__") }}
+</body>
+</html>
+`
+
+const formTestTemplate = `import __APP__ as application;
+import __TARGET__ as page;
+import gebweb;
+import log;
+import sys;
+import test;
+
+class __NAME__FormTest extends test.Test {
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        sys.setenv("GEBWEB_ENV", "test");
+        this.app = application.build({"connections": {"default": "sqlite::memory:"}});
+        gebweb.useLogger(this.app, log.stdout({"level": "warn"}));
+        ` + formTestBody + `
+`
+
+const formSharedTestTemplate = `import __TESTAPP__ as test_app;
+import __TARGET__ as page;
+import gebweb;
+import test;
+
+class __NAME__FormTest extends test.Test {
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.app = test_app.build();
+        ` + formTestBody + `
+`
+
+const formTestBody = `gebweb.useViews(this.app, "templates");
+        gebweb.addControllers(this.app, [page.__NAME__FormController]);
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.app);
+    }
+
+    @test
+    func showsTheForm(): void {
+        let response = this.client.get("/__KEBAB__");
+        response.assertStatus(200);
+        this.assertContains(response.text(), 'name="email"');
+    }
+
+    @test
+    func showsWhatIsWrongAndKeepsTheRest(): void {
+        let response = this.client.submitForm(
+            "/__KEBAB__",
+            {"name": "Ada", "email": "nope", "message": "Hello"}
+        );
+        response.assertStatus(422);
+        this.assertContains(response.text(), "must be a valid email");
+        this.assertContains(response.text(), 'value="Ada"');
+    }
+
+    @test
+    func acceptsAValidForm(): void {
+        let response = this.client.submitForm(
+            "/__KEBAB__",
+            {"name": "Ada", "email": "ada@example.test", "message": "Hello"}
+        );
+        response.assertStatus(303);
+        this.assertEquals("/__KEBAB__?sent=true", response.headers["Location"]);
+        this.assertContains(this.client.get("/__KEBAB__?sent=true").text(), "Thank you");
+    }
+}`
 
 const controllerTestTemplate = `import __APP__ as application;
 import __TARGET__ as controller;

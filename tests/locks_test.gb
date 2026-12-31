@@ -24,10 +24,15 @@ func storeNamed(string kind): gebweb.LockStore {
 class LockStoreContract {
     test.Test t;
     gebweb.LockStore store;
+    /* Ends a lease of `leaseMs`; the database store passes its own, since the system clock can step back. */
+    callable lapse;
+    int leaseMs;
 
-    func LockStoreContract(test.Test t, gebweb.LockStore store) {
+    func LockStoreContract(test.Test t, gebweb.LockStore store, ?callable lapse = null, int leaseMs = 500) {
         this.t = t;
         this.store = store;
+        this.lapse = lapse ?? func(string key): void { time.sleep(leaseMs + 100); };
+        this.leaseMs = leaseMs;
     }
 
     func run(): void {
@@ -52,16 +57,16 @@ class LockStoreContract {
         this.t.assertTrue(again != null);
         (again as gebweb.Lock).release();
 
-        this.t.assertTrue(this.store.acquire("short", "old-owner", 20));
-        this.t.assertFalse(this.store.acquire("short", "new-owner", 20));
-        time.sleep(60);
+        this.t.assertTrue(this.store.acquire("short", "old-owner", this.leaseMs));
+        this.t.assertFalse(this.store.acquire("short", "new-owner", this.leaseMs));
+        (this.lapse as callable)("short");
         this.t.assertTrue(this.store.acquire("short", "new-owner", 5000));
         this.t.assertFalse(this.store.release("short", "old-owner"));
         this.t.assertFalse(this.store.extend("short", "old-owner", 5000));
         this.t.assertTrue(this.store.release("short", "new-owner"));
 
-        this.t.assertTrue(this.store.acquire("lapsed", "owner", 20));
-        time.sleep(60);
+        this.t.assertTrue(this.store.acquire("lapsed", "owner", this.leaseMs));
+        (this.lapse as callable)("lapsed");
         this.t.assertFalse(this.store.extend("lapsed", "owner", 5000));
         this.t.assertFalse(this.store.release("lapsed", "owner"));
         this.t.assertTrue(this.store.acquire("lapsed", "next", 5000));
@@ -78,7 +83,11 @@ class LockStoreTest extends test.Test {
 
     @test
     func databaseStoreContract(): void {
-        LockStoreContract(this, storeNamed("database")).run();
+        let conn = db.connect("sqlite", ":memory:");
+        let lapse = func(string key): void {
+            conn.exec("UPDATE gebweb_locks SET expires_at = 0 WHERE lock_key = ?", key);
+        };
+        LockStoreContract(this, gebweb.DatabaseLockStore(conn), lapse, 60000).run();
     }
 
     @test

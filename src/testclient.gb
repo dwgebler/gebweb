@@ -34,9 +34,12 @@ import io;
 import web;
 import gebweb.app as appmod;
 import gebweb.contract as contractmod;
+import gebweb.csrf as csrfmod;
+import gebweb.form as formmod;
 import gebweb.openapi as openapi;
 import gebweb.request as reqmod;
 import gebweb.transactions as txmod;
+import gebweb.uploads as uploadsmod;
 
 export class TestResponse {
     int status;
@@ -130,6 +133,29 @@ export class TestResponse {
                 + this.text()
                 + ")");
         }
+    }
+}
+
+/* Adds the name and text, or file, of every input under `prefix`. */
+func addParts(list<list<any>> parts, string prefix, any value): void {
+    if (value instanceof dict) {
+        for (name, item in value as dict<string, any>) {
+            addParts(parts, prefix.isEmpty() ? name : prefix + "." + name, item);
+        }
+    } else if (value instanceof list) {
+        int row = 0;
+        for (item in value as list<any>) {
+            addParts(parts, item instanceof dict ? "${prefix}[${row}]" : prefix, item);
+            row += 1;
+        }
+    } else if (value instanceof uploadsmod.UploadedFile) {
+        let file = value as uploadsmod.UploadedFile;
+        parts.push([
+            prefix,
+            {"filename": file.filename, "contentType": file.contentType, "content": file.data},
+        ]);
+    } else if (value != false) {
+        parts.push([prefix, value == true ? "1" : formmod.choiceText(value)]);
     }
 }
 
@@ -252,23 +278,39 @@ export class TestClient {
      * POST a multipart/form-data request. `parts` maps each form
      * field to either a string (rendered as a plain text field)
      * or a dict `{"filename": string, "contentType": string,
-     * "content": string|bytes}` for file parts. Additional
-     * headers (e.g. auth) merge in via `extraHeaders`.
+     * "content": string|bytes}` for file parts; a list sends the
+     * field once for each item. Additional headers (e.g. auth)
+     * merge in via `extraHeaders`.
      */
     func multipart(string path, dict<string, any> parts, dict<string, any> extraHeaders): TestResponse {
+        list<list<any>> flat = [];
+        for (name, value in parts) {
+            if (value instanceof list) {
+                for (item in value as list<any>) {
+                    flat.push([name, item]);
+                }
+            } else {
+                flat.push([name, value]);
+            }
+        }
+        return this.sendMultipart(path, flat, extraHeaders);
+    }
+
+    func sendMultipart(string path, list<list<any>> parts, dict<string, any> extraHeaders): TestResponse {
         string boundary = "----TestClientBoundary" + (datetime.nowUnix() as string);
         bytes body = bytes.fromString("");
-        for (name in parts.keys()) {
-            let part = parts[name];
+        for (entry in parts) {
+            string name = entry[0] as string;
+            let part = entry[1];
             string head = "--" + boundary + "\r\n";
             any content = "";
             if (part instanceof string) {
-                head = head + "Content-Disposition: form-data; name=\"" + (name as string) + "\"\r\n\r\n";
+                head = head + "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n";
                 content = part;
             } else {
                 let p = part as dict<string, any>;
                 string contentType = p.contains("contentType") ? (p["contentType"] as string) : "application/octet-stream";
-                head = head + "Content-Disposition: form-data; name=\"" + (name as string) + "\"; filename=\"" + (p["filename"] as string) + "\"\r\n";
+                head = head + "Content-Disposition: form-data; name=\"" + name + "\"; filename=\"" + (p["filename"] as string) + "\"\r\n";
                 head = head + "Content-Type: " + contentType + "\r\n\r\n";
                 content = p["content"];
             }
@@ -308,14 +350,75 @@ export class TestClient {
         return null;
     }
 
+    /** POST URL-encoded fields; a list sends the field once for each item. */
     func form(string path, dict<string, any> fields, dict<string, any> headers = {}): TestResponse {
         list<string> pairs = [];
         for (name, value in fields) {
-            pairs.push(url.encode(name) + "=" + url.encode(value as string));
+            for (item in value instanceof list ? value as list<any> : [value]) {
+                pairs.push(url.encode(name) + "=" + url.encode(item as string));
+            }
         }
         let merged = headers.copy();
         merged["Content-Type"] = "application/x-www-form-urlencoded";
         return this.send("POST", path, pairs.join("&"), merged);
+    }
+
+    /**
+     * Posts a form as a browser does: it accepts HTML, keeps cookies and
+     * sends the CSRF token. A nested dict becomes `address.city`, a list
+     * repeats its name, a list of dicts becomes `lines[0].sku`, true is a
+     * ticked box and false an unticked one, which is not sent. A
+     * `gebweb.UploadedFile` makes the post multipart.
+     */
+    func submitForm(string path, dict<string, any> fields, dict<string, any> headers = {}): TestResponse {
+        this.cookieJar();
+        list<list<any>> parts = [];
+        addParts(parts, "", fields);
+        if (this.app.csrfConfig != null && !fields.contains("_csrf")) {
+            parts.push(["_csrf", this.csrfToken()]);
+        }
+        dict<string, any> sent = {"Accept": "text/html"};
+        for (name, value in headers) {
+            let same = headerKey(sent, name);
+            if (!same.isEmpty()) {
+                sent.remove(same);
+            }
+            sent[name] = value;
+        }
+        if (parts.any((list<any> part) => part[1] instanceof dict)) {
+            return this.sendMultipart(path, parts, sent);
+        }
+        sent["Content-Type"] = "application/x-www-form-urlencoded";
+        return this.send(
+            "POST",
+            path,
+            parts.map((list<any> part) => url.encode(part[0] as string) + "=" + url.encode(part[1] as string)).join(
+                "&"
+            ),
+            sent
+        );
+    }
+
+    /* The visitor's token, or a new one when no page has handed one out yet. */
+    func csrfToken(): string {
+        let config = this.app.csrfConfig as csrfmod.CsrfConfig;
+        list<string> held = [];
+        for (entry in this.cookieJar().cookies(this.baseUrl)) {
+            held.push((entry["name"] as string) + "=" + (entry["value"] as string));
+        }
+        string scheme = url.URL(this.baseUrl).scheme();
+        let request = {"scheme": scheme, "headers": {"Cookie": held.join("; ")}};
+        string name = csrfmod.cookieNameFor(config, request);
+        let token = this.cookie(name);
+        if (token != null) {
+            return token as string;
+        }
+        string issued = csrfmod.issue(config, request);
+        this.cookieJar().receiveCookies(
+            this.baseUrl,
+            {"Set-Cookie": name + "=" + issued + "; Path=/" + (scheme == "https" ? "; Secure" : "")}
+        );
+        return issued;
     }
 
     func send(string method, string path, any body, dict<string, any> headers): TestResponse {

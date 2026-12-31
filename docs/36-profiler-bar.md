@@ -673,7 +673,7 @@ Gebweb 1.19.0 replaced the profiler bar with this profiler:
 
 ## Requirements
 
-Use Geblang 1.55.2 or later. Keep the profiler off on public servers: it
+Use Geblang 1.57.0 or later. Keep the profiler off on public servers: it
 shows request data, masked or not, to anyone who can open its pages. For
 monitoring in production, see [Health checks](32-health-checks.md).
 

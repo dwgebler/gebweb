@@ -1,0 +1,277 @@
+/**
+ * @title Posting forms in tests, and the pages that answer them
+ * @summary submitForm posts what a browser would; an invalid form is a 422
+ *          page; redirectLocal never leaves the site.
+ */
+import gebweb;
+import gebweb.formview as formview;
+import test;
+import web.session as wsess;
+
+class Line {
+    @Assert.notBlank
+    string sku;
+    int quantity;
+}
+
+class Address {
+    string city;
+}
+
+class Order {
+    @Assert.notBlank
+    string name;
+    @Assert.email
+    string email;
+    Address address;
+    list<Line> lines = [];
+    list<string> tags = [];
+    bool gift = true;
+    bool terms;
+    ?string note = "none";
+}
+
+class Upload {
+    @Assert.notBlank
+    string title;
+    gebweb.UploadedFile photo;
+    list<gebweb.UploadedFile> pages = [];
+    list<string> tags = [];
+}
+
+class Rules {
+    @Assert.email
+    string email;
+    @Assert.email
+    ?string other;
+    @Assert.email
+    string preset = "a@example.test";
+    @Assert.url
+    string link;
+    @Assert.date
+    string day;
+    @Assert.length(2, 9)
+    string code;
+    @Assert.length(0, 9)
+    string loose;
+    @Assert.minLength(1)
+    string least;
+    @Assert.maxLength(5)
+    string most;
+    @Assert.json
+    string doc;
+    @Assert.in(["a", "b"])
+    string pick;
+    @Assert.choice("", "b")
+    string maybe;
+    string free;
+}
+
+@Controller("/orders")
+class OrderController extends gebweb.Controller {
+    @Get("")
+    func show(gebweb.Request request, gebweb.Form<Order> form): any {
+        return this.view(request, "submit_form.html", {"form": form});
+    }
+
+    @Post("")
+    func save(gebweb.Request request, gebweb.Form<Order> form): any {
+        if (!form.isValid()) {
+            return this.view(request, "submit_form.html", {"form": form});
+        }
+        let o = form.data();
+        return this.json({
+            "name": o.name,
+            "city": o.address.city,
+            "lines": o.lines.map((Line l) => "${l.sku}x${l.quantity}"),
+            "tags": o.tags,
+            "gift": o.gift,
+            "terms": o.terms,
+            "note": o.note,
+        });
+    }
+
+    @Post("/fixed")
+    func fixed(gebweb.Request request, gebweb.Form<Order> form): any {
+        return this.view(request, "submit_form.html", {"form": form}, 200);
+    }
+
+    @Post("/late")
+    func late(gebweb.Request request, gebweb.Form<Address> form): any {
+        form.addError("city", "is not served");
+        return this.view(request, "submit_form.html", {"form": form});
+    }
+
+    @Post("/upload")
+    func upload(Upload body): any {
+        return this.json({
+            "title": body.title,
+            "photo": body.photo.filename,
+            "pages": body.pages.length(),
+            "tags": body.tags,
+        });
+    }
+
+    @Get("/go")
+    func go(?string to): any {
+        return this.redirectLocal(to, "/orders");
+    }
+}
+
+const GOOD = {
+    "name": "Ada & co",
+    "email": "ada@example.test",
+    "address": {"city": "Leeds"},
+    "lines": [{"sku": "a", "quantity": 1}, {"sku": "b", "quantity": 2}],
+    "tags": ["x", "y"],
+    "gift": false,
+    "terms": true,
+    "note": null,
+};
+
+class SubmitFormTest extends test.Test {
+    gebweb.GebwebApp app;
+    gebweb.TestClient client;
+
+    func setUp(): void {
+        this.app = gebweb.app([OrderController()]);
+        gebweb.useViews(this.app, "tests/fixtures/views");
+        gebweb.useSession(this.app, wsess.memorySessionStore());
+        gebweb.useCsrf(this.app, {"secret": "test-only-0123456789abcdef0123456789abcdef"});
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    @test
+    func aFormIsPostedAsABrowserPostsIt(): void {
+        let r = this.client.submitForm("/orders", GOOD);
+        r.assertStatus(200);
+        this.assertEquals(
+            {
+                "name": "Ada & co",
+                "city": "Leeds",
+                "lines": ["ax1", "bx2"],
+                "tags": ["x", "y"],
+                "gift": false,
+                "terms": true,
+                "note": null,
+            },
+            r.json()
+        );
+    }
+
+    @test
+    func filesMakeThePostMultipart(): void {
+        let file = gebweb.UploadedFile("p.txt", "text/plain", bytes.fromString("hello"));
+        let r = this.client.submitForm("/orders/upload", {
+            "title": "T",
+            "photo": file,
+            "pages": [file, file],
+            "tags": ["a", "b"],
+        });
+        r.assertStatus(200);
+        this.assertEquals(
+            {"title": "T", "photo": "p.txt", "pages": 2, "tags": ["a", "b"]},
+            r.json()
+        );
+    }
+
+    @test
+    func aGivenTokenAndHeadersWin(): void {
+        this.client.submitForm("/orders", GOOD.merge({"_csrf": "forged"})).assertStatus(403);
+        this.client.submitForm("/orders", {"name": ""}, {"accept": "application/json"}).assertStatus(
+            422
+        );
+        this.assertContains(
+            this.client.submitForm("/orders", {"name": ""}, {"accept": "application/json"}).header("Content-Type") ?? "",
+            "json"
+        );
+    }
+
+    @test
+    func httpsClientsUseTheHostCookie(): void {
+        let secure = gebweb.TestClient(this.app, {"baseUrl": "https://example.test/"});
+        secure.submitForm("/orders", GOOD).assertStatus(200);
+    }
+
+    @test
+    func formAndMultipartRepeatAListField(): void {
+        let plain = gebweb.TestClient(gebweb.app([OrderController()]));
+        let r = plain.form("/orders", {
+            "name": "A",
+            "email": "a@example.test",
+            "address.city": "L",
+            "tags": ["x", "y"],
+        });
+        this.assertEquals(["x", "y"], r.json()["tags"]);
+        let many = plain.multipart(
+            "/orders/upload",
+            {
+                "title": "T",
+                "tags": ["x", "y"],
+                "photo": {"filename": "a", "contentType": "text/plain", "content": "a"},
+            },
+            {}
+        );
+        this.assertEquals(["x", "y"], many.json()["tags"]);
+    }
+
+    @test
+    func aPageWithAnInvalidFormIsA422(): void {
+        this.client.get("/orders").assertStatus(200);
+        let bad = this.client.submitForm("/orders", {"name": "", "email": "no"});
+        bad.assertStatus(422);
+        this.assertContains(bad.text(), "must not be blank");
+        this.client.submitForm("/orders/late", {"city": "York"}).assertStatus(422);
+        this.client.submitForm("/orders/fixed", {"name": ""}).assertStatus(200);
+        let swapped = this.client.submitForm("/orders", {"name": ""}, {"HX-Request": "true"});
+        swapped.assertStatus(200);
+        this.assertEquals("HX-Request", swapped.headers["Vary"]);
+        this.assertNull(this.client.get("/orders").headers["Vary"] ?? null);
+    }
+
+    @test
+    func redirectLocalStaysOnTheSite(): void {
+        for (to, want in {
+            "/orders/7%3Fa%3D1": "/orders/7?a=1",
+            "//evil.test": "/orders",
+            "/%5Cevil.test": "/orders",
+            "https://evil.test/": "/orders",
+            "/a%0D%0AX": "/orders",
+            "": "/orders",
+        }) {
+            let r = this.client.get("/orders/go?to=" + to);
+            r.assertStatus(303);
+            this.assertEquals(want, r.header("Location"));
+        }
+        this.assertEquals("/orders", this.client.get("/orders/go").header("Location"));
+        this.assertTrue(gebweb.isLocalPath("/a"));
+        this.assertFalse(gebweb.isLocalPath("//a"));
+    }
+
+    @test
+    func fieldsThatRefuseAnEmptyValueAreRequired(): void {
+        let form = gebweb.Form(Rules, {"body": ""});
+        dict<string, bool> required = {};
+        for (name in ["email", "other", "preset", "link", "day", "code", "loose", "least", "most", "doc", "pick", "maybe", "free"]) {
+            required[name] = formview.fieldModel(form, name)["required"] as bool;
+        }
+        this.assertEquals(
+            {
+                "email": true,
+                "other": false,
+                "preset": true,
+                "link": true,
+                "day": true,
+                "code": true,
+                "loose": false,
+                "least": true,
+                "most": false,
+                "doc": true,
+                "pick": true,
+                "maybe": false,
+                "free": false,
+            },
+            required
+        );
+    }
+}

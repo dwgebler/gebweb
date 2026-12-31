@@ -19,6 +19,9 @@ import gebweb.auth as authmod;
 import gebweb.binding as binding;
 import gebweb.types as types;
 import gebweb.errors as errors;
+import gebweb.formdata as formdata;
+import gebweb.uploads as uploadsmod;
+import gebweb.wizard as wizardmod;
 
 let primitiveSchemas = {
     "string":  {"type": "string"},
@@ -222,6 +225,9 @@ func isProblemSchema(any cls): bool {
 }
 
 func classSchema(any cls, SchemaNames names, ContextSchemas contexts): dict<string, any> {
+    if (cls == uploadsmod.UploadedFile) {
+        return {"type": "string", "format": "binary"};
+    }
     if (cls == money.Money) {
         return {
             "type": "object",
@@ -457,7 +463,7 @@ class ContextSchemas {
             raw.target = cls;
             return this.shapeSchema(raw, groups, writing, legacy, partial);
         }
-        if (groups == null || cls == money.Money || (cls == null && element == null)) {
+        if (groups == null || cls == money.Money || cls == uploadsmod.UploadedFile || element == uploadsmod.UploadedFile || (cls == null && element == null)) {
             return typedSchema(t, cls, element, this.names);
         }
         if (element != null) {
@@ -688,6 +694,27 @@ func collectType(string t, any scope, SchemaNames names, list<string> seen): voi
     }
 }
 
+/* A wizard's route takes any one of its steps. */
+func bodySchema(ContextSchemas contexts, dict<string, any> param, string t, ?list<string> groups, any handler): dict<string, any> {
+    if (!((param["wizard"] ?? false) as bool)) {
+        return contexts.schema(t, param["class"], param["elementClass"], groups, true, false, false, handler);
+    }
+    let classes = wizardmod.stepClasses(param["class"]);
+    return {
+        "oneOf": formdata.fieldOrder(param["class"]).map(
+            (string step) => contexts.schema("", classes[step], null, groups, true, false, false, handler)
+        ),
+    };
+}
+
+func bodyMediaType(dict<string, any> param): string {
+    let cls = param["class"];
+    if (formdata.isFieldGroup(cls) && formdata.hasFiles(cls)) {
+        return "multipart/form-data";
+    }
+    return (param["wizard"] ?? false) as bool ? "application/x-www-form-urlencoded" : "application/json";
+}
+
 /* A resource route records the class its auth decision picked; `null` there means public. */
 func gateTarget(dict<string, any> route): any {
     if (route.contains("gateClass")) {
@@ -747,17 +774,8 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
                 requestBody = {
                     "required": !t.startsWith("?"),
                     "content": {
-                        "application/json": {
-                            "schema": contexts.schema(
-                                t,
-                                p["class"],
-                                p["elementClass"],
-                                inputGroups,
-                                true,
-                                false,
-                                false,
-                                handler
-                            ),
+                        (bodyMediaType(p)): {
+                            "schema": bodySchema(contexts, p, t, inputGroups, handler),
                         },
                     },
                 };
@@ -810,17 +828,8 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
             requestBody = {
                 "required": !t.startsWith("?"),
                 "content": {
-                    "application/json": {
-                        "schema": contexts.schema(
-                            t,
-                            p["class"],
-                            p["elementClass"],
-                            inputGroups,
-                            true,
-                            false,
-                            false,
-                            handler
-                        ),
+                    (bodyMediaType(p)): {
+                        "schema": bodySchema(contexts, p, t, inputGroups, handler),
                     },
                 },
             };
@@ -899,10 +908,18 @@ func operationFromMetadata(dict<string, any> route, string userClassName, string
         "tags": opTags,
         "responses": responses,
     };
+    if (bodyIdx >= 0 && (params[bodyIdx]["wizard"] ?? false) as bool) {
+        parameters = parameters.push({
+            "name": "step",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string", "enum": formdata.fieldOrder(params[bodyIdx]["class"])},
+        });
+    }
     if (parameters.length() > 0) {
         op["parameters"] = parameters;
     }
-    if (hasBody) {
+    if (hasBody && !(bodyIdx >= 0 && params[bodyIdx].contains("form") && route["method"] == "GET")) {
         op["requestBody"] = requestBody;
     }
     string summary = route["summary"] as string;

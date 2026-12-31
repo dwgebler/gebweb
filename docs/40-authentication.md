@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.55.2 or later with Gebweb 1.19.5.
+Use Geblang 1.57.0 or later with Gebweb 1.20.0.
 
 Authentication has several steps: verify a credential, identify the account,
 check that it is still active, then enforce access rules. A JWT handles only

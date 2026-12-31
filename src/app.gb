@@ -67,6 +67,9 @@ import gebweb.webhooks as webhooksmod;
 import gebweb.etag as etagmod;
 import gebweb.servertiming as servertimingmod;
 import gebweb.forms as formsmod;
+import gebweb.formview as formview;
+import gebweb.wizard as wizardmod;
+import gebweb.wizardstore as wizardstore;
 import gebweb.assets as assetsmod;
 import gebweb.decorators as deco;
 import gebweb.di as di;
@@ -146,6 +149,7 @@ class GebwebApp {
     ?authmod.AuthConfig auth;
     ?cachemod.CacheConfig cache;
     ?any idempotencyStore;
+    ?wizardmod.WizardConfig wizards = null;
     int maxBodyBytes;
     int maxJsonBytes;
     bool quotedPrintableParts;
@@ -1763,7 +1767,13 @@ func registerControllerRoutes(GebwebApp app, any controller, list<any> pending, 
                         func(): dict<string, any> { return app.sessionCookieOptions; }
                     ),
                     makeCanEnforcer(app),
-                    makeDataHeaderFilter(app, method + " " + normalSecurityPath(nativePath))
+                    makeDataHeaderFilter(app, method + " " + normalSecurityPath(nativePath)),
+                    func(any service): any {
+                        if (service == wizardmod.WizardConfig) {
+                            return wizardConfig(app);
+                        }
+                        return di.resolveWith(app.container, service, parameterResolverFor(app));
+                    }
                 );
                 recordSecurityRoute(app, cls, handler, method, nativePath, className + "." + (name as string));
                 if (deco.hasDecorator(handler, "Public") && authmod.hasOwnGate(handler)) {
@@ -2078,7 +2088,13 @@ func uiEnabled(?dict<string, any> opts): bool {
  */
 export func loadConfig(GebwebApp app, string configPath = "config/services.yaml"): GebwebApp {
     dict<string, string> sources = {};
-    let cfg = configmod.loadConfigDict(configPath, sources);
+    dict<string, any> cfg = {};
+    try {
+        cfg = configmod.loadConfigDict(configPath, sources);
+    } catch (Error e) {
+        configmod.exitForCli(e);
+        throw e;
+    }
     for (name, file in sources) {
         app.sectionSources[name as string] = file as string;
     }
@@ -3090,6 +3106,31 @@ export func useIdempotencyStore(GebwebApp app, any store = null): GebwebApp {
     return app;
 }
 
+/**
+ * Sets where unfinished wizards are kept. Without it they are in the session
+ * for an hour, up to 64 KB each. Options: `ttl` in seconds and `maxBytes`.
+ */
+export func useWizards(GebwebApp app, ?wizardmod.WizardStore store = null, dict<string, any> options = {}): GebwebApp {
+    for (name in options.keys()) {
+        if (name != "ttl" && name != "maxBytes") {
+            throw ValueError("useWizards: unknown option '${name}'; the options are ttl and maxBytes");
+        }
+    }
+    app.wizards = wizardmod.WizardConfig(
+        store ?? wizardstore.SessionWizardStore(makeSessionLookup(app), func(): dict<string, any> { return app.sessionCookieOptions; }),
+        (options["ttl"] ?? 3600) as int,
+        (options["maxBytes"] ?? 65536) as int
+    );
+    return app;
+}
+
+func wizardConfig(GebwebApp app): wizardmod.WizardConfig {
+    if (app.wizards == null) {
+        useWizards(app);
+    }
+    return app.wizards as wizardmod.WizardConfig;
+}
+
 func cacheStoreFromSection(GebwebApp app, dict<string, any> settings): any {
     string driver = configmod.checkDriverKeys(
         "gebweb config: section cache",
@@ -3182,6 +3223,7 @@ export func useViews(GebwebApp app, string dir = "", dict<string, any> options =
         }
     }
     let engine = viewsmod.ViewEngine(root, engineOptions);
+    formview.install(engine);
     app.viewEngine = engine;
     if (app.assetConfig != null) {
         installAssetFilter(engine, app.assetConfig as assetsmod.AssetConfig);

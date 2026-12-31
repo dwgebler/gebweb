@@ -1,0 +1,371 @@
+/**
+ * @title gebweb.Wizard: a form over several pages
+ * @summary Steps are kept between posts, cannot be skipped, are validated
+ *          again before the last one completes, and never store a secret.
+ */
+import gebweb;
+import json;
+import test;
+import time;
+import web.session as wsess;
+import wizard_donor as donor;
+
+const POST = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"};
+const HTML = {"Accept": "text/html"};
+
+class Account {
+    @Assert.notBlank
+    string name;
+    list<string> tags = [];
+    bool newsletter = true;
+}
+
+class Base {
+    Account account;
+}
+
+class Password {
+    @Assert.minLength(8)
+    string password;
+}
+
+class Signup extends Base {
+    donor.Address address;
+    Password password;
+}
+
+class SecretFirst {
+    Password password;
+    Account account;
+}
+
+class NotSteps {
+    string name;
+    Account account;
+}
+
+@Controller("/signup")
+class SignupController extends gebweb.Controller {
+    @Get("/{step}")
+    func show(gebweb.Wizard<Signup> wizard, gebweb.Request request): any {
+        return this.view(request, "wizard.html", {
+            "form": wizard.form(),
+            "wizard": wizard.progress(),
+        });
+    }
+
+    @Post("/{step}")
+    func save(gebweb.Wizard<Signup> wizard, gebweb.Request request): any {
+        if (!wizard.form().isValid()) {
+            return this.view(request, "wizard.html", {
+                "form": wizard.form(),
+                "wizard": wizard.progress(),
+            });
+        }
+        if (!wizard.isLast()) {
+            return wizard.advance();
+        }
+        Signup data = wizard.data();
+        return wizard.finish(
+            "/done/${data.account.name}-${data.account.tags.join("+")}-${data.account.newsletter}-${data.address.city}-${data.password.password.length()}"
+        );
+    }
+}
+
+class ShopController extends gebweb.Controller {
+    @Get("/{shop}/{step}")
+    func show(gebweb.Wizard<Signup> wizard, string shop): void {}
+
+    @Post("/{shop}/{step}")
+    func save(gebweb.Wizard<Signup> wizard, string shop): any {
+        return wizard.isLast() ? wizard.finish("/done") : wizard.advance();
+    }
+}
+
+class SecretFirstController extends gebweb.Controller {
+    @Post("/x/{step}")
+    func x(gebweb.Wizard<SecretFirst> wizard): void {}
+}
+
+class NotStepsController extends gebweb.Controller {
+    @Post("/x/{step}")
+    func x(gebweb.Wizard<NotSteps> wizard): void {}
+}
+
+class Renamed {
+    @SerializedName("pw")
+    string password;
+}
+
+class RenamedFirst {
+    Renamed renamed;
+    Account account;
+}
+
+class RenamedFirstController extends gebweb.Controller {
+    @Post("/x/{step}")
+    func x(gebweb.Wizard<RenamedFirst> wizard): void {}
+}
+
+class NoStepController extends gebweb.Controller {
+    @Post("/x")
+    func x(gebweb.Wizard<Signup> wizard): void {}
+}
+
+const ACCOUNT = "name=Ada&tags=a&tags=b&_csrf=t0k3n&stray=1";
+const ADDRESS = "city=Leeds&country=gb";
+
+class WizardTest extends test.Test {
+    wsess.MemorySessionStore store = wsess.memorySessionStore();
+
+    func app(): any {
+        let app = gebweb.app([SignupController()]);
+        this.store = wsess.memorySessionStore();
+        gebweb.useSession(app, this.store);
+        gebweb.useViews(app, "tests/fixtures/views");
+        return app;
+    }
+
+    func client(): any {
+        return gebweb.TestClient(this.app(), {"cookieJar": true});
+    }
+
+    @test
+    func stepsLeadToOneObject(): void {
+        let client = this.client();
+        let first = client.request("POST", "/signup/account", ACCOUNT, POST);
+        this.assertEquals(303, first.status);
+        this.assertEquals("/signup/address", first.headers["Location"]);
+        this.assertEquals(
+            "/signup/password",
+            client.request("POST", "/signup/address", ADDRESS, POST).headers["Location"]
+        );
+        let last = client.request("POST", "/signup/password", "password=longenough", POST);
+        this.assertEquals("/done/Ada-a+b-false-Leeds-10", last.headers["Location"]);
+        /* Finished, so the steps start again. */
+        this.assertEquals(
+            "/signup/account",
+            client.request("GET", "/signup/password", "", HTML).headers["Location"]
+        );
+    }
+
+    @test
+    func aStepCannotBeSkipped(): void {
+        let client = this.client();
+        for (method in ["GET", "POST"]) {
+            let r = client.request(method, "/signup/password", "password=longenough", POST);
+            this.assertEquals(303, r.status);
+            this.assertEquals("/signup/account", r.headers["Location"]);
+        }
+        client.request("POST", "/signup/account", ACCOUNT, POST);
+        this.assertEquals(
+            "/signup/address",
+            client.request("POST", "/signup/password", "password=longenough", POST).headers["Location"]
+        );
+        this.assertEquals(
+            409,
+            client.request("GET", "/signup/password", "", {"Accept": "application/json"}).status
+        );
+        this.assertEquals(404, client.request("GET", "/signup/nowhere", "", HTML).status);
+    }
+
+    @test
+    func anInvalidStepIsShownAgainAndNotKept(): void {
+        let client = this.client();
+        let r = client.request("POST", "/signup/account", "name=&tags=x", POST);
+        this.assertEquals(422, r.status);
+        this.assertContains(r.text(), "must not be blank");
+        this.assertContains(r.text(), 'value="x"');
+        this.assertEquals(
+            "/signup/account",
+            client.request("GET", "/signup/address", "", HTML).headers["Location"]
+        );
+    }
+
+    @test
+    func goingBackShowsWhatWasEntered(): void {
+        let client = this.client();
+        client.request("POST", "/signup/account", ACCOUNT, POST);
+        string html = client.request("GET", "/signup/account", "", HTML).text();
+        this.assertContains(html, 'name="name" value="Ada"');
+        this.assertContains(html, 'name="tags" value="b"');
+        this.assertFalse(html.contains('name="newsletter" value="1" checked'));
+        this.assertFalse(html.contains("form-errors"));
+        this.assertContains(html, "step 1 of 3");
+        this.assertContains(
+            client.request("GET", "/signup/address", "", HTML).text(),
+            "back:/signup/account"
+        );
+    }
+
+    @test
+    func earlierStepsAreValidatedAgainAtTheEnd(): void {
+        let client = this.client();
+        client.request("POST", "/signup/account", ACCOUNT, POST);
+        client.request("POST", "/signup/address", ADDRESS, POST);
+        donor.Countries.open = ["fr"];
+        try {
+            let r = client.request("POST", "/signup/password", "password=longenough", POST);
+            this.assertEquals("/signup/address", r.headers["Location"]);
+        } finally {
+            donor.Countries.open = ["gb", "fr"];
+        }
+    }
+
+    @test
+    func redirectsStayOnTheSite(): void {
+        let app = gebweb.app([ShopController()]);
+        gebweb.useSession(app, wsess.memorySessionStore());
+        let client = gebweb.TestClient(app);
+        for (path, want in {
+            "/%5Cevil.test/address": "/%5Cevil.test/account",
+            "/caf%C3%A9%20x/address": "/caf%C3%A9%20x/account",
+            "/a%0D%0AX:%20y/address": "/a%0D%0AX%3A%20y/account",
+        }) {
+            this.assertEquals(want, client.request("GET", path, "", HTML).headers["Location"]);
+        }
+    }
+
+    @test
+    func eachAddressHasItsOwnSteps(): void {
+        let app = gebweb.app([ShopController()]);
+        gebweb.useSession(app, this.store);
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        this.assertEquals(
+            "/one/address",
+            client.request("POST", "/one/account", ACCOUNT, POST).headers["Location"]
+        );
+        this.assertEquals(
+            "/two/account",
+            client.request("GET", "/two/address", "", HTML).headers["Location"]
+        );
+        this.assertEquals(204, client.request("GET", "/one/address", "", HTML).status);
+        client.request("POST", "/two/account", ACCOUNT, POST);
+        client.request("POST", "/two/address", ADDRESS, POST);
+        client.request("POST", "/two/password", "password=longenough", POST);
+        this.assertEquals(303, client.request("GET", "/two/address", "", HTML).status);
+        this.assertEquals(204, client.request("GET", "/one/address", "", HTML).status);
+    }
+
+    @test
+    func aSessionKeepsOnlyTheLatestWizards(): void {
+        let app = gebweb.app([ShopController()]);
+        gebweb.useSession(app, this.store);
+        let client = gebweb.TestClient(app, {"cookieJar": true});
+        string cookie = "";
+        for (i in 1..12) {
+            let r = client.request("POST", "/shop${i}/account", ACCOUNT, POST);
+            cookie = (r.headers["Set-Cookie"] as string).split(";")[0];
+        }
+        this.assertEquals(303, client.request("GET", "/shop1/address", "", HTML).status);
+        this.assertEquals(204, client.request("GET", "/shop12/address", "", HTML).status);
+        this.assertEquals(
+            10,
+            (this.store.load({"headers": {"Cookie": cookie}})["_wizards"] as dict<string, any>).length()
+        );
+    }
+
+    @test
+    func onlyTheStepsOwnFieldsAreStored(): void {
+        let store = donor.NamedStore();
+        let app = gebweb.app([SignupController()]);
+        gebweb.useViews(app, "tests/fixtures/views");
+        gebweb.useWizards(app, store);
+        let client = gebweb.TestClient(app);
+        let ada = POST.merge({"X-Name": "ada"});
+        client.request("POST", "/signup/account", ACCOUNT, ada);
+        client.request("POST", "/signup/address", ADDRESS, ada);
+        let state = store.held.values()[0]["steps"];
+        this.assertEquals(
+            {
+                "account": {"name": ["Ada"], "tags": ["a", "b"]},
+                "address": {"city": ["Leeds"], "country": ["gb"]},
+            },
+            state
+        );
+        client.request("POST", "/signup/password", "password=short", ada);
+        this.assertFalse(json.stringify(store.held).contains("short"));
+        this.assertEquals(
+            "/signup/account",
+            client.request("GET", "/signup/address", "", POST.merge({"X-Name": "bob"})).headers["Location"]
+        );
+        client.request("POST", "/signup/password", "password=longenough", ada);
+        this.assertEquals(0, store.held.length());
+    }
+
+    @test
+    func stateExpiresAndIsCapped(): void {
+        let store = donor.NamedStore();
+        let app = gebweb.app([SignupController()]);
+        gebweb.useWizards(app, store, {"ttl": 60, "maxBytes": 200});
+        let client = gebweb.TestClient(app);
+        let ada = POST.merge({"X-Name": "ada"});
+        this.assertEquals(
+            413,
+            client.request("POST", "/signup/account", "name=" + "x".repeat(300), ada).status
+        );
+        client.request("POST", "/signup/account", ACCOUNT, ada);
+        let state = store.held.values()[0];
+        this.assertTrue((state["expires"] as int) > time.unix() + 50);
+        state["expires"] = time.unix() - 1;
+        this.assertEquals(
+            "/signup/account",
+            client.request("GET", "/signup/address", "", ada).headers["Location"]
+        );
+    }
+
+    func startError(any controller): string {
+        try {
+            gebweb.TestClient(gebweb.app([controller])).get("/");
+        } catch (ValueError e) {
+            return e.message;
+        }
+        return "";
+    }
+
+    @test
+    func mistakesStopTheAppAtStartup(): void {
+        this.assertContains(
+            this.startError(SecretFirstController()),
+            "Password.password: passwords, other secrets and files are not stored between steps"
+        );
+        this.assertContains(
+            this.startError(RenamedFirstController()),
+            "Renamed.pw: passwords, other secrets and files are not stored between steps"
+        );
+        this.assertContains(
+            this.startError(NotStepsController()),
+            "NotSteps.name: a wizard's step must be an input class"
+        );
+        this.assertContains(this.startError(NoStepController()), "needs {step} in its path");
+    }
+
+    @test
+    func aMissingSessionIsNamed(): void {
+        string message = "";
+        try {
+            gebweb.TestClient(gebweb.app([SignupController()])).request(
+                "GET",
+                "/signup/account",
+                "",
+                HTML
+            );
+        } catch (RuntimeError e) {
+            message = e.message;
+        }
+        this.assertContains(message, "a wizard needs a session");
+    }
+
+    @test
+    func openApiListsTheSteps(): void {
+        let app = gebweb.app([SignupController()], {"docs": true});
+        let spec = gebweb.TestClient(app).get("/openapi.json").json();
+        let op = spec["paths"]["/signup/{step}"]["post"];
+        this.assertEquals(
+            3,
+            op["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"]["oneOf"].length()
+        );
+        this.assertEquals("step", op["parameters"][0]["name"]);
+        this.assertEquals(["account", "address", "password"], op["parameters"][0]["schema"]["enum"]);
+    }
+}

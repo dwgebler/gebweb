@@ -36,7 +36,10 @@ pipeline, and the security-headers + CSP-with-nonce policy. In `src/`:
    injected database connection.
 2. `BlogController` exposes a `GET /` list page and a
    `POST /posts` create handler. The create handler accepts a
-   `PostForm`; `@Assert.*` on its fields drives the validation.
+   `PostForm`; `@Assert.*` on its fields drives the validation. The page at
+   `/posts/{id}/edit` uses the same class through `gebweb.Form<PostForm>`: the
+   template draws the form with `renderForm`, and an invalid post shows the
+   page again without a redirect.
 3. `this.view(request, ...)` threads the request
    into the template, which is what makes `{{ csrf }}`,
    `{{ flashes }}`, `{{ old }}`, `{{ errors }}`, and
@@ -55,7 +58,9 @@ the database rather than in a list on the controller. See the
   when the visitor's session already holds data, such as a signed-in
   user's; an anonymous visitor gets empty fields, so a request cannot make
   the server store an arbitrary body. See the
-  [forms chapter](../../docs/25-forms.md).
+  [form redirects chapter](../../docs/25c-form-redirects.md).
+- Edit a post and clear its title. The page comes back with the error and what
+  you typed, without a session. See the [forms chapter](../../docs/25-forms.md).
 - Submit a valid post. A green flash banner confirms success on
   the next page.
 - View page source: the stylesheet `<link>` points at a content

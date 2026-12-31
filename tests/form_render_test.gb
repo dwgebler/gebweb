@@ -1,0 +1,280 @@
+/**
+ * @title Drawing a gebweb.Form
+ * @summary The template helpers draw labels, help, errors and current values;
+ *          an app's own files under templates/form replace the supplied ones.
+ */
+import form_input_donor as donor;
+import gebweb;
+import gebweb.profiling as profiling;
+import io;
+import test;
+
+const HTML = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"};
+
+enum Plan: string {
+    FreeTier = "free",
+    Pro = "pro"
+}
+
+class Address {
+    @Assert.notBlank
+    string city;
+}
+
+class Line {
+    @Assert.notBlank
+    string sku;
+    int quantity = 1;
+}
+
+class Person {
+    @Assert.notBlank
+    @Assert.length(2, 80)
+    @Field("Full name", help: "As on your <passport>")
+    string name;
+}
+
+class Input extends Person {
+    int age;
+    Plan plan;
+    bool agree;
+    ?bool contactMe = null;
+    string password = "";
+    list<string> tags = [];
+    @Field(choices: ["red", ["blue", "Blue & co"]], widget: "radios")
+    ?string colour = null;
+    @Field(choices: ["x", "y"])
+    list<string> many = ["y"];
+    @Field(widget: "textarea", attrs: {"rows": 3, "required": true})
+    string bio = "";
+    ?Address address = null;
+    @Valid
+    list<Line> lines = [];
+}
+
+class Upload {
+    ?gebweb.UploadedFile scan = null;
+}
+
+class Holder {
+    any kind = Address;
+}
+
+class Odd {
+    dict<string, any> extra = {};
+}
+
+@Controller("/")
+class PageController extends gebweb.Controller {
+    @Get("page/{name}")
+    func show(gebweb.Form<Input> form, gebweb.Request request, string name): any {
+        return this.view(request, name + ".html", {"form": form});
+    }
+
+    @Post("page/{name}")
+    func submit(gebweb.Form<Input> form, gebweb.Request request, string name): any {
+        form.addError("", "Look <again>");
+        return this.view(request, name + ".html", {"form": form});
+    }
+
+    @Get("edit")
+    func edit(gebweb.Form<Input> form, gebweb.Request request): any {
+        Input input = Input();
+        input.name = "Ada";
+        input.age = 36;
+        input.plan = Plan.Pro;
+        input.agree = true;
+        input.password = "hush";
+        input.tags = ["a", "b"];
+        Line line = Line();
+        line.sku = "S1";
+        line.quantity = 4;
+        input.lines = [line];
+        return this.view(request, "all.html", {"form": form.fill(input)});
+    }
+
+    @Get("upload")
+    func upload(gebweb.Form<Upload> form, gebweb.Request request): any {
+        return this.view(request, "all.html", {"form": form});
+    }
+
+    @Get("region")
+    func region(gebweb.Form<donor.Input> form, gebweb.Request request): any {
+        return this.view(request, "all.html", {"form": form});
+    }
+
+    @Get("odd")
+    func odd(gebweb.Form<Odd> form, gebweb.Request request): any {
+        return this.view(request, "all.html", {"form": form});
+    }
+}
+
+class FormRenderTest extends test.Test {
+    func app(dict<string, string> templates = {}): any {
+        string dir = io.tempDir();
+        io.mkdir(dir + "/form", 0o755);
+        io.mkdir(dir + "/form/widget", 0o755);
+        dict<string, string> files = {
+            "all.html": '{{ renderForm(form, "Send", "/go?a=1&b=2") }}',
+            "one.html": '{{ formStart(form) }}{{ formLabel(form, "name") }}{{ formInput(form, "name") }}{{ formErrors(form, "name") }}{{ formRow(form, "address.city") }}{{ formEnd(form) }}',
+            "rows.html": '{% for row in formRows(form, "lines") %}[{{ formInput(row, "sku") }}{{ formErrors(row, "sku") }}]{% endfor %}{{ formInput(form, "lines[0].quantity") }}',
+            "typo.html": '{{ formRow(form, "nmae") }}',
+        };
+        for (name, source in files.merge(templates)) {
+            io.writeText(dir + "/" + name, source);
+        }
+        let app = gebweb.app([PageController()]);
+        gebweb.useViews(app, dir);
+        return app;
+    }
+
+    func get(string path, dict<string, string> templates = {}): string {
+        return gebweb.TestClient(this.app(templates)).get(path).text();
+    }
+
+    func post(string path, string body, dict<string, string> templates = {}): string {
+        return gebweb.TestClient(this.app(templates)).request("POST", path, body, HTML).text();
+    }
+
+    @test
+    func aNewFormShowsLabelsHelpAndDefaults(): void {
+        string html = this.get("/page/all");
+        this.assertContains(html, '<form method="post" action="/go?a=1&amp;b=2">');
+        this.assertContains(html, '<label for="Input-name">Full name</label>');
+        this.assertContains(html, '<input type="text" id="Input-name" name="name" required minlength="2" maxlength="80" aria-describedby="Input-name-help">');
+        this.assertContains(html, '<p class="form-help" id="Input-name-help">As on your &lt;passport&gt;</p>');
+        this.assertContains(html, '<select id="Input-plan" name="plan" required><option value=""></option><option value="free">Free tier</option><option value="pro">Pro</option></select>');
+        this.assertContains(html, 'name="many" value="y" checked>');
+        this.assertContains(html, '<label for="Input-colour-1">Blue &amp; co</label>');
+        this.assertContains(html, '<textarea id="Input-bio" name="bio" required rows="3">');
+        this.assertContains(html, '<button type="submit">Send</button>');
+        this.assertFalse(html.contains("aria-invalid"));
+    }
+
+    @test
+    func parentFieldsComeFirstInDeclaredOrder(): void {
+        string html = this.get("/page/all");
+        int last = -1;
+        for (name in ["name", "age", "plan", "agree", "contactMe", "password", "tags", "colour", "many", "bio", "address.city"]) {
+            int at = html.indexOf("name=\"${name}\"");
+            this.assertTrue(at > last);
+            last = at;
+        }
+    }
+
+    @test
+    func anOptionalGroupMayStayBlank(): void {
+        this.assertContains(this.get("/page/all"), '<input type="text" id="Input-address-city" name="address.city">');
+    }
+
+    @test
+    func aRejectedPostKeepsInputAndLinksErrors(): void {
+        string html = this.post("/page/all", "name=%3Cb%3E&age=q&plan=free&password=hush&agree=1&many=x&lines[4].sku=&lines[4].quantity=3");
+        this.assertContains(html, 'name="name" value="&lt;b&gt;"');
+        this.assertContains(html, 'name="age" value="q" required step="1" aria-describedby="Input-age-errors" aria-invalid="true">');
+        this.assertContains(html, '<ul class="form-errors" role="alert" id="Input-age-errors"><li>must be a whole number</li></ul>');
+        this.assertContains(html, "<li>Look &lt;again&gt;</li>");
+        this.assertContains(html, 'name="agree" value="1" checked>');
+        this.assertContains(html, 'name="many" value="x" checked>');
+        this.assertFalse(html.contains('value="y" checked'));
+        this.assertContains(html, 'name="lines[0].quantity" value="3"');
+        this.assertContains(html, 'id="Input-lines-0-sku-errors"');
+        this.assertFalse(html.contains("hush"));
+    }
+
+    @test
+    func anEditPageShowsTheObject(): void {
+        string html = this.get("/edit");
+        this.assertContains(html, 'name="name" value="Ada"');
+        this.assertContains(html, '<option value="pro" selected>');
+        this.assertContains(html, 'name="agree" value="1" checked>');
+        this.assertContains(html, 'name="tags" value="b"');
+        this.assertContains(html, 'name="lines[0].sku" value="S1"');
+        this.assertContains(html, 'name="lines[0].quantity" value="4"');
+        this.assertFalse(html.contains("hush"));
+    }
+
+    @test
+    func fieldsAndRowsCanBeDrawnOneByOne(): void {
+        string one = this.get("/page/one");
+        this.assertContains(one, '<label for="Input-name">Full name</label><input type="text" id="Input-name"');
+        this.assertContains(one, 'name="address.city"');
+        this.assertFalse(one.contains('name="age"'));
+        string rows = this.post("/page/rows", "name=a&lines[0].sku=A&lines[1].sku=&lines[1].quantity=2");
+        this.assertContains(rows, '[<input type="text" id="Input-lines-0-sku" name="lines[0].sku" value="A" required>]');
+        this.assertContains(rows, 'name="lines[1].sku" value="" required aria-describedby="Input-lines-1-sku-errors"');
+    }
+
+    @test
+    func aBlankRowWaitsInATemplate(): void {
+        string html = this.get("/page/all");
+        this.assertContains(html, '<template id="Input-lines-blank">');
+        this.assertContains(html, 'name="lines[__row__].sku"');
+        this.assertContains(html, 'name="lines[__row__].quantity" value="1"');
+    }
+
+    @test
+    func appTemplatesReplaceTheSuppliedOnes(): void {
+        string html = this.get("/page/all", {
+            "form/label.html": '<label class="mine" for="{{ field.id }}">{{ field.label }}*</label>',
+            "form/widget/stars.html": "never used",
+        });
+        this.assertContains(html, '<label class="mine" for="Input-name">Full name*</label>');
+        this.assertContains(html, '<input type="text" id="Input-name"');
+    }
+
+    @test
+    func helpersCanReturnMarkup(): void {
+        let app = this.app({"custom.html": "{{ stars(3) }}{{ plain }}"});
+        gebweb.registerViewContext(app, "stars", func(any request): any {
+            return func(int n): any { return gebweb.safeHtml("<b>${n}</b>"); };
+        });
+        gebweb.registerViewContext(app, "plain", func(any request): any { return "<i>"; });
+        this.assertEquals("<b>3</b>&lt;i&gt;", gebweb.TestClient(app).get("/page/custom").text());
+    }
+
+    @test
+    func aFileFieldMakesTheFormMultipart(): void {
+        string html = this.get("/upload");
+        this.assertContains(html, 'enctype="multipart/form-data"');
+        this.assertContains(html, '<input type="file" id="Upload-scan" name="scan">');
+    }
+
+    @test
+    func providerChoicesAreDrawn(): void {
+        this.assertContains(this.get("/region"), '<option value="n">North</option><option value="s">South</option>');
+    }
+
+    func failure(string path): string {
+        try {
+            this.get(path);
+        } catch (Error e) {
+            return e.message;
+        }
+        return "";
+    }
+
+    @test
+    func mistakesNameTheField(): void {
+        this.assertContains(this.failure("/page/typo"), "has no form field 'nmae'");
+        this.assertContains(this.failure("/odd"), "form field 'extra' has type dict<string, any>, which has no input");
+    }
+
+    @test
+    func theProfilerDoesNotRecordTheRequest(): void {
+        let form = gebweb.Form(Input, {"body": "password=hush"});
+        string shown = "${profiling.dumpValue(profiling.ProfilerConfig({}), form)}";
+        this.assertContains(shown, "submitted");
+        this.assertFalse(shown.contains("hush"));
+    }
+
+    @test
+    func aProfiledPageCanHoldAFormOrAClass(): void {
+        let app = this.app();
+        gebweb.useProfiler(app);
+        gebweb.registerViewContext(app, "holder", func(any request): any { return Holder(); });
+        this.assertEquals(200, gebweb.TestClient(app).get("/page/all").status);
+        string shown = "${profiling.dumpValue(profiling.ProfilerConfig({}), Holder())}";
+        this.assertContains(shown, "Address");
+    }
+}

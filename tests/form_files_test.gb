@@ -1,0 +1,239 @@
+/**
+ * @title Uploaded files as form fields
+ * @summary A file field binds, nests and repeats like any other, and its size
+ *          and type rules read the file itself, not the browser's claim.
+ */
+import bytes;
+import gebweb;
+import test;
+
+const PNG = "89504e470d0a1a0a0000";
+
+class Page {
+    @Assert.notBlank
+    string title;
+    @Assert.fileType("application/pdf")
+    gebweb.UploadedFile scan;
+}
+
+class BaseUpload {
+    @Assert.fileSize("1 KB")
+    @Assert.fileType(["image/png", "image/jpeg"])
+    ?gebweb.UploadedFile photo = null;
+}
+
+class Upload extends BaseUpload {
+    string name;
+    gebweb.UploadedFile contract;
+    @Assert.fileType("text/*")
+    @Assert.count(max: 2)
+    list<gebweb.UploadedFile> notes = [];
+    @Valid
+    list<Page> pages = [];
+}
+
+class BadType {
+    @Assert.fileType("image/pgn")
+    ?gebweb.UploadedFile photo = null;
+}
+
+class BadSize {
+    @Assert.fileSize("big")
+    ?gebweb.UploadedFile photo = null;
+}
+
+@Controller("/")
+class UploadController extends gebweb.Controller {
+    @Post("form")
+    func form(gebweb.Form<Upload> form): dict<string, any> {
+        if (!form.isValid()) {
+            return {"errors": form.errors()};
+        }
+        Upload input = form.data();
+        return {
+            "name": input.name,
+            "contract": input.contract.filename,
+            "photo": input.photo == null ? null : input.photo.bytes().toHex(),
+            "notes": input.notes.map((gebweb.UploadedFile f) => f.filename),
+            "pages": input.pages.map((Page p) => "${p.title}:${p.scan.filename}"),
+        };
+    }
+
+    @Post("plain")
+    func plain(Upload body): string {
+        return body.contract.filename;
+    }
+}
+
+class BadTypeController extends gebweb.Controller {
+    @Post("/x")
+    func x(BadType body): void {}
+}
+
+class BadSizeController extends gebweb.Controller {
+    @Post("/x")
+    func x(BadSize body): void {}
+}
+
+/* One part per entry: [name, value] or [name, filename, claimed type, hex content]. */
+func multipart(list<list<string>> parts): string {
+    list<string> out = [];
+    for (part in parts) {
+        out.push("--B\r\nContent-Disposition: form-data; name=\"${part[0]}\"");
+        if (part.length() == 2) {
+            out.push("\r\n\r\n${part[1]}\r\n");
+        } else {
+            out.push(
+                "; filename=\"${part[1]}\"\r\nContent-Type: ${part[2]}\r\n\r\n${bytes.fromHex(part[3]).toString()}\r\n"
+            );
+        }
+    }
+    return out.join("") + "--B--\r\n";
+}
+
+const TEXT = "68656c6c6f";
+const PDF = "255044462d312e37";
+const CONTRACT = ["contract", "c.pdf", "application/pdf", PDF];
+
+class FormFilesTest extends test.Test {
+    func post(string path, list<list<string>> parts, string accept = "text/html"): any {
+        return gebweb.TestClient(gebweb.app([UploadController()])).request(
+            "POST",
+            path,
+            multipart(parts),
+            {
+                "Content-Type": "multipart/form-data; boundary=B",
+                "Accept": accept,
+            }
+        );
+    }
+
+    @test
+    func filesBindBesideTextFields(): void {
+        let data = this.post("/form", [["name", "Ada"], CONTRACT, ["notes", "a.txt", "text/plain", TEXT], ["notes", "b.csv", "text/csv", TEXT]]).json();
+        this.assertEquals(
+            {
+                "name": "Ada",
+                "contract": "c.pdf",
+                "photo": null,
+                "notes": ["a.txt", "b.csv"],
+                "pages": [],
+            },
+            data
+        );
+    }
+
+    @test
+    func plainBodiesTakeFilesToo(): void {
+        this.assertEquals(
+            "c.pdf",
+            this.post("/plain", [["name", "Ada"], CONTRACT], "application/json").json()
+        );
+        let missing = this.post("/plain", [["name", "Ada"]], "application/json");
+        this.assertEquals(422, missing.status);
+        this.assertEquals("contract", missing.json()["errors"][0]["field"]);
+    }
+
+    @test
+    func rowsHoldFiles(): void {
+        let data = this.post("/form", [["name", "Ada"], CONTRACT, ["pages[2].title", "One"], ["pages[2].scan", "1.pdf", "application/pdf", PDF], ["pages[5].title", "Two"], ["pages[5].scan", "2.pdf", "application/pdf", PDF]]).json();
+        this.assertEquals(["One:1.pdf", "Two:2.pdf"], data["pages"]);
+    }
+
+    @test
+    func aMissingFileIsNamedInItsRow(): void {
+        let errors = this.post("/form", [["name", "Ada"], ["pages[2].title", "One"]]).json()["errors"];
+        this.assertEquals({"contract": ["is required"], "pages[0].scan": ["is required"]}, errors);
+    }
+
+    @test
+    func anEmptyFileInputIsNoFile(): void {
+        let data = this.post("/form", [["name", "Ada"], CONTRACT, ["photo", "", "application/octet-stream", ""]]).json();
+        this.assertNull(data["photo"]);
+        let errors = this.post("/form", [["name", "Ada"], ["contract", "", "application/octet-stream", ""]]).json()["errors"];
+        this.assertEquals(["is required"], errors["contract"]);
+    }
+
+    @test
+    func theTypeRuleReadsTheContent(): void {
+        let errors = this.post("/form", [["name", "Ada"], CONTRACT, ["photo", "p.png", "image/png", TEXT], ["notes", "n.txt", "text/plain", PDF]]).json()["errors"];
+        this.assertEquals(
+            {
+                "photo": ["must be a file of type image/png, image/jpeg"],
+                "notes": ["must be a file of type text/*"],
+            },
+            errors
+        );
+    }
+
+    @test
+    func theSizeAndCountRulesApply(): void {
+        let errors = this.post("/form", [["name", "Ada"], CONTRACT, ["photo", "p.png", "image/png", TEXT.repeat(300)], ["notes", "1", "text/plain", TEXT], ["notes", "2", "text/plain", TEXT], ["notes", "3", "text/plain", TEXT]]).json()["errors"];
+        this.assertTrue((errors["photo"] as list<any>).contains("must be at most 1 KB"));
+        this.assertEquals(1, errors["notes"].length());
+    }
+
+    @test
+    func typesAreFoundFromContent(): void {
+        let cases = {
+            PNG: "image/png",
+            "ffd8ffe000104a464946": "image/jpeg",
+            "474946383961": "image/gif",
+            "524946460000000057454250": "image/webp",
+            "0000001c6674797061766966": "image/avif",
+            "0000001c6674797069736f6d": "video/mp4",
+            "0000001c667479706d703432": "video/mp4",
+            "0000001c6674797068656963": "image/heic",
+            "0000001c667479706d696631": "image/heif",
+            "0000001c667479704d344120": "audio/mp4",
+            "0000001c6674797071742020": "video/quicktime",
+            "0000001c667479707a7a7a7a": "application/octet-stream",
+            PDF: "application/pdf",
+            "504b03040000": "application/zip",
+            "504b03045b436f6e74656e745f54797065735d2e786d6c776f72642f": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            TEXT: "text/plain",
+            "00010203": "application/octet-stream",
+            "fffe": "application/octet-stream",
+        };
+        for (hex, expected in cases) {
+            this.assertEquals(
+                expected,
+                gebweb.UploadedFile("f", "claimed/type", bytes.fromHex(hex)).detectedType()
+            );
+        }
+    }
+
+    func startError(any controller): string {
+        try {
+            gebweb.TestClient(gebweb.app([controller])).get("/");
+        } catch (Error e) {
+            return e.message;
+        }
+        return "";
+    }
+
+    @test
+    func badRulesStopTheAppAtStartup(): void {
+        this.assertContains(
+            this.startError(BadTypeController()),
+            "BadType.photo: @Assert.fileType cannot recognise 'image/pgn'"
+        );
+        this.assertContains(
+            this.startError(BadSizeController()),
+            "BadSize.photo: @Assert.fileSize needs a size"
+        );
+    }
+
+    @test
+    func openApiDescribesAMultipartBody(): void {
+        let spec = gebweb.TestClient(gebweb.app([UploadController()], {"docs": true})).get("/openapi.json").json();
+        for (path in ["/form", "/plain"]) {
+            let content = spec["paths"][path]["post"]["requestBody"]["content"] as dict<string, any>;
+            this.assertEquals(["multipart/form-data"], content.keys());
+        }
+        this.assertEquals(
+            {"type": "string", "format": "binary"},
+            spec["components"]["schemas"]["UploadedFile"]
+        );
+    }
+}

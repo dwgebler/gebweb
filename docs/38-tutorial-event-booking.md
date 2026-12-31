@@ -19,7 +19,7 @@ The site covers:
 - a confirmation email through the mailer;
 - an organiser page that only the organiser role can open.
 
-It targets Geblang 1.55.2 or later and Gebweb 1.19.5. Read
+It targets Geblang 1.57.0 or later and Gebweb 1.20.0. Read
 [Getting started](01-getting-started.md) and [Configuration](29-services-yaml.md)
 first; this chapter links to the reference chapters instead of repeating them.
 
@@ -37,7 +37,7 @@ controllers and middleware in `src/web/`, and tests in `tests/`; see
 [Project layout](01a-project-layout.md). This tutorial replaces its example
 `widget` code, so delete `src/domain/widget.gb`,
 `src/storage/widget_repository.gb`, `src/web/home_controller.gb`,
-`src/web/audit_middleware.gb`, `templates/page.html`,
+`src/web/audit_middleware.gb`, `templates/page.html`, `templates/layout.html`,
 `migrations/001_create_widgets.sql` and `migrations/002_create_sessions.sql`
 (its table is part of the schema below). It also leaves
 styling out: remove the `staticAssets` section from `config/services.yaml`,
@@ -263,50 +263,45 @@ export class AccountRoles implements gebweb.RoleExtractor {
 }
 ```
 
-`SignupForm` is the sign-up form's input. Its `@Assert` rules run before the
-handler, and a browser that posts an invalid form is sent back to the page with
-the errors and what it typed; see [Forms](25-forms.md). The 10-character
+`SignupForm` is the sign-up form's input: its fields are the form's fields and
+its `@Assert` rules check them; see [Forms](25-forms.md). The 10-character
 minimum matches `passwordMinLength`, which the account flows apply when a
 password is reset or changed.
 
 The account flows own sign-in, so the only account page the site writes is
-sign-up. An address that already has an account goes back to the form with an
-error on that field, the same way a failed `@Assert` rule does:
+sign-up. `gebweb.Form<accounts.SignupForm>` lets the handler run for an invalid
+form too, so it can show the page again. An address that already has an account
+gets an error on that field, beside any from the `@Assert` rules:
 
 <!-- doctest:file web/account_controller.gb -->
 ```gb
 module booking.web.account_controller;
 import booking.domain.accounts as accounts;
 import gebweb;
-import gebweb.forms as forms;
 
 @Controller("/signup")
 export class AccountController extends gebweb.Controller {
-    gebweb.GebwebApp app;
     accounts.AccountRepository accounts;
 
-    func AccountController(gebweb.GebwebApp app, accounts.AccountRepository accounts) {
+    func AccountController(accounts.AccountRepository accounts) {
         parent();
-        this.app = app;
         this.accounts = accounts;
     }
 
     @Get("")
-    func form(gebweb.Request request): gebweb.Response {
-        return this.view(request, "signup.html", {});
+    func show(gebweb.Request request, gebweb.Form<accounts.SignupForm> form): any {
+        return this.view(request, "signup.html", {"form": form});
     }
 
     @Post("")
-    func signup(gebweb.Request request, accounts.SignupForm form): dict<string, any> {
-        if (this.accounts.findByEmail(form.email) != null) {
-            let sessions = gebweb.sessionStore(this.app);
-            let response = this.redirect("/signup", 303).toDict();
-            response = forms.preserveInput(sessions, response, request.toDict());
-            return forms.withErrors(sessions, response, request.toDict(), {
-                "email": ["That address already has an account. Sign in instead."],
-            });
+    func signup(gebweb.Request request, gebweb.Form<accounts.SignupForm> form): any {
+        if (form.isValid() && this.accounts.findByEmail(form.data().email) != null) {
+            form.addError("email", "That address already has an account. Sign in instead.");
         }
-        this.accounts.register(form);
+        if (!form.isValid()) {
+            return this.show(request, form);
+        }
+        this.accounts.register(form.data());
         return this.redirectWithFlash(
             request,
             "/auth/login",
@@ -317,7 +312,6 @@ export class AccountController extends gebweb.Controller {
 }
 ```
 
-`gebweb.sessionStore(this.app)` is the store the `session` section configured.
 A new account goes to the sign-in page with a flash message, which the next
 page shows once.
 
@@ -693,14 +687,7 @@ pages:
 {% block title %}Create an account{% endblock %}
 {% block content %}
 <h1>Create an account</h1>
-<form method="post" action="/signup">
-  <input type="hidden" name="_csrf" value="{{ csrf }}">
-  <label>Email <input name="email" type="email" value="{{ old.email | default('') }}"></label>
-  {% if errors.email %}<p class="error">{{ errors.email | first }}</p>{% endif %}
-  <label>Password <input name="password" type="password"></label>
-  {% if errors.password %}<p class="error">{{ errors.password | first }}</p>{% endif %}
-  <button>Create account</button>
-</form>
+{{ renderForm(form, "Create account") }}
 {% endblock %}
 ```
 
@@ -731,6 +718,11 @@ pages:
 </form>
 {% endblock %}
 ```
+
+`renderForm` draws the sign-up form from its class, with the CSRF token and any
+errors. The booking and new-event handlers take their input classes directly, so
+Gebweb sends an invalid post back to the page and the template shows `old` and
+`errors`; see [Form redirects](25c-form-redirects.md).
 
 The sign-in page replaces the account flows' plain one. It receives `error`
 and `email` from the flows, and posts to the flows' own route:
@@ -818,6 +810,7 @@ module booking.tests.visitor;
 import booking.app as application;
 import booking.tests.test_schema as test_schema;
 import gebweb;
+import gebweb.testclient as testclient;
 import log;
 
 /** The app on a fresh in-memory database, with mail kept in memory. */
@@ -842,10 +835,12 @@ export class Visitor {
         return this.client.get(path).text();
     }
 
+    func send(string path, dict<string, any> fields): testclient.TestResponse {
+        return this.client.submitForm(path, fields);
+    }
+
     func submit(string path, dict<string, any> fields): int {
-        let body = fields.copy();
-        body["_csrf"] = this.client.cookie("geb_csrf") as string;
-        return this.client.form(path, body, {"Accept": "text/html"}).status;
+        return this.send(path, fields).status;
     }
 
     func join(string email): void {
@@ -865,8 +860,9 @@ import booking.tests.visitor as visitor;
 import io;
 
 let ada = visitor.Visitor(visitor.site());
-io.println(ada.submit("/signup", {"email": "ada@example.test", "password": "short"}));
-io.println(ada.page("/signup").contains("at least 10"));
+let failed = ada.send("/signup", {"email": "ada@example.test", "password": "short"});
+io.println(failed.status);
+io.println(failed.text().contains("at least 10"));
 io.println(
     ada.submit("/signup", {"email": "ada@example.test", "password": "correct horse battery"})
 );
@@ -881,7 +877,7 @@ io.println(ada.page("/").contains("Sign out ada@example.test"));
 Output:
 
 ```text
-303
+422
 true
 303
 true

@@ -15,6 +15,7 @@ import gebweb.serialization as serialization;
 import gebweb.app as appmod;
 import gebweb.errors as errorsmod;
 import gebweb.flash as flashmod;
+import gebweb.form as formmod;
 import gebweb.htmx as htmxmod;
 import gebweb.request as reqmod;
 import gebweb.response as responsemod;
@@ -103,6 +104,15 @@ export class Controller {
         return http.redirect(location, status);
     }
 
+    /**
+     * 303 redirect to `target` when it is a path on this site, such as one
+     * the visitor sent as `return_to`; otherwise to `fallback`.
+     */
+    func redirectLocal(?string target, string fallback = "/"): http.Response {
+        bool local = target != null && reqmod.isLocalPath(target as string);
+        return http.redirect(local ? target as string : fallback, 303);
+    }
+
     /** Throws BadRequestError (400). Framework renders as Problem Details. */
     func badRequest(string detail): void {
         throw errorsmod.BadRequestError(detail);
@@ -134,15 +144,19 @@ export class Controller {
     }
 
     /**
-     * Render the named template against `context` and return a 200
-     * HTML response. Threads `request` through the view-context
+     * Render the named template against `context` and return an HTML
+     * response. Without a `status` it is 422 when `context` has a submitted
+     * form with errors, and 200 otherwise. Threads `request` through the view-context
      * injectors so csrf, flashes, errors, old, cspNonce, asset
      * map, etc. are auto-injected. User keys in `context` win over
      * injectors when names collide.
      */
-    func view(any request, string name, dict<string, any> context = {}, int status = 200): http.Response {
+    func view(any request, string name, dict<string, any> context = {}, ?int status = null): http.Response {
         let body = this.renderTemplate(request, name, context, "view");
-        return http.response(body, status).withHeader("Content-Type", "text/html; charset=utf-8");
+        return http.response(body, status ?? formmod.pageStatus(requestData(request), context)).withHeader(
+            "Content-Type",
+            "text/html; charset=utf-8"
+        );
     }
 
     /**

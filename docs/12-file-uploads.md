@@ -114,8 +114,9 @@ is checked for upload forms as it is for any other form.
   yourself: above, from a hash of the content, which also stores a file
   uploaded twice only once.
 - **Check the type you accept.** `contentType` is also client-supplied, so
-  treat it as a hint; when it matters, check the content itself (for example
-  the first bytes of `file.bytes()`).
+  treat it as a hint. `file.detectedType()` finds the type from the content,
+  and `@Assert.fileType` checks it on a field of an input class; see
+  [Files in forms](25-forms.md#files).
 - **Cap the size.** Request bodies are limited to 10 MB by default.
   `@MaxBody(bytes)` lowers the limit for one route, and a `maxBodyBytes`
   section (`maxBytes: N`) changes it for the app; a larger request answers 413 before the handler runs.
@@ -141,6 +142,7 @@ is checked for upload forms as it is for any other form.
 | `contentType` | The type the client sent; `application/octet-stream` if none. |
 | `bytes()` / `data` | The content. |
 | `size()` | The content length in bytes. |
+| `detectedType()` | The type found from the content, such as `image/png`. |
 | `saveToStorage(app, name)` | Write to the app's storage backend; see [Storage](21-storage.md). |
 | `saveTo(path)` | Write to a local file. |
 

@@ -1,0 +1,40 @@
+module wizard_donor;
+import gebweb;
+
+export class Address {
+    @Assert.notBlank
+    string city;
+    @Field(choices: Countries)
+    string country;
+}
+
+export class Countries {
+    static let list<string> open = ["gb", "fr"];
+
+    func choices(): list<any> {
+        return Countries.open;
+    }
+}
+
+/** Keeps state by the signed-in name instead of the session. */
+export class NamedStore implements gebweb.WizardStore {
+    dict<string, dict<string, any>> held = {};
+
+    func at(dict<string, any> request, string key): string {
+        return "${request["headers"]["X-Name"]}/${key}";
+    }
+
+    func load(dict<string, any> request, string key): ?dict<string, any> {
+        return this.held[this.at(request, key)] ?? null;
+    }
+
+    func save(dict<string, any> request, dict<string, any> response, string key, dict<string, any> state): dict<string, any> {
+        this.held[this.at(request, key)] = state;
+        return response;
+    }
+
+    func clear(dict<string, any> request, dict<string, any> response, string key): dict<string, any> {
+        this.held.remove(this.at(request, key));
+        return response;
+    }
+}

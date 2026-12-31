@@ -11,7 +11,7 @@ apply underneath everything described here.
 This chapter is a map of what the framework adds, organised by attack. Each
 entry says what happens by default, which option changes it, with a link to
 the chapter that documents the option, and what is left to your application.
-It describes Gebweb 1.19.5.
+It describes Gebweb 1.20.0.
 
 Several defaults depend on the environment. `GEBWEB_ENV` unset, empty or
 `production` means `prod`; `development` means `dev`; any other value is used
@@ -419,9 +419,13 @@ an optional port, and sends `Cache-Control: no-store`.
 **Configure.** See [Building a response](04-responses.md#building-a-response)
 and [HTTPS modes](37-deployment.md#https-modes).
 
+For a `next` or `returnTo` value from the request, use
+`this.redirectLocal(target, fallback)`. It goes to `fallback` when `target` is
+missing or is not a path on this site.
+
 **Not covered.** `this.redirect`, `redirectWithFlash` and `htmxRedirect` send
-the location you give them unchanged. Check that a `next` or `returnTo` value
-is a local path (one leading `/`, not `//` or `/\`) before redirecting to it.
+the location you give them unchanged. Check a value from the request with
+`gebweb.isLocalPath(target)` before you give it to them.
 
 ## Responses built from client data
 

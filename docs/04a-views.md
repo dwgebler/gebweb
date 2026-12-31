@@ -294,7 +294,7 @@ Library: signed in as ada
 A key passed in the context wins over an injector of the same name. The
 framework registers injectors itself when you turn features on: `csrf` with the
 `csrf` section, `flashes` with sessions, `errors` and `old` for
-[form rehydration](25-forms.md), `cspNonce` with
+[form rehydration](25c-form-redirects.md), `cspNonce` with
 [security headers](27-security.md), and `asset` with the
 [asset pipeline](26-assets.md). Injectors run only when the render has the
 request, which is why handlers pass it to `this.view`.
@@ -317,9 +317,9 @@ always use the registered filter.
 
 | Function | Returns | Use |
 |----------|---------|-----|
-| `this.view(request, name, ctx = {}, status = 200)` | response | A page from a controller. |
+| `this.view(request, name, ctx = {}, status = null)` | response | A page from a controller. The status is 422 when the page shows a [form](25-forms.md) with errors and 200 otherwise, unless you give one. |
 | `this.partial(request, name, ctx = {}, oob = [])` | response | A fragment with `Vary: HX-Request`; see [HTMX](#htmx). |
-| `gebweb.htmlView(app, request, name, ctx = {}, status = 200, headers = null)` | response dict | A page outside a controller. |
+| `gebweb.htmlView(app, request, name, ctx = {}, status = null, headers = null)` | response dict | A page outside a controller, with the same status. |
 | `gebweb.view(app, name, ctx = {}, request = null)` | `string` | Rendered text, such as an email body; pass the request to run injectors. |
 
 ## HTMX
@@ -506,6 +506,6 @@ the section. See [Feature sections](29b-configuration-sections.md#feature-sectio
 | `gebweb.viewsFilter(app, name, fn)` | Register a filter: `fn(value, args...)`, up to three arguments. |
 | `gebweb.registerViewContext(app, name, fn)` | Register a value for every render with a request: `fn(gebweb.Request)`. |
 | `gebweb.view(app, name, ctx = {}, request = null)` | Render to a string. |
-| `gebweb.htmlView(app, request, name, ctx = {}, status = 200, headers = null)` | Render to an HTML response dict. |
+| `gebweb.htmlView(app, request, name, ctx = {}, status = null, headers = null)` | Render to an HTML response dict. |
 | `this.view` / `this.partial` | Render from a controller. |
 | `this.htmx*` / `gebweb.htmx*` | Set htmx response headers; see [HTMX](#htmx). |

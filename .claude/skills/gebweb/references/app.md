@@ -384,7 +384,8 @@ Manual: [responses](https://geblang.com/gebweb/docs/responses.html).
   `fn(any value, list<any> args, dict<string, any> named): ?string` returns
   `null` when valid or a message.
 - A JSON failure is a 422 with an `errors` list of `{field, code, message}`;
-  an HTML form with a session redirects back with the input and errors.
+  an HTML form with a session redirects back with the input and errors, unless
+  the handler takes a `gebweb.Form<Input>`, which is then called with them.
 
 <!-- doctest:run -->
 ```gb

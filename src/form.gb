@@ -1,0 +1,376 @@
+module gebweb.form;
+
+/**
+ * A submitted form as a value. A handler that takes a `Form<Input>` runs
+ * for every HTML post, valid or not:
+ *
+ *   @Post("")
+ *   func submit(gebweb.Request request, gebweb.Form<ContactInput> form): any {
+ *       if (!form.isValid()) {
+ *           return this.view(request, "contact.html", {"form": form}, 422);
+ *       }
+ *       let input = form.data();
+ *       ...
+ *   }
+ */
+import gebweb.formdata as formdata;
+import gebweb.request as reqmod;
+import gebweb.serialization as ser;
+import gebweb.validation as validation;
+import gebweb.types as types;
+import async;
+import json;
+import reflect;
+
+const FIELD_OPTIONS = ["label", "help", "widget", "choices", "placeholder", "attrs"];
+
+/** One option of a choice field. */
+export class Choice {
+    string value;
+    string label;
+
+    func Choice(string value, string label) {
+        this.value = value;
+        this.label = label;
+    }
+}
+
+/** The input class `T` with the submitted values and their errors. */
+export class Form<T> {
+    any inputClass;
+    ?T _data = null;
+    ?T _source = null;
+    bool _submitted = false;
+    bool _bound = false;
+    ?formdata.FieldNode _node = null;
+    dict<string, list<string>> _errors = {};
+    /* A function, so a log or debug dump of the form cannot show the raw request. */
+    callable _request;
+    ?callable _resolver = null;
+    dict<any, any> _providers = {};
+
+    func Form(any inputClass, ?dict<string, any> request = null, ?callable resolver = null) {
+        this.inputClass = inputClass;
+        this._request = func(): ?dict<string, any> { return request; };
+        this._resolver = resolver;
+    }
+
+    /** True for a POST, PUT or PATCH; false when the page is first shown. */
+    func isSubmitted(): bool {
+        return this._submitted;
+    }
+
+    /** True when the form was submitted and has no errors, including those from `addError`. */
+    func isValid(): bool {
+        return this._submitted && this._bound && this._errors.isEmpty();
+    }
+
+    /** The bound input object. Throws when the post did not pass binding and validation. */
+    func data(): T {
+        if (!this._bound) {
+            throw RuntimeError(this._submitted ? "Form.data: the form has errors; check isValid() first" : "Form.data: the form was not submitted; check isSubmitted() first");
+        }
+        return this._data as T;
+    }
+
+    /** Adds an error to a field, such as `email` or `lines[0].sku`; use "" for the form as a whole. */
+    func addError(string field, string message): Form<T> {
+        if (!this._errors.contains(field)) {
+            this._errors[field] = [];
+        }
+        this._errors[field].push(message);
+        return this;
+    }
+
+    /** Every error message by field name; "" holds those of the form as a whole. */
+    func errors(): dict<string, list<string>> {
+        return this._errors;
+    }
+
+    /** Shows `source`'s values until the form is submitted, for an edit page. */
+    func fill(T source): Form<T> {
+        this._source = source;
+        return this;
+    }
+}
+
+/** The status of a page drawn with `context`: 422 when it shows a submitted form with errors. */
+export func pageStatus(dict<string, any> request, dict<string, any> context): int {
+    for (name, value in context) {
+        if (value instanceof Form && (value as Form<any>).isSubmitted() && !(value as Form<any>).isValid()) {
+            /* htmx does not swap a 4xx response into the page. */
+            return reqmod.Request(request).isHtmx() ? 200 : 422;
+        }
+    }
+    return 200;
+}
+
+/** The options of the field's `@Field` decorator; empty without one. */
+export func fieldOptions(dict<string, any> field): dict<string, any> {
+    for (dec in (field["decorators"] ?? []) as list<any>) {
+        string name = dec["name"] as string;
+        if (name == "Field" || name.endsWith(".Field")) {
+            let args = dec["args"] as list<any>;
+            let options = (dec["namedArgs"] as dict<string, any>).copy();
+            if (args.length() > 0) {
+                options["label"] = args[0];
+            }
+            return options;
+        }
+    }
+    return {};
+}
+
+/** True for a field whose value is never stored or shown again: its own or its input name says so, or its widget is `password`. */
+export func isSecret(dict<string, any> field, any cls): bool {
+    return formdata.isSecretField(field["name"] as string)
+        || formdata.isSecretField(ser.fieldName(field, cls))
+        || fieldOptions(field)["widget"] == "password";
+}
+
+/** True when a submitted name such as `cards[0].pw` reaches a secret field of the class. */
+export func isSecretPath(any inputClass, string name): bool {
+    /* A class of plain fields may have an input name with a dot in it. */
+    for (field in ser.fields(inputClass)) {
+        if (ser.fieldName(field, inputClass) == name && isSecret(field, inputClass)) {
+            return true;
+        }
+    }
+    any cls = inputClass;
+    for (segment in formdata.nameSegments(name)) {
+        if (segment instanceof int) {
+            continue;
+        }
+        if (cls == null) {
+            return false;
+        }
+        any next = null;
+        for (field in ser.fields(cls)) {
+            if (ser.fieldName(field, cls) == segment) {
+                if (isSecret(field, cls)) {
+                    return true;
+                }
+                next = groupClass(field);
+            }
+        }
+        cls = next;
+    }
+    return false;
+}
+
+/* The nested classes whose fields belong to the form. */
+func groupClass(dict<string, any> field): any {
+    let cls = field["class"] ?? field["elementClass"];
+    return formdata.isFieldGroup(cls) ? cls : null;
+}
+
+/** Refuses a misspelled or impossible `@Field` option at startup. */
+export func checkFields(any inputClass): void {
+    list<any> pending = [inputClass];
+    list<any> seen = [];
+    while (!pending.isEmpty()) {
+        let cls = pending.last();
+        pending.pop();
+        if (seen.contains(cls)) {
+            continue;
+        }
+        seen.push(cls);
+        for (field in ser.fields(cls)) {
+            string where = "@Field on ${reflect.className(cls)}.${field["name"]}";
+            let options = fieldOptions(field);
+            for (name, value in options) {
+                if (!FIELD_OPTIONS.contains(name)) {
+                    throw ValueError("${where} has no option '${name}'; use ${FIELD_OPTIONS.join(", ")}");
+                }
+                if (name == "attrs" ? !(value instanceof dict) : name != "choices" && !(value instanceof string)) {
+                    throw ValueError("${where}: ${name} must be a ${name == "attrs" ? "dict" : "string"}");
+                }
+            }
+            if (options.contains("choices")) {
+                checkChoices(where, options["choices"]);
+            }
+            let nested = groupClass(field);
+            if (nested != null) {
+                pending.push(nested);
+            }
+        }
+    }
+}
+
+func checkChoices(string where, any choices): void {
+    if (choices instanceof list) {
+        choiceList(where, choices as list<any>);
+        return;
+    }
+    bool provider = false;
+    if (!(choices instanceof dict) && !(choices instanceof string)) {
+        try {
+            provider = reflect.method(choices, "choices") != null;
+        } catch (Error e) {
+            provider = false;
+        }
+    }
+    if (!provider) {
+        throw ValueError("${where}: choices must be a list of values or [value, label] pairs, or a class with a choices() method");
+    }
+}
+
+func choiceList(string where, list<any> entries): list<Choice> {
+    list<Choice> out = [];
+    for (entry in entries) {
+        if (entry instanceof Choice) {
+            out.push(entry as Choice);
+        } else if (entry instanceof list) {
+            let pair = entry as list<any>;
+            if (pair.length() != 2) {
+                throw ValueError("${where}: a choice is a value or a [value, label] pair");
+            }
+            out.push(Choice(choiceText(pair[0]), choiceText(pair[1])));
+        } else {
+            out.push(Choice(choiceText(entry), choiceText(entry)));
+        }
+    }
+    return out;
+}
+
+/** The text a value has in the form's HTML. */
+export func choiceText(any value): string {
+    if (value == null) {
+        return "";
+    }
+    if (types.isPrimitiveType(typeof(value) as string)) {
+        return "${value}";
+    }
+    /* Enum variants and dates have the text JSON gives them. */
+    return "${json.parse(json.stringify(value))}";
+}
+
+/**
+ * The choices of a field: from `@Field(choices: ...)`, else its enum's cases;
+ * null for a field without choices. A provider's `choices()` runs once per
+ * request, and may take the request as its parameter.
+ */
+export func choicesFor(dict<string, any> field, any cls, ?dict<string, any> request, ?callable resolver, dict<any, any> cache): ?list<Choice> {
+    let options = fieldOptions(field);
+    if (!options.contains("choices")) {
+        return null;
+    }
+    let source = options["choices"];
+    string where = "${reflect.className(cls)}.${field["name"]}";
+    if (source instanceof list) {
+        return choiceList(where, source as list<any>);
+    }
+    if (!cache.contains(source)) {
+        if (resolver == null) {
+            throw RuntimeError("the choices of ${where} come from a class, which needs the app; use the form in a handler");
+        }
+        let provider = (resolver as callable)(source);
+        let method = reflect.method(provider, "choices");
+        any found = null;
+        if (reflect.parameters(method).length() > 0) {
+            found = async.call(method, requestObject(request));
+        } else {
+            found = async.call(method);
+        }
+        cache[source] = choiceList(where, found as list<any>);
+    }
+    return cache[source] as list<Choice>;
+}
+
+func requestObject(?dict<string, any> request): any {
+    return reqmod.Request(request ?? {});
+}
+
+/** True when a field of the class, or of a class nested in it, limits its choices. */
+export func hasChoices(any inputClass): bool {
+    list<any> pending = [inputClass];
+    list<any> seen = [];
+    while (!pending.isEmpty()) {
+        let cls = pending.last();
+        pending.pop();
+        if (cls == null || seen.contains(cls)) {
+            continue;
+        }
+        seen.push(cls);
+        for (field in ser.fields(cls)) {
+            if (fieldOptions(field).contains("choices")) {
+                return true;
+            }
+            pending.push(groupClass(field));
+        }
+    }
+    return false;
+}
+
+/** A failure for each value that is not one of its field's choices. */
+export func choiceFailures(any target, ?list<string> groups, dict<string, any> request, ?callable resolver, dict<any, any> cache, string prefix = ""): list<validation.ValidationError> {
+    list<validation.ValidationError> out = [];
+    addChoiceFailures(out, target, groups, request, resolver, cache, prefix, 0);
+    return out;
+}
+
+func addChoiceFailures(list<validation.ValidationError> out, any target, ?list<string> groups, dict<string, any> request, ?callable resolver, dict<any, any> cache, string prefix, int depth): void {
+    if (target == null || depth > 16) {
+        return;
+    }
+    let cls = reflect.class(target);
+    for (field in ser.fields(cls)) {
+        if (!ser.fieldWritable(field, groups)) {
+            continue;
+        }
+        string path = prefix + ser.fieldName(field, cls);
+        let value = reflect.getField(target, field["name"] as string);
+        if (value == null) {
+            continue;
+        }
+        if (groupClass(field) != null) {
+            if (value instanceof list) {
+                int index = 0;
+                for (row in value as list<any>) {
+                    addChoiceFailures(
+                        out,
+                        row,
+                        groups,
+                        request,
+                        resolver,
+                        cache,
+                        "${path}[${index}].",
+                        depth + 1
+                    );
+                    index += 1;
+                }
+            } else {
+                addChoiceFailures(
+                    out,
+                    value,
+                    groups,
+                    request,
+                    resolver,
+                    cache,
+                    path + ".",
+                    depth + 1
+                );
+            }
+            continue;
+        }
+        let choices = choicesFor(field, cls, request, resolver, cache);
+        if (choices == null) {
+            continue;
+        }
+        list<string> allowed = (choices as list<Choice>).map((Choice choice) => choice.value);
+        let values = value instanceof list ? value as list<any> : (value instanceof set ? (value as set<any>).toList() : [value]);
+        for (item in values) {
+            string text = choiceText(item);
+            if (!allowed.contains(text)) {
+                out.push(
+                    validation.ValidationError(
+                        path,
+                        text.isEmpty() ? "required" : "choice",
+                        text.isEmpty() ? "is required" : "is not one of the choices"
+                    )
+                );
+                break;
+            }
+        }
+    }
+}

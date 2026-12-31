@@ -12,6 +12,7 @@ import yaml;
 import dotenv;
 import sys;
 import io;
+import math;
 import path as natpath;
 import url;
 
@@ -48,6 +49,8 @@ export func loadEnvironment(string dir = ".", list<string> args = []): list<stri
     if (args.contains("--dev") && !isDevEnv()) {
         sys.setenv(ENV_VAR_NAME, "dev");
     }
+    /* The gebweb command has printed the notices before it starts the app. */
+    bool noticed = sys.getenv("GEBWEB_ENV_NOTICE") == "shown";
     list<string> names = currentEnv() == "test" ? [".env.test", ".env"] : [".env.local", ".env"];
     list<string> loaded = [];
     list<string> ignored = [];
@@ -69,12 +72,12 @@ export func loadEnvironment(string dir = ".", list<string> args = []): list<stri
         dotenv.apply(values);
         loaded.push(file);
     }
-    if (!ignored.isEmpty()) {
+    if (!noticed && !ignored.isEmpty()) {
         io.stderrPrintln(
             "gebweb: ignoring " + ENV_VAR_NAME + " in " + ignored.join(", ") + "; set it in the real environment or pass --dev"
         );
     }
-    if (!loaded.isEmpty() && currentEnv() == "prod") {
+    if (!noticed && !loaded.isEmpty() && currentEnv() == "prod") {
         io.stderrPrintln(
             "gebweb: the prod environment loaded " + loaded.join(", ") + "; production should use the real environment"
         );
@@ -182,7 +185,12 @@ func loadFile(string logicalPath, set<string> loaded, dict<string, string> sourc
     bool embedded = actual != logicalPath;
     string filePath = configLabel(logicalPath);
 
-    let document = yaml.parse(io.readText(actual));
+    any document = null;
+    try {
+        document = yaml.parse(io.readText(actual));
+    } catch (ParseError e) {
+        throw ValueError("gebweb config: ${filePath}: ${e.message}");
+    }
     if (document != null && !(document instanceof dict)) {
         throw ValueError("gebweb config: ${filePath} must be a mapping of sections at the top level (got ${typeof(document)})");
     }
@@ -208,6 +216,7 @@ func loadFile(string logicalPath, set<string> loaded, dict<string, string> sourc
                 + key
                 + "' in "
                 + filePath
+                + suggestion(key as string, sections)
                 + "; use parameters for application-specific values (known: "
                 + sections.join(", ")
                 + ")");
@@ -457,6 +466,53 @@ func validateDatabaseSection(any section, string filePath): void {
     }
 }
 
+/* "; did you mean 'views'?" when one of the known names is a typing slip away, else "". */
+func suggestion(string name, list<string> known): string {
+    string best = "";
+    int nearest = name.length() < 6 ? 2 : 3;
+    for (candidate in known) {
+        int found = editDistance(name.lower(), candidate.lower());
+        if (found < nearest) {
+            nearest = found;
+            best = candidate;
+        }
+    }
+    return best.isEmpty() ? "" : "; did you mean '${best}'?";
+}
+
+/* The insertions, deletions, substitutions and swaps of neighbours that turn `a` into `b`. */
+func editDistance(string a, string b): int {
+    let x = a.split("");
+    let y = b.split("");
+    list<int> before = [];
+    list<int> above = [];
+    for (j in 0..y.length()) {
+        above.push(j);
+    }
+    for (int i = 1; i <= x.length(); i += 1) {
+        list<int> row = [i];
+        for (int j = 1; j <= y.length(); j += 1) {
+            int cost = x[i - 1] == y[j - 1] ? 0 : 1;
+            int best = math.min(math.min(above[j] + 1, row[j - 1] + 1), above[j - 1] + cost) as int;
+            if (i > 1 && j > 1 && x[i - 1] == y[j - 2] && x[i - 2] == y[j - 1]) {
+                best = math.min(best, before[j - 2] + 1) as int;
+            }
+            row.push(best);
+        }
+        before = above;
+        above = row;
+    }
+    return above.last();
+}
+
+/** Under the gebweb command, a mistake in the configuration ends the app with one line and exit status 2. */
+export func exitForCli(Error e): void {
+    if (sys.getenv("GEBWEB_CLI") == "1") {
+        io.stderrPrintln(e.message);
+        sys.exit(2);
+    }
+}
+
 func validateConnectionKey(string key, string where, string filePath): void {
     if (key != "url" && !databaseOptionKeys().contains(key)) {
         throw ValueError("gebweb config: unknown key '"
@@ -465,6 +521,7 @@ func validateConnectionKey(string key, string where, string filePath): void {
             + where
             + " of "
             + filePath
+            + suggestion(key, ["url"].concat(databaseOptionKeys()))
             + " (known: url, "
             + databaseOptionKeys().join(", ")
             + ")");
@@ -853,7 +910,7 @@ func validateFeatureSection(string name, any section, dict<string, string> schem
             for (k in schema.keys()) {
                 known.push(k as string);
             }
-            throw ValueError("gebweb config: unknown key '" + (key as string) + "' in section " + name + " of " + filePath + " (known: " + known.join(", ") + ")");
+            throw ValueError("gebweb config: unknown key '" + (key as string) + "' in section " + name + " of " + filePath + suggestion(key as string, known) + " (known: " + known.join(", ") + ")");
         }
         if (!valueHasKind(value, kind)) {
             throw ValueError("gebweb config: key '" + (key as string) + "' in section " + name + " of " + filePath + " must be " + kind.replace("|", " or "));
@@ -1137,7 +1194,7 @@ func validateRedisSection(any section, string filePath): void {
 func validateRedisKey(string key, any value, string where, string filePath): void {
     dict<string, string> kinds = {"url": "string", "poolSize": "int", "tls": "bool|dict"};
     if (!kinds.contains(key)) {
-        throw ValueError("gebweb config: unknown key '" + key + "' in section " + where + " of " + filePath + " (known: url, poolSize, tls" + (where == "redis" ? ", clients, enabled" : "") + ")");
+        throw ValueError("gebweb config: unknown key '" + key + "' in section " + where + " of " + filePath + suggestion(key, ["url", "poolSize", "tls"].concat(where == "redis" ? ["clients", "enabled"] : [])) + " (known: url, poolSize, tls" + (where == "redis" ? ", clients, enabled" : "") + ")");
     }
     string kind = kinds[key];
     if (!valueHasKind(value, kind)) {

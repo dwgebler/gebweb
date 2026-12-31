@@ -33,6 +33,8 @@ module gebweb.uploads;
 import gebweb.storage as storagemod;
 import io;
 import errors;
+import json;
+import re;
 import reflect;
 
 /**
@@ -58,6 +60,15 @@ export class UploadedFile {
     /** The payload length in bytes. */
     func size(): int {
         return this.data.length;
+    }
+
+    /**
+     * The file's type found from its content, such as `image/png`, whatever
+     * the browser said. Text of any kind is `text/plain`, and an unknown
+     * format is `application/octet-stream`.
+     */
+    func detectedType(): string {
+        return detectType(this.data);
     }
 
     /** Write the payload to `path` (overwrites any existing file). */
@@ -106,4 +117,146 @@ export func fromParseResult(dict<string, any> files): dict<string, UploadedFile>
         );
     }
     return out;
+}
+
+/** Every file of each name, from the `fileValues` of `web.parseMultipart`. */
+export func listsFromParseResult(dict<string, any> files): dict<string, list<any>> {
+    dict<string, list<any>> out = {};
+    for (name, entries in files) {
+        out[name] = (entries as list<any>).map(func(any entry): any {
+            return UploadedFile(
+                entry["filename"] as string,
+                entry["contentType"] as string,
+                entry["bytes"] as bytes
+            );
+        });
+    }
+    return out;
+}
+
+/* Bytes that begin a format, as hex, at an offset. */
+const SIGNATURES = [
+    [0, "89504e470d0a1a0a", "image/png"],
+    [0, "ffd8ff", "image/jpeg"],
+    [0, "474946383761", "image/gif"],
+    [0, "474946383961", "image/gif"],
+    [8, "57454250", "image/webp"],
+    [4, "6674797061766966", "image/avif"],
+    [4, "6674797068656963", "image/heic"],
+    [4, "6674797068656978", "image/heic"],
+    [4, "667479706d696631", "image/heif"],
+    [4, "667479704d344120", "audio/mp4"],
+    [4, "6674797071742020", "video/quicktime"],
+    [4, "66747970336770", "video/3gpp"],
+    [0, "255044462d", "application/pdf"],
+    [0, "1f8b", "application/gzip"],
+    [0, "4f676753", "audio/ogg"],
+    [8, "57415645", "audio/wav"],
+    [0, "494433", "audio/mpeg"],
+    [0, "fffb", "audio/mpeg"],
+    [0, "1a45dfa3", "video/webm"],
+    [4, "6674797069736f", "video/mp4"],
+    [4, "667479706d7034", "video/mp4"],
+    [4, "6674797061766331", "video/mp4"],
+    [4, "667479704d3456", "video/mp4"],
+    [4, "667479704d534e56", "video/mp4"],
+    [4, "6674797064617368", "video/mp4"],
+];
+
+const OFFICE = "application/vnd.openxmlformats-officedocument.";
+const ZIPPED = {
+    "word/": OFFICE + "wordprocessingml.document",
+    "xl/": OFFICE + "spreadsheetml.sheet",
+    "ppt/": OFFICE + "presentationml.presentation",
+};
+
+/* Text formats have no signature, so any readable text may be one of them. */
+const TEXT_TYPES = ["text/plain", "text/csv", "text/markdown", "text/tab-separated-values"];
+
+/** The types `detectType` can tell apart, with the text types that all read as text. */
+export func knownTypes(): list<string> {
+    list<string> out = ["application/zip", "application/json"].concat(TEXT_TYPES).concat(
+        ZIPPED.values()
+    );
+    for (signature in SIGNATURES) {
+        out.push(signature[2] as string);
+    }
+    return out;
+}
+
+func hexAt(bytes data, int offset, int length): string {
+    list<int> found = [];
+    for (int i = offset; i < offset + length && i < data.length; i += 1) {
+        found.push(data[i]);
+    }
+    return bytes.fromList(found).toHex();
+}
+
+func detectType(bytes data): string {
+    for (signature in SIGNATURES) {
+        string hex = signature[1] as string;
+        if (hexAt(data, signature[0] as int, hex.length() // 2) == hex) {
+            return signature[2] as string;
+        }
+    }
+    if (hexAt(data, 0, 4) == "504b0304") {
+        if (data.contains(bytes.fromString("[Content_Types].xml"))) {
+            for (folder, type_ in ZIPPED) {
+                if (data.contains(bytes.fromString(folder))) {
+                    return type_;
+                }
+            }
+        }
+        return "application/zip";
+    }
+    return isText(data) ? "text/plain" : "application/octet-stream";
+}
+
+func isJson(string text): bool {
+    try {
+        json.parse(text);
+        return true;
+    } catch (Error e) {
+        return false;
+    }
+}
+
+func isText(bytes data): bool {
+    if (data.contains(0)) {
+        return false;
+    }
+    try {
+        data.toString();
+        return true;
+    } catch (Error e) {
+        return false;
+    }
+}
+
+/** True when the file's content is one of `wanted`: types such as `image/png`, or `image/*`. */
+export func hasType(UploadedFile file, list<any> wanted): bool {
+    string found = file.detectedType();
+    for (item in wanted) {
+        string type_ = item as string;
+        if (type_ == found || (type_.endsWith("/*") && found.startsWith(type_.substring(0, type_.length() - 1)))) {
+            return true;
+        }
+        if (found == "text/plain" && (TEXT_TYPES.contains(type_) || (type_ == "application/json" && isJson(file.data.toString())))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** A size in bytes from an int or text such as `"500 KB"` or `"5MB"`; null when it is neither. */
+export func parseSize(any size): ?int {
+    if (size instanceof int) {
+        return size;
+    }
+    let found = re.match('^([0-9]+) *([KMG]?)B$', "${size}".upper().trim());
+    if (found == null) {
+        return null;
+    }
+    let groups = found["groups"] as list<any>;
+    return (groups[1] as string).toInt() * {"": 1, "K": 1024, "M": 1048576, "G": 1073741824}[groups[2] as string];
 }

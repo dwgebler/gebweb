@@ -37,8 +37,7 @@ func runEntryReport(label, entry, reportVar string, env []string) ([]byte, int) 
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", label, err)
-		return nil, 1
+		return nil, appFailure(label, err)
 	}
 	raw, err := os.ReadFile(reportPath)
 	if err != nil {

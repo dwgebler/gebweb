@@ -1,5 +1,68 @@
 # Gebweb changelog
 
+## 1.20.0
+
+Requires Geblang 1.57.0 or later.
+
+### Added
+
+- `gebweb.Form<ContactInput>` as a handler parameter. The handler runs for every
+  form a browser posts, valid or not, and reads `isSubmitted()`, `isValid()`,
+  `data()` and `errors()`, adds its own errors with `addError`, and fills an edit
+  page with `fill`. Other clients still get the 400 and 422 responses.
+- Template helpers that draw a form from its input class: `renderForm`,
+  `formStart`, `formRow`, `formLabel`, `formInput`, `formErrors`, `formRows`,
+  `formField` and `formEnd`. A file under `templates/form/` replaces the supplied
+  template of the same name.
+- `@Field` sets a field's label, help, widget, placeholder, attributes and
+  choices. Choices can come from a class in the container, and a post with any
+  other value is refused, on plain input classes too.
+- Form posts fill lists from repeated names, nested classes from names such as
+  `address.city`, and rows from names such as `lines[0].sku`.
+- `gebweb.UploadedFile`, and a list of them, as a field of an input class, in
+  rows and nested classes too. `@Assert.fileSize("5 MB")` and
+  `@Assert.fileType("image/png", "image/jpeg")` check it. The type is found from
+  the file's content, and `UploadedFile.detectedType()` returns it.
+- `gebweb.Wizard<Signup>` as a handler parameter, for a form split over several
+  pages. Each field of the input class is a step with its own input class.
+  Finished steps are kept in the session, or in a `gebweb.WizardStore` given to
+  `gebweb.useWizards`, for an hour and up to 64 KB. Steps cannot be skipped, and
+  all are validated again before the last one completes. Other parameters in the
+  route, such as `/shops/{shop}/{step}`, give each address its own steps.
+- `gebweb generate form Contact` writes an input class, a controller, a page and a
+  test.
+- A page that shows a submitted form with errors has the status 422, from
+  `this.view` and `gebweb.htmlView`. Give a status to send another one. Requests
+  from htmx get a 200.
+- `client.submitForm(path, fields)` in tests posts a form as a browser does, with
+  the CSRF token, lists, rows and files.
+- A field whose rule refuses a blank value, such as `@Assert.email`, is drawn as
+  `required`.
+- `this.redirectLocal(target, fallback)` redirects only to a path on the same site,
+  and `gebweb.isLocalPath` checks one.
+- `gebweb.safeHtml` marks markup from a template helper as already escaped.
+
+### Changed
+
+- A browser that posts a value of the wrong type goes back to the form with an
+  error on the field, as it does for a failed rule. It got a 400 page. Without a
+  session, and for other clients, the response is still a 400.
+- New projects have a `templates/layout.html` that every page extends, and styles
+  for forms. `gebweb generate form` uses that layout.
+- A mistake in `config/services.yaml` suggests the name you probably meant. Under a
+  `gebweb` command it is one line, with exit status 2.
+- The notice that the prod environment loaded a `.env` file is printed once for each
+  `gebweb` command, and says how to select development settings.
+- Old input keeps every value of a list field. It leaves out fields that the input
+  class names as secret, or gives the `password` widget, under any input name.
+
+### Fixed
+
+- `client.form` and `client.multipart` in tests send a list as a repeated name.
+  `client.form` sent its printed text.
+- A page no longer fails with a 500 while the profiler is on when its view data
+  has an object that holds a class.
+
 ## 1.19.5
 
 Requires Geblang 1.55.2 or later. Use Geblang 1.56.1 for the full effect of the

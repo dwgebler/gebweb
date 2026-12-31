@@ -93,8 +93,7 @@ func runSearchReindex(args []string) int {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb search reindex: %v\n", err)
-		return 1
+		return appFailure("gebweb search reindex", err)
 	}
 	raw, err := os.ReadFile(reportPath)
 	if err != nil {

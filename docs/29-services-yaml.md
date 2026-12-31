@@ -325,6 +325,18 @@ never their values:
 gebweb: the prod environment loaded .env; production should use the real environment
 ```
 
+A `gebweb` command such as `routes` or `migrate up` prints it once. When `GEBWEB_ENV`
+is not set, it adds that `GEBWEB_ENV=dev` selects the development settings.
+
+**Mistakes.** An unknown section or key stops the app, and the message suggests the
+name you probably meant:
+
+```text
+gebweb config: unknown section 'veiws' in config/services.yaml; did you mean 'views'?
+```
+
+Under a `gebweb` command that message is the only output, and the exit status is 2.
+
 ## Services entries
 
 A service is an object the application builds for you and passes to the

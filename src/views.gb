@@ -1321,6 +1321,11 @@ class SafeString {
 }
 
 /* A scope is [local values, outer scope or null]. */
+/** Marks `html` as already escaped, for a template helper that returns markup. Escape the values in it yourself. */
+export func safeHtml(string html): any {
+    return SafeString(html);
+}
+
 func scopeValue(list<any> scope, string name): any {
     list<any> current = scope;
     while (true) {
@@ -1709,6 +1714,9 @@ func evalExpression(dict<string, any> expr, list<any> ctx, ViewEngine engine): a
             if (helper instanceof callable) {
                 return async.call(helper as callable, ...argValues);
             }
+            if (engine.functions.contains(name)) {
+                return async.call(engine.functions[name], ...argValues);
+            }
         }
         return engine.applyCompiledFilter(
             expr["filterId"] as int,
@@ -2034,6 +2042,9 @@ export class ViewEngine {
     dict<string, View> cache;
     dict<string, int> _mtimes;
     dict<string, callable> filters;
+    dict<string, callable> functions;
+    /* Templates the framework supplies; a file of the same name in `dir` is used instead. */
+    dict<string, string> _bundled;
     list<callable> _compiledFilters;
     /* Guards the lazily-populated compile cache; the engine is a shared
      * singleton and templates are compiled on first render, concurrently. */
@@ -2056,6 +2067,8 @@ export class ViewEngine {
         this.cache = {};
         this._mtimes = {};
         this.filters = builtinFilters();
+        this.functions = {};
+        this._bundled = {};
         this._compiledFilters = compiledFilterTable(this.filters);
         this._cacheLock = sync.RWMutex();
         this._observer = null;
@@ -2089,7 +2102,7 @@ export class ViewEngine {
         bool hit = false;
         this._cacheLock.rLock();
         try {
-            if (this.cache.contains(name) && (!this._dev || this._mtimes[name] == this.fileMtime(path))) {
+            if (this.cache.contains(name) && (!this._dev || this._mtimes[name] == this.sourceStamp(path, name))) {
                 cached = this.cache[name];
                 hit = true;
             }
@@ -2101,8 +2114,8 @@ export class ViewEngine {
         }
         /* Compile outside the lock; store under the write lock (production double-checks, dev refreshes). */
         this.requireContained(name, path);
-        int mtime = this._dev ? this.fileMtime(path) : 0;
-        string source = io.readText(path);
+        int mtime = this._dev ? this.sourceStamp(path, name) : 0;
+        string source = this._bundled.contains(name) && !io.exists(path) ? this._bundled[name] : io.readText(path);
         dict<string, any> parsed = {};
         try {
             parsed = parseTemplate(tokenize(source));
@@ -2143,6 +2156,11 @@ export class ViewEngine {
             this.load(name);
         }
         return this;
+    }
+
+    /* A supplied template that the app does not replace never changes. */
+    func sourceStamp(string path, string name): int {
+        return this._bundled.contains(name) && !io.exists(path) ? -1 : this.fileMtime(path);
     }
 
     /** Source mtime (Unix nanos) for dev change detection. */
@@ -2225,6 +2243,23 @@ export class ViewEngine {
         } finally {
             strbuilder.dispose(sbHandle);
         }
+    }
+
+    /** Render a template as part of another one: no profiler entry of its own. */
+    func fragment(string name, dict<string, any> context): string {
+        return this.renderChain(this.load(name), context, null);
+    }
+
+    /** Register a function every template can call; a context value of the same name wins. */
+    func addFunction(string name, callable fn): ViewEngine {
+        this.functions[name] = fn;
+        return this;
+    }
+
+    /** Supply a template that a file of the same name in the views directory replaces. */
+    func addTemplate(string name, string source): ViewEngine {
+        this._bundled[name] = source;
+        return this;
     }
 
     /** Register a filter callable. The callable receives the input

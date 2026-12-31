@@ -1,0 +1,84 @@
+module gebweb.wizardstore;
+import gebweb.authentication as authentication;
+import gebweb.forms as forms;
+import gebweb.wizard as wizardmod;
+import errors;
+import time;
+
+const STATE_KEY = "_wizards";
+const MAX_HELD = 10;
+
+/** Keeps unfinished wizards in the app's session. */
+export class SessionWizardStore implements wizardmod.WizardStore {
+    callable session;
+    callable cookieOptions;
+
+    /** `session` returns the app's session store or null, and `cookieOptions` its cookie settings. */
+    func SessionWizardStore(callable session, callable cookieOptions) {
+        this.session = session;
+        this.cookieOptions = cookieOptions;
+    }
+
+    func load(dict<string, any> request, string key): ?dict<string, any> {
+        let held = authentication.loadSession(this.required(), request)[STATE_KEY];
+        return held instanceof dict ? (held as dict<string, any>)[key] as ?dict<string, any> : null;
+    }
+
+    func save(dict<string, any> request, dict<string, any> response, string key, dict<string, any> state): dict<string, any> {
+        return this.write(request, response, key, state);
+    }
+
+    func clear(dict<string, any> request, dict<string, any> response, string key): dict<string, any> {
+        return this.write(request, response, key, null);
+    }
+
+    func write(dict<string, any> request, dict<string, any> response, string key, ?dict<string, any> state): dict<string, any> {
+        let store = this.required();
+        let data = forms.sessionDataForResponse(store, response, request);
+        let held = data[STATE_KEY] instanceof dict ? (data[STATE_KEY] as dict<string, any>).copy() : {};
+        if (state == null) {
+            held.remove(key);
+        } else {
+            /* Put last, so that `dropOld` sees the order of use within a second. */
+            held.remove(key);
+            held[key] = state;
+            dropOld(held, key);
+        }
+        data[STATE_KEY] = held;
+        if (held.isEmpty()) {
+            data.remove(STATE_KEY);
+        }
+        return forms.saveSession(
+            store,
+            response,
+            data,
+            forms.sessionCookieOptions(request, (this.cookieOptions)() as dict<string, any>),
+            request
+        );
+    }
+
+    func required(): any {
+        let store = (this.session)();
+        if (store == null) {
+            throw errors.new("RuntimeError", "a wizard needs a session; add a session section to config/services.yaml, call gebweb.useSession(app), or give gebweb.useWizards a store");
+        }
+        return store;
+    }
+}
+
+/* A route with its own parameters can start any number of wizards, and all of them share one session. */
+func dropOld(dict<string, any> held, string current): void {
+    int now = time.unix();
+    let others = held.keys().filter((string key) => key != current).reversed().sorted(
+        (string a, string b) => expiry(held, b) - expiry(held, a)
+    );
+    for (int i = 0; i < others.length(); i += 1) {
+        if (i >= MAX_HELD - 1 || expiry(held, others[i]) <= now) {
+            held.remove(others[i]);
+        }
+    }
+}
+
+func expiry(dict<string, any> held, string key): int {
+    return (held[key]["expires"] ?? 0) as int;
+}

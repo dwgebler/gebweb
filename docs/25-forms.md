@@ -2,108 +2,78 @@
 
 <!-- doctest:strict -->
 
-When a visitor submits a form with a mistake in it, they expect to see the form
-again with their text still filled in and a message beside the wrong field.
-Gebweb does this for HTML forms: when an `@Assert` rule fails, it saves the
-submitted fields and the errors in the session, redirects back with a 303, and
-gives both to the template. The same route still answers JSON clients with a 422
-Problem Details response, without that session write.
+A web form has to be drawn, checked, and shown again with its mistakes marked.
+Describe the form once, as a class with `@Assert` rules, and Gebweb does all
+three: the class says what the fields are, `gebweb.Form<T>` carries what was
+sent and what is wrong with it, and one template call draws it.
 
 | You want to | See |
 |---|---|
-| Build a form that redisplays input and errors | [A complete form round trip](#a-complete-form-round-trip) |
-| Know who gets a redirect and who gets a 422 | [Validation and response selection](#validation-and-response-selection) |
-| Show old values in the template | [Old input, errors and templates](#old-input-errors-and-templates) |
-| Report a rule your handler checks | [Business-rule errors and flash composition](#business-rule-errors-and-flash-composition) |
-| Accept files | [Multipart forms](#multipart-forms) |
-| Save input and errors yourself | [Manual helpers and scope](#manual-helpers-and-scope) |
-| Write the validation rules | [Validation](05-validation.md) |
+| Build a page with a form | [A contact form](#a-contact-form) |
+| Start from generated files | [`gebweb generate form`](15b-generators.md#kinds) |
+| Know what a handler can ask the form | [The form object](#the-form-object) |
+| Add an error your own code finds | [Errors from your own code](#errors-from-your-own-code) |
+| Show an existing record for editing | [Edit pages](#edit-pages) |
+| Take lists, nested groups or rows | [Names and shapes](#names-and-shapes) |
+| Offer a fixed set of values | [Choices](#choices) |
+| Take an uploaded file | [Files](#files) |
+| Change labels, layout or markup | [Drawing forms](25a-drawing-forms.md) |
+| Split a form over several pages | [Multi-step forms](25b-multi-step-forms.md) |
+| Write the HTML by hand and be redirected on errors | [Form redirects](25c-form-redirects.md) |
 
-## A complete form round trip
+## A contact form
 
-Put this template in `templates/contact.html`. Values are HTML-escaped; keep
-that escaping when rendering submitted input:
+The page is a template that asks for the form to be drawn. Put it in
+`templates/contact.html`:
 
 <!-- doctest:file templates/contact.html -->
 ```html
-{% for message in flashes.success %}<p class="success">{{ message }}</p>{% endfor %}
-{% for message in flashes.error %}<p class="error">{{ message }}</p>{% endfor %}
-<form method="post" action="/contact">
-    <label>Name <input name="name" value="{{ old.name | default('') }}"></label>
-    {% if errors.name %}<p class="error">{{ errors.name | first }}</p>{% endif %}
-    <label>Email <input name="email" type="email" value="{{ old.email | default('') }}"></label>
-    {% if errors.email %}<p class="error">{{ errors.email | first }}</p>{% endif %}
-    <input type="hidden" name="_csrf" value="{{ csrf }}">
-    <button>Submit</button>
-</form>
+<h1>Contact us</h1>
+{{ renderForm(form, "Send") }}
 ```
 
-Old input and errors need a session store, and the form a CSRF token. Turn on
-views, a file session store and CSRF protection in `config/services.yaml`:
+Turn on views in `config/services.yaml`:
 
 <!-- doctest:file config/services.yaml -->
 ```yaml
 views:
   dir: templates
-session:
-  driver: file
-  directory: var/sessions
-  ttl: 3600
-csrf:
-  secret: "%env(CSRF_SECRET)%"
 ```
 
-`CSRF_SECRET` comes from the environment. For these examples a `.env` file
-supplies a placeholder; a deployment sets a real value instead:
-
-<!-- doctest:file .env -->
-```text
-CSRF_SECRET=example-only-contact-csrf-secret
-```
-
-The application acknowledges a valid submission. Its reserved-address branch
-will demonstrate an explicit business-rule error later. Put it in
-`src/contact_app.gb`:
+The input class lists the fields. The controller shows the empty form, and on a
+post either shows it again or acts on it. Put this in `src/contact_app.gb`:
 
 <!-- doctest:file contact_app.gb -->
 ```gb
 import gebweb;
-import gebweb.app as appmod;
-import gebweb.forms as forms;
+import io;
 
-class ContactInput {
+export class ContactInput {
     @Assert.notBlank
     string name;
+    @Field(help: "We only use this to reply")
     @Assert.email
     string email;
+    @Field("Your message", widget: "textarea")
+    @Assert.notBlank
+    string message;
 }
 
 @Controller("/contact")
 class ContactController extends gebweb.Controller {
-    gebweb.GebwebApp app;
-
-    func ContactController(gebweb.GebwebApp app) {
-        parent();
-        this.app = app;
-    }
-
     @Get("")
-    func page(gebweb.Request request): gebweb.Response {
-        return this.view(request, "contact.html", {});
+    func show(gebweb.Request request, gebweb.Form<ContactInput> form): any {
+        return this.view(request, "contact.html", {"form": form});
     }
 
     @Post("")
-    func submit(gebweb.Request request, ContactInput body): dict<string, any> {
-        if (body.email == "reserved@example.test") {
-            let sessions = appmod.session(this.app);
-            let response = this.redirect("/contact", 303).toDict();
-            response = forms.preserveInput(sessions, response, request.toDict());
-            response = forms.withErrors(sessions, response, request.toDict(), {
-                "email": ["This address is reserved."],
-            });
-            return this.flash(request, response, "error", "Please choose another address.");
+    func send(gebweb.Request request, gebweb.Form<ContactInput> form): any {
+        if (!form.isValid()) {
+            return this.view(request, "contact.html", {"form": form});
         }
-        return this.redirectWithFlash(request, "/contact", "success", "Thanks, " + body.name + "!");
+        ContactInput input = form.data();
+        io.println("From ${input.name}: ${input.message}");
+        return this.redirect("/contact/thanks", 303);
     }
 }
 
@@ -112,348 +82,338 @@ export func build(): gebweb.GebwebApp {
 }
 ```
 
-In deployment, use an application-owned persistent session directory and set
-a real `CSRF_SECRET`; the value in `.env` above is only for these tests. See
-[Session stores](24a-session-stores.md#choosing-the-store-in-configuration) for
-the session cookie policy and [CSRF](23-csrf.md) for token configuration.
-
-Enable `TestClient`'s browser cookie jar for form tests. It carries CSRF and
-session cookies, including updates and deletion, across requests. Redirects
-stay explicit here so each response can be inspected; set `followRedirects`
-when a test only needs the final page. See [Testing](14-testing.md).
-
-Submitted values are kept only for a visitor who already has a session (with
-data in it), such as a signed-in user, so an anonymous request cannot make the
-server store an arbitrary body. The test stands in for a sign-in by saving a
-session through the app's store (`gebweb.sessionStore(app)`), then loads the
-form to obtain its CSRF cookie, submits invalid data and follows the redirect
-with the updated cookies:
+An invalid post shows the page again, with the status 422. What the visitor typed
+is still there, and each message is beside its field. In a test,
+[`client.submitForm`](14-testing.md#posting-forms) posts what a browser would:
 
 <!-- doctest:run -->
 ```gb
 import contact_app;
-import encoding;
 import gebweb;
 import io;
 
-let app = contact_app.build();
-let client = gebweb.TestClient(app, {"cookieJar": true});
-let signedIn = gebweb.sessionStore(app).save({}, {"user": "mara"}, {});
-client.cookieJar().receiveCookies("http://localhost/", signedIn["headers"] as dict<string, any>);
-client.get("/contact");
-let failed = client.request(
-    "POST",
-    "/contact",
-    "name=Mara+Smith&email=invalid-email&_csrf=" + encoding.urlEncode((client.cookie("geb_csrf") as string)),
-    {
-        "Accept": "text/html",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Referer": "/contact",
-    }
-);
+let client = gebweb.TestClient(contact_app.build());
+
+let failed = client.submitForm("/contact", {"name": "Mara", "email": "nope", "message": "Hello"});
 io.println(failed.status);
-io.println(failed.headers["Location"]);
-let first = client.get("/contact");
-io.println(first.text().contains('value="Mara Smith"'));
-io.println(first.text().contains('value="invalid-email"'));
-io.println(first.text().contains("must be a valid email"));
-let second = client.get("/contact");
-io.println(second.text().contains("Mara Smith"));
-io.println(second.text().contains("must be a valid email"));
-```
+io.println(failed.text().contains('value="Mara"'));
+io.println(failed.text().contains("must be a valid email"));
 
-```text
-303
-/contact
-true
-true
-true
-false
-false
-```
-
-The handler did not run for that invalid DTO: validation failed before invocation.
-The redirect saved input and errors together, and the request-aware view read
-and consumed them. A browser's own input validation can improve feedback, but
-the server still validates requests from clients that bypass it.
-
-A visitor without a session still gets the redirect and the error messages,
-but not the typed values:
-
-<!-- doctest:run -->
-```gb
-import contact_app;
-import encoding;
-import gebweb;
-import io;
-
-let client = gebweb.TestClient(contact_app.build(), {"cookieJar": true});
-client.get("/contact");
-let failed = client.request(
-    "POST",
-    "/contact",
-    "name=Mara+Smith&email=invalid-email&_csrf=" + encoding.urlEncode((client.cookie("geb_csrf") as string)),
-    {
-        "Accept": "text/html",
-        "Content-Type": "application/x-www-form-urlencoded",
-    }
-);
-let page = client.get("/contact");
-io.println(failed.status);
-io.println(page.text().contains('value="Mara Smith"'));
-io.println(page.text().contains("must be a valid email"));
-```
-
-```text
-303
-false
-true
-```
-
-## Validation and response selection
-
-Automatic rehydration handles `UnprocessableEntityError`, including failed body
-assertions. Conversion or malformed-body errors remain their normal error
-responses, such as 400; CSRF rejection remains 403. The form mechanism does not
-turn every failed request into a redirect.
-
-| Request / configuration | Validation response |
-|-------------------------|---------------------|
-| HTML preferred, session configured, visitor has a session | 303 with input and errors saved in session. |
-| HTML preferred, session configured, no session yet | 303 with only the errors saved; a session is started for them. |
-| HTML preferred, no session configured | Normal 422 Problem Details. |
-| JSON preferred, no Accept header or no HTML media type | Normal 422 Problem Details; no automatic form-state save. |
-
-When the request body is JSON that is malformed or over `maxBodyValues`, the
-redirect saves only the errors and clears any earlier old input.
-
-The current Accept check searches for the literal `text/html` and
-`application/json` strings. HTML wins when it appears before JSON, or when HTML
-is present and JSON is absent. It does not evaluate quality weights (`q=`) as a
-full HTTP negotiation algorithm. Set the intended type explicitly:
-
-| Accept value | Selection |
-|--------------|-----------|
-| `text/html` | HTML redirect, with a configured session. |
-| `application/json` | JSON 422. |
-| `text/html, application/json` | HTML first. |
-| `application/json, text/html` | JSON first. |
-| Missing or `*/*` | JSON 422. |
-
-The redirect goes to the path and query of `Referer` when it is a local path or
-has the request's own scheme, host and port (behind a proxy, the forwarded
-values from a trusted proxy). Any other `Referer`, including `//host` and
-`/\host` forms, is ignored, as is a missing one; the redirect then goes to the
-submitted request path, with `/` as a final fallback. `Location` is therefore
-always a local path. The fallback path needs a GET route that can render the
-form.
-
-## JSON callers
-
-Even on the same protected endpoint, a JSON caller requests a 422 response by
-setting `Accept: application/json`. It still needs the CSRF header and cookie
-because this app enabled CSRF:
-
-<!-- doctest:run -->
-```gb
-import contact_app;
-import gebweb;
-import io;
-
-let client = gebweb.TestClient(contact_app.build(), {"cookieJar": true});
-client.get("/contact");
-let response = client.request("POST", "/contact", {"name": "", "email": "invalid-email"}, {
-    "Accept": "application/json",
-    "X-CSRF-Token": (client.cookie("geb_csrf") as string),
+let sent = client.submitForm("/contact", {
+    "name": "Mara",
+    "email": "mara@example.test",
+    "message": "Hello",
 });
-io.println(response.status);
-io.println(response.json().contains("errors"));
-io.println(response.headers.contains("Set-Cookie"));
+io.println("${sent.status} ${sent.headers["Location"]}");
 ```
 
 ```text
 422
 true
-false
+true
+From Mara: Hello
+303 /contact/thanks
 ```
 
-That last result means this validation response did not save form state. It is
-not a general promise that all middleware or authentication code avoids cookies.
-The request's Content-Type determines body decoding; Accept chooses this
-validation response. JSON object bodies can also be preserved when an HTML
-response is selected.
+`this.view` and `gebweb.htmlView` choose the 422 when the page's context holds a
+submitted form with errors. Give a `status` to send another one:
+`this.view(request, "contact.html", {"form": form}, 200)`. A request from
+[htmx](04a-views.md#htmx) gets a 200, because htmx does not show a 4xx response.
 
-## Old input, errors and templates
+No session is needed. With [CSRF protection](23-csrf.md) on, the drawn form
+includes the token.
 
-| View context | Type / meaning |
-|--------------|----------------|
-| `old` | `dict<string, any>` of submitted fields. |
-| `errors` | `dict<string, list<string>>` grouped by field name. |
-| `flashes` | Separate categorized notices; see [Flash messages](24-flash.md). |
-| `csrf` | Current token when CSRF is configured. |
+## The form object
 
-Supported old-input sources are a request form dictionary, decoded URL-encoded
-fields, JSON objects and multipart text fields. Preserved input is the submitted
-representation, not a copy of the successfully converted DTO: for example,
-`"12"` from a text field can remain a string in `old`.
+A handler takes at most one `gebweb.Form<T>`, where `T` is an input class.
 
-Preservation, automatic or through `forms.preserveInput`, never stores a field
-whose name contains `password`, `passwd`, `secret`, `token`, `csrf`, `cvv` or
-`cvc`, or is `pin` / ends in `_pin`. It drops any field over 1 KiB and stops
-adding fields once the copy reaches 8 KiB of JSON, so a large or hostile body
-does not become a large session record. `forms.oldInputFields(fields)` applies
-the same rules. Render only the fields intended for redisplay.
+| Member | Result |
+|--------|--------|
+| `form.isSubmitted()` | True for a POST, PUT or PATCH; false when the page is first shown. |
+| `form.isValid()` | True when it was submitted and nothing is wrong with it. |
+| `form.data()` | The input as a `T`. It throws unless the form is valid. |
+| `form.errors()` | `dict<string, list<string>>` of messages by field name; `""` holds those of the form as a whole. |
+| `form.addError(field, message)` | Adds a message. The form is then not valid. |
+| `form.fill(source)` | Shows the values of a `T` until the form is submitted. |
 
-Request-aware `this.view(request, ...)`, `gebweb.htmlView` or the request form
-of `gebweb.view` runs the injectors. The session response middleware then clears
-both maps. Keep the newest session cookie for the next request. A JSON response
-or a render without a request does not perform that automatic flow.
+The handler runs with an invalid form only for a browser, which is a request
+whose `Accept` header prefers `text/html`. Other clients get the same responses
+as from a handler that takes the input class directly: a 422 for a failed rule
+and a 400 for a value of the wrong type. A JSON body is accepted from them too.
 
-A render can consume state even if its template omits the corresponding inputs.
-Explicit `old`/`errors` context values override their injectors. This is one-shot
-state for a normal redirect flow, not a guarantee that concurrent requests or
-replayed old cookies cannot see the same state.
+A checkbox that is not ticked and a multiple choice with nothing chosen send
+nothing. In a `gebweb.Form<T>` a missing `bool` field is therefore `false` and a
+missing list is empty. Use `?bool` when you need to tell the two apart. The same
+goes for a nested class with only `bool` and list fields, even when it has a
+default. A nullable one becomes null.
 
-## Business-rule errors and flash composition
+A blank nullable field is null, also when it has a default. Any other blank field
+with a default gets the default, except a string, which stays blank.
 
-A business rule evaluated inside a handler runs only after body binding and
-validation pass. The reserved-address branch in `ContactController` explicitly
-chooses a redirect, preserves input, adds a field error and appends a banner.
-Those helpers compose through the latest session snapshot in the response.
+## Errors from your own code
+
+Some mistakes only your code can find, such as an address that is already
+registered. Add the error and show the page again:
 
 <!-- doctest:run -->
 ```gb
-import contact_app;
 import gebweb;
 import io;
 
-let client = gebweb.TestClient(contact_app.build(), {"cookieJar": true});
-client.get("/contact");
-let redirect = client.request(
-    "POST",
-    "/contact",
-    {"name": "Mara", "email": "reserved@example.test"},
-    {
-        "Accept": "text/html",
-        "X-CSRF-Token": (client.cookie("geb_csrf") as string),
+class SignupInput {
+    @Assert.email
+    string email;
+}
+
+@Controller("/signup")
+class SignupController extends gebweb.Controller {
+    @Post("")
+    func create(gebweb.Form<SignupInput> form): any {
+        if (form.isValid() && form.data().email == "taken@example.test") {
+            form.addError("email", "This address is already registered");
+        }
+        if (!form.isValid()) {
+            return form.errors();
+        }
+        return "created";
     }
-);
-let page = client.get("/contact");
-io.println(redirect.status);
-io.println(page.text().contains('value="Mara"'));
-io.println(page.text().contains("This address is reserved."));
-io.println(page.text().contains("Please choose another address."));
-let again = client.get("/contact");
-io.println(again.text().contains("This address is reserved."));
-io.println(again.text().contains("Please choose another address."));
+}
+
+let client = gebweb.TestClient(gebweb.app([SignupController()]));
+let response = client.submitForm("/signup", {"email": "taken@example.test"});
+io.println(response.text());
 ```
 
 ```text
-303
-true
-true
-true
-false
-false
+{"email":["This address is already registered"]}
 ```
 
-This manual branch does not automatically select a JSON response just because
-a caller sends an API Accept header. Implement the intended business-error
-response for each client explicitly; automatic negotiation above concerns
-validation exceptions.
+Use `""` as the field for a message about the whole form. It is drawn above the
+fields.
 
-## Multipart forms
+## Edit pages
 
-Use `enctype="multipart/form-data"` for file inputs and include the same hidden
-CSRF field. DTO text fields bind and validate beside the upload map. On an HTML
-validation failure, their text values and errors survive the redirect, while
-file parts are excluded from old-input state.
+Give `fill` an input object with the record's current values. They are shown
+until the visitor submits the form; then what the visitor sent is shown:
 
-This exercises the same endpoint's DTO with a multipart body for a signed-in
-visitor, including a file that should never be stored in its form-state snapshot:
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class ProfileInput {
+    @Assert.notBlank
+    string name;
+    ?string website = null;
+}
+
+@Controller("/profile")
+class ProfileController extends gebweb.Controller {
+    @Get("")
+    func edit(gebweb.Request request, gebweb.Form<ProfileInput> form): any {
+        ProfileInput current = ProfileInput();
+        current.name = "Mara";
+        current.website = "https://example.test";
+        return this.view(request, "contact.html", {"form": form.fill(current)});
+    }
+}
+
+let page = gebweb.TestClient(gebweb.app([ProfileController()])).get("/profile").text();
+io.println(page.contains('value="Mara"'));
+io.println(page.contains('value="https://example.test"'));
+```
+
+```text
+true
+true
+```
+
+A password field and any other secret field is never filled in again. A field is
+secret by its own name or its input name, or by the `password` widget; the
+[names](25c-form-redirects.md) are the same as for a redirect.
+
+## Names and shapes
+
+Drawn forms use these names. Use them too when you write the inputs by hand:
+
+| Field | Input names |
+|-------|-------------|
+| `string email;` | `email` |
+| `list<string> tags;` | `tags`, repeated |
+| `Address address;` | `address.city`, `address.postcode` |
+| `list<Line> lines;` | `lines[0].sku`, `lines[1].sku` |
+
+A nested class, or the class of a row, is checked by its own rules when the
+field has `@Valid`. Errors use the same names, so the second row's problem is
+under `lines[1].sku`. Rows may be numbered with gaps, as they are after one is
+removed from the page: they are renumbered from 0 in the order sent.
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class Line {
+    @Assert.notBlank
+    string sku;
+    @Assert.positive
+    int quantity;
+}
+
+class OrderInput {
+    @Assert.notBlank
+    string customer;
+    list<string> tags = [];
+    @Valid
+    @Assert.count(1)
+    list<Line> lines = [];
+}
+
+@Controller("/orders")
+class OrderController extends gebweb.Controller {
+    @Post("")
+    func create(gebweb.Form<OrderInput> form): any {
+        if (!form.isValid()) {
+            return form.errors();
+        }
+        let order = form.data();
+        return {"tags": order.tags, "second": order.lines[1].sku};
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app([OrderController()]));
+let browser = {"Accept": "text/html", "Content-Type": "application/x-www-form-urlencoded"};
+
+func post(string fields): void {
+    io.println(client.request("POST", "/orders", fields, browser).text());
+}
+
+post(
+    "customer=Mara&tags=new&tags=urgent&lines[0].sku=A1&lines[0].quantity=2&lines[3].sku=B7&lines[3].quantity=1"
+);
+post("customer=Mara&lines[0].sku=A1&lines[0].quantity=2&lines[1].sku=&lines[1].quantity=many");
+```
+
+```text
+{"tags":["new","urgent"],"second":"B7"}
+{"lines[1].quantity":["must be a whole number"],"lines[1].sku":["must not be blank"]}
+```
+
+Names such as `tags[]` and `address[city]` are not read as lists or groups.
+These shapes work on a plain input class parameter as well as in a
+`gebweb.Form<T>`.
+
+## Choices
+
+`@Field(choices: ...)` limits a field to a set of values. It is drawn as a
+select, and a post with any other value is refused. Each choice is a value, or a
+list of a value and its label. A list field takes several choices.
+
+When the choices come from a database, name a class instead. It is created by
+the container, so its constructor can take a repository, and its `choices()`
+returns the list:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class CategoryChoices {
+    func choices(): list<any> {
+        return [["news", "News"], ["howto", "How-to guides"]];
+    }
+}
+
+class PostInput {
+    @Field(choices: CategoryChoices)
+    string category;
+    @Field("Visible to", choices: ["everyone", "members"], widget: "radios")
+    string audience;
+}
+
+@Controller("/posts")
+class PostController extends gebweb.Controller {
+    @Post("")
+    func create(gebweb.Form<PostInput> form): any {
+        return form.isValid() ? form.data().category : form.errors();
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app([PostController()]));
+let browser = {"Accept": "text/html", "Content-Type": "application/x-www-form-urlencoded"};
+io.println(client.request("POST", "/posts", "category=news&audience=members", browser).text());
+io.println(client.request("POST", "/posts", "category=other&audience=members", browser).text());
+```
+
+```text
+"news"
+{"category":["is not one of the choices"]}
+```
+
+An enum field needs no `choices`: its values are the enum's.
+
+## Files
+
+A `gebweb.UploadedFile` field takes a file, and `list<gebweb.UploadedFile>`
+takes several. Two rules check it:
+
+| Rule | Passes when |
+|------|-------------|
+| `@Assert.fileSize("5 MB")` | The file is no larger. Give a number of bytes, or a number with `KB`, `MB` or `GB`. |
+| `@Assert.fileType("image/png", "image/jpeg")` | The content is one of the types. `"image/*"` takes any image. |
+
+The type is found from the content, not from the name or from what the browser
+says. `file.detectedType()` returns it. Text of any kind is `text/plain`.
 
 <!-- doctest:run -->
 ```gb
 import bytes;
-import contact_app;
 import gebweb;
 import io;
 
-let app = contact_app.build();
-let client = gebweb.TestClient(app, {"cookieJar": true});
-let signedIn = gebweb.sessionStore(app).save({}, {"user": "upload"}, {});
-client.cookieJar().receiveCookies("http://localhost/", signedIn["headers"] as dict<string, any>);
-client.get("/contact");
-let redirect = client.multipart(
-    "/contact",
-    {
-        "name": "Upload User",
-        "email": "invalid-email",
-        "_csrf": (client.cookie("geb_csrf") as string),
-        "document": {"filename": "sample.bin", "content": bytes.fromHex("00ff01")},
-    },
-    {"Accept": "text/html", "Referer": "/contact"}
-);
-let page = client.get("/contact");
-io.println(redirect.status);
-io.println(page.text().contains('value="Upload User"'));
-io.println(page.text().contains("must be a valid email"));
+class AvatarInput {
+    @Assert.fileSize("1 MB")
+    @Assert.fileType("image/png", "image/jpeg")
+    gebweb.UploadedFile picture;
+}
+
+@Controller("/avatar")
+class AvatarController extends gebweb.Controller {
+    @Post("")
+    func save(gebweb.Form<AvatarInput> form): any {
+        return form.isValid() ? form.data().picture.detectedType() : form.errors();
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app([AvatarController()]));
+
+func upload(bytes content): string {
+    return client.multipart("/avatar", {"picture": {"filename": "me.png", "contentType": "image/png", "content": content}}, {"Accept": "text/html"}).text();
+}
+
+io.println(upload(bytes.fromHex("89504e470d0a1a0a0000000d49484452")));
+io.println(upload(bytes.fromString("not a picture")));
 ```
 
 ```text
-303
-true
-true
+"image/png"
+{"picture":["must be a file of type image/png, image/jpeg"]}
 ```
 
-The handler here does not consume the file map; see [File storage](21-storage.md)
-for a typed upload handler. A browser file selection is not restored from the
-session: ask the user to select the file again after a failed submission. Text
-rehydration is not temporary file persistence or an upload workflow manager.
-
-## Manual helpers and scope
-
-Import `gebweb.forms as forms` and pass raw request/response dictionaries. With
-rich objects, use `request.toDict()` and `response.toDict()` at this boundary.
-
-| Helper | Contract |
-|--------|----------|
-| `forms.preserveInput(store, response, request, options?)` | Save the filtered extracted fields as old input; return the updated response. A JSON body that is malformed or over `maxBodyValues` throws a 400 `BadRequestError`. |
-| `forms.withErrors(store, response, request, fieldErrors, options?)` | Save a `dict<string, list<string>>` error map; return the updated response. |
-| `forms.currentOldInput(store, request)` | Read saved input without consuming it. |
-| `forms.currentErrors(store, request)` | Read saved field errors without consuming them. |
-| `forms.consume(store, response, request, options?)` | Remove both maps while preserving other outgoing session data. |
-| `forms.oldInputFields(fields)` | The fields that preservation would keep. |
-| `forms.sessionCookieOptions(request, overrides?)` | HttpOnly, SameSite=Lax and, over HTTPS, Secure, then `overrides`. |
-
-`options` are session cookie overrides. Each helper writes the session cookie
-with `forms.sessionCookieOptions(request, options)` and passes the request to
-the store, so the store overwrites the request's session record and keeps its
-id; parallel requests with the same cookie keep the session. Only sign-in and
-sign-out change the id (see [Flash messages](24-flash.md)).
-
-There is no form options dictionary or wizard state machine. The configured
-session store supplies persistence, expiry and cookie behavior. Set up sessions
-(the `session` section or `useSession`) before accepting requests; the route
-adapter reads the active store when a validation failure occurs.
-`useSessionAuth` also installs these view-state hooks; composed session
-authentication still needs a session store when using form/flash views.
-
-For a multi-step form, use application-owned persistent state with an explicit
-completion/expiry policy. One-shot old input is not a durable draft, a transaction
-or the source of truth for an accepted submission.
+A drawn form with a file field sends multipart data without further settings.
+A browser does not keep a chosen file, so the visitor has to choose it again
+after a mistake. See [File uploads](12-file-uploads.md) for storing files safely.
 
 ## Reference
 
 | Surface | Purpose |
 |---------|---------|
-| Typed body DTO + `@Assert.*` | Server-side binding and validation. |
-| `session` section, `gebweb.useSession(app, store)` | Enable session-backed old input/errors and their view injectors. |
-| `old`, `errors` | One-shot context for a request-aware view render. |
-| `gebweb.forms` helpers | Explicit preservation, error assignment and consumption. |
-| `Controller.redirectWithFlash` | Success or business-error notice through a redirect. |
+| `gebweb.Form<T>` | The submitted form as a handler parameter. |
+| `@Field(label?, help:, widget:, placeholder:, choices:, attrs:)` | How a field is drawn and which values it takes. See [Drawing forms](25a-drawing-forms.md#field-options). |
+| `gebweb.Choice(value, label)` | One choice, as an alternative to a list of two strings. |
+| `gebweb.UploadedFile` | A file field. |
+| `gebweb.Wizard<T>` | A form over several pages. See [Multi-step forms](25b-multi-step-forms.md). |
 
-Related chapters: [Parameter binding](03-parameter-binding.md),
-[Views and templates](04a-views.md), [Validation](05-validation.md),
-[Testing](14-testing.md), [File storage](21-storage.md), [CSRF](23-csrf.md),
-[Flash messages](24-flash.md), and [Authentication](40-authentication.md).
+Related chapters: [Validation](05-validation.md),
+[Parameter binding](03-parameter-binding.md), [Views and templates](04a-views.md),
+[CSRF](23-csrf.md) and [File uploads](12-file-uploads.md).

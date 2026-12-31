@@ -34,6 +34,9 @@ import gebweb.auth as authmod;
 import gebweb.authentication as authentication;
 import gebweb.cache as cachemod;
 import gebweb.errors as errors;
+import gebweb.form as formmod;
+import gebweb.formdata as formdata;
+import gebweb.wizard as wizardmod;
 import gebweb.htmx as htmxmod;
 import gebweb.idempotency as idemmod;
 import gebweb.streaming as streaming;
@@ -109,11 +112,27 @@ export func handlerParameters(any handler): list<dict<string, any>> {
     list<dict<string, any>> out = [];
     for (p in reflect.parameters(handler)) {
         let param = p as dict<string, any>;
+        if (param["class"] == formmod.Form || param["class"] == wizardmod.Wizard) {
+            describeForm(handler, param);
+        }
         param["enum"] = scalarEnum(handler, param["type"] as string);
         param["typeClasses"] = typeClasses(handler, param["type"] as string);
         out = out.push(param);
     }
     return out;
+}
+
+/* A `Form<Input>` parameter is described as the `Input` body it reads, flagged so it is bound as a form. */
+func describeForm(any handler, dict<string, any> param): void {
+    string declared = param["type"] as string;
+    let inputs = (param["typeArguments"] ?? []) as list<any>;
+    if (inputs.length() != 1 || !formdata.isFieldGroup(inputs[0])) {
+        throw ValueError("parameter '${param["name"]}' of ${reflect.functionName(handler) ?? "handler"} has type ${declared}; name the form's input class, as in gebweb.Form<ContactInput>");
+    }
+    param["form"] = true;
+    param["wizard"] = param["class"] == wizardmod.Wizard;
+    param["class"] = inputs[0];
+    param["type"] = declared.substring(declared.indexOf("<") + 1, declared.length() - 1);
 }
 
 /* The classes named in a type, resolved where it is declared and keyed as written. */
@@ -426,22 +445,18 @@ func parameterClass(dict<string, any> param, string key, string typeName): any {
  */
 func bindBody(dict<string, any> request, string declaredType, dict<string, any> param): any {
     request["_missingFields"] = [];
+    if (param.contains("form")) {
+        return param["wizard"] as bool ? bindWizard(request, param) : bindForm(request, param);
+    }
     if (types.isRawRequestType(declaredType)) {
         return untypedBody(request, types.baseTypeName(declaredType) != "any");
     }
     let ctype = lookupHeader(request, "Content-Type");
     if (ctype != null && (ctype as string).lower().contains("application/x-www-form-urlencoded")) {
-        let raw = request["body"] ?? "";
-        return formFieldsToBody(
-            parseFormBody(request, raw),
-            declaredType,
-            param,
-            request
-        );
+        return formFieldsToBody(declaredType, param, request);
     }
     if (ctype != null && (ctype as string).lower().contains("multipart/form-data")) {
-        let fields = parsedMultipart(request)["fields"] as dict<string, any>;
-        return formFieldsToBody(fields, declaredType, param, request);
+        return formFieldsToBody(declaredType, param, request);
     }
     string body = readJsonBody(request);
     try {
@@ -946,6 +961,7 @@ func requireWritable(any cls): void {
 func parseBodyValue(dict<string, any> request, any value, any cls, string prefix = ""): any {
     let groups = (request["_writeGroups"] ?? ser.writeGroups(null, null, cls)) as ?list<string>;
     request["_inputGroups"] = groups;
+    request["_formClass"] = cls;
     if (groups != null) {
         requireWritable(cls);
     }
@@ -968,37 +984,119 @@ func parseDto(dict<string, any> request, string text, any cls, string prefix): a
     } catch (MissingFieldError missing) {
         let recorded = request["_missingFields"] as list<string>;
         for (path in missing.fields as list<any>) {
-            recorded.push(prefix + ser.wirePath(cls, path as string));
+            string wire = prefix + ser.wirePath(cls, path as string);
+            if (!request.contains("_formNode") || !formdata.hasFile(request["_formNode"] as formdata.FieldNode, wire)) {
+                recorded.push(wire);
+            }
         }
         return json.parseAs(text, cls, {"allowMissingFields": true});
     }
 }
 
+/* The submitted urlencoded or multipart fields, with every value of a repeated name. */
+func submittedTree(dict<string, any> request): formdata.FieldNode {
+    if (request.contains("_formNode")) {
+        return request["_formNode"] as formdata.FieldNode;
+    }
+    dict<string, list<any>> files = {};
+    if (isMultipartBody(request)) {
+        files = uploadsmod.listsFromParseResult(
+            parsedMultipart(request)["fileValues"] as dict<string, any>
+        );
+    }
+    let node = formdata.tree(submittedPairs(request), files);
+    request["_formNode"] = node;
+    return node;
+}
+
+func isMultipartBody(dict<string, any> request): bool {
+    return (lookupHeader(request, "Content-Type") as string).lower().contains("multipart/form-data");
+}
+
+func submittedPairs(dict<string, any> request): dict<string, list<string>> {
+    if (isMultipartBody(request)) {
+        return parsedMultipart(request)["fieldValues"] as dict<string, list<string>>;
+    }
+    let raw = request["body"] ?? "";
+    string body = raw instanceof string ? raw as string : "";
+    reqmod.requireParsableBodySize(request, body);
+    return parseFormPairs(body);
+}
+
+/* The last value of each submitted field. */
+func submittedFlat(dict<string, any> request): dict<string, any> {
+    if ((lookupHeader(request, "Content-Type") as string).lower().contains("multipart/form-data")) {
+        return parsedMultipart(request)["fields"] as dict<string, any>;
+    }
+    return parseFormBody(request, request["body"] ?? "");
+}
+
 /* Bind submitted form fields (urlencoded or multipart) to a DTO, coercing each to its declared type. */
-func formFieldsToBody(dict<string, any> form, string declaredType, dict<string, any> param, dict<string, any> request): any {
+func formFieldsToBody(string declaredType, dict<string, any> param, dict<string, any> request): any {
     string base = types.baseTypeName(declaredType);
     if (base.startsWith("list<") || base.startsWith("set<")) {
         throw errors.BadRequestError("a form-encoded body cannot bind to a collection type");
     }
-    let cls = parameterClass(param, "class", base);
+    return bindFormBody(
+        parameterClass(param, "class", base),
+        (param["formTree"] ?? true) as bool,
+        request,
+        null
+    );
+}
+
+/* The input object for a form's fields. With `report`, for a whole form, a field that does not convert is recorded and left out instead of thrown. */
+func bindFormBody(any cls, bool nested, dict<string, any> request, ?formdata.BindReport report): any {
     let groups = ser.writeGroups(null, null, cls);
     let selected = (request["_writeGroups"] ?? groups) as ?list<string>;
     request["_inputGroups"] = selected;
+    request["_formClass"] = cls;
     if (selected != null) {
         requireWritable(cls);
     }
-    /* A class's own __deserialize reads the submitted fields, as strings. */
-    dict<string, any> values = form;
-    if (!ser.hasDeserializer(cls)) {
-        values = coercedFormFields(form, cls, selected);
-    } else if (selected != null) {
-        values = ser.writableInput(form, cls, selected as list<string>) as dict<string, any>;
+    dict<string, any> values = {};
+    dict<string, any> files = {};
+    if (ser.hasDeserializer(cls)) {
+        /* A class's own __deserialize reads the submitted fields, as strings. */
+        values = submittedFlat(request);
+        if (selected != null) {
+            values = ser.writableInput(values, cls, selected as list<string>) as dict<string, any>;
+        }
+    } else if (report == null && !nested) {
+        try {
+            values = coercedFormFields(submittedFlat(request), cls, selected);
+        } catch (errors.BadRequestError e) {
+            locateProblems(cls, selected, request);
+            throw e;
+        }
+    } else {
+        let found = report ?? formdata.BindReport(false, false);
+        values = formdata.bindFields(
+            submittedTree(request),
+            cls,
+            selected,
+            found,
+            files,
+            coerceField
+        );
+        request["_formLists"] = found.lists;
+        if (report == null && !found.problems.isEmpty()) {
+            locateProblems(cls, selected, request);
+            throw errors.BadRequestError(found.problems[0].detail);
+        }
     }
     try {
-        return parseDto(request, json.stringify(values), cls, "");
+        let bound = parseDto(request, json.stringify(values), cls, "");
+        if (!files.isEmpty()) {
+            formdata.attachFiles(bound, files);
+        }
+        return bound;
     } catch (errors.HttpException httpErr) {
         throw httpErr;
     } catch (Error e) {
+        if (report == null && !ser.hasDeserializer(cls)) {
+            locateProblems(cls, selected, request);
+        }
         throw errors.BadRequestError("invalid form body: " + ser.inputError(cls, e.message));
     }
 }
@@ -1020,6 +1118,207 @@ func coercedFormFields(dict<string, any> form, any cls, ?list<string> selected):
         }
     }
     return coerced;
+}
+
+/* Finds every field that did not convert, for a browser that is sent back to the form. */
+func locateProblems(any cls, ?list<string> groups, dict<string, any> request): void {
+    if (reqmod.prefersHtml(request)) {
+        let report = formdata.BindReport(false, true);
+        formdata.bindFields(submittedTree(request), cls, groups, report, {}, coerceField);
+        request["_formLists"] = report.lists;
+        request["_formProblems"] = report.problems;
+    }
+}
+
+/* One form value for its field; json.parseAs reads an enum from its backing value or name. */
+func coerceField(string raw, string declared, string path, any scope): any {
+    string label = "form field '${path}'";
+    let enumType = scalarEnum(scope, declared);
+    if (enumType == null) {
+        return coerceParameter(raw, declared, label);
+    }
+    if (raw.isEmpty() && declared.startsWith("?")) {
+        return null;
+    }
+    return reflect.enumBacking(enumType) == "int" ? coerceParameter(raw, "int", label) : raw;
+}
+
+/* The `gebweb.Form` for a handler: empty for a GET, else bound from the body with its errors kept instead of thrown. */
+func bindForm(dict<string, any> request, dict<string, any> param): any {
+    let cls = param["class"];
+    let form = formmod.Form(cls, request, request["_formServices"] as ?callable);
+    if (["GET", "HEAD"].contains((request["method"] ?? "GET") as string)) {
+        return form;
+    }
+    form._submitted = true;
+    string ctype = ((lookupHeader(request, "Content-Type") ?? "") as string).lower();
+    if (!ctype.contains("application/x-www-form-urlencoded") && !ctype.contains("multipart/form-data")) {
+        dict<string, any> plainParam = param.copy();
+        plainParam.remove("form");
+        form._data = bindBody(request, param["type"] as string, plainParam);
+        form._source = form._data;
+        return form;
+    }
+    let report = formdata.BindReport(true, true);
+    form._node = submittedTree(request);
+    form._data = bindFormBody(cls, true, request, report);
+    if (!report.problems.isEmpty()) {
+        if (!reqmod.prefersHtml(request)) {
+            throw errors.BadRequestError(report.problems[0].detail);
+        }
+        request["_formProblems"] = report.problems;
+    }
+    return form;
+}
+
+/* A request of its own for one step, so the steps' fields and problems stay apart. */
+func stepRequest(dict<string, any> request, string method, ?formdata.FieldNode node): dict<string, any> {
+    dict<string, any> out = request.copy();
+    for (key in ["_formNode", "_formProblems", "_formLists", "_missingFields", "_inputGroups", "_formClass"]) {
+        out.remove(key);
+    }
+    out["method"] = method;
+    if (node != null) {
+        out["_formNode"] = node;
+    }
+    return out;
+}
+
+/* The `gebweb.Wizard` for a handler. An earlier step that is missing or no longer valid sends the visitor back to it. */
+func bindWizard(dict<string, any> request, dict<string, any> param): any {
+    let cls = param["class"];
+    let classes = wizardmod.stepClasses(cls);
+    string step = ((request["params"] ?? {}) as dict<string, any>)["step"] as string;
+    if (!classes.contains(step)) {
+        throw errors.NotFoundError("no step '${step}'");
+    }
+    if (!(request["path"] as string).trimEnd("/").endsWith("/" + step)) {
+        throw ValueError("a wizard's route must end with {step}");
+    }
+    let assertions = request["_formAssertions"] as validation.AssertionRegistry;
+    let config = (request["_formServices"] as callable)(wizardmod.WizardConfig) as wizardmod.WizardConfig;
+    let state = wizardmod.loadState(config, request, cls);
+    let stored = (state["steps"] ?? {}) as dict<string, any>;
+    dict<string, any> done = {};
+    for (name in formdata.fieldOrder(cls)) {
+        if (name == step) {
+            break;
+        }
+        let earlier = stored.contains(name) ? storedForm(request, classes[name], stored[name], assertions) : null;
+        if (earlier == null || !earlier.isValid()) {
+            if (!reqmod.prefersHtml(request)) {
+                throw errors.ConflictError("step '${name}' must be completed first");
+            }
+            throw wizardmod.StepRedirect(wizardmod.stepUrl(request, name));
+        }
+        done[name] = earlier.data();
+    }
+    let method = (request["method"] ?? "GET") as string;
+    let own = stepRequest(request, method, null);
+    dict<string, any> stepParam = param.copy();
+    stepParam["class"] = classes[step];
+    let form = bindForm(own, stepParam);
+    let wizard = wizardmod.Wizard(cls, step, form, done, state, request, config);
+    if (form.isSubmitted()) {
+        if (form._node == null) {
+            throw errors.HttpException(415, "a wizard's step is posted as a form", "Unsupported Media Type");
+        }
+        validateForm(assertions, form, own);
+        wizard._pairs = stepPairs(own, classes[step]);
+    } else if (stored.contains(step)) {
+        form._node = formdata.tree(storedPairs(stored[step]));
+    }
+    return wizard;
+}
+
+/* An earlier step bound and validated again from what was stored. */
+func storedForm(dict<string, any> request, any cls, any pairs, validation.AssertionRegistry assertions): any {
+    let node = formdata.tree(storedPairs(pairs));
+    let own = stepRequest(request, "POST", node);
+    let form = formmod.Form(cls, own, request["_formServices"] as ?callable);
+    form._submitted = true;
+    form._node = node;
+    let report = formdata.BindReport(true, true);
+    form._data = bindFormBody(cls, true, own, report);
+    own["_formProblems"] = report.problems;
+    let failures = formFailures(assertions, form, own);
+    for (failure in failures) {
+        form.addError(failure.field, failure.message);
+    }
+    form._bound = failures.isEmpty();
+    return form;
+}
+
+/* Store backends may hand lists back untyped. */
+func storedPairs(any pairs): dict<string, list<string>> {
+    dict<string, list<string>> out = {};
+    for (name, values in pairs as dict<string, any>) {
+        out[name] = (values as list<any>).map((any v) => v as string);
+    }
+    return out;
+}
+
+/* The posted fields that belong to the step, so a CSRF token or a stray field is not stored. */
+func stepPairs(dict<string, any> request, any cls): dict<string, any> {
+    let known = formdata.fieldOrder(cls);
+    dict<string, any> out = {};
+    for (name, values in submittedPairs(request)) {
+        if (known.contains(formdata.nameSegments(name)[0] as string)) {
+            out[name] = values;
+        }
+    }
+    return out;
+}
+
+/* Validates a bound form. An HTML client's errors stay on the form for the handler; any other client gets the 422. */
+func validateForm(validation.AssertionRegistry assertions, any form, dict<string, any> request): void {
+    if (!form.isSubmitted()) {
+        return;
+    }
+    let failures = formFailures(assertions, form, request);
+    if (failures.isEmpty()) {
+        form._bound = true;
+        return;
+    }
+    if (!reqmod.prefersHtml(request)) {
+        throwFailures(failures, request);
+    }
+    for (failure in localized(failures, request)) {
+        form.addError(failure.field, failure.message);
+    }
+}
+
+/* Everything wrong with a bound form: values that did not convert, missing fields, failed rules and unknown choices. */
+func formFailures(validation.AssertionRegistry assertions, any form, dict<string, any> request): list<validation.ValidationError> {
+    list<validation.ValidationError> failures = problemFailures(request);
+    dict<string, bool> known = {};
+    for (failure in failures) {
+        known[failure.field] = true;
+    }
+    for (path in (request["_missingFields"] ?? []) as list<any>) {
+        if (!known.contains(path as string)) {
+            known[path as string] = true;
+            failures.push(validation.ValidationError(path as string, "required", "is required"));
+        }
+    }
+    let groups = (request["_inputGroups"] ?? null) as ?list<string>;
+    let checked = validation.validate(assertions, form._data, {"groups": groups}).concat(
+        formmod.choiceFailures(form._data, groups, request, form._resolver, form._providers)
+    );
+    for (failure in checked) {
+        if (!known.contains(failure.field)) {
+            failures.push(failure);
+        }
+    }
+    return failures;
+}
+
+func problemFailures(dict<string, any> request): list<validation.ValidationError> {
+    list<validation.ValidationError> out = [];
+    for (problem in (request["_formProblems"] ?? []) as list<any>) {
+        out.push(validation.ValidationError(problem.field, "type", problem.message));
+    }
+    return out;
 }
 
 func parseFormBody(dict<string, any> request, any raw): dict<string, string> {
@@ -1048,6 +1347,32 @@ func parseFormUrlEncoded(string body): dict<string, string> {
             out[reqmod.urlDecode(pair.substring(0, eq))] = reqmod.urlDecode(
                 pair.substring(eq + 1, pair.length())
             );
+        }
+    }
+    return out;
+}
+
+/* Every value of each field, in the order sent. */
+func parseFormPairs(string body): dict<string, list<string>> {
+    dict<string, list<string>> out = {};
+    if (body.isEmpty()) {
+        return out;
+    }
+    list<string> pairs = body.split("&");
+    if (pairs.length() > 10000) {
+        throw errors.BadRequestError("form body has more than 10000 fields");
+    }
+    for (pair in pairs) {
+        if (pair.isEmpty()) {
+            continue;
+        }
+        int eq = pair.indexOf("=");
+        string name = reqmod.urlDecode(eq < 0 ? pair : pair.substring(0, eq));
+        string value = eq < 0 ? "" : reqmod.urlDecode(pair.substring(eq + 1, pair.length()));
+        if (out.contains(name)) {
+            out[name].push(value);
+        } else {
+            out[name] = [value];
         }
     }
     return out;
@@ -1910,7 +2235,7 @@ func bindableShape(string shape, ?dict<string, any> param, string classKey, dict
  * controller class) carries `@Cache`, and writes the response back
  * on a miss.
  */
-export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string> pathParamNames, validation.AssertionRegistry assertions, callable authLookup, callable cacheLookup, callable idempotencyLookup, callable formRehydration, callable canEnforcer, callable dataHeaders): callable {
+export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string> pathParamNames, validation.AssertionRegistry assertions, callable authLookup, callable cacheLookup, callable idempotencyLookup, callable formRehydration, callable canEnforcer, callable dataHeaders, ?callable services = null): callable {
     let meta = routeMeta(handler, controllerClass);
     bool hasCache = meta["hasCacheDecorator"] as bool;
     bool hasIdem = meta["hasIdemDecorator"] as bool;
@@ -1933,10 +2258,37 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
     /* @Can implies authentication: the policy needs the resolved user. */
     bool needsUser = needsAuth || canChecks.length() > 0;
     let params = meta["params"] as list<dict<string, any>>;
+    bool hasForm = false;
+    bool hasChoices = false;
+    for (p in params) {
+        hasForm = hasForm || p.contains("form");
+        if (p["wizard"] ?? false) {
+            wizardmod.checkWizard(
+                p["class"],
+                pathParamNames,
+                "${reflect.functionName(handler) ?? "handler"}"
+            );
+        }
+        let input = p["class"] ?? (types.baseTypeName(p["type"] as string).startsWith("list<") ? p["elementClass"] : null);
+        if (formdata.isFieldGroup(input) && (p.contains("form") || injectedKind(p, "") == "")) {
+            bool limited = formmod.hasChoices(input);
+            /* Without choices, @Field on a plain body class may be the app's own decorator. */
+            if (limited || p.contains("form")) {
+                formmod.checkFields(input);
+            }
+            hasChoices = hasChoices || limited;
+            p["formTree"] = p["class"] != null && formdata.needsTree(p["class"]);
+        }
+    }
     return func(dict<string, any> request): dict<string, any> {
         try {
             if (inputGroups != null) {
                 request["_writeGroups"] = inputGroups;
+            }
+            if (hasForm || hasChoices) {
+                request["_formServices"] = services;
+                request["_formAssertions"] = assertions;
+                request["_formChoices"] = hasChoices;
             }
             /* Resolve the auth config lazily so callers can wire
              * `useAuthenticator(...)` AFTER `app([...])`. Otherwise the
@@ -2041,7 +2393,11 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
                             capturedRouteGroups
                         );
                     }
-                    let iResponse = toResponse(groupFiltered(iResult, capturedRouteGroups), iResult, iArgs);
+                    let iResponse = toResponse(
+                        groupFiltered(iResult, capturedRouteGroups),
+                        iResult,
+                        iArgs
+                    );
                     if (iResponse.contains("__dataHeaders")) {
                         iResponse = dataHeaders(capturedRequest, iResponse) as dict<string, any>;
                     }
@@ -2107,11 +2463,27 @@ export func makeRouteAdapterFull(any handler, ?any controllerClass, list<string>
                 }
             }
             return response;
+        } catch (wizardmod.StepRedirect e) {
+            return {
+                "status": 303,
+                "headers": {"Location": e.location, "Content-Type": "text/plain"},
+                "body": "",
+            };
         } catch (errors.HttpException e) {
             profilingmod.noteHandled(request, e);
             rejection.rejectThrown(request, e.status, e.detail);
             if (e instanceof errors.UnprocessableEntityError) {
                 let rehydrated = formRehydration(request, e as errors.UnprocessableEntityError);
+                if (rehydrated != null) {
+                    return rehydrated as dict<string, any>;
+                }
+            }
+            if (e instanceof errors.BadRequestError && ((request["_formProblems"] ?? []) as list<any>).length() > 0 && reqmod.prefersHtml(request)) {
+                /* A browser is sent back to the form; without a session it gets the 400. */
+                let rehydrated = formRehydration(
+                    request,
+                    failuresError(problemFailures(request), request)
+                );
                 if (rehydrated != null) {
                     return rehydrated as dict<string, any>;
                 }
@@ -2145,59 +2517,87 @@ func validateBodyArgAt(validation.AssertionRegistry assertions, list<any> args, 
     if (body == null || body instanceof OmittedDefault) {
         return;
     }
+    if (body instanceof formmod.Form) {
+        validateForm(assertions, body, request);
+        return;
+    }
+    if (body instanceof wizardmod.Wizard) {
+        /* Its steps were validated while they were bound. */
+        return;
+    }
     list<validation.ValidationError> missing = [];
+    dict<string, bool> known = {};
     for (path in (request["_missingFields"] ?? []) as list<any>) {
+        known[path as string] = true;
         missing.push(validation.ValidationError(path as string, "required", "is required"));
     }
     /* `list<UserDTO>` body: validate each element. */
     if (body instanceof list) {
         int index = 0;
         for (item in body as list<any>) {
-            throwIfInvalid(assertions, item, request, missing, "[${index}].");
+            throwIfInvalid(assertions, item, request, missing, known, "[${index}].");
             index += 1;
         }
     } else {
-        throwIfInvalid(assertions, body, request, missing);
+        throwIfInvalid(assertions, body, request, missing, known);
     }
     if (missing.length() > 0) {
         throwFailures(missing, request);
     }
+    if (request["_formChoices"] == true) {
+        let groups = request["_inputGroups"] as ?list<string>;
+        let services = request["_formServices"] as ?callable;
+        dict<any, any> providers = {};
+        list<validation.ValidationError> failures = [];
+        if (body instanceof list) {
+            int index = 0;
+            for (item in body as list<any>) {
+                for (failure in formmod.choiceFailures(item, groups, request, services, providers, "[${index}].")) {
+                    failures.push(failure);
+                }
+                index += 1;
+            }
+        } else {
+            failures = formmod.choiceFailures(body, groups, request, services, providers);
+        }
+        if (failures.length() > 0) {
+            throwFailures(failures, request);
+        }
+    }
 }
 
-func throwIfInvalid(validation.AssertionRegistry assertions, any value, dict<string, any> request, list<validation.ValidationError> missing = [], string prefix = ""): void {
-    let failures = missing.copy();
+func throwIfInvalid(validation.AssertionRegistry assertions, any value, dict<string, any> request, list<validation.ValidationError> missing, dict<string, bool> known, string prefix = ""): void {
+    list<validation.ValidationError> failures = [];
     for (failure in validation.validate(assertions, value, {"groups": request["_inputGroups"] ?? null})) {
-        if (!missingPathCovers(missing, prefix + failure.field)) {
+        if (!known.contains(prefix + failure.field)) {
             failures.push(failure);
         }
     }
-    if (failures.length() > missing.length()) {
-        throwFailures(failures, request);
+    if (!failures.isEmpty()) {
+        throwFailures(missing.concat(failures), request);
     }
 }
 
-func missingPathCovers(list<validation.ValidationError> missing, string field): bool {
-    for (m in missing) {
-        if (m.field == field) {
-            return true;
-        }
+func localized(list<validation.ValidationError> failures, dict<string, any> request): list<validation.ValidationError> {
+    if (!request.contains("_translator")) {
+        return failures;
     }
-    return false;
+    let locale = request.contains("_locale") ? (request["_locale"] as i18nmod.Locale).tag : "en";
+    return validation.localize(request["_translator"], locale, failures);
 }
 
 func throwFailures(list<validation.ValidationError> failures, dict<string, any> request): void {
-    if (request.contains("_translator")) {
-        let translator = request["_translator"];
-        let locale = request.contains("_locale") ? (request["_locale"] as i18nmod.Locale).tag : "en";
-        failures = validation.localize(translator, locale, failures);
-    }
+    throw failuresError(failures, request);
+}
+
+func failuresError(list<validation.ValidationError> failures, dict<string, any> request): errors.UnprocessableEntityError {
     list<dict<string, any>> errs = [];
-    for (f in failures) {
+    for (f in localized(failures, request)) {
         errs = errs.push({
             "field": f.field,
             "code": f.code,
             "message": f.message,
         });
     }
-    throw errors.UnprocessableEntityError("validation failed", errs);
+    return errors.UnprocessableEntityError("validation failed", errs);
 }

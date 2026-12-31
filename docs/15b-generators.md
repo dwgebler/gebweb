@@ -27,6 +27,7 @@ Give it a kind and a name:
 
     gebweb generate controller Invoice    # src/web/invoice_controller.gb
     gebweb generate test Invoice          # tests/invoice_controller_test.gb
+    gebweb generate form Contact          # src/web/contact_form.gb + templates/contact_form.html + a test
     gebweb generate job SendInvoice       # src/background/send_invoice_job.gb
     gebweb generate mail Welcome          # src/background/welcome_mail.gb + templates/emails/welcome.html
     gebweb generate migration AddEmails   # migrations/<timestamp>_add_emails.sql
@@ -42,6 +43,7 @@ Give it a kind and a name:
 | Kind | Writes | Contents |
 |------|--------|----------|
 | `controller` | `src/web/<name>_controller.gb` | Exported `<Name>Controller` with `GET /<names>` and `GET /<names>/{id}` stubs. |
+| `form` | `src/web/<name>_form.gb`, `templates/<name>_form.html`, `tests/<name>_form_test.gb` | Input class and controller for a page with a form at `/<name>`, the page and a `TestClient` test. The page needs a `views` section; see [Forms](25-forms.md). |
 | `test` | `tests/<name>_controller_test.gb` | `TestClient` test for the controller that `generate controller <Name>` writes. |
 | `dto` | `src/domain/<name>_dto.gb` | Class with example fields to replace. |
 | `entity` | `src/domain/<name>.gb` | `@Entity("<name>s")` class with an `@Id` and a `name` field, and its `CREATE TABLE` in a comment. |
@@ -77,6 +79,10 @@ which:
   module names, and tests sit beside them. `generate repository OrderLine` writes
   `src/order_line_repository.gb`, with an `@Entity("order_lines")` class and an
   `OrderLineRepository` that extends `gebweb.SqlRepository`.
+
+`generate form` writes a page that extends `templates/layout.html` when that file
+has a `main` block, as in a project from `gebweb new`; otherwise it writes a whole
+page.
 
 ### Using what it wrote
 

@@ -16,7 +16,7 @@ must be on `$PATH`; `gebweb help <command>` prints version-matched help.
 | `gebweb routes [--entry PATH]` | Print the route table without serving. |
 | `gebweb build [--entry PATH] [--out build/app] [--no-minify] [--no-sass] [--no-swagger] [--docker]` | Process assets and templates, then `geblang build` a single binary with them embedded (plus the per-environment secret files). |
 | `gebweb docker` | Write a Dockerfile, `compose.yaml` and `.dockerignore`. |
-| `gebweb generate <kind> <Name>` | Starter files; kinds: `controller`, `test`, `dto`, `entity`, `repository`, `factory`, `seeder`, `migration`, `resource`, `job`, `listener`, `scheduled`, `message`, `middleware`, `plugin`, `mail`. Writes into the concern directory with a `<namespace>.<dir>.<file>` module when the manifest name is a namespace, else flat into `src/`; tests go to `tests/`. Prints the import to add to `src/app.gb`. Writes nothing if a target exists. |
+| `gebweb generate <kind> <Name>` | Starter files; kinds: `controller`, `form` (input class, controller, page and test), `test`, `dto`, `entity`, `repository`, `factory`, `seeder`, `migration`, `resource`, `job`, `listener`, `scheduled`, `message`, `middleware`, `plugin`, `mail`. Writes into the concern directory with a `<namespace>.<dir>.<file>` module when the manifest name is a namespace, else flat into `src/`; tests go to `tests/`. Prints the import to add to `src/app.gb`. Writes nothing if a target exists. |
 | `gebweb generate client <spec> <Name>` | A typed client from an OpenAPI document, written to `src/clients/<name>_client.gb` (`<namespace>.clients.<name>_client`), or flat `src/<name>_client.gb` without a namespace. |
 | `gebweb migrate create\|up\|down\|status\|diff` | SQL migrations; see [data.md](data.md#migrations). |
 | `gebweb db seed [--class NAME]` | Run the app's seeders in one transaction. |
@@ -161,6 +161,7 @@ rejectsABlankNote passed
 
 - Requests: `get(path)`, `post(path, body)`, `put`, `patch`, `delete(path)`,
   `request(method, path, body, headers)`, `form(path, fields, headers)`,
+  `submitForm(path, fields, headers)` (as a browser: HTML, CSRF token, rows, files),
   `multipart(path, parts, headers)`. A dict body is sent as JSON.
 - Responses: `status`, `headers`, `body`, `json()`, `text()`, `header(name)`,
   `assertStatus(n)`, `assertMatchesSchema()`, `profile()` (the stored

@@ -1,0 +1,301 @@
+module gebweb.wizard;
+
+/**
+ * A form split over several pages. The input class has one field per step,
+ * in order, each typed with that step's own input class:
+ *
+ *     class Signup { Account account; Address address; Password password; }
+ *
+ *     @Post("/signup/{step}")
+ *     func save(gebweb.Wizard<Signup> wizard): any { ... }
+ */
+import gebweb.errors as errors;
+import gebweb.form as formmod;
+import gebweb.formdata as formdata;
+import gebweb.serialization as ser;
+import gebweb.uploads as uploadsmod;
+import async;
+import crypt;
+import encoding;
+import json;
+import reflect;
+import time;
+
+/** Keeps the finished steps of each visitor's unfinished wizards. */
+export interface WizardStore {
+    /** What `save` stored under `key` for this visitor, or null. */
+    func load(dict<string, any> request, string key): ?dict<string, any>;
+
+    /** Stores `state` and returns the response, with a cookie if the store needs one. */
+    func save(dict<string, any> request, dict<string, any> response, string key, dict<string, any> state): dict<string, any>;
+
+    /** Forgets `key` and returns the response. */
+    func clear(dict<string, any> request, dict<string, any> response, string key): dict<string, any>;
+}
+
+/** WizardStore over an application's store: every method, `async` or not, has finished when the call returns. */
+export class AwaitedWizardStore implements WizardStore {
+    WizardStore inner;
+
+    func AwaitedWizardStore(WizardStore inner) {
+        this.inner = inner;
+    }
+
+    func load(dict<string, any> request, string key): ?dict<string, any> {
+        return async.call(this.inner.load, request, key);
+    }
+
+    func save(dict<string, any> request, dict<string, any> response, string key, dict<string, any> state): dict<string, any> {
+        return async.call(this.inner.save, request, response, key, state);
+    }
+
+    func clear(dict<string, any> request, dict<string, any> response, string key): dict<string, any> {
+        return async.call(this.inner.clear, request, response, key);
+    }
+}
+
+/** Where unfinished wizards are kept, for how long and how much of one. */
+export class WizardConfig {
+    AwaitedWizardStore stepStore;
+    int ttl;
+    int maxBytes;
+
+    func WizardConfig(WizardStore store, int ttl = 3600, int maxBytes = 65536) {
+        if (ttl <= 0 || maxBytes <= 0) {
+            throw ValueError("useWizards: ttl and maxBytes must be above 0");
+        }
+        this.stepStore = AwaitedWizardStore(store);
+        this.ttl = ttl;
+        this.maxBytes = maxBytes;
+    }
+}
+
+/** Thrown while binding when an earlier step is missing or no longer valid. */
+export class StepRedirect extends errors.HttpException {
+    string location;
+
+    func StepRedirect(string location) {
+        parent(303, "See Other", "");
+        this.location = location;
+    }
+}
+
+/** The multi-step form a handler takes as `gebweb.Wizard<Signup>`. */
+export class Wizard<T> {
+    any inputClass;
+    list<string> _steps;
+    string _step;
+    any _form;
+    /* The bound input of every step before this one, by step. */
+    dict<string, any> _done;
+    dict<string, any> _pairs = {};
+    dict<string, any> _state;
+    /* A function, as in Form, so a dump cannot show the raw request. */
+    callable _request;
+    ?WizardConfig _config;
+
+    func Wizard(any inputClass, string step, any form, dict<string, any> done, dict<string, any> state, dict<string, any> request, ?WizardConfig config) {
+        this.inputClass = inputClass;
+        this._steps = formdata.fieldOrder(inputClass);
+        this._step = step;
+        this._form = form;
+        this._done = done;
+        this._state = state;
+        this._request = func(): dict<string, any> { return request; };
+        this._config = config;
+    }
+
+    /** The form of the current step. */
+    func form(): any {
+        return this._form;
+    }
+
+    /** The current step's name, a field of the input class. */
+    func step(): string {
+        return this._step;
+    }
+
+    /** True on the last step, whose valid post completes the wizard. */
+    func isLast(): bool {
+        return this._step == this._steps.last();
+    }
+
+    /** The input of an earlier step, for a summary; null for this step and later ones. */
+    func input(string step): any {
+        return this._done[step] ?? null;
+    }
+
+    /** For a template: `step`, `number`, `total`, `isLast`, `previous` and `steps`, each step with `name`, `url`, `done` and `current`. */
+    func progress(): dict<string, any> {
+        int index = this._steps.indexOf(this._step);
+        list<dict<string, any>> shown = [];
+        for (name in this._steps) {
+            shown.push({
+                "name": name,
+                "url": this.url(name),
+                "done": this._done.contains(name),
+                "current": name == this._step,
+            });
+        }
+        return {
+            "step": this._step,
+            "number": index + 1,
+            "total": this._steps.length(),
+            "isLast": this.isLast(),
+            "previous": index == 0 ? null : this.url(this._steps[index - 1]),
+            "steps": shown,
+        };
+    }
+
+    /** The address of a step. */
+    func url(string step): string {
+        return stepUrl((this._request as callable)() as dict<string, any>, step);
+    }
+
+    /** Stores this valid step and redirects to the next one. */
+    func advance(): dict<string, any> {
+        this.requireValid("advance");
+        if (this.isLast()) {
+            throw RuntimeError("Wizard.advance: '${this._step}' is the last step; use data() and finish()");
+        }
+        let steps = ((this._state["steps"] ?? {}) as dict<string, any>).copy();
+        steps[this._step] = this._pairs;
+        let config = this._config as WizardConfig;
+        dict<string, any> state = {"steps": steps, "expires": time.unix() + config.ttl};
+        if ((json.stringify(state) as bytes).length() > config.maxBytes) {
+            throw errors.PayloadTooLargeError("the form's steps hold more than ${config.maxBytes} bytes");
+        }
+        let next = this._steps[this._steps.indexOf(this._step) + 1];
+        return config.stepStore.save(
+            (this._request as callable)(),
+            seeOther(this.url(next)),
+            stateKey(this.inputClass, (this._request as callable)()),
+            state
+        );
+    }
+
+    /** Every step's input as one object, once the last step is valid. */
+    func data(): T {
+        this.requireValid("data");
+        if (!this.isLast()) {
+            throw RuntimeError("Wizard.data: '${this._step}' is not the last step");
+        }
+        let whole = json.parseAs("{}", this.inputClass, {"allowMissingFields": true});
+        for (field in ser.fields(this.inputClass)) {
+            string name = ser.fieldName(field, this.inputClass);
+            reflect.setField(
+                whole,
+                field["name"] as string,
+                name == this._step ? this._form.data() : this._done[name]
+            );
+        }
+        return whole as T;
+    }
+
+    /** Forgets the stored steps and redirects to `location`. */
+    func finish(string location): dict<string, any> {
+        return (this._config as WizardConfig).stepStore.clear(
+            (this._request as callable)(),
+            seeOther(location),
+            stateKey(this.inputClass, (this._request as callable)())
+        );
+    }
+
+    func requireValid(string what): void {
+        if (!this._form.isValid()) {
+            throw RuntimeError("Wizard.${what}: the step has errors; check form().isValid() first");
+        }
+    }
+}
+
+func seeOther(string location): dict<string, any> {
+    return {
+        "status": 303,
+        "headers": {"Location": location, "Content-Type": "text/plain"},
+        "body": "",
+    };
+}
+
+/** The key a wizard's steps are stored under; other parameters in the route's path make it a different wizard. */
+export func stateKey(any inputClass, dict<string, any> request): string {
+    string key = "${reflect.location(inputClass)["module"]}.${reflect.className(inputClass)}";
+    let params = (request["params"] ?? {}) as dict<string, any>;
+    let others = params.keys().filter((string name) => name != "step").sorted();
+    if (others.isEmpty()) {
+        return key;
+    }
+    return key + "#" + crypt.sha256(json.stringify(others.map((string name) => [name, params[name]])));
+}
+
+/** The request's address with its last segment, the step, replaced; always a local path. */
+export func stepUrl(dict<string, any> request, string step): string {
+    let segments = ((request["path"] ?? "/") as string).trimEnd("/").split("/");
+    segments[segments.length() - 1] = step;
+    /* The path arrives decoded, and a leading `//` or `/\` would name another host. */
+    return "/" + segments
+        .filter((string part) => !part.isEmpty())
+        .map((string part) => encoding.urlEncode(part).replace("+", "%20"))
+        .join("/");
+}
+
+/** The unexpired state stored for this visitor; empty for a new one. */
+export func loadState(WizardConfig config, dict<string, any> request, any inputClass): dict<string, any> {
+    let state = config.stepStore.load(request, stateKey(inputClass, request));
+    if (state == null || ((state["expires"] ?? 0) as int) <= time.unix()) {
+        return {};
+    }
+    return state as dict<string, any>;
+}
+
+/** Refuses, at startup, an input class or route a wizard cannot use. */
+export func checkWizard(any inputClass, list<string> pathParamNames, string where): void {
+    if (!pathParamNames.contains("step")) {
+        throw ValueError("${where}: a wizard's route needs {step} in its path, as in \"/signup/{step}\"");
+    }
+    let steps = formdata.fieldOrder(inputClass);
+    dict<string, any> classes = stepClasses(inputClass);
+    for (int i = 0; i < steps.length(); i += 1) {
+        let cls = classes[steps[i]];
+        if (!formdata.isFieldGroup(cls)) {
+            throw ValueError("${reflect.className(inputClass)}.${steps[i]}: a wizard's step must be an input class");
+        }
+        if (i < steps.length() - 1) {
+            string unsafe = unstorableField(cls);
+            if (!unsafe.isEmpty()) {
+                throw ValueError("${reflect.className(cls)}.${unsafe}: passwords, other secrets and files are not stored between steps; ask for them in the last step");
+            }
+        }
+    }
+}
+
+/* The first field, nested ones included, whose value must not outlive its own post, or "". */
+func unstorableField(any cls, ?list<any> seen = null): string {
+    let visited = seen ?? [];
+    if (visited.contains(cls)) {
+        return "";
+    }
+    visited.push(cls);
+    for (field in ser.fields(cls)) {
+        string name = ser.fieldName(field, cls);
+        if (formmod.isSecret(field, cls) || field["class"] == uploadsmod.UploadedFile || field["elementClass"] == uploadsmod.UploadedFile) {
+            return name;
+        }
+        let nested = field["class"] ?? field["elementClass"];
+        if (formdata.isFieldGroup(nested)) {
+            string inner = unstorableField(nested, visited);
+            if (!inner.isEmpty()) {
+                return "${name}.${inner}";
+            }
+        }
+    }
+    return "";
+}
+
+/** Each step's input class, by step. */
+export func stepClasses(any inputClass): dict<string, any> {
+    dict<string, any> out = {};
+    for (field in ser.fields(inputClass)) {
+        out[ser.fieldName(field, inputClass)] = field["class"];
+    }
+    return out;
+}

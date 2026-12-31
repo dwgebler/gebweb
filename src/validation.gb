@@ -43,6 +43,7 @@ import reflect;
 import datetime;
 import json;
 import gebweb.serialization as serialization;
+import gebweb.uploads as uploadsmod;
 
 let emailPattern = "^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$";
 let urlPattern   = "^https?://[^\\s]+$";
@@ -111,6 +112,43 @@ func boundArg(list<any> args, dict<string, any> named, string key, int position)
 
 func hasBound(list<any> args, dict<string, any> named): bool {
     return boundArg(args, named, "min", 0) != null || boundArg(args, named, "max", 1) != null;
+}
+
+func filesIn(any value): list<any> {
+    if (value instanceof uploadsmod.UploadedFile) {
+        return [value];
+    }
+    return value instanceof list ? (value as list<any>).filter((any item) => item instanceof uploadsmod.UploadedFile) : [];
+}
+
+/** The types of `fileType("image/png")` or `fileType(["image/png", "image/jpeg"])`. */
+export func fileTypeArgs(list<any> args, dict<string, any> named): list<any> {
+    let types = named["types"] ?? (args.length() == 1 ? args[0] : args);
+    return types instanceof list ? types as list<any> : [types];
+}
+
+/* What is wrong with a file rule's arguments, or "". */
+func fileRuleProblem(string rule, list<any> args, dict<string, any> named): string {
+    if (rule == "fileSize") {
+        let max = named["max"] ?? (args.isEmpty() ? null : args[0]);
+        return max == null || uploadsmod.parseSize(max) == null ? "needs a size such as \"5 MB\"" : "";
+    }
+    if (rule != "fileType") {
+        return "";
+    }
+    let wanted = fileTypeArgs(args, named);
+    if (wanted.isEmpty()) {
+        return "needs a type such as \"image/png\"";
+    }
+    let known = uploadsmod.knownTypes();
+    for (item in wanted) {
+        string name = "${item}";
+        bool family = name.endsWith("/*") && known.filter((string k) => k.startsWith(name.substring(0, name.length() - 1))).length() > 0;
+        if (!known.contains(name) && !family) {
+            return "cannot recognise '${name}'; it knows ${known.unique().sorted().join(", ")}";
+        }
+    }
+    return "";
 }
 
 /* Checks `size` against optional bounds; `unit` finishes the message, e.g. " characters". */
@@ -297,6 +335,28 @@ export func builtinAssertions(): dict<string, callable> {
             return "must be a number";
         }
         return boundFailure(n as float, args, named, "");
+    };
+
+    out["fileSize"] = func(any value, list<any> args, dict<string, any> named): any {
+        let max = named["max"] ?? args[0];
+        for (file in filesIn(value)) {
+            if (file.size() > (uploadsmod.parseSize(max) as int)) {
+                string shown = max instanceof int ? "${max} bytes" : "${max}";
+                return {"message": "must be at most ${shown}", "params": {"max": shown}};
+            }
+        }
+        return null;
+    };
+
+    out["fileType"] = func(any value, list<any> args, dict<string, any> named): any {
+        let wanted = fileTypeArgs(args, named);
+        for (file in filesIn(value)) {
+            if (!uploadsmod.hasType(file, wanted)) {
+                string shown = wanted.join(", ");
+                return {"message": "must be a file of type ${shown}", "params": {"types": shown}};
+            }
+        }
+        return null;
     };
 
     out["in"] = func(any value, list<any> args, dict<string, any> named): ?string {
@@ -764,6 +824,11 @@ export func checkAssertionNames(AssertionRegistry registry, list<any> classes): 
                         unknown.push("${className}.${field["name"]}: @${name}");
                     } else if (boundedRules.contains(rule) && !registry.custom.contains(rule) && !hasBound(toListArg(dec["args"]), toDictArg(dec["namedArgs"]))) {
                         unbounded.push("${className}.${field["name"]}: @${name}");
+                    } else if (!registry.custom.contains(rule)) {
+                        string problem = fileRuleProblem(rule, toListArg(dec["args"]), toDictArg(dec["namedArgs"]));
+                        if (!problem.isEmpty()) {
+                            throw UnknownAssertionError("${className}.${field["name"]}: @${name} ${problem}");
+                        }
                     }
                 }
             }

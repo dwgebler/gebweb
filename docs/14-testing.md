@@ -470,8 +470,11 @@ dark
   Secure cookies.
 - **`client.cookie(name, path = "/")`** reads a cookie matching that URL.
 - **`client.cookieJar()`** returns the native jar, creating one when needed.
-- **`client.form(path, fields, headers = {})`** sends URL-encoded fields; supply
-  CSRF tokens deliberately, rather than bypassing protection.
+- **`client.form(path, fields, headers = {})`** sends URL-encoded fields and adds
+  no CSRF token. A list sends its name once for each item, also in
+  `client.multipart`.
+- **`client.submitForm(path, fields, headers = {})`** posts as a browser does; see
+  [Posting forms](#posting-forms).
 
 `followRedirects` follows same-origin 301/302/303/307/308 responses, up to
 `maxRedirects` (default 10):
@@ -482,6 +485,63 @@ dark
   direct foreign-origin URLs are rejected. This in-process client never makes
   outbound network calls.
 - Schema checking, when enabled, checks intermediate responses too.
+
+## Posting forms
+
+`client.submitForm` posts a page's form as a browser does. It asks for HTML, keeps
+cookies and sends the [CSRF](23-csrf.md) token:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+class Line {
+    string sku;
+    int quantity;
+}
+
+class OrderInput {
+    string customer;
+    bool gift;
+    list<Line> lines;
+}
+
+@Controller("/orders")
+class OrderController extends gebweb.Controller {
+    @Post("")
+    func create(gebweb.Form<OrderInput> form): any {
+        if (!form.isValid()) {
+            return form.errors();
+        }
+        return "${form.data().customer} ordered ${form.data().lines.length()}, gift: ${form.data().gift}";
+    }
+}
+
+let client = gebweb.TestClient(gebweb.app([OrderController()]));
+let response = client.submitForm("/orders", {
+    "customer": "Mara",
+    "gift": true,
+    "lines": [{"sku": "A1", "quantity": 2}, {"sku": "B7", "quantity": 1}],
+});
+io.println(response.text());
+```
+
+```text
+"Mara ordered 2, gift: true"
+```
+
+| Value | What is sent |
+|-------|--------------|
+| a dict | a field for each entry, such as `address.city` |
+| a list | its name once for each item |
+| a list of dicts | numbered rows, such as `lines[0].sku` |
+| `true`, `false` | a ticked box; an unticked one, which sends nothing |
+| `null` | a blank field |
+| a `gebweb.UploadedFile` | a file; the post becomes multipart |
+
+Give `_csrf` yourself to test a wrong token, and `headers` to replace `Accept` or
+add others.
 
 ## Cookies and headers by hand
 

@@ -1,0 +1,53 @@
+/**
+ * @title Misspelled configuration names
+ * @summary An unknown section or key suggests the known name it is closest to.
+ */
+import gebweb;
+import io;
+import test;
+
+class ConfigSuggestionTest extends test.Test {
+    func message(string yaml): string {
+        string dir = io.tempDir("gebweb-suggest-");
+        string file = dir + "/services.yaml";
+        io.writeText(file, yaml);
+        try {
+            gebweb.loadConfig(gebweb.app([]), file);
+        } catch (ValueError e) {
+            return e.message;
+        }
+        return "";
+    }
+
+    @test
+    func aTypingSlipNamesTheSectionOrKey(): void {
+        this.assertContains(this.message("veiws:\n  dir: t\n"), "did you mean 'views'?");
+        this.assertContains(this.message("Views:\n  dir: t\n"), "did you mean 'views'?");
+        this.assertContains(this.message("sesion:\n  driver: memory\n"), "did you mean 'session'?");
+        this.assertContains(this.message("views:\n  dri: t\n"), "did you mean 'dir'?");
+        this.assertContains(
+            this.message("database:\n  url: \"sqlite::memory:\"\n  maxOpenCons: 2\n"),
+            "did you mean 'maxOpenConns'?"
+        );
+    }
+
+    @test
+    func aRedisSlipNamesAnyOfItsKeys(): void {
+        this.assertContains(this.message("redis:\n  client: {}\n"), "did you mean 'clients'?");
+        this.assertContains(this.message("redis:\n  enable: false\n"), "did you mean 'enabled'?");
+    }
+
+    @test
+    func aSyntaxErrorNamesTheFile(): void {
+        string message = this.message("views:\n  dir: [t\n");
+        this.assertContains(message, "gebweb config: ");
+        this.assertContains(message, "services.yaml: yaml: line");
+    }
+
+    @test
+    func anUnrelatedNameSuggestsNothing(): void {
+        string message = this.message("bananas: {}\n");
+        this.assertContains(message, "unknown section 'bananas'");
+        this.assertFalse(message.contains("did you mean"));
+    }
+}

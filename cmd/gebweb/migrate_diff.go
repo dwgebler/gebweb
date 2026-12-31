@@ -110,8 +110,7 @@ func runMigrateDiff(args []string) int {
 	}
 	entities, err := loadEntitySchema(entry)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb migrate diff: %v\n", err)
-		return 1
+		return appFailure("gebweb migrate diff", err)
 	}
 	db, _, err := openMigrationDB(connection)
 	if err != nil {

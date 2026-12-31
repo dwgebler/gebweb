@@ -667,13 +667,15 @@ func newForm(gebweb.Request request): http.Response {
 Keep automatic HTML escaping on for stored values and submitted input, and use
 the `raw` filter only for HTML you produced and trust.
 
-After a failed form submission Gebweb stores the submitted values and errors
+Take a `gebweb.Form<T>` to show an invalid form again without storing anything;
+see [Forms](25-forms.md). A handler that takes the input class directly gets the
+redirect flow instead: after a failed submission Gebweb stores the submitted values and errors
 in the session and redirects back, and the next render consumes them. Decide
 which fields may be stored that way; a form with a password or card number
 can return its own error response instead. Test the redirect and the render
 after it, so one-time state does not linger. The first save sets the session
 cookie and sign-in or sign-out replaces it, so carry the latest `Set-Cookie`
-values into the next request, in tests as in browsers. See [Forms](25-forms.md) and [Flash messages](24-flash.md).
+values into the next request, in tests as in browsers. See [Form redirects](25c-form-redirects.md) and [Flash messages](24-flash.md).
 
 ## Cache a response only within its actual scope
 

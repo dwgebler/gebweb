@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -12,6 +15,43 @@ import (
 var environmentNotices io.Writer = os.Stderr
 
 const gebwebEnvVar = "GEBWEB_ENV"
+
+// noticeShownVar tells the app, and later reads in this command, that the .env notices are printed.
+const noticeShownVar = "GEBWEB_ENV_NOTICE"
+
+// cliVar makes the app report a configuration mistake as one line with exit status 2.
+const cliVar = "GEBWEB_CLI"
+
+// prepareAppCommand prints the .env notices once, before a command that reads the project's environment or runs its app.
+func prepareAppCommand(args []string) {
+	os.Setenv(cliVar, "1")
+	if hasHelpFlag(args) || slices.Contains(args, "--dev") || slices.ContainsFunc(args, choosesEnvironment) || !fileExists("geblang.yaml") {
+		return
+	}
+	values, err := projectEnvironment(".", os.Environ())
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(values[gebwebEnvVar]) == "" && (fileExists(".env") || fileExists(".env.local")) {
+		fmt.Fprintf(environmentNotices, "gebweb: %s is not set, so this runs as prod; for local work set %s=dev\n", gebwebEnvVar, gebwebEnvVar)
+	}
+	os.Setenv(noticeShownVar, "shown")
+}
+
+// choosesEnvironment reports a --env flag, whose notices the app itself prints.
+func choosesEnvironment(arg string) bool {
+	return arg == "--env" || strings.HasPrefix(arg, "--env=")
+}
+
+// appFailure is the exit status after the app process failed; one that ended with status 2 has explained itself.
+func appFailure(label string, err error) int {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 2 {
+		return 2
+	}
+	fmt.Fprintf(os.Stderr, "%s: %v\n", label, err)
+	return 1
+}
 
 // projectEnvironment layers .env.local (.env.test when GEBWEB_ENV is test) and .env under the inherited variables, like gebweb.app.
 // A file cannot set GEBWEB_ENV.
@@ -52,10 +92,11 @@ func projectEnvironment(root string, inherited []string) (map[string]string, err
 		}
 		loaded = append(loaded, file)
 	}
-	if len(ignored) > 0 {
+	shown := values[noticeShownVar] == "shown"
+	if !shown && len(ignored) > 0 {
 		fmt.Fprintf(environmentNotices, "gebweb: ignoring %s in %s; set it in the real environment or pass --dev\n", gebwebEnvVar, strings.Join(ignored, ", "))
 	}
-	if len(loaded) > 0 && normalisedEnv(values[gebwebEnvVar]) == "prod" {
+	if !shown && len(loaded) > 0 && normalisedEnv(values[gebwebEnvVar]) == "prod" {
 		fmt.Fprintf(environmentNotices, "gebweb: the prod environment loaded %s; production should use the real environment\n", strings.Join(loaded, ", "))
 	}
 	return values, nil

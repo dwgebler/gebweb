@@ -29,6 +29,12 @@ func main() {
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	switch cmd {
+	case "doctor", "routes", "config", "migrate", "db", "search", "bans", "openapi", "worker":
+		prepareAppCommand(args)
+	case "dev":
+		os.Setenv(cliVar, "1")
+	}
+	switch cmd {
 	case "new":
 		os.Exit(runNew(args))
 	case "doctor":
@@ -408,6 +414,11 @@ func printGenerateHelp(w io.Writer) {
 	fmt.Fprintln(w, "      src/web/<name>_controller.gb: an exported <Name>Controller with")
 	fmt.Fprintln(w, "      @Get(\"/<names>\") list and @Get(\"/<names>/{id}\") get stubs.")
 	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  form <Name>")
+	fmt.Fprintln(w, "      src/web/<name>_form.gb, templates/<name>_form.html and")
+	fmt.Fprintln(w, "      tests/<name>_form_test.gb: an input class, a controller that shows and")
+	fmt.Fprintln(w, "      accepts its form at /<name>, the page and a TestClient test.")
+	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  test <Name>")
 	fmt.Fprintln(w, "      tests/<name>_controller_test.gb: a TestClient test for the")
 	fmt.Fprintln(w, "      <Name>Controller that `generate controller <Name>` writes.")
@@ -473,6 +484,7 @@ func printGenerateHelp(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Examples:")
 	fmt.Fprintln(w, "  gebweb generate controller User")
+	fmt.Fprintln(w, "  gebweb generate form Contact")
 	fmt.Fprintln(w, "  gebweb generate test User")
 	fmt.Fprintln(w, "  gebweb generate entity OrderLine")
 	fmt.Fprintln(w, "  gebweb generate job SendInvoice")
@@ -1023,8 +1035,7 @@ func runRoutes(args []string) int {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb routes: %v\n", err)
-		return 1
+		return appFailure("gebweb routes", err)
 	}
 	return 0
 }

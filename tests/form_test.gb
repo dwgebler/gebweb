@@ -1,0 +1,282 @@
+/**
+ * @title gebweb.Form as a handler parameter
+ * @summary The handler runs for every HTML post, sees the errors and can add
+ *          its own; other clients keep the 422 and 400 responses.
+ */
+import form_input_donor as donor;
+import gebweb;
+import json;
+import test;
+
+const HTML = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html"};
+const PLAIN = {"Content-Type": "application/x-www-form-urlencoded"};
+
+enum Plan: string {
+    Free = "free",
+    Pro = "pro"
+}
+
+class Address {
+    @Assert.notBlank
+    string city;
+}
+
+class Person {
+    @Assert.notBlank
+    string name;
+}
+
+class Input extends Person {
+    @Assert.email
+    string email;
+    int age;
+    Plan plan = Plan.Free;
+    bool agree;
+    bool newsletter = true;
+    list<string> tags = ["default"];
+    @Field(choices: ["red", ["blue", "Blue!"]])
+    ?string colour = null;
+    ?Address address = null;
+}
+
+class Limited {
+    @Field(choices: ["a", "b"])
+    string kind;
+    @Field(choices: ["x", "y"])
+    list<string> many = [];
+}
+
+class Unknown {
+    @Field(lable: "Name")
+    string name;
+}
+
+class BadChoices {
+    @Field(choices: {"a": "A"})
+    string kind;
+}
+
+class ListInput {
+    string id;
+}
+
+func report(any form): dict<string, any> {
+    return {"submitted": form.isSubmitted(), "valid": form.isValid(), "errors": form.errors()};
+}
+
+@Controller("/")
+class FormController extends gebweb.Controller {
+    @Get("form")
+    func show(gebweb.Form<Input> form): dict<string, any> {
+        return report(form);
+    }
+
+    @Post("form")
+    func submit(gebweb.Form<Input> form, gebweb.Request request): dict<string, any> {
+        let out = report(form);
+        if (form.isValid()) {
+            Input input = form.data();
+            out["data"] = {"name": input.name, "age": input.age, "agree": input.agree, "newsletter": input.newsletter, "tags": input.tags, "plan": input.plan.value};
+            if (input.name == "taken") {
+                form.addError("name", "is taken").addError("", "try again");
+                out["after"] = report(form);
+                out["still"] = form.data().name;
+            }
+        }
+        return out;
+    }
+
+    @Post("early")
+    func early(gebweb.Form<Input> form): string {
+        return form.data().name;
+    }
+
+    @Post("region")
+    func region(gebweb.Form<donor.Input> form): dict<string, any> {
+        return report(form);
+    }
+
+    @Post("plain")
+    func plain(Limited body): string {
+        return body.kind;
+    }
+}
+
+class UnknownOption extends gebweb.Controller {
+    @Post("/x")
+    func x(gebweb.Form<Unknown> form): string {
+        return "";
+    }
+}
+
+class DictChoices extends gebweb.Controller {
+    @Post("/x")
+    func x(BadChoices body): string {
+        return "";
+    }
+}
+
+class OwnDecorator extends gebweb.Controller {
+    @Post("/x")
+    func x(Unknown body): string {
+        return body.name;
+    }
+}
+
+class NoInput extends gebweb.Controller {
+    @Post("/x")
+    func x(gebweb.Form form): string {
+        return "";
+    }
+}
+
+class ScalarInput extends gebweb.Controller {
+    @Post("/x")
+    func x(gebweb.Form<string> form): string {
+        return "";
+    }
+}
+
+const VALID = "name=Ada&email=ada%40example.test&age=36&agree=on";
+
+class FormTest extends test.Test {
+    func client(): any {
+        return gebweb.TestClient(gebweb.app([FormController()]));
+    }
+
+    func post(string path, string body, dict<string, string> headers = HTML): any {
+        return this.client().request("POST", path, body, headers);
+    }
+
+    @test
+    func aGetIsNotSubmitted(): void {
+        this.assertEquals({"submitted": false, "valid": false, "errors": {}}, this.client().get("/form").json());
+    }
+
+    @test
+    func aValidPostGivesTheTypedInput(): void {
+        let data = this.post("/form", VALID + "&tags=a&tags=b&plan=pro").json();
+        this.assertTrue(data["valid"]);
+        this.assertEquals({"name": "Ada", "age": 36, "agree": true, "newsletter": false, "tags": ["a", "b"], "plan": "pro"}, data["data"]);
+    }
+
+    @test
+    func uncheckedBoxesAreFalseAndEmptySelectsAreEmpty(): void {
+        let data = this.post("/form", "name=Ada&email=ada%40example.test&age=36").json();
+        this.assertTrue(data["valid"]);
+        this.assertFalse(data["data"]["agree"]);
+        this.assertFalse(data["data"]["newsletter"]);
+        this.assertEquals([], data["data"]["tags"]);
+    }
+
+    @test
+    func everyKindOfErrorReachesTheHandlerTogether(): void {
+        let r = this.post("/form", "name=&email=nope&age=abc&plan=gold&colour=green&address.city=+");
+        this.assertEquals(200, r.status);
+        let data = r.json();
+        this.assertTrue(data["submitted"]);
+        this.assertFalse(data["valid"]);
+        this.assertEquals(["must be a whole number"], data["errors"]["age"]);
+        this.assertEquals(["is not one of the choices"], data["errors"]["plan"]);
+        this.assertEquals(["is not one of the choices"], data["errors"]["colour"]);
+        this.assertEquals(["age", "colour", "email", "name", "plan"], data["errors"].keys().sorted());
+    }
+
+    @test
+    func aBlankNumberIsRequired(): void {
+        let data = this.post("/form", "name=Ada&email=ada%40example.test&age=").json();
+        this.assertEquals({"age": ["is required"]}, data["errors"]);
+    }
+
+    @test
+    func handlersAddTheirOwnErrors(): void {
+        let data = this.post("/form", VALID.replace("Ada", "taken")).json();
+        this.assertTrue(data["valid"]);
+        this.assertEquals({"submitted": true, "valid": false, "errors": {"name": ["is taken"], "": ["try again"]}}, data["after"]);
+        this.assertEquals("taken", data["still"]);
+    }
+
+    @test
+    func dataOfAnInvalidFormThrows(): void {
+        string message = "";
+        try {
+            this.post("/early", "name=");
+        } catch (RuntimeError e) {
+            message = e.message;
+        }
+        this.assertContains(message, "the form has errors");
+        this.assertEquals("Ada", this.post("/early", VALID).json());
+    }
+
+    @test
+    func otherClientsKeepTheErrorResponses(): void {
+        let invalid = this.post("/form", "name=&email=x&age=1", PLAIN);
+        this.assertEquals(422, invalid.status);
+        let mistyped = this.post("/form", "name=a&email=x&age=abc", PLAIN);
+        this.assertEquals(400, mistyped.status);
+        this.assertEquals("form field 'age' expects int, got 'abc'", mistyped.json()["detail"]);
+    }
+
+    @test
+    func jsonBodiesBindToo(): void {
+        let headers = {"Content-Type": "application/json"};
+        let body = {"name": "Ada", "email": "ada@example.test", "age": 1, "agree": true, "tags": ["t"]};
+        let ok = this.post("/form", json.stringify(body), headers).json();
+        this.assertTrue(ok["valid"]);
+        this.assertEquals(["t"], ok["data"]["tags"]);
+        body["colour"] = "green";
+        let r = this.post("/form", json.stringify(body), headers);
+        this.assertEquals(422, r.status);
+        this.assertEquals("choice", r.json()["errors"][0]["code"]);
+    }
+
+    @test
+    func providersComeFromTheContainerInTheirOwnModule(): void {
+        this.assertTrue(this.post("/region", "region=n").json()["valid"]);
+        this.assertTrue(this.post("/region", "region=s&tenant=acme", HTML.merge({"X-Tenant": "acme"})).json()["valid"]);
+        this.assertEquals(
+            {"region": ["is not one of the choices"], "tenant": ["is not one of the choices"]},
+            this.post("/region", "region=x&tenant=other", HTML.merge({"X-Tenant": "acme"})).json()["errors"]
+        );
+        this.assertEquals(["is required"], this.post("/region", "region=").json()["errors"]["region"]);
+    }
+
+    @test
+    func plainBodiesAreHeldToTheirChoices(): void {
+        this.assertEquals(200, this.post("/plain", "kind=a&many=x&many=y", PLAIN).status);
+        this.assertEquals(422, this.post("/plain", "kind=c", PLAIN).status);
+        this.assertEquals(422, this.post("/plain", "kind=a&many=x&many=z", PLAIN).status);
+        this.assertEquals(422, this.post("/plain", '{"kind": "c"}', {"Content-Type": "application/json"}).status);
+    }
+
+    func startError(any controller): string {
+        try {
+            gebweb.TestClient(gebweb.app([controller])).get("/");
+        } catch (ValueError e) {
+            return e.message;
+        }
+        return "";
+    }
+
+    @test
+    func mistakesStopTheAppAtStartup(): void {
+        this.assertContains(this.startError(UnknownOption()), "@Field on Unknown.name has no option 'lable'");
+        this.assertContains(this.startError(DictChoices()), "BadChoices.kind: choices must be a list");
+        this.assertContains(this.startError(NoInput()), "name the form's input class");
+        this.assertContains(this.startError(ScalarInput()), "name the form's input class");
+    }
+
+    @test
+    func aPlainBodyMayUseItsOwnFieldDecorator(): void {
+        let r = gebweb.TestClient(gebweb.app([OwnDecorator()])).request("POST", "/x", "name=ok", PLAIN);
+        this.assertEquals("ok", r.json());
+    }
+
+    @test
+    func openApiDescribesTheInput(): void {
+        let spec = gebweb.TestClient(gebweb.app([FormController()], {"docs": true})).get("/openapi.json").json() as dict<string, any>;
+        let body = spec["paths"]["/form"]["post"]["requestBody"];
+        this.assertContains(json.stringify(body), "Input");
+        this.assertFalse((spec["paths"]["/form"]["get"] as dict<string, any>).contains("requestBody"));
+    }
+}

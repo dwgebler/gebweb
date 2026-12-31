@@ -83,8 +83,7 @@ func runDBSeed(args []string) int {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "gebweb db seed: %v\n", err)
-		return 1
+		return appFailure("gebweb db seed", err)
 	}
 	raw, err := os.ReadFile(reportPath)
 	if err != nil {

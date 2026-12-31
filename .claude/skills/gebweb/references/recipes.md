@@ -164,8 +164,8 @@ call `gebweb.cli(app.build(), {...})`; the schema would usually live in
 
 ## A server-rendered form with CSRF and flash
 
-A form page, a typed and validated POST, and a post-redirect-get with a flash
-message. The CSRF secret comes from the environment (a `.env` file here; real
+A form drawn from its input class, shown again with its errors when the post is
+invalid, and a redirect with a flash message when it is valid. The CSRF secret comes from the environment (a `.env` file here; real
 environment variables in production).
 
 <!-- doctest:file config/services.yaml -->
@@ -188,10 +188,7 @@ CSRF_SECRET=example-only-csrf-secret-for-tests
 <!-- doctest:file templates/signup.html -->
 ```html
 {% for message in flashes.success %}<p>{{ message }}</p>{% endfor %}
-<form method="post" action="/signup">
-<input type="hidden" name="_csrf" value="{{ csrf }}">
-<input name="email">
-</form>
+{{ renderForm(form, "Sign up") }}
 ```
 
 <!-- doctest:file signup.gb -->
@@ -208,13 +205,21 @@ class SignupInput {
 @Controller("/signup")
 export class SignupController extends gebweb.Controller {
     @Get("")
-    func page(gebweb.Request request): gebweb.Response {
-        return this.view(request, "signup.html", {});
+    func page(gebweb.Request request, gebweb.Form<SignupInput> form): any {
+        return this.view(request, "signup.html", {"form": form});
     }
 
     @Post("")
-    func submit(gebweb.Request request, SignupInput body): dict<string, any> {
-        return this.redirectWithFlash(request, "/signup", "success", "Welcome, ${body.email}!");
+    func submit(gebweb.Request request, gebweb.Form<SignupInput> form): any {
+        if (!form.isValid()) {
+            return this.page(request, form);
+        }
+        return this.redirectWithFlash(
+            request,
+            "/signup",
+            "success",
+            "Welcome, ${form.data().email}!"
+        );
     }
 }
 
@@ -230,27 +235,32 @@ import io;
 import signup;
 
 let client = gebweb.TestClient(signup.build(), {"cookieJar": true});
-client.get("/signup");
-let token = client.cookie("geb_csrf") ?? "";
 
 let forged = client.form("/signup", {"email": "ada@example.com"});
 io.println("${forged.status} ${forged.text()}");
 
-let done = client.form("/signup", {"email": "ada@example.com", "_csrf": token});
+let invalid = client.submitForm("/signup", {"email": "nope"});
+io.println("${invalid.status} ${invalid.text().contains("must be a valid email")}");
+
+let done = client.submitForm("/signup", {"email": "ada@example.com"});
 io.println("${done.status} ${done.headers["Location"]}");
 io.println(client.get("/signup").text().split("\n")[0]);
 ```
 
 ```text
 403 CSRF token invalid
+422 true
 303 /signup
 <p>Welcome, ada@example.com!</p>
 ```
 
-A failed validation on an HTML form redirects back (303) and keeps the
-submitted fields and errors for the next view (`old.<field>`,
-`errors.<field>`) for a visitor with a session; JSON clients get a 422. See
-[forms](https://geblang.com/gebweb/docs/forms.html).
+The handler sees an invalid form only when a browser posts it (`Accept` prefers
+`text/html`); JSON clients get a 422. A handler that takes `SignupInput` directly
+is not called for an invalid form: a browser with a session is redirected back
+(303) and the next view has `old.<field>` and `errors.<field>`. See
+[forms](https://geblang.com/gebweb/docs/forms.html),
+[drawing forms](https://geblang.com/gebweb/docs/drawing-forms.html) and
+[form redirects](https://geblang.com/gebweb/docs/form-redirects.html).
 
 ## A background job
 

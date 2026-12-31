@@ -13,6 +13,7 @@ import (
 
 var generatorTargets = [][2]string{
 	{"controller", "Invoice"},
+	{"form", "ContactSales"},
 	{"test", "Invoice"},
 	{"dto", "Invoice"},
 	{"repository", "OrderLine"},
@@ -221,9 +222,9 @@ func runEveryGenerator(t *testing.T, bin string, l projectLayout) {
 		}
 	}
 
-	expected := []string{l.testPath("invoice_controller"), l.testPath("product_line"), filepath.Join("templates", "emails", "welcome_customer.html")}
+	expected := []string{l.testPath("invoice_controller"), l.testPath("product_line"), filepath.Join("templates", "emails", "welcome_customer.html"), l.testPath("contact_sales_form"), filepath.Join("templates", "contact_sales_form.html")}
 	for _, m := range [][2]string{
-		{"web", "invoice_controller"}, {"storage", "order_line_repository"}, {"web", "product_line"}, {"domain", "customer"},
+		{"web", "invoice_controller"}, {"web", "contact_sales_form"}, {"storage", "order_line_repository"}, {"web", "product_line"}, {"domain", "customer"},
 		{"domain", "invoice_dto"}, {"storage", "customer_factory"}, {"storage", "customer_seeder"}, {"background", "send_invoice_job"},
 		{"background", "invoice_paid_listener"}, {"background", "nightly_report_task"}, {"background", "order_placed_message_handler"},
 		{"web", "request_audit_middleware"}, {"web", "billing_plugin"}, {"background", "welcome_customer_mail"},

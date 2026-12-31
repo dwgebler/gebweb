@@ -1151,42 +1151,38 @@ export class SignupController extends gebweb.Controller {
 }
 `
 
-const signupTemplate = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>{{ title }}</title>
-</head>
-<body>
+const signupTemplate = `{% extends "layout.html" %}
+
+{% block main %}
   <h1>{{ title }}</h1>
   <form method="post" action="/signup">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
-    <label>Email <input name="email" type="email" value="{{ old.email | default('') }}"></label>
-    {% if errors.email %}<p>{{ errors.email | first }}</p>{% endif %}
-    <label>Password <input name="password" type="password"></label>
-    {% if errors.password %}<p>{{ errors.password | first }}</p>{% endif %}
+    <div class="form-row">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="email" required value="{{ old.email | default('') }}"{% if errors.email %} aria-invalid="true" aria-describedby="email-error"{% endif %}>
+      {% if errors.email %}<p class="form-errors" id="email-error">{{ errors.email | first }}</p>{% endif %}
+    </div>
+    <div class="form-row">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="new-password" required{% if errors.password %} aria-invalid="true" aria-describedby="password-error"{% endif %}>
+      {% if errors.password %}<p class="form-errors" id="password-error">{{ errors.password | first }}</p>{% endif %}
+    </div>
     <button>Create account</button>
   </form>
   <p><a href="/auth/login">Sign in</a></p>
-</body>
-</html>
+{% endblock %}
 `
 
-const accountTemplate = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>{{ title }}</title>
-</head>
-<body>
+const accountTemplate = `{% extends "layout.html" %}
+
+{% block main %}
   <h1>{{ title }}</h1>
   <p>Signed in as {{ email }}.</p>
   <form method="post" action="/auth/logout">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <button>Sign out</button>
   </form>
-</body>
-</html>
+{% endblock %}
 `
 
 const accountsTestSource = `import @NS@.tests.support.test_app as test_app;

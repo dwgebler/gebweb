@@ -182,18 +182,18 @@ Controllers that extend `gebweb.Controller` have helpers that return a
 | `this.text(body, status = 200)` | `text/plain` |
 | `this.html(body, status = 200, headers = null)` | `text/html; charset=utf-8` |
 | `this.redirect(location, status = 302)` | a redirect to `location` as given; use 303 after a form post |
+| `this.redirectLocal(target, fallback = "/")` | 303 to `target` when it is a path on this site, else to `fallback`; for a target taken from the request |
 | `this.back(request, fallback = "/")` | 303 to the path of a same-origin `Referer` (scheme, host and port match the request), else `fallback` |
 | `this.problem(status, title, detail, extras = null)` | a Problem Details response, without throwing |
-| `this.view(request, name, ctx, status = 200)` | a rendered template ([Views](04a-views.md)) |
+| `this.view(request, name, ctx, status = null)` | a rendered template ([Views](04a-views.md)): 422 when it shows a [form](25-forms.md) with errors, else 200, unless you give a status |
 | `this.partial(request, name, ctx)` | a rendered fragment with `Vary: HX-Request` |
 | `this.stream(handler, opts = null)` | a streaming response (see below) |
 
 `this.redirect` and `this.redirectWithFlash` send `location` unchanged, so a
 location taken from the request (a `next` or `returnTo` parameter, a header)
 is an open redirect: anyone can link to your app and send visitors on to
-another site. Redirect only to paths you choose, or check a supplied value
-is a local path (starts with one `/`, not `//` or `/\`) before using it.
-`this.back` already keeps to same-origin `Referer` values.
+another site. Use `this.redirectLocal(target)` for those, or check the value with
+`gebweb.isLocalPath(target)` first. `this.back` already keeps to same-origin `Referer` values.
 
 A `gebweb.Response` is immutable. `withStatus`, `withHeader` and `withBody`
 return a changed copy, so a helper's result can be adjusted before it is
@@ -493,7 +493,7 @@ application/xml -> 406 application/problem+json
 | API | Returns |
 |-----|---------|
 | `gebweb.html(body, status = 200, headers = null)` | HTML response dict |
-| `gebweb.htmlView(app, request, name, ctx, status = 200, headers = null)` | rendered template response dict |
+| `gebweb.htmlView(app, request, name, ctx, status = null, headers = null)` | rendered template response dict |
 | `gebweb.file(path, opts = null)` | file response; options above |
 | `gebweb.stream(handler, opts = null)` | streaming response; options above |
 | `gebweb.Response` | the response type returned by the controller helpers |

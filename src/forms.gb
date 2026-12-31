@@ -13,6 +13,8 @@ import async;
 import gebweb.authentication as authentication;
 import gebweb.errors as gerrors;
 import gebweb.binding as binding;
+import gebweb.form as formmod;
+import gebweb.formdata as formdata;
 import gebweb.request as reqmod;
 import json;
 import reflect;
@@ -66,7 +68,7 @@ export func regenerateSession(any store, dict<string, any> response, dict<string
  */
 export func preserveInput(any sessionStore, dict<string, any> response, dict<string, any> request, dict<string, any> options = {}): dict<string, any> {
     let data = sessionDataForResponse(sessionStore, response, request);
-    data[OLD_INPUT_KEY] = oldInputFields(extractFormFields(request));
+    data[OLD_INPUT_KEY] = preservedFields(request);
     return saveSession(
         sessionStore,
         response,
@@ -202,7 +204,7 @@ export func formRehydration(callable sessionLookup, ?callable optionsLookup = nu
         /* Anonymous submissions must not mint a session record sized by the request body. */
         if (!data.isEmpty()) {
             try {
-                data[OLD_INPUT_KEY] = oldInputFields(extractFormFields(request));
+                data[OLD_INPUT_KEY] = preservedFields(request);
             } catch (gerrors.BadRequestError unreadable) {
                 if (!isJsonStringBody(request)) {
                     throw unreadable;
@@ -226,7 +228,7 @@ export func oldInputFields(dict<string, any> fields): dict<string, any> {
     dict<string, any> kept = {};
     int total = 2;
     for (name, value in fields) {
-        if (name.length() > MAX_OLD_FIELD_NAME || isSecretField(name)) {
+        if (name.length() > MAX_OLD_FIELD_NAME || formdata.isSecretField(name)) {
             continue;
         }
         if (!(value instanceof string)
@@ -250,17 +252,35 @@ export func oldInputFields(dict<string, any> fields): dict<string, any> {
     return kept;
 }
 
-func isSecretField(string name): bool {
-    let lower = name.lower();
-    for (marker in ["password", "passwd", "secret", "token", "csrf", "cvv", "cvc"]) {
-        if (lower.contains(marker)) {
-            return true;
-        }
+/* What the browser sent, without the fields the bound input class marks as secret. */
+func preservedFields(dict<string, any> request): dict<string, any> {
+    let kept = oldInputFields(extractFormFields(request));
+    let cls = request["_formClass"];
+    if (cls == null) {
+        return kept;
     }
-    return lower == "pin" || lower.endsWith("_pin");
+    return kept.filter((string name, any value) => !formmod.isSecretPath(cls, name));
 }
 
+/* A list field keeps every value, and rows are numbered as in the error names. */
 func extractFormFields(dict<string, any> request): dict<string, any> {
+    let fields = submittedFields(request);
+    if (!request.contains("_formLists")) {
+        return fields;
+    }
+    let out = formdata.compactNames(fields);
+    for (path in request["_formLists"] as list<string>) {
+        if (out.contains(path)) {
+            let node = formdata.nodeAt(request["_formNode"] as formdata.FieldNode, path);
+            if (node != null) {
+                out[path] = (node as formdata.FieldNode).values;
+            }
+        }
+    }
+    return out;
+}
+
+func submittedFields(dict<string, any> request): dict<string, any> {
     if (request.contains("form")) {
         let f = request["form"];
         if (f instanceof dict) {

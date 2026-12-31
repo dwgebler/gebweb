@@ -1,0 +1,591 @@
+module gebweb.formdata;
+
+/**
+ * Submitted form fields as a tree, and the binder that reads an input
+ * class from it. Names nest with dots and rows are numbered:
+ * `address.city`, `lines[0].sku`. A repeated name keeps every value.
+ */
+import gebweb.errors as errors;
+import gebweb.serialization as ser;
+import gebweb.types as types;
+import gebweb.uploads as uploadsmod;
+import json;
+import reflect;
+
+const MAX_DEPTH = 16;
+const MAX_ROWS = 1000;
+
+/** One name segment of a submitted form. */
+export class FieldNode {
+    list<string> values = [];
+    list<any> files = [];
+    dict<string, FieldNode> children = {};
+    dict<int, FieldNode> items = {};
+    list<FieldNode> _ordered = [];
+
+    /** The rows in index order; gaps left by removed rows close up. */
+    func rows(): list<FieldNode> {
+        if (this._ordered.length() != this.items.length()) {
+            this._ordered = this.items.keys().sorted().map((int index) => this.items[index]);
+        }
+        return this._ordered;
+    }
+
+    /** True when nothing below this name has text or a file. */
+    func isBlank(): bool {
+        if (this.files.length() > 0) {
+            return false;
+        }
+        for (value in this.values) {
+            if (!value.trim().isEmpty()) {
+                return false;
+            }
+        }
+        for (name, child in this.children) {
+            if (!child.isBlank()) {
+                return false;
+            }
+        }
+        for (index, row in this.items) {
+            if (!row.isBlank()) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+/** A submitted value that does not fit its field. */
+export class FieldProblem {
+    string field;
+    string message;
+    string detail;
+
+    func FieldProblem(string field, string message, string detail) {
+        this.field = field;
+        this.message = message;
+        this.detail = detail;
+    }
+}
+
+/* The uploads of a list of rows, by row number. */
+class RowFiles {
+    dict<string, any> byIndex;
+
+    func RowFiles(dict<string, any> byIndex) {
+        this.byIndex = byIndex;
+    }
+}
+
+/** What `bindFields` collects besides the values. */
+export class BindReport {
+    list<FieldProblem> problems = [];
+    /* Wire names of list fields, whose old input is a list even for one value. */
+    list<string> lists = [];
+    bool complete;
+    bool locate;
+
+    /**
+     * `complete`: the post is a whole form, so a missing checkbox is false and a missing list is empty.
+     * `locate`: also try each enum and value class alone, so one that does not parse is reported by name.
+     */
+    func BindReport(bool complete, bool locate) {
+        this.complete = complete;
+        this.locate = locate;
+    }
+}
+
+/** Splits `lines[0].sku` into `["lines", 0, "sku"]`; a name that does not follow the grammar is one segment. Stops once a name is deeper than `tree` accepts. */
+export func nameSegments(string name): list<any> {
+    if (!name.contains(".") && !name.contains("[")) {
+        return [name];
+    }
+    list<any> out = [];
+    for (part in name.split(".")) {
+        int bracket = part.indexOf("[");
+        string head = bracket < 0 ? part : part.substring(0, bracket);
+        if (head.isEmpty()) {
+            return [name];
+        }
+        out.push(head);
+        string rest = bracket < 0 ? "" : part.substring(bracket);
+        while (!rest.isEmpty()) {
+            if (out.length() > MAX_DEPTH) {
+                return out;
+            }
+            int close = rest.indexOf("]");
+            string digits = close < 0 || !rest.startsWith("[") ? "" : rest.substring(1, close);
+            if (!digits.matchesRegex("^[0-9]{1,6}$")) {
+                return [name];
+            }
+            out.push(digits.toInt());
+            rest = rest.substring(close + 1);
+        }
+    }
+    return out;
+}
+
+/** Builds the tree from every value (and uploaded file) of each name. */
+export func tree(dict<string, list<string>> values, dict<string, list<any>> files = {}): FieldNode {
+    let root = FieldNode();
+    for (name, list in values) {
+        nodeFor(root, name).values = list;
+    }
+    for (name, list in files) {
+        nodeFor(root, name).files = list;
+    }
+    return root;
+}
+
+func nodeFor(FieldNode root, string name): FieldNode {
+    let segments = nameSegments(name);
+    if (segments.length() > MAX_DEPTH) {
+        throw errors.BadRequestError("form field names nest deeper than ${MAX_DEPTH} levels");
+    }
+    FieldNode node = root;
+    for (segment in segments) {
+        if (segment instanceof int) {
+            int index = segment as int;
+            if (!node.items.contains(index)) {
+                if (node.items.length() >= MAX_ROWS) {
+                    throw errors.BadRequestError("a form list has more than ${MAX_ROWS} rows");
+                }
+                node.items[index] = FieldNode();
+            }
+            node = node.items[index];
+        } else {
+            string key = segment as string;
+            if (!node.children.contains(key)) {
+                node.children[key] = FieldNode();
+            }
+            node = node.children[key];
+        }
+    }
+    return node;
+}
+
+/** The submitted name for each error or list path, with row numbers closed up: `lines[7].sku` becomes `lines[1].sku`. */
+export func compactNames(dict<string, any> fields): dict<string, any> {
+    bool indexed = false;
+    dict<string, any> positions = {};
+    for (name, value in fields) {
+        if (!name.contains("[")) {
+            continue;
+        }
+        string at = "";
+        for (segment in nameSegments(name)) {
+            if (segment instanceof int) {
+                indexed = true;
+                if (!positions.contains(at)) {
+                    positions[at] = {};
+                }
+                positions[at][segment] = 0;
+                at = at + "[" + (segment as string) + "]";
+            } else {
+                at = at.isEmpty() ? segment as string : at + "." + (segment as string);
+            }
+        }
+    }
+    if (!indexed) {
+        return fields;
+    }
+    for (at, used in positions) {
+        int next = 0;
+        for (index in (used as dict<any, any>).keys().sorted()) {
+            used[index] = next;
+            next += 1;
+        }
+    }
+    dict<string, any> out = {};
+    for (name, value in fields) {
+        string source = "";
+        string target = "";
+        for (segment in nameSegments(name)) {
+            if (segment instanceof int) {
+                target = target + "[" + (positions[source][segment] as string) + "]";
+                source = source + "[" + (segment as string) + "]";
+            } else {
+                source = source.isEmpty() ? segment as string : source + "." + (segment as string);
+                target = target.isEmpty() ? segment as string : target + "." + (segment as string);
+            }
+        }
+        out[target] = value;
+    }
+    return out;
+}
+
+/** The element type of `list<T>`, `set<T>` or `T[]`; null for any other type. */
+export func elementType(string declared): ?string {
+    string base = types.baseTypeName(declared);
+    if (base.endsWith("[]")) {
+        return base.substring(0, base.length() - 2).trim();
+    }
+    for (prefix in ["list<", "set<"]) {
+        if (base.startsWith(prefix) && base.endsWith(">")) {
+            return base.substring(prefix.length(), base.length() - 1).trim();
+        }
+    }
+    return null;
+}
+
+/** True for a class whose fields are form fields of their own, unlike a value such as Money or an upload. */
+export func isFieldGroup(any cls): bool {
+    return cls != null && !reflect.isBuiltin(cls) && !ser.isWholeValue(cls) && cls != uploadsmod.UploadedFile;
+}
+
+/** True when a field of the class is a list, a class with its own fields, or a file, so one flat value per name is not enough. */
+export func needsTree(any cls): bool {
+    for (field in ser.fields(cls)) {
+        if (elementType(field["type"] as string) != null || isFieldGroup(field["class"]) || field["class"] == uploadsmod.UploadedFile) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * The input for `cls`, keyed by field name and converted to each field's
+ * type. A value that does not convert is reported and left out. Uploaded
+ * files go to `files`, since the caller parses the rest as JSON.
+ */
+export func bindFields(FieldNode node, any cls, ?list<string> groups, BindReport report, dict<string, any> files, callable coerce, string prefix = "", int depth = 0): dict<string, any> {
+    dict<string, any> out = {};
+    for (field in ser.fields(cls)) {
+        if (!ser.fieldWritable(field, groups)) {
+            continue;
+        }
+        string name = field["name"] as string;
+        string wire = ser.fieldName(field, cls);
+        string path = prefix + wire;
+        FieldNode child = node.children.contains(wire) ? node.children[wire] : FieldNode();
+        bool sent = node.children.contains(wire);
+        string declared = field["type"] as string;
+        let element = elementType(declared);
+        if (field["class"] == uploadsmod.UploadedFile || field["elementClass"] == uploadsmod.UploadedFile) {
+            bindFiles(child, element != null, files, name);
+            if (element != null && report.complete && child.files.isEmpty()) {
+                out[name] = [];
+            }
+            continue;
+        }
+        if (element != null) {
+            report.lists.push(path);
+            bindList(
+                child,
+                sent,
+                field,
+                cls,
+                element as string,
+                path,
+                groups,
+                report,
+                files,
+                coerce,
+                out,
+                depth
+            );
+            continue;
+        }
+        if (isFieldGroup(field["class"]) && child.values.isEmpty()) {
+            bool nullable = field["nullable"] as bool;
+            if (sent && !(nullable && child.isBlank())) {
+                out[name] = bindGroup(
+                    child,
+                    field["class"],
+                    groups,
+                    report,
+                    files,
+                    name,
+                    coerce,
+                    path,
+                    depth
+                );
+            } else if (sent) {
+                out[name] = null;
+            } else if (report.complete && (field["hasDefault"] as bool) && isOmittable(field["class"], groups)) {
+                /* Browsers send nothing for a group whose every box is unticked. */
+                out[name] = nullable ? null : bindGroup(child, field["class"], groups, report, files, name, coerce, path, depth);
+            } else if (report.complete && !nullable && !(field["hasDefault"] as bool) && depth < MAX_DEPTH) {
+                out[name] = bindGroup(
+                    child,
+                    field["class"],
+                    groups,
+                    report,
+                    files,
+                    name,
+                    coerce,
+                    path,
+                    depth
+                );
+            }
+            continue;
+        }
+        if (child.values.isEmpty()) {
+            if (child.children.length() > 0) {
+                out[name] = plain(child);
+            } else if (report.complete && declared == "bool") {
+                out[name] = false;
+            }
+            continue;
+        }
+        bindScalar(child.values.last() as string, field, cls, declared, path, report, coerce, out);
+    }
+    return out;
+}
+
+/* True when a browser may send nothing for the group: every field is a checkbox or a list. */
+func isOmittable(any cls, ?list<string> groups, list<any> seen = []): bool {
+    if (seen.contains(cls) || ser.hasDeserializer(cls)) {
+        return false;
+    }
+    let within = seen.concat([cls]);
+    bool any_ = false;
+    for (field in ser.fields(cls)) {
+        if (!ser.fieldWritable(field, groups)) {
+            continue;
+        }
+        any_ = true;
+        string declared = field["type"] as string;
+        if (declared == "bool" || elementType(declared) != null) {
+            continue;
+        }
+        if (!isFieldGroup(field["class"]) || !isOmittable(field["class"], groups, within)) {
+            return false;
+        }
+    }
+    return any_;
+}
+
+func bindGroup(FieldNode node, any cls, ?list<string> groups, BindReport report, dict<string, any> files, string name, callable coerce, string path, int depth): any {
+    if (ser.hasDeserializer(cls)) {
+        return plain(node);
+    }
+    dict<string, any> nested = {};
+    let value = bindFields(node, cls, groups, report, nested, coerce, path + ".", depth + 1);
+    if (nested.length() > 0) {
+        files[name] = nested;
+    }
+    return value;
+}
+
+func bindFiles(FieldNode node, bool many, dict<string, any> files, string name): void {
+    if (many) {
+        if (node.files.length() > 0) {
+            files[name] = node.files;
+        }
+    } else if (node.files.length() > 0) {
+        files[name] = node.files.last();
+    }
+}
+
+func bindList(FieldNode node, bool sent, dict<string, any> field, any cls, string element, string path, ?list<string> groups, BindReport report, dict<string, any> files, callable coerce, dict<string, any> out, int depth): void {
+    string name = field["name"] as string;
+    if (!sent) {
+        if (report.complete) {
+            out[name] = [];
+        }
+        return;
+    }
+    let rowClass = field["elementClass"];
+    list<any> items = [];
+    if (isFieldGroup(rowClass)) {
+        dict<string, any> rowFiles = {};
+        for (row in node.rows()) {
+            items.push(
+                bindGroup(
+                    row,
+                    rowClass,
+                    groups,
+                    report,
+                    rowFiles,
+                    "${items.length()}",
+                    coerce,
+                    "${path}[${items.length()}]",
+                    depth
+                )
+            );
+        }
+        if (rowFiles.length() > 0) {
+            files[name] = RowFiles(rowFiles);
+        }
+        out[name] = items;
+        return;
+    }
+    list<string> raws = node.values.copy();
+    for (row in node.rows()) {
+        for (value in row.values) {
+            raws.push(value);
+        }
+    }
+    for (raw in raws) {
+        /* A blank entry, such as an unused text box, is not a value. */
+        if (raw.isEmpty()) {
+            continue;
+        }
+        try {
+            any value = coerce(raw, element, path, field["declaringClass"] ?? cls);
+            if (report.locate) {
+                tryAlone(name, [value], cls);
+            }
+            items.push(value);
+        } catch (errors.BadRequestError e) {
+            report.problems.push(FieldProblem(path, expected(element), e.detail));
+        } catch (Error e) {
+            report.problems.push(
+                FieldProblem(path, expected(element), "form field '${path}' is not valid")
+            );
+        }
+    }
+    out[name] = items;
+}
+
+func bindScalar(string raw, dict<string, any> field, any cls, string declared, string path, BindReport report, callable coerce, dict<string, any> out): void {
+    string name = field["name"] as string;
+    string base = types.baseTypeName(declared);
+    if (raw.isEmpty() && (field["hasDefault"] as bool) && !(report.complete && (base == "string" || declared.startsWith("?")))) {
+        return;
+    }
+    if (raw.isEmpty() && report.complete && base != "string" && !declared.startsWith("?")) {
+        /* Left out, so it is reported as required. */
+        return;
+    }
+    try {
+        any value = coerce(raw, declared, path, field["declaringClass"] ?? cls);
+        if (report.locate && value != null && !types.isPrimitiveType(base)) {
+            tryAlone(name, value, cls);
+        }
+        out[name] = value;
+    } catch (errors.BadRequestError e) {
+        report.problems.push(FieldProblem(path, expected(base), e.detail));
+    } catch (Error e) {
+        report.problems.push(
+            FieldProblem(
+                path,
+                field["class"] == null ? expected(base) : "is not valid",
+                "form field '${path}' is not valid"
+            )
+        );
+    }
+}
+
+/* Throws when the value does not parse into its field. */
+func tryAlone(string name, any value, any cls): void {
+    json.parseAs(json.stringify({name: value}), cls, {"allowMissingFields": true});
+}
+
+/* The text a visitor sees beside the field. */
+func expected(string base): string {
+    if (base == "int") {
+        return "must be a whole number";
+    }
+    if (base == "float" || base == "decimal") {
+        return "must be a number";
+    }
+    return base == "bool" ? "must be yes or no" : "is not one of the choices";
+}
+
+/* The subtree as text, for a class that reads its own input or an untyped field. */
+export func plain(FieldNode node): any {
+    if (node.items.length() > 0) {
+        return node.rows().map((FieldNode row) => plain(row));
+    }
+    if (node.children.length() > 0) {
+        dict<string, any> out = {};
+        for (name, child in node.children) {
+            out[name] = plain(child);
+        }
+        return out;
+    }
+    if (node.values.length() > 1) {
+        return node.values;
+    }
+    return node.values.isEmpty() ? null : node.values[0];
+}
+
+/** Puts the uploaded files `bindFields` collected on the parsed object. */
+export func attachFiles(any target, dict<string, any> files): void {
+    for (name, value in files) {
+        if (value instanceof uploadsmod.UploadedFile || value instanceof list) {
+            reflect.setField(target, name, value);
+        } else if (value instanceof RowFiles) {
+            let rows = reflect.getField(target, name) as list<any>;
+            for (index, nested in (value as RowFiles).byIndex) {
+                attachFiles(rows[index.toInt()], nested as dict<string, any>);
+            }
+        } else {
+            attachFiles(reflect.getField(target, name), value as dict<string, any>);
+        }
+    }
+}
+
+/** The node at a wire path such as `lines[0].scan`, counting rows as `rows()` does; null when nothing was sent there. */
+export func nodeAt(FieldNode node, string path): ?FieldNode {
+    FieldNode at = node;
+    for (segment in nameSegments(path)) {
+        if (segment instanceof int) {
+            let rows = at.rows();
+            if ((segment as int) >= rows.length()) {
+                return null;
+            }
+            at = rows[segment as int];
+        } else {
+            if (!at.children.contains(segment as string)) {
+                return null;
+            }
+            at = at.children[segment as string];
+        }
+    }
+    return at;
+}
+
+/** True when `path` has an uploaded file. */
+export func hasFile(FieldNode node, string path): bool {
+    let found = nodeAt(node, path);
+    return found != null && (found as FieldNode).files.length() > 0;
+}
+
+/** True when the class, or one nested in it, has an uploaded file field. */
+export func hasFiles(any cls, list<any> seen = []): bool {
+    if (seen.contains(cls)) {
+        return false;
+    }
+    seen.push(cls);
+    for (field in ser.fields(cls)) {
+        if (field["class"] == uploadsmod.UploadedFile || field["elementClass"] == uploadsmod.UploadedFile) {
+            return true;
+        }
+        let nested = field["class"] ?? field["elementClass"];
+        if (isFieldGroup(nested) && hasFiles(nested, seen)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** The input names of a class's fields: parents' first, each class's in the order it declares them. */
+export func fieldOrder(any cls): list<string> {
+    let own = ser.fields(cls);
+    dict<any, int> depth = {};
+    any current = cls;
+    while (current != null) {
+        depth[current] = depth.length();
+        current = reflect.parentClass(current);
+    }
+    let ordered = own.sorted(func(any a, any b): int {
+        int byClass = (depth[b["declaringClass"]] ?? 0) - (depth[a["declaringClass"]] ?? 0);
+        return byClass != 0 ? byClass : (a["position"] as int) - (b["position"] as int);
+    });
+    return ordered.map((any field) => ser.fieldName(field, cls));
+}
+
+/** True for a password-like field name, whose value is never stored or shown again. */
+export func isSecretField(string name): bool {
+    let lower = name.lower();
+    for (marker in ["password", "passwd", "secret", "token", "csrf", "cvv", "cvc"]) {
+        if (lower.contains(marker)) {
+            return true;
+        }
+    }
+    string leaf = (lower.split(".").last() as string).split("[")[0];
+    return leaf == "pin" || leaf.endsWith("_pin");
+}

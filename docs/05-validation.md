@@ -6,7 +6,7 @@ Validation rules are declared on input classes with `@Assert.*` decorators.
 When a handler binds a request body to such a class, Gebweb checks every rule
 before calling the handler. A JSON client gets a 422 response listing each
 failing field; an HTML form gets its values and errors back after a redirect
-when [form rehydration](25-forms.md) is on. The handler only ever sees valid
+when [form rehydration](25c-form-redirects.md) is on. The handler only ever sees valid
 input.
 
 ## Declaring rules
@@ -253,6 +253,16 @@ Null is skipped.
 |------------------------------------|-------------------------------------------|
 | `@Assert.choice(["a", "b"])`    | value is one of the listed alternatives |
 | `@Assert.in(["a", "b"])`        | equivalent to choice (legacy name)      |
+
+### Uploaded files
+
+For `gebweb.UploadedFile` and `list<gebweb.UploadedFile>` fields; see
+[Files](25-forms.md#files).
+
+| Decorator | Checks |
+|-----------|--------|
+| `@Assert.fileSize("5 MB")` | each file is no larger; also takes a number of bytes |
+| `@Assert.fileType("image/png", "image/*")` | each file's content is one of the types |
 
 ## Custom rules
 

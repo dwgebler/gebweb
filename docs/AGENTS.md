@@ -3,7 +3,7 @@
 <!-- doctest:strict -->
 
 This is a framework cheatsheet for editing Gebweb applications. Use Geblang
-1.55.2 or later with Gebweb 1.19.5. Consult the language manual for syntax and
+1.57.0 or later with Gebweb 1.20.0. Consult the language manual for syntax and
 runtime primitives, and the linked chapters for complete framework contracts.
 Ground APIs in the installed version rather than borrowing conventions from
 another language or framework.
@@ -168,7 +168,13 @@ Use `@Assert.email`, `url`, `uuid`, `notBlank`, `minLength`, `maxLength`,
 case-sensitive; unknown assertions fail during app preparation. Custom rules
 use `registerAssertion` and return null on success or an error string on failure.
 
-JSON failures become 422 Problem Details. HTML validation redirects need
+For HTML forms, take `gebweb.Form<ContactInput> form`, show the page again
+unless `form.isValid()`, read `form.data()`, and draw it with
+`{{ renderForm(form, "Send") }}`. Set labels, widgets and choices with `@Field`.
+Use `gebweb.Wizard<Signup>` for several pages. A form's file field is a
+`gebweb.UploadedFile` with `@Assert.fileSize` and `@Assert.fileType`.
+
+JSON failures become 422 Problem Details. For a plain input class, HTML validation redirects need
 session setup; errors and old input survive one render. Multipart old input
 contains text fields, not uploaded files. See [validation](05-validation.md)
 and [forms](25-forms.md).

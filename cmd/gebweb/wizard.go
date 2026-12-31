@@ -462,9 +462,10 @@ func scaffoldProject(opts newOptions) error {
 		}
 		files["migrations/002_create_sessions.sql"] = sessionsMigration(opts.db)
 		files[l.path("web", "home_controller")] = appControllerContent(l)
-		files["templates/page.html"] = templateContent(opts.name)
+		files["templates/layout.html"] = layoutContent(opts.name)
+		files["templates/page.html"] = pageTemplate
 		files["assets/app.ts"] = "const ready = () => document.querySelector(\"h1\")?.classList.add(\"loaded\");\nready();\n"
-		files["assets/app.css"] = "body { font-family: system-ui, sans-serif; margin: 2rem; }\nh1.loaded { color: teal; }\n"
+		files["assets/app.css"] = appStyles
 	} else {
 		files[l.path("web", "widget_controller")] = apiControllerContent(l, usesAPIKey(opts))
 	}
@@ -873,27 +874,54 @@ func appContent(opts newOptions) string {
 		imports + "\nexport func build(dict<string, any> opts = {}): gebweb.GebwebApp {\n" + body + "}\n"
 }
 
-func templateContent(name string) string {
+func layoutContent(name string) string {
 	return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>{{ title }} | ` + name + `</title>
+  <title>{% block title %}{{ title }}{% endblock %} | ` + name + `</title>
   <link rel="stylesheet" href="{{ 'app.css' | asset }}">
 </head>
 <body>
+  <main>
+{% block main %}{% endblock %}
+  </main>
+  <script src="{{ 'app.js' | asset }}"></script>
+</body>
+</html>
+`
+}
+
+const pageTemplate = `{% extends "layout.html" %}
+
+{% block main %}
   <h1>{{ title }}</h1>
   <ul>
   {% for w in widgets %}
     <li>{{ w.name }}</li>
   {% endfor %}
   </ul>
-  <script src="{{ 'app.js' | asset }}"></script>
-</body>
-</html>
+{% endblock %}
 `
+
+const appStyles = `body { font-family: system-ui, sans-serif; line-height: 1.5; margin: 2rem; }
+main { max-width: 40rem; }
+h1.loaded { color: teal; }
+
+form { margin-block: 1rem; }
+.form-row { border: 0; margin: 0 0 1rem; padding: 0; }
+.form-row > label, .form-row > legend { display: block; font-weight: 600; margin-bottom: 0.25rem; padding: 0; }
+.form-check > label { display: inline; font-weight: 400; }
+.form-row :where(input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea) {
+  border: 1px solid #767676; border-radius: 0.25rem; box-sizing: border-box; font: inherit; padding: 0.5rem; width: 100%;
 }
+.form-row [aria-invalid="true"] { border-color: #b00020; }
+.form-help { color: #595959; font-size: 0.9rem; margin: 0.25rem 0 0; }
+.form-errors { color: #b00020; font-size: 0.9rem; list-style: none; margin: 0.25rem 0 0; padding: 0; }
+.form-repeat { border-left: 3px solid #d0d0d0; margin-bottom: 1rem; padding-left: 1rem; }
+button { font: inherit; padding: 0.5rem 1rem; }
+`
 
 func mainContent(opts newOptions) string {
 	host := ""

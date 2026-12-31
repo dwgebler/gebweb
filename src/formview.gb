@@ -1,0 +1,572 @@
+module gebweb.formview;
+
+/**
+ * Draws a `gebweb.Form` through the view engine. The helpers take a form,
+ * or one of its rows from `formRows`, and a field name such as `email`,
+ * `address.city` or `lines[0].sku`.
+ */
+import gebweb.form as formmod;
+import gebweb.formdata as formdata;
+import gebweb.formtemplates as formtemplates;
+import gebweb.i18n as i18nmod;
+import gebweb.serialization as ser;
+import gebweb.types as types;
+import gebweb.uploads as uploadsmod;
+import gebweb.validation as validation;
+import gebweb.views as viewsmod;
+import json;
+import reflect;
+
+/* The number of a blank row; a script puts the next row number in its place. */
+const BLANK_ROW = "__row__";
+const LIST_WIDGETS = ["select", "checkboxes"];
+const GROUPED_WIDGETS = ["group", "rows", "list", "radios", "checkboxes"];
+const TEMPLATE_WIDGETS = [
+    "textarea",
+    "checkbox",
+    "select",
+    "radios",
+    "checkboxes",
+    "file",
+    "group",
+    "rows",
+    "list",
+];
+
+/** The fields of one class within a form: the whole form, a nested class or a row. */
+export class FormPart {
+    any form;
+    any inputClass;
+    string prefix;
+    bool submitted;
+    ?formdata.FieldNode node;
+    any source;
+    /* The whole part may be left blank, so a browser must not insist on its fields. */
+    bool optional = false;
+
+    func FormPart(any form, any inputClass, string prefix, bool submitted, ?formdata.FieldNode node, any source) {
+        this.form = form;
+        this.inputClass = inputClass;
+        this.prefix = prefix;
+        this.submitted = submitted;
+        this.node = node;
+        this.source = source;
+    }
+}
+
+/* One field of a part, with what was sent for it or what it holds. */
+class Located {
+    FormPart part;
+    dict<string, any> field;
+    string path;
+    ?formdata.FieldNode node;
+
+    func Located(FormPart part, dict<string, any> field, string path, ?formdata.FieldNode node) {
+        this.part = part;
+        this.field = field;
+        this.path = path;
+        this.node = node;
+    }
+
+    func current(): any {
+        return this.part.source == null ? null : reflect.getField(this.part.source, this.field["name"] as string);
+    }
+}
+
+/* An object holding the class's declared defaults; null for a class that cannot be built without values. */
+func blankSource(any cls): any {
+    try {
+        return json.parseAs("{}", cls, {"allowMissingFields": true});
+    } catch (Error e) {
+        return null;
+    }
+}
+
+func partOf(any target): FormPart {
+    if (target instanceof FormPart) {
+        return target as FormPart;
+    }
+    if (!(target instanceof formmod.Form)) {
+        throw ValueError("a form helper needs a gebweb.Form or a row from formRows");
+    }
+    bool submitted = target._node != null;
+    return FormPart(
+        target,
+        target.inputClass,
+        "",
+        submitted,
+        target._node,
+        target._source ?? blankSource(target.inputClass)
+    );
+}
+
+func fieldNamed(any cls, string wire): dict<string, any> {
+    list<string> known = [];
+    for (field in ser.fields(cls)) {
+        string name = ser.fieldName(field, cls);
+        if (name == wire) {
+            return field;
+        }
+        known.push(name);
+    }
+    throw ValueError("${reflect.className(cls)} has no form field '${wire}'; it has ${known.sorted().join(", ")}");
+}
+
+func locate(any target, string path): Located {
+    FormPart part = partOf(target);
+    let segments = formdata.nameSegments(path);
+    for (int i = 0; i < segments.length(); i += 1) {
+        if (segments[i] instanceof int) {
+            throw ValueError("no form field '${path}'");
+        }
+        string wire = segments[i] as string;
+        let field = fieldNamed(part.inputClass, wire);
+        ?formdata.FieldNode node = null;
+        if (part.node != null && (part.node as formdata.FieldNode).children.contains(wire)) {
+            node = (part.node as formdata.FieldNode).children[wire];
+        }
+        let found = Located(part, field, part.prefix + wire, node);
+        if (i == segments.length() - 1) {
+            return found;
+        }
+        if (segments[i + 1] instanceof int) {
+            let rows = rowsOf(found);
+            int index = segments[i + 1] as int;
+            if (index >= rows.length()) {
+                throw ValueError("form field '${found.path}' has no row ${index}");
+            }
+            part = rows[index];
+            i += 1;
+        } else {
+            part = groupOf(found);
+        }
+    }
+    throw ValueError("no form field '${path}'");
+}
+
+func groupOf(Located at): FormPart {
+    let cls = at.field["class"];
+    if (!formdata.isFieldGroup(cls)) {
+        throw ValueError("form field '${at.path}' has no fields of its own");
+    }
+    let part = FormPart(
+        at.part.form,
+        cls,
+        at.path + ".",
+        at.part.submitted,
+        at.node,
+        at.current() ?? blankSource(cls)
+    );
+    part.optional = at.part.optional || (at.field["nullable"] as bool) || (at.field["hasDefault"] as bool);
+    return part;
+}
+
+func rowsOf(Located at): list<FormPart> {
+    let cls = at.field["elementClass"];
+    if (!formdata.isFieldGroup(cls)) {
+        throw ValueError("form field '${at.path}' is not a list of rows");
+    }
+    list<FormPart> out = [];
+    if (at.part.submitted) {
+        if (at.node != null) {
+            for (row in (at.node as formdata.FieldNode).rows()) {
+                out.push(
+                    FormPart(
+                        at.part.form,
+                        cls,
+                        "${at.path}[${out.length()}].",
+                        true,
+                        row,
+                        blankSource(cls)
+                    )
+                );
+            }
+        }
+        return out;
+    }
+    let current = at.current();
+    if (current != null) {
+        for (item in current) {
+            out.push(FormPart(at.part.form, cls, "${at.path}[${out.length()}].", false, null, item));
+        }
+    }
+    return out;
+}
+
+/* `firstName` and `first_name` read as "First name". */
+func humanized(string wire): string {
+    string spaced = wire.replaceRegex("([a-z0-9])([A-Z])", "$1 $2").replace("_", " ").trim().lower();
+    return spaced.isEmpty() ? wire : spaced.substring(0, 1).upper() + spaced.substring(1);
+}
+
+/* A label may be a translation key; other text comes back unchanged. */
+func translated(any form, string text): string {
+    let request = (form._request as callable)();
+    if (text.isEmpty() || request == null || !request.contains("_translator")) {
+        return text;
+    }
+    string locale = request.contains("_locale") ? (request["_locale"] as i18nmod.Locale).tag : "en";
+    return request["_translator"].translate(locale, text, {});
+}
+
+func rules(dict<string, any> field): dict<string, any> {
+    dict<string, any> out = {};
+    for (dec in (field["decorators"] ?? []) as list<any>) {
+        string name = dec["name"] as string;
+        if (name.startsWith("Assert.")) {
+            out[name.substring(7)] = {"args": dec["args"], "named": dec["namedArgs"]};
+        }
+    }
+    return out;
+}
+
+func bound(dict<string, any> found, string rule, string key, int position): any {
+    if (!found.contains(rule)) {
+        return null;
+    }
+    let args = found[rule]["args"] as list<any>;
+    return (found[rule]["named"] as dict<string, any>)[key] ?? (position < args.length() ? args[position] : null);
+}
+
+func inputType(string base, dict<string, any> found, string names): string {
+    if (base == "int" || base == "float" || base == "decimal") {
+        return "number";
+    }
+    for (kind in ["email", "url", "date"]) {
+        if (found.contains(kind)) {
+            return kind;
+        }
+    }
+    string lower = names.lower();
+    return lower.contains("password") || lower.contains("passwd") || lower.contains("secret") ? "password" : "text";
+}
+
+func defaultWidget(dict<string, any> field, string base, ?string element, bool choices, string path): string {
+    if (field["class"] == uploadsmod.UploadedFile || field["elementClass"] == uploadsmod.UploadedFile) {
+        return "file";
+    }
+    if (formdata.isFieldGroup(field["class"])) {
+        return "group";
+    }
+    if (formdata.isFieldGroup(field["elementClass"])) {
+        return "rows";
+    }
+    if (choices) {
+        return element == null ? "select" : "checkboxes";
+    }
+    if (element != null) {
+        return "list";
+    }
+    if (base == "bool") {
+        return (field["nullable"] as bool) ? "select" : "checkbox";
+    }
+    if (base == "any" || base == "dict" || base.startsWith("dict<")) {
+        throw ValueError("form field '${path}' has type ${base}, which has no input; leave it out of the page or draw it by hand");
+    }
+    return "";
+}
+
+/** Everything a template needs to draw one field. */
+export func fieldModel(any target, string path): dict<string, any> {
+    return model(locate(target, path));
+}
+
+func model(Located at): dict<string, any> {
+    let form = at.part.form;
+    let field = at.field;
+    let options = formmod.fieldOptions(field);
+    string wire = ser.fieldName(field, at.part.inputClass);
+    string declared = field["type"] as string;
+    let element = formdata.elementType(declared);
+    string base = types.baseTypeName(element ?? declared);
+    let found = rules(field);
+    let choices = choicesOf(at, base);
+    string widget = (options["widget"] ?? defaultWidget(field, base, element, choices != null, at.path)) as string;
+    string kind = inputType(base, found, "${wire} ${field["name"]}");
+    if (!TEMPLATE_WIDGETS.contains(widget) && !widget.isEmpty()) {
+        kind = widget;
+    }
+    bool secret = formmod.isSecret(field, at.part.inputClass) || kind == "password";
+    let selected = secret ? [] : currentTexts(at);
+    let errors = (form.errors()[at.path] ?? []) as list<string>;
+    string id = reflect.className(form.inputClass) + "-" + at.path.replaceRegex("[^A-Za-z0-9_]+", "-").trim("-");
+    string help = translated(form, (options["help"] ?? "") as string);
+    list<string> described = [];
+    if (!help.isEmpty()) {
+        described.push(id + "-help");
+    }
+    if (!errors.isEmpty()) {
+        described.push(id + "-errors");
+    }
+    bool grouped = GROUPED_WIDGETS.contains(widget);
+    list<dict<string, any>> shown = [];
+    if (choices != null) {
+        for (choice in choices as list<formmod.Choice>) {
+            shown.push({
+                "value": choice.value,
+                "label": translated(form, choice.label),
+                "selected": selected.contains(choice.value),
+                "id": "${id}-${shown.length()}",
+            });
+        }
+    }
+    bool required = !at.part.optional && isRequired(field, base, element, found, choices != null);
+    string placeholder = translated(form, (options["placeholder"] ?? "") as string);
+    return {
+        "name": at.path,
+        "id": id,
+        "label": options.contains("label") ? translated(form, options["label"] as string) : humanized(wire),
+        "help": help,
+        "placeholder": placeholder,
+        "widget": widget.isEmpty() ? "input" : widget,
+        "type": kind,
+        "value": selected.isEmpty() ? null : selected.last(),
+        "items": selected.concat([""]),
+        "checked": selected.length() > 0 && types.boolWord(selected.last() as string) == true,
+        "choices": shown,
+        "blankChoice": choices != null && element == null && ((field["nullable"] as bool) || selected.isEmpty() || !placeholder.isEmpty()),
+        "multiple": element != null,
+        "required": required,
+        "errors": errors,
+        "grouped": grouped,
+        "describedBy": described.join(" "),
+        "attrs": attributes(
+            options,
+            found,
+            base,
+            kind,
+            widget,
+            required && widget != "checkboxes" && widget != "list",
+            grouped ? "" : described.join(" "),
+            !errors.isEmpty(),
+            placeholder
+        ),
+    };
+}
+
+func choicesOf(Located at, string base): ?list<formmod.Choice> {
+    let form = at.part.form;
+    let listed = formmod.choicesFor(
+        at.field,
+        at.part.inputClass,
+        (form._request as callable)(),
+        form._resolver,
+        form._providers
+    );
+    if (listed != null) {
+        return listed;
+    }
+    if (base == "bool") {
+        return (at.field["nullable"] as bool) ? [formmod.Choice("true", "Yes"), formmod.Choice("false", "No")] : null;
+    }
+    if (types.isPrimitiveType(base) || base.contains("<")) {
+        return null;
+    }
+    let cases = reflect.resolveEnum(at.field["declaringClass"] ?? at.part.inputClass, base);
+    if (cases == null) {
+        return null;
+    }
+    list<formmod.Choice> out = [];
+    for (entry in reflect.enumCases(cases)) {
+        out.push(
+            formmod.Choice("${entry["value"] ?? entry["name"]}", humanized(entry["name"] as string))
+        );
+    }
+    return out;
+}
+
+/* The texts sent for the field, or those of the value it holds. */
+func currentTexts(Located at): list<string> {
+    if (at.part.submitted) {
+        return at.node == null ? [] : (at.node as formdata.FieldNode).values;
+    }
+    let value = at.current();
+    if (value == null || value instanceof uploadsmod.UploadedFile || formdata.isFieldGroup(at.field["class"]) || formdata.isFieldGroup(at.field["elementClass"])) {
+        return [];
+    }
+    if (value instanceof list || value instanceof set) {
+        list<string> out = [];
+        for (item in value) {
+            if (!(item instanceof uploadsmod.UploadedFile)) {
+                out.push(formmod.choiceText(item));
+            }
+        }
+        return out;
+    }
+    return [formmod.choiceText(value)];
+}
+
+/* The rules an empty string breaks. */
+func refusesEmpty(dict<string, any> found): bool {
+    for (rule in ["email", "url", "uuid", "date", "datetime", "time", "ip", "json"]) {
+        if (found.contains(rule)) {
+            return true;
+        }
+    }
+    for (rule in ["in", "choice"]) {
+        if (found.contains(rule)) {
+            let args = found[rule]["args"] as list<any>;
+            let allowed = args.length() == 1 && args[0] instanceof list ? args[0] as list<any> : args;
+            if (!allowed.isEmpty() && !allowed.contains("")) {
+                return true;
+            }
+        }
+    }
+    let least = bound(found, "minLength", "", 0) ?? bound(found, "length", "min", 0);
+    return least instanceof int && (least as int) > 0;
+}
+
+func isRequired(dict<string, any> field, string base, ?string element, dict<string, any> found, bool choices): bool {
+    if (found.contains("notBlank") || found.contains("isTrue")) {
+        return true;
+    }
+    if (base == "string" && element == null && !(field["nullable"] as bool) && refusesEmpty(found)) {
+        return true;
+    }
+    if ((field["nullable"] as bool) || (field["hasDefault"] as bool) || element != null) {
+        return false;
+    }
+    return base != "bool" && (base != "string" || choices);
+}
+
+func attributes(dict<string, any> options, dict<string, any> found, string base, string kind, string widget, bool required, string described, bool invalid, string placeholder): list<dict<string, any>> {
+    dict<string, any> out = {};
+    if (required) {
+        out["required"] = null;
+    }
+    bool typed = widget.isEmpty() || widget == "textarea" || !TEMPLATE_WIDGETS.contains(widget);
+    if (typed && base == "string") {
+        out["minlength"] = bound(found, "minLength", "", 0) ?? bound(found, "length", "min", 0);
+        out["maxlength"] = bound(found, "maxLength", "", 0) ?? bound(found, "length", "max", 1);
+    }
+    if (kind == "number" && typed) {
+        out["step"] = base == "int" ? "1" : "any";
+        out["min"] = bound(found, "range", "min", 0) ?? bound(found, "greaterThanOrEqual", "", 0);
+        out["max"] = bound(found, "range", "max", 1) ?? bound(found, "lessThanOrEqual", "", 0);
+        if (out["min"] == null && (found.contains("positiveOrZero") || found.contains("positive"))) {
+            out["min"] = found.contains("positive") && base == "int" ? 1 : 0;
+        }
+    }
+    if (widget == "file" && found.contains("fileType")) {
+        out["accept"] = validation.fileTypeArgs(found["fileType"]["args"] as list<any>, found["fileType"]["named"] as dict<string, any>).join(
+            ","
+        );
+    }
+    if (typed && !placeholder.isEmpty()) {
+        out["placeholder"] = placeholder;
+    }
+    if (!described.isEmpty()) {
+        out["aria-describedby"] = described;
+    }
+    if (invalid) {
+        out["aria-invalid"] = "true";
+    }
+    list<dict<string, any>> attrs = [];
+    for (name in ["required", "minlength", "maxlength", "step", "min", "max", "accept", "placeholder", "aria-describedby", "aria-invalid"]) {
+        if (out.contains(name) && (out[name] != null || name == "required")) {
+            attrs.push({"name": name, "value": out[name]});
+        }
+    }
+    let extra = (options["attrs"] ?? {}) as dict<string, any>;
+    attrs = attrs.filter((any attr) => !extra.contains(attr["name"] as string));
+    for (name in extra.keys().sorted()) {
+        if (extra[name] != false) {
+            attrs.push({"name": name, "value": extra[name] == true ? null : extra[name]});
+        }
+    }
+    return attrs;
+}
+
+/** Adds the form helpers to a view engine. */
+export func install(viewsmod.ViewEngine engine): void {
+    for (name, source in formtemplates.TEMPLATES) {
+        engine.addTemplate(name, source);
+    }
+    let draw = func(string name, dict<string, any> context): any {
+        return viewsmod.safeHtml(engine.fragment("form/" + name + ".html", context));
+    };
+    let start = func(any target, string action = ""): any {
+        let form = partOf(target).form;
+        return draw("start", {
+            "action": action,
+            "multipart": formdata.hasFiles(form.inputClass),
+            "csrf": (form._request as callable)() == null ? "" : (form._request as callable)()["_csrfToken"] ?? "",
+        });
+    };
+    let errorsOf = func(any target, string path = ""): any {
+        if (path.isEmpty()) {
+            let part = partOf(target);
+            string own = part.prefix.isEmpty() ? "" : part.prefix.substring(0, part.prefix.length() - 1);
+            return draw("errors", {"errors": part.form.errors()[own] ?? [], "id": ""});
+        }
+        let field = fieldModel(target, path);
+        return draw("errors", {"errors": field["errors"], "id": field["id"] + "-errors"});
+    };
+    let input = func(any target, string path): any {
+        let at = locate(target, path);
+        let field = model(at);
+        dict<string, any> context = {
+            "field": field,
+            "attributes": draw("attributes", {"field": field}),
+        };
+        if (field["widget"] == "group") {
+            let part = groupOf(at);
+            context["part"] = part;
+            context["fields"] = formdata.fieldOrder(part.inputClass);
+        } else if (field["widget"] == "rows") {
+            let names = formdata.fieldOrder(at.field["elementClass"]);
+            context["rows"] = rowsOf(at).map(
+                func(any row): any { return {"part": row, "fields": names}; }
+            );
+            let cls = at.field["elementClass"];
+            context["blank"] = {
+                "part": FormPart(
+                    at.part.form,
+                    cls,
+                    "${at.path}[${BLANK_ROW}].",
+                    false,
+                    null,
+                    blankSource(cls)
+                ),
+                "fields": names,
+            };
+        }
+        return draw(
+            "widget/" + (TEMPLATE_WIDGETS.contains(field["widget"]) ? field["widget"] : "input"),
+            context
+        );
+    };
+    let label = func(any target, string path): any {
+        return draw("label", {"field": fieldModel(target, path)});
+    };
+    let row = func(any target, string path): any {
+        let field = fieldModel(target, path);
+        return draw("row", {
+            "field": field,
+            "label": draw("label", {"field": field}),
+            "help": draw("help", {"field": field}),
+            "errors": draw("errors", {"errors": field["errors"], "id": field["id"] + "-errors"}),
+            "input": input(target, path),
+        });
+    };
+    engine.addFunction("formStart", start);
+    engine.addFunction("formEnd", func(any target): any { return draw("end", {}); });
+    engine.addFunction("formErrors", errorsOf);
+    engine.addFunction("formInput", input);
+    engine.addFunction("formLabel", label);
+    engine.addFunction("formRow", row);
+    engine.addFunction("formField", fieldModel);
+    engine.addFunction(
+        "formRows",
+        func(any target, string path): any { return rowsOf(locate(target, path)); }
+    );
+    engine.addFunction("renderForm", func(any target, string submit = "Submit", string action = ""): any {
+        let part = partOf(target);
+        return draw("form", {
+            "form": part.form,
+            "fields": formdata.fieldOrder(part.inputClass),
+            "submit": submit,
+            "action": action,
+        });
+    });
+}
