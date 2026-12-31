@@ -1,0 +1,248 @@
+/**
+ * @title Ban callbacks
+ * @summary onBan on the WAF and the abuse guard receives the key and, when it
+ * takes a second parameter, the ban's guard, rule, reason, path, count and
+ * seconds; hook classes work in both sections.
+ */
+import test;
+import http;
+import io;
+import net;
+import gebweb;
+
+let ATTACK = "/page?q=%3Cscript%3E";
+
+class CallbackPages {
+    @Get("/page")
+    func page(): string {
+        return "ok";
+    }
+}
+
+class Seen {
+    list<string> lines = [];
+}
+
+class DetailAudit implements gebweb.BanDetailHook {
+    Seen seen;
+
+    func DetailAudit(Seen seen) {
+        this.seen = seen;
+    }
+
+    func onBan(string key, dict<string, any> ban): void {
+        this.seen.lines.push("${ban["guard"]} ${ban["path"]} ${ban["seconds"]}");
+    }
+}
+
+class KeyAudit implements gebweb.BanHook {
+    Seen seen;
+
+    func KeyAudit(Seen seen) {
+        this.seen = seen;
+    }
+
+    func onBan(string key): void {
+        this.seen.lines.push(key);
+    }
+}
+
+class KeyAndBan implements gebweb.ClientKey, gebweb.BanDetailHook {
+    int bans = 0;
+
+    func key(gebweb.Request request): string {
+        return "tenant-1";
+    }
+
+    func onBan(string key, dict<string, any> ban): void {
+        this.bans = this.bans + 1;
+    }
+}
+
+class BanCallbacksTest extends test.Test {
+    list<string> calls = [];
+    string dir = "";
+
+    func setUp(): void {
+        this.calls = [];
+        this.dir = io.tempDir("gebweb-ban-callbacks-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func client(callable guard): gebweb.TestClient {
+        let app = gebweb.app([CallbackPages], {"docs": false});
+        gebweb.before(app, guard);
+        return gebweb.TestClient(app, {"clientIp": "203.0.113.7"});
+    }
+
+    func record(): callable {
+        return func(string key, dict<string, any> ban): void {
+            this.calls.push(
+                "${key} ${ban["guard"]} ${ban["rule"]} ${ban["reason"]} ${ban["path"]} ${ban["count"]} ${ban["seconds"]}"
+            );
+        };
+    }
+
+    func wafOptions(dict<string, any> ban, callable onBan, string mode = "block"): dict<string, any> {
+        return {"mode": mode, "ban": ban, "onBan": onBan, "logger": func(string line): void {}};
+    }
+
+    @test
+    func wafReportsABanOnceWhenItStarts(): void {
+        let client = this.client(
+            gebweb.waf(this.wafOptions({"threshold": 2, "banSeconds": 900}, this.record()))
+        );
+
+        client.get(ATTACK);
+        int before = this.calls.length();
+        client.get(ATTACK);
+        client.get(ATTACK);
+
+        this.assertEquals(0, before);
+        this.assertEquals(["203.0.113.7 waf xss offences /page 2 900"], this.calls);
+    }
+
+    @test
+    func wafReportsABurstBan(): void {
+        dict<string, any> ban = {
+            "burst": {"threshold": 2, "banSeconds": [60, 120], "rules": ["xss"]},
+        };
+        let client = this.client(gebweb.waf(this.wafOptions(ban, this.record(), "log")));
+
+        client.get(ATTACK);
+        client.get(ATTACK);
+
+        this.assertEquals(["203.0.113.7 waf xss burst /page 2 60"], this.calls);
+    }
+
+    @test
+    func oneRequestThatStartsBothBansReportsTheLongerOne(): void {
+        dict<string, any> ban = {
+            "threshold": 1,
+            "banSeconds": 900,
+            "burst": {"threshold": 1, "banSeconds": 60, "rules": ["xss"]},
+        };
+        let client = this.client(gebweb.waf(this.wafOptions(ban, this.record())));
+
+        client.get(ATTACK);
+
+        this.assertEquals(["203.0.113.7 waf xss offences /page 1 900"], this.calls);
+    }
+
+    @test
+    func abuseGuardReportsPathCountAndSeconds(): void {
+        let client = this.client(
+            gebweb.abuseGuard({"threshold": 2, "banSeconds": 30, "onBan": this.record()})
+        );
+
+        client.get("/.env");
+        client.get("/wp-admin");
+
+        this.assertEquals(
+            ["203.0.113.7 abuseGuard probe offences /wp-admin 2 30"],
+            this.calls
+        );
+    }
+
+    @test
+    func aCallbackWithOneParameterGetsTheKey(): void {
+        callable onBan = func(string key): void {
+            this.calls.push(key);
+        };
+
+        this.client(gebweb.abuseGuard({"threshold": 1, "onBan": onBan})).get("/.env");
+        this.client(gebweb.waf(this.wafOptions({"threshold": 1, "banSeconds": 5}, onBan))).get(
+            ATTACK
+        );
+
+        this.assertEquals(["203.0.113.7", "203.0.113.7"], this.calls);
+    }
+
+    @test
+    func anOptionalSecondParameterOfAnotherTypeKeepsItsDefault(): void {
+        callable plain = func(string key, string why = "auto"): void {
+            this.calls.push(why);
+        };
+        callable optional = func(string key, ?dict<string, any> ban = null): void {
+            this.calls.push(ban == null ? "none" : ban["path"] as string);
+        };
+        callable open = func(string key, any ban = null): void {
+            this.calls.push(ban == null ? "none" : "details");
+        };
+
+        for (onBan in [plain, optional, open]) {
+            this.client(gebweb.abuseGuard({"threshold": 1, "onBan": onBan})).get("/.env");
+        }
+
+        this.assertEquals(["auto", "/.env", "details"], this.calls);
+    }
+
+    @test
+    func aClassWithSeveralHooksServesOnlyTheNamedOne(): void {
+        let both = KeyAndBan();
+        let app = gebweb.app([CallbackPages], {"docs": false});
+        gebweb.useAbuseGuard(app, {"threshold": 1, "hooks": {"keyFn": both}});
+
+        gebweb.TestClient(app, {"clientIp": "203.0.113.9"}).get("/.env");
+
+        this.assertEquals("tenant-1", gebweb.bans(app).list()[0]["key"]);
+        this.assertEquals(0, both.bans);
+    }
+
+    @test
+    func anAsyncCallbackIsAwaited(): void {
+        callable onBan = async func(string key, dict<string, any> ban): void {
+            this.calls.push(ban["path"] as string);
+        };
+
+        this.client(gebweb.abuseGuard({"threshold": 1, "onBan": onBan})).get("/.env");
+
+        this.assertEquals(["/.env"], this.calls);
+    }
+
+    @test
+    func bothSectionsTakeEitherHookClass(): void {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "waf:\n  ban:\n    threshold: 1\n    banSeconds: 5\n  hooks:\n    onBan: DetailAudit\nabuseGuard:\n  threshold: 1\n  hooks:\n    onBan: KeyAudit\n"
+        );
+        let app = gebweb.app([CallbackPages], {"docs": false});
+        let seen = Seen();
+        gebweb.registerInstance(app, Seen, seen);
+        gebweb.loadConfig(app, file);
+
+        gebweb.TestClient(app, {"clientIp": "203.0.113.7"}).get(ATTACK);
+        gebweb.TestClient(app, {"clientIp": "203.0.113.8"}).get("/.env");
+
+        this.assertEquals(["waf /page 5", "203.0.113.8"], seen.lines);
+    }
+
+    @tag("integration")
+    @test
+    func metricsCountConnectionsTheServerDropped(): void {
+        let blocked = net.ipSet();
+        let app = gebweb.app([CallbackPages], {"docs": false});
+        gebweb.useMetrics(app, {"allowIps": ["127.0.0.1"]});
+        let before = gebweb.TestClient(app, {"clientIp": "127.0.0.1"}).get("/metrics").text();
+        let server = gebweb.listen(app, "127.0.0.1:0", {"ipBlocklist": blocked});
+        blocked.add("127.0.0.1");
+        let conn = net.connectTcp(http.serverAddr(server));
+        net.setDeadline(conn, 5000);
+        int got = 0;
+        try {
+            got = net.read(conn, 4).length();
+        } catch (IOError e) {}
+        net.close(conn);
+
+        let after = gebweb.TestClient(app, {"clientIp": "127.0.0.1"}).get("/metrics").text();
+        http.close(server);
+
+        this.assertEquals(0, got);
+        this.assertFalse(before.contains("gebweb_connections_dropped_total"));
+        this.assertTrue(after.contains("gebweb_connections_dropped_total 1\n"));
+    }
+}

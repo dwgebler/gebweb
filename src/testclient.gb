@@ -174,6 +174,7 @@ export class TestClient {
     callable dispatch;
 
     string clientIp;
+    bool viaTrustedProxy;
     bool transactional;
     bool validateSchemas;
     ?contractmod.Contract contract;
@@ -188,6 +189,8 @@ export class TestClient {
      * `opts.transaction: true` opens a transaction on the useTransactions
      * connection that every request and `gebweb.database(app)` call joins;
      * `rollback()` (in tearDown) discards everything the test wrote.
+     * `opts.viaTrustedProxy: true` sends requests as a trusted proxy would,
+     * so the `server` section's `trustedHeaders` are kept.
      * `opts.validateSchemas: true` checks every response against the
      * app's OpenAPI document and throws on the first mismatch.
      */
@@ -197,6 +200,7 @@ export class TestClient {
         this.app = app;
         this.dispatch = appmod.dispatcher(app);
         this.clientIp = opts.contains("clientIp") ? opts["clientIp"] as string : "127.0.0.1";
+        this.viaTrustedProxy = (opts["viaTrustedProxy"] ?? false) as bool;
         this.transactional = (opts["transaction"] ?? false) as bool;
         this.validateSchemas = (opts["validateSchemas"] ?? false) as bool;
         this.baseUrl = (opts["baseUrl"] ?? "http://localhost/") as string;
@@ -498,7 +502,17 @@ export class TestClient {
             }
         }
         string decodedPath = reqmod.pathDecode(rawPath);
+        if (!this.viaTrustedProxy) {
+            for (name in (appmod.serverSection(this.app)["trustedHeaders"] ?? []) as list<any>) {
+                string key = headerKey(headers, (name as string).lower());
+                while (key != "") {
+                    headers.delete(key);
+                    key = headerKey(headers, (name as string).lower());
+                }
+            }
+        }
         let request = {
+            "viaTrustedProxy": this.viaTrustedProxy,
             "method": method,
             "path": decodedPath,
             "rawPath": rawPath,

@@ -86,6 +86,7 @@ These are the methods of a `gebweb.Request`:
 | `rawPath()` | The path as the client sent it, still percent-encoded; for logging and inspection, never routing. |
 | `scheme()`, `isSecure()`, `host()` | `"http"` or `"https"`, whether it is `https`, and the host. |
 | `clientIp()` | The client address, without a port. |
+| `viaTrustedProxy()` | Whether the connection came from an address in `trustedProxies`. |
 | `header(name)` | A header value, matched in any case, or `null`. |
 | `cookie(name)` | A cookie value from the `Cookie` header, or `null`. |
 | `query(name)` | The first value of a query key, or `null`. |
@@ -102,7 +103,9 @@ These are the methods of a `gebweb.Request`:
 
 Behind a reverse proxy, `scheme()`, `host()` and `clientIp()` follow the
 `X-Forwarded-*` headers only from addresses listed in `trustedProxies`; see
-[Deployment](37-deployment.md#options-and-precedence). The htmx helpers, such
+[Deployment](37-deployment.md#options-and-precedence). A client can send any
+other header a proxy adds, unless it is one of the
+[trusted headers](37-deployment.md#trusted-headers). The htmx helpers, such
 as `isHtmx()`, are covered in [Views](04a-views.md#htmx).
 
 ## Reading the body

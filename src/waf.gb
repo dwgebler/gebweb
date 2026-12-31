@@ -14,12 +14,15 @@ import http;
 import io;
 import json;
 import net;
+import pcre;
 import re;
+import reflect;
 import store;
 import time;
 import url;
 import gebweb.bans as bansmod;
 import gebweb.metrics as metricsmod;
+import gebweb.profiling as profiling;
 import gebweb.rejection as rejection;
 import gebweb.request as reqmod;
 import gebweb.routepattern as routepattern;
@@ -275,13 +278,15 @@ func rawPathCheck(WafRun run, string rawPath, string path, WafProtocol p): bool 
 }
 
 func queryCheck(WafRun run, string q, WafProtocol p): bool {
-    if (p.on("nullByte", run) && hasNullByte(q) && run.report({"rule": "nullByte", "target": "query", "value": snippet(q)})) {
+    if (p.on("nullByte", run) && hasNullByte(q) && run.report(run.detailed({"rule": "nullByte", "target": "query", "value": snippet(q)}, q, findNullByte))) {
         return true;
     }
     if (p.on("invalidEncoding", run)) {
         bool escaped = q.contains("%");
         if ((escaped && p.badPercent.test(q)) || !isUtf8(escaped ? url.decode(q) : q)) {
-            return run.report({"rule": "invalidEncoding", "target": "query", "value": snippet(q)});
+            return run.report(run.detailed({"rule": "invalidEncoding", "target": "query", "value": snippet(q)}, q, func(string text): ?dict<string, any> {
+                return p.badPercent.test(text) || !isUtf8(url.decode(text)) ? located(text, 0, 0) : null;
+            }));
         }
     }
     return false;
@@ -298,7 +303,7 @@ func headerValueCheck(WafRun run, string name, string value, WafProtocol p): boo
             return true;
         }
     }
-    return p.on("nullByte", run) && (value.contains("%00") || value.contains("\u{0}")) && run.report({"rule": "nullByte", "target": "header", "value": name});
+    return p.on("nullByte", run) && (value.contains("%00") || value.contains("\u{0}")) && run.report(run.detailed({"rule": "nullByte", "target": "header", "value": name}, value, findNullByte, name));
 }
 
 func snippet(string value): string {
@@ -380,7 +385,9 @@ func runCustomChecks(WafRun run, any request, dict<string, callable> checks, lis
                 let target = r.get("target");
                 let value = r.get("value");
                 bool ownTarget = target instanceof string && (target as string) != "checkError";
+                let field = r.get("field");
                 hit = {
+                    "field": field instanceof string ? clipped(field as string, MAX_FIELD_CHARS) : null,
                     "rule": name,
                     "target": ownTarget ? target as string : "custom",
                     "value": snippet(value == null ? "" : "${value}"),
@@ -487,7 +494,7 @@ func minus(list<string> a, list<string> b): list<string> {
 }
 
 /* re.set reports one pattern, so after a non-blocking match the value is scanned again without the rules already reported. */
-func scanTarget(WafRun run, WafScanners scanners, string value, string target, list<string> rules, bool decode): bool {
+func scanTarget(WafRun run, WafScanners scanners, string value, string target, list<string> rules, bool decode, ?string field = null): bool {
     while (true) {
         let sc = scanners.of(minus(rules, run.reported));
         if (sc == null) {
@@ -496,6 +503,15 @@ func scanTarget(WafRun run, WafScanners scanners, string value, string target, l
         let hit = decode ? scanDecoded(value, target, sc as dict<string, any>) : scanValue(value, target, sc as dict<string, any>);
         if (hit == null) {
             return false;
+        }
+        if (run.details != null) {
+            let own = scanners.of([(hit as dict<string, any>)["rule"] as string]) as dict<string, any>;
+            run.detailed(
+                hit as dict<string, any>,
+                value,
+                func(string text): ?dict<string, any> { return findRule(text, own, decode); },
+                field
+            );
         }
         if (run.report(hit as dict<string, any>)) {
             return true;
@@ -544,18 +560,18 @@ func scanForm(WafRun run, WafScanners scanners, string raw, string target, list<
         string p = pair as string;
         int eq = p.indexOf("=");
         string rawName = eq >= 0 ? p.substring(0, eq) : p;
-        if (!nameRules.isEmpty() && scanTarget(run, scanners, rawName, target, nameRules, true)) {
+        string name = decodeLayer(rawName.replace("+", " "));
+        if (!nameRules.isEmpty() && scanTarget(run, scanners, rawName, target, nameRules, true, name)) {
             return true;
         }
         if (eq < 0) {
             continue;
         }
-        string name = decodeLayer(rawName.replace("+", " "));
         list<string> rules = minus(
             unionRules(base, targetRules(run, target + ":" + name, whole)),
             fields.get(name) ?? []
         );
-        if (!rules.isEmpty() && scanTarget(run, scanners, p.substring(eq + 1, p.length()), target, rules, true)) {
+        if (!rules.isEmpty() && scanTarget(run, scanners, p.substring(eq + 1, p.length()), target, rules, true, name)) {
             return true;
         }
     }
@@ -609,7 +625,7 @@ func scanMultipart(WafRun run, WafScanners scanners, any request, string body, l
             minus(targetRules(run, "body:" + (name as string), whole), unionRules(base, excluded)),
             minus(decodedRules, excluded)
         );
-        if (!rules.isEmpty() && scanTarget(run, scanners, value as string, "body", rules, false)) {
+        if (!rules.isEmpty() && scanTarget(run, scanners, value as string, "body", rules, false, name as string)) {
             return true;
         }
     }
@@ -657,13 +673,13 @@ func scanFormParts(WafRun run, WafScanners scanners, dict<string, any> form, ?Ex
             unionRules(base, targetRules(run, "body:" + (name as string), whole)),
             excluded.get(name as string) ?? []
         );
-        if (scanPart(run, scanners, name as string, base) || scanPart(run, scanners, value as string, rules)) {
+        if (scanPart(run, scanners, name as string, base, name as string) || scanPart(run, scanners, value as string, rules, name as string)) {
             return true;
         }
     }
     for (name, file in form["files"] as dict<string, any>) {
         for (text in fileTexts(name as string, file as dict<string, any>)) {
-            if (scanPart(run, scanners, text, base)) {
+            if (scanPart(run, scanners, text, base, name as string)) {
                 return true;
             }
         }
@@ -671,8 +687,8 @@ func scanFormParts(WafRun run, WafScanners scanners, dict<string, any> form, ?Ex
     return false;
 }
 
-func scanPart(WafRun run, WafScanners scanners, string text, list<string> rules): bool {
-    return !rules.isEmpty() && scanTarget(run, scanners, text, "body", rules, false);
+func scanPart(WafRun run, WafScanners scanners, string text, list<string> rules, string field): bool {
+    return !rules.isEmpty() && scanTarget(run, scanners, text, "body", rules, false, field);
 }
 
 /* An excluded field's raw part skips its excluded rules only when it holds exactly the value the app parses for that field. */
@@ -691,7 +707,7 @@ func scanRawParts(WafRun run, WafScanners scanners, any request, string body, li
         string name = segment["name"];
         bool exempt = !name.isEmpty() && fields.contains(name) && values.get(name) == segment["content"];
         list<string> rules = exempt ? minus(base, fields[name]) : base;
-        if (!rules.isEmpty() && scanTarget(run, scanners, segment["text"], "body", rules, false)) {
+        if (!rules.isEmpty() && scanTarget(run, scanners, segment["text"], "body", rules, false, name.isEmpty() ? null : name)) {
             return true;
         }
     }
@@ -778,7 +794,7 @@ func namedBodyRules(WafRun run, list<string> whole, dict<string, list<string>> f
 /* Keys are scanned with their parent's rules; `body:key` and `body:dotted.path` targets add rules for a subtree and an excluded field drops them. */
 func scanJsonValue(WafRun run, WafScanners scanners, any value, list<string> rules, list<string> excluded, string dotted, dict<string, list<string>> fields): bool {
     if (value instanceof string) {
-        return !rules.isEmpty() && scanTarget(run, scanners, value as string, "body", rules, false);
+        return !rules.isEmpty() && scanTarget(run, scanners, value as string, "body", rules, false, dotted.isEmpty() ? null : dotted);
     }
     if (value instanceof list) {
         for (item in value as list<any>) {
@@ -794,10 +810,10 @@ func scanJsonValue(WafRun run, WafScanners scanners, any value, list<string> rul
     let d = value as dict<string, any>;
     for (k in d.keys()) {
         string key = k as string;
-        if (!rules.isEmpty() && scanTarget(run, scanners, key, "body", rules, false)) {
+        string childPath = dotted.isEmpty() ? key : dotted + "." + key;
+        if (!rules.isEmpty() && scanTarget(run, scanners, key, "body", rules, false, childPath)) {
             return true;
         }
-        string childPath = dotted.isEmpty() ? key : dotted + "." + key;
         list<string> childExcluded = unionRules(excluded, fields.get(key) ?? []);
         list<string> childRules = unionRules(rules, targetRules(run, "body:" + key, childExcluded));
         if (childPath != key) {
@@ -843,7 +859,7 @@ func scanCookies(WafRun run, WafScanners scanners, dict<string, any> h, list<str
                 }
                 int eq = crumb.indexOf("=");
                 string name = eq >= 0 ? crumb.substring(0, eq).trim() : crumb;
-                if (!base.isEmpty() && scanTarget(run, scanners, name, "cookie", base, false)) {
+                if (!base.isEmpty() && scanTarget(run, scanners, name, "cookie", base, false, name)) {
                     return true;
                 }
                 if (eq < 0) {
@@ -851,7 +867,7 @@ func scanCookies(WafRun run, WafScanners scanners, dict<string, any> h, list<str
                 }
                 list<string> rules = unionRules(base, targetRules(run, "cookie:" + name, exempt));
                 string value = decodeLayer(crumb.substring(eq + 1, crumb.length()).trim());
-                if (!rules.isEmpty() && scanTarget(run, scanners, value, "cookie", rules, false)) {
+                if (!rules.isEmpty() && scanTarget(run, scanners, value, "cookie", rules, false, name)) {
                     return true;
                 }
             }
@@ -878,7 +894,7 @@ func scanHeaders(WafRun run, WafScanners scanners, dict<string, any> h, list<str
             continue;
         }
         for (v in headerValues(h[k as string])) {
-            if (scanTarget(run, scanners, v, "header", rules, false)) {
+            if (scanTarget(run, scanners, v, "header", rules, false, k as string)) {
                 return true;
             }
         }
@@ -895,6 +911,8 @@ class WafPolicy {
     int maxBody;
     int maxScan;
     int maxScanValues;
+    ?list<string> masked;
+    ?re.Pattern assignment;
     WafProtocol protocol;
     WafScanners scanners;
     list<WafExclusion> exclusions;
@@ -917,6 +935,8 @@ class WafPolicy {
         this.maxBody = maxBody;
         this.maxScan = maxScan;
         this.maxScanValues = 0;
+        this.masked = null;
+        this.assignment = null;
         this.protocol = protocol;
         this.scanners = scanners;
         this.exclusions = exclusions;
@@ -1014,6 +1034,13 @@ func wafEvaluate(any request, string ip, WafPolicy policy): WafRun {
     int route = policy.routes.isEmpty() ? -1 : policy.routeFor(method, path);
     let run = WafRun(policy.planFor(path, method, ip, route), policy.defaultAction);
     run.maxScanValues = policy.maxScanValues;
+    if (policy.masked != null) {
+        run.details = WafDetails(
+            request,
+            policy.masked as list<string>,
+            policy.assignment as re.Pattern
+        );
+    }
     if (!ip.isEmpty() && run.on("denyIp") && policy.denyIps.contains(ip)) {
         if (run.report({"rule": "denyIp", "target": "ip", "value": ip})) {
             return run;
@@ -1146,6 +1173,40 @@ func escapeChars(string value, bool quoted): string {
 /** The default limiter and ban key: the client IP, or its /64 network for IPv6, since one host usually controls a whole /64. */
 export func networkKey(string ip): string {
     return bansmod.networkKey(ip);
+}
+
+/** What an onBan callback is told about a ban a guard started. */
+export func banDetails(string guard, string rule, string reason, string path, int count, int seconds): dict<string, any> {
+    return {
+        "guard": guard,
+        "rule": rule,
+        "reason": reason,
+        "path": path,
+        "count": count,
+        "seconds": seconds,
+    };
+}
+
+/* A second parameter with a default of another type belongs to a callback that expects only the key. */
+func takesBanDetails(any onBan): bool {
+    let parameters = reflect.parameters(onBan);
+    if (parameters.length() < 2) {
+        return false;
+    }
+    string kind = (parameters[1]["type"] ?? "any") as string;
+    return parameters[1]["hasDefault"] != true || re.test("^\\??(any|dict)\\b", kind);
+}
+
+/** Calls onBan with the key, and with the ban's details when it takes a second parameter. */
+export func notifyBan(any onBan, string key, ?dict<string, any> details): void {
+    if (onBan == null || details == null) {
+        return;
+    }
+    if (takesBanDetails(onBan)) {
+        async.call(onBan as callable, key, details);
+    } else {
+        async.call(onBan as callable, key);
+    }
 }
 
 /** The `bans` option: a registry shared with other guards, or null for a private one. */
@@ -1368,6 +1429,252 @@ class ExclusionView {
     }
 }
 
+const MASK = profiling.MASK;
+const MAX_FIELD_CHARS = 100;
+const MAX_MATCH_CHARS = 200;
+const MATCH_CONTEXT = 40;
+/* Built-in rules that measure or compare rather than match text. */
+const TEXTLESS_RULES = ["denyIp", "method", "bodySize", "scanLimit", "headerCount"];
+const SECRET_WORDS = "pass|secret|token|key|auth|credential|session|csrf|card|cvv|ssn|otp";
+
+/* Matches a value given to a secret name inside other text, such as `token=...` in a return address. */
+func secretAssignment(list<string> names): re.Pattern {
+    list<string> words = [SECRET_WORDS];
+    for (name in names) {
+        words.push(pcre.quote(name));
+    }
+    return re.compile("(?i)(" + words.join("|") + ")[\\w\\]-]*\\\\*[\"']?\\s*[=:]");
+}
+
+/* Past this many fields or values the search for the matching one stops. */
+const MAX_LOCATED = 1000;
+
+func clipped(string text, int limit): string {
+    return text.length() > limit ? text.substring(0, limit) : text;
+}
+
+func located(string text, int start, int end): dict<string, any> {
+    return {"text": text, "start": start, "end": end};
+}
+
+func findNullByte(string text): ?dict<string, any> {
+    for (needle in ["\u{0}", "%00"]) {
+        int at = text.indexOf(needle);
+        if (at >= 0) {
+            return located(text, at, at + needle.length());
+        }
+    }
+    return null;
+}
+
+/* Finds what scanDecoded or scanValue matched, in the decoding layer it matched in. */
+func findRule(string text, dict<string, any> scanner, bool decode): ?dict<string, any> {
+    string current = text;
+    for (layer in 0..<4) {
+        int index = (scanner["set"] as re.RegexSet).match(current);
+        if (index >= 0) {
+            let found = re.match((scanner["patterns"] as list<string>)[index], current);
+            if (found == null) {
+                return located(current, 0, 0);
+            }
+            let span = found["span"] as list<any>;
+            return located(current, span[0] as int, span[1] as int);
+        }
+        string decoded = decode ? decodeLayer(current) : current;
+        if (decoded == current) {
+            return null;
+        }
+        current = decoded;
+    }
+    return null;
+}
+
+/* The match with some text on each side. */
+func excerpt(dict<string, any> found): string {
+    string text = found["text"] as string;
+    int start = found["start"] as int;
+    int end = found["end"] as int;
+    int first = start > MATCH_CONTEXT ? start - MATCH_CONTEXT : 0;
+    int last = end + MATCH_CONTEXT < text.length() ? end + MATCH_CONTEXT : text.length();
+    if (last - first > MAX_MATCH_CHARS) {
+        last = first + MAX_MATCH_CHARS;
+    }
+    return (first > 0 ? "..." : "") + text.substring(first, last) + (last < text.length() ? "..." : "");
+}
+
+/** Works out a hit's `field` and `match`, masking text that belongs to a field with a secret name. */
+class WafDetails {
+    any request;
+    list<string> masked;
+    re.Pattern assignment;
+
+    func WafDetails(any request, list<string> masked, re.Pattern assignment) {
+        this.assignment = assignment;
+        this.request = request;
+        this.masked = masked;
+    }
+
+    func describe(dict<string, any> hit, string value, callable find, ?string field): void {
+        string target = hit["target"] as string;
+        ?string name = field;
+        ?dict<string, any> found = null;
+        if (name == null && target != "path") {
+            let at = this.locate(target, value, find);
+            if (at != null) {
+                name = at["field"] as ?string;
+                found = at;
+            }
+        }
+        if (found == null) {
+            found = find(value) as ?dict<string, any>;
+        }
+        hit["field"] = name == null ? null : clipped(name as string, MAX_FIELD_CHARS);
+        if (found == null) {
+            hit["match"] = "";
+        } else {
+            hit["match"] = this.hides(target, name, found["text"] as string) ? MASK : excerpt(found);
+        }
+    }
+
+    /** Fills in both for checks that have no more to say than their target and value. */
+    func complete(dict<string, any> hit): void {
+        string target = hit["target"] as string;
+        string value = hit["value"] as string;
+        bool named = ["blockedHeader", "methodOverride", "headerSize"].contains(hit["rule"]);
+        if (!hit.contains("field")) {
+            hit["field"] = target == "userAgent" ? "User-Agent" : (named ? value : null);
+        }
+        if (hit.contains("match")) {
+            return;
+        }
+        if (named || target == "checkError" || TEXTLESS_RULES.contains(hit["rule"])) {
+            hit["match"] = "";
+            return;
+        }
+        ?string field = hit["field"] as ?string;
+        bool secret = this.secretField(target) || (field != null && this.secretField(field as string)) || (!["path", "rawPath"].contains(target) && this.assigns(value));
+        hit["match"] = secret ? MASK : clipped(value, MAX_MATCH_CHARS);
+    }
+
+    func hides(string target, ?string field, string text): bool {
+        if (target == "path") {
+            return false;
+        }
+        if (target == "cookie") {
+            return true;
+        }
+        if (this.assigns(text)) {
+            return true;
+        }
+        /* Text of no single field may run into the value of a secret one. */
+        if (field == null) {
+            string lower = text.lower();
+            return profiling.secretName(text) || this.masked.any(func(string name): bool { return lower.contains(name); });
+        }
+        return this.secretField(field as string);
+    }
+
+    /* Decoded, because an address or a form inside a value carries its own encoding. */
+    func assigns(string text): bool {
+        return this.assignment.test(decodeLayer(decodeLayer(text)));
+    }
+
+    func secretField(string field): bool {
+        if (profiling.secretName(field, this.masked)) {
+            return true;
+        }
+        for (part in re.split("[^\\w-]+", field.lower())) {
+            if (this.masked.contains(part as string)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Which field of a query string or body scanned whole holds the match; null when it is in no single one. */
+    func locate(string target, string value, callable find): ?dict<string, any> {
+        if (target == "query") {
+            return this.inPairs(value, find);
+        }
+        if (target != "body") {
+            return null;
+        }
+        string contentType = ((this.request.header("Content-Type") ?? "") as string).lower();
+        if (contentType.contains("application/x-www-form-urlencoded")) {
+            return this.inPairs(value, find);
+        }
+        if (contentType.contains("multipart/form-data")) {
+            return this.inParts(find);
+        }
+        if (looksJson(contentType, value)) {
+            try {
+                return this.inJson(json.parse(value, {"maxValues": MAX_LOCATED}), "", find);
+            } catch (Error e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    func inPairs(string text, callable find): ?dict<string, any> {
+        list<string> pairs = text.split("&");
+        if (pairs.length() > MAX_LOCATED) {
+            return null;
+        }
+        for (pair in pairs) {
+            int eq = pair.indexOf("=");
+            string rawName = eq >= 0 ? pair.substring(0, eq) : pair;
+            let found = find(rawName) ?? (eq >= 0 ? find(pair.substring(eq + 1, pair.length())) : null);
+            if (found != null) {
+                return this.inField(decodeLayer(rawName.replace("+", " ")), found);
+            }
+        }
+        return null;
+    }
+
+    func inParts(callable find): ?dict<string, any> {
+        for (segment in reqmod.multipartSegments(this.request.toDict()) ?? []) {
+            let found = find(segment["text"]);
+            if (found != null) {
+                string name = segment["name"];
+                return this.inField(name.isEmpty() ? null : name, found);
+            }
+        }
+        return null;
+    }
+
+    func inJson(any value, string dotted, callable find): ?dict<string, any> {
+        if (value instanceof string) {
+            let found = find(value);
+            return found == null ? null : this.inField(dotted.isEmpty() ? null : dotted, found);
+        }
+        if (value instanceof list) {
+            for (item in value as list<any>) {
+                let found = this.inJson(item, dotted, find);
+                if (found != null) {
+                    return found;
+                }
+            }
+        } else if (value instanceof dict) {
+            for (key, item in value as dict<string, any>) {
+                string path = dotted.isEmpty() ? key as string : dotted + "." + (key as string);
+                let inKey = find(key);
+                let found = inKey == null ? this.inJson(item, path, find) : this.inField(path, inKey);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    func inField(?string field, any found): dict<string, any> {
+        let out = (found as dict<string, any>).copy();
+        out["field"] = field;
+        return out;
+    }
+}
+
 /** Combined pattern sets keyed by the rule sets they leave out, built on first use so each value is still scanned in one pass. */
 /** One request's evaluation: each rule reports at most once; the first `block` match stops it. */
 class WafRun {
@@ -1377,6 +1684,7 @@ class WafRun {
     list<dict<string, any>> reports;
     ?dict<string, any> blocked;
     int maxScanValues;
+    ?WafDetails details;
 
     func WafRun(dict<string, any> plan, string defaultAction) {
         this.plan = plan;
@@ -1385,6 +1693,15 @@ class WafRun {
         this.reports = [];
         this.blocked = null;
         this.maxScanValues = 0;
+        this.details = null;
+    }
+
+    /** Adds the field and the text around the match, which only a hook reads. */
+    func detailed(dict<string, any> hit, string value, callable find, ?string field = null): dict<string, any> {
+        if (this.details != null) {
+            (this.details as WafDetails).describe(hit, value, find, field);
+        }
+        return hit;
     }
 
     func on(string rule): bool {
@@ -1398,6 +1715,9 @@ class WafRun {
         }
         this.reported.push(rule);
         hit["action"] = ((this.plan["actions"] as dict<string, any>).get(rule) ?? fallback ?? this.defaultAction) as string;
+        if (this.details != null) {
+            (this.details as WafDetails).complete(hit);
+        }
         if (hit["action"] == "block") {
             this.blocked = hit;
             return true;
@@ -1737,7 +2057,11 @@ class WafScanners {
             return null;
         }
         /* Frozen so the store shares it by reference instead of copying it per request. */
-        let scanner = freeze.deep({"set": re.set(patterns), "ruleNames": names});
+        let scanner = freeze.deep({
+            "set": re.set(patterns),
+            "ruleNames": names,
+            "patterns": patterns,
+        });
         this.built.set(key, scanner);
         return scanner as dict<string, any>;
     }
@@ -1876,10 +2200,12 @@ let WAF_OPTIONS = [
     "logger",
     "maxBodyBytes",
     "maxScanBytes",
+    "mask",
     "maxScanValues",
     "message",
     "metrics",
     "mode",
+    "onBan",
     "onBlock",
     "protocol",
     "routes",
@@ -2050,6 +2376,10 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
     }
     string message = optionString("waf", opts, "message", "forbidden");
     any onBlock = optionCallable("waf", opts, "onBlock");
+    any onBan = optionCallable("waf", opts, "onBan");
+    list<string> maskedNames = optionStrings("waf", opts, "mask").map(
+        func(string v): string { return v.lower(); }
+    );
     any metricsLookup = optionCallable("waf", opts, "metrics");
     let banOpt = wafBanOption(opts, known);
     ?dict<string, any> burstOpt = banOpt == null ? null : (banOpt as dict<string, any>)["burst"] as ?dict<string, any>;
@@ -2079,6 +2409,8 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
         mode
     );
     policy.maxScanValues = maxScanValues;
+    policy.masked = onBlock == null ? null : maskedNames;
+    policy.assignment = secretAssignment(maskedNames);
     if (routeFeed != null) {
         (routeFeed as callable)(func(dict<string, any> entry): void {
             if (entry["mounted"] == true) {
@@ -2129,6 +2461,7 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
             emit(request, ip, reported);
         }
         int burstSeconds = 0;
+        ?dict<string, any> banned = null;
         ?string burstHit = burstOpt == null || banKey.isEmpty() ? null : burstRule(run, burstOpt["rules"] as list<string>);
         if (burstHit != null) {
             burstSeconds = registry.offendBurst(
@@ -2143,12 +2476,21 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
                     logger,
                     "[waf] ban ip=" + logValue(banKey) + " rule=" + logValue(burstHit as string) + " burst=${burstOpt["threshold"]} seconds=${burstSeconds}"
                 );
+                banned = banDetails(
+                    "waf",
+                    burstHit as string,
+                    "burst",
+                    request.path(),
+                    burstOpt["threshold"] as int,
+                    burstSeconds
+                );
             }
         }
         if (run.blocked == null) {
             if (burstSeconds == 0) {
                 return null;
             }
+            notifyBan(onBan, banKey, banned);
             rejection.reject(request, "waf", "ban_started", 403, burstHit as string);
             return wafForbidden(message);
         }
@@ -2171,8 +2513,17 @@ export func wafWithClock(dict<string, any> opts, callable clock): callable {
                     logger,
                     "[waf] ban ip=" + logValue(banKey) + " rule=" + logValue(ruleHit["rule"] as string) + " offences=${(started as dict<string, any>)["hits"]} seconds=${ban["banSeconds"]}"
                 );
+                banned = banDetails(
+                    "waf",
+                    ruleHit["rule"] as string,
+                    "offences",
+                    request.path(),
+                    (started as dict<string, any>)["hits"] as int,
+                    ban["banSeconds"] as int
+                );
             }
         }
+        notifyBan(onBan, banKey, banned);
         rejection.reject(request, "waf", "blocked", 403, ruleHit["rule"] as string);
         return wafForbidden(message);
     };

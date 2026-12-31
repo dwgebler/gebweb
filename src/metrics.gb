@@ -8,6 +8,7 @@ module gebweb.metrics;
  * `gebweb.useOps(app, ...)` bundles it with health/readiness.
  */
 
+import net;
 import store;
 import strbuilder;
 import time;
@@ -55,7 +56,7 @@ export func wrapRouteMetrics(callable adapter, callable configLookup, string met
 }
 
 /** Renders the counters as Prometheus text format (version 0.0.4). */
-export func renderPrometheus(MetricsConfig config): string {
+export func renderPrometheus(MetricsConfig config, ?net.IpSet blocklist = null): string {
     let counters = config.counters;
     let sb = strbuilder.new("# TYPE gebweb_http_requests_total counter\n");
     for (k in sortedKeys(counters)) {
@@ -97,6 +98,12 @@ export func renderPrometheus(MetricsConfig config): string {
     renderClientMetrics(sb, counters);
     renderWafMetrics(sb, counters);
     renderRejectionMetrics(sb, counters);
+    if (blocklist != null) {
+        strbuilder.append(
+            sb,
+            "# TYPE gebweb_connections_dropped_total counter\ngebweb_connections_dropped_total ${(blocklist as net.IpSet).dropped()}\n"
+        );
+    }
     string out = strbuilder.build(sb);
     strbuilder.dispose(sb);
     return out;

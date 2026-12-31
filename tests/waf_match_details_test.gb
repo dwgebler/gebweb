@@ -1,0 +1,279 @@
+/**
+ * @title WAF match details
+ * @summary Each hit names the field that matched and carries the text around
+ * the match, shortened, and hidden for fields whose names suggest a secret.
+ */
+import test;
+import gebweb;
+
+class DetailPages {
+    @Any("/page")
+    func page(): string {
+        return "ok";
+    }
+}
+
+class WafMatchDetailsTest extends test.Test {
+    list<dict<string, any>> hits = [];
+
+    func setUp(): void {
+        this.hits = [];
+    }
+
+    func client(dict<string, any> extra = {}): gebweb.TestClient {
+        dict<string, any> opts = {
+            "mode": "log",
+            "logger": func(string line): void {},
+            "onBlock": func(any request, dict<string, any> hit): void {
+                this.hits.push(hit);
+            },
+        };
+        for (key, value in extra) {
+            opts[key as string] = value;
+        }
+        let app = gebweb.app([DetailPages], {"docs": false});
+        gebweb.before(app, gebweb.waf(opts));
+        return gebweb.TestClient(app);
+    }
+
+    func seen(string rule): string {
+        for (hit in this.hits) {
+            if (hit["rule"] == rule) {
+                return "${hit["field"]}|${hit["match"]}";
+            }
+        }
+        return "no hit";
+    }
+
+    func post(string contentType, string body, dict<string, any> extra = {}): void {
+        this.client(extra).request("POST", "/page", body, {"Content-Type": contentType});
+    }
+
+    func query(string query, dict<string, any> extra = {}): void {
+        this.client(extra).get("/page?" + query);
+    }
+
+    @cases("bodies")
+    @test
+    func namesTheFieldOfABody(string contentType, string body, string expected): void {
+        this.post(contentType, body);
+
+        this.assertEquals(expected, this.seen("xss"));
+    }
+
+    func bodies(): list<list<string>> {
+        string form = "application/x-www-form-urlencoded";
+        string multipart = "--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi <script> x\r\n--b--\r\n";
+        return [
+            [form, "a=1&note=hi+%3Cscript%3E+x", "note|hi <script> x"],
+            [form, "a=1&user%5Bpassword%5D=%3Cscript%3E", "user[password]|******"],
+            ["application/json", "{\"a\":{\"b\":[\"ok\",\"<script>\"]}}", "a.b|<script>"],
+            ["application/json", "{\"a\":{\"<script>\":1}}", "a.<script>|<script>"],
+            [
+                "application/json",
+                "{\"credentials\":{\"value\":\"<script>\"}}",
+                "credentials.value|******",
+            ],
+            ["text/plain", "say <script> now", "null|say <script> now"],
+            ["text/plain", "password=hunter2 <script>", "null|******"],
+            ["application/json", "{\"password\":\"hunter2\", <script>", "null|******"],
+        ];
+    }
+
+    @test
+    func namesTheFieldOfAMultipartBody(): void {
+        string part = "--b\r\nContent-Disposition: form-data; name=\"";
+        string body = part + "password\"\r\n\r\nhunter2\r\n" + part + "note\"\r\n\r\nhi <script> x\r\n--b--\r\n";
+
+        this.post("multipart/form-data; boundary=b", body);
+
+        this.assertTrue(this.seen("xss").startsWith("note|"));
+        this.assertTrue(this.seen("xss").contains("hi <script> x"));
+        this.assertFalse(this.seen("xss").contains("hunter2"));
+    }
+
+    @cases("queries")
+    @test
+    func namesTheQueryParameter(string query, string rule, string expected): void {
+        this.query(query);
+
+        this.assertEquals(expected, this.seen(rule));
+    }
+
+    func queries(): list<list<string>> {
+        return [
+            ["page=2&q=1+OR+1%3D1", "sqli", "q|1 OR 1=1"],
+            ["q=%253Cscript%253E", "xss", "q|<script>"],
+            ["%3Cscript%3E=1", "xss", "<script>|<script>"],
+            ["token=%3Cscript%3E&q=1", "xss", "token|******"],
+            ["a=1&name=x%00y", "nullByte", "name|x%00y"],
+            ["a=1&name=%zz", "invalidEncoding", "name|%zz"],
+            ["token=hunter2&name=%zz", "invalidEncoding", "name|%zz"],
+        ];
+    }
+
+    @test
+    func hidesTextThatRunsAcrossFieldsWhenOneIsSecret(): void {
+        dict<string, any> custom = {"ruleSets": {"pair": ["=x&b=y"]}, "rules": ["pair"]};
+
+        this.query("a=x&b=y", custom);
+        string open = this.seen("pair");
+        this.hits = [];
+        this.query("a=x&b=y&password=hunter2", custom);
+
+        this.assertEquals("null|a=x&b=y", open);
+        this.assertEquals("null|******", this.seen("pair"));
+    }
+
+    @test
+    func limitsTheLengthAndKeepsTheContext(): void {
+        this.query("q=" + "a".repeat(300) + "%3Cscript%3E" + "b".repeat(300));
+        string around = this.seen("xss");
+        this.hits = [];
+        this.query("q=" + "%24(" + "c".repeat(1000) + ")");
+
+        this.assertEquals("q|..." + "a".repeat(40) + "<script>" + "b".repeat(39) + "...", around);
+        this.assertEquals("q|$(".length() + 198 + 3, this.seen("rce").length());
+    }
+
+    @test
+    func cookieAndCredentialHeaderTextIsHidden(): void {
+        let client = this.client({"targets": {"xss": ["cookies", "headers"]}, "rules": ["xss"]});
+
+        client.request("GET", "/page", null, {"Cookie": "theme=<script>"});
+        string cookie = this.seen("xss");
+        this.hits = [];
+        client.request("GET", "/page", null, {"Authorization": "Bearer <script>"});
+        string credential = this.seen("xss");
+        this.hits = [];
+        client.request("GET", "/page", null, {
+            "Referer": "https://a.test/?token=hunter2&q=<script>",
+        });
+        string referer = this.seen("xss");
+        this.hits = [];
+        client.request("GET", "/page", null, {"X-Note": "a <script>"});
+
+        this.assertEquals("theme|******", cookie);
+        this.assertEquals("Authorization|******", credential);
+        this.assertEquals("Referer|******", referer);
+        this.assertEquals("X-Note|a <script>", this.seen("xss"));
+    }
+
+    @test
+    func maskAddsNamesWithoutRegardToCase(): void {
+        dict<string, any> opts = {"mask": ["IBAN"]};
+
+        this.query("iban=%3Cscript%3E", opts);
+        string plain = this.seen("xss");
+        this.hits = [];
+        this.post("application/json", "{\"bank\":{\"Iban\":\"<script>\"}}", opts);
+        string nested = this.seen("xss");
+        this.hits = [];
+        this.query("note=%3Cscript%3E", opts);
+
+        this.assertEquals("iban|******", plain);
+        this.assertEquals("bank.Iban|******", nested);
+        this.assertEquals("note|<script>", this.seen("xss"));
+        this.assertThrows(func(): void {
+            gebweb.waf({"mask": "iban"});
+        }, "mask");
+    }
+
+    @cases("nestedSecrets")
+    @test
+    func hidesASecretInsideAnOrdinaryField(string method, string text, string field): void {
+        let client = this.client({
+            "mask": ["iban"],
+            "targets": {"xss": ["query", "body", "headers"]},
+            "rules": ["xss"],
+        });
+
+        if (method == "query") {
+            client.get("/page?" + text);
+        } else if (method == "form") {
+            client.request("POST", "/page", text, {
+                "Content-Type": "application/x-www-form-urlencoded",
+            });
+        } else {
+            client.request("GET", "/page", null, {"Referer": text});
+        }
+
+        this.assertEquals(field + "|******", this.seen("xss"));
+    }
+
+    func nestedSecrets(): dict<string, any> {
+        return {
+            "address": ["query", "next=/cb%3Ftoken%3Dhunter2%26q%3D%3Cscript%3E", "next"],
+            "json": [
+                "form",
+                "data=%7B%22password%22%3A%22hunter2%22%2C%22n%22%3A%22%3Cscript%3E%22%7D",
+                "data",
+            ],
+            "escaped json": [
+                "form",
+                "data=%7B%5C%22password%5C%22%3A%5C%22hunter2%5C%22%7D%3Cscript%3E",
+                "data",
+            ],
+            "masked name": ["referer", "https://a.test/?iban=DE1234&q=<script>", "Referer"],
+            "encoded name": [
+                "referer",
+                "https://a.test/?user%5Bpassword%5D=hunter2&q=<script>",
+                "Referer",
+            ],
+        };
+    }
+
+    @test
+    func wordsLikeSecretNamesInOrdinaryTextAreShown(): void {
+        this.query("q=my+token+is+%3Cscript%3E", {"mask": ["id"]});
+
+        this.assertEquals("q|my token is <script>", this.seen("xss"));
+    }
+
+    @test
+    func aTargetedFieldIsNamedToo(): void {
+        this.query("q=%3Cscript%3E", {"targets": {"xss": ["query:q"]}});
+
+        this.assertEquals("q|<script>", this.seen("xss"));
+    }
+
+    @test
+    func valueKeepsItsFormerContent(): void {
+        this.query("token=%3Cscript%3E&q=1");
+
+        this.assertEquals("token=<script>&q=1", this.hits[0]["value"]);
+    }
+
+    @test
+    func requestConstraintsHaveNoMatchedText(): void {
+        let client = this.client({"blockedHeaders": ["X-Debug"], "blockUserAgents": ["badbot"]});
+
+        client.request("GET", "/page", null, {"X-Debug": "hunter2", "User-Agent": "badbot/1.0"});
+
+        this.assertEquals("x-debug|", this.seen("blockedHeader"));
+        this.assertEquals("User-Agent|badbot/1.0", this.seen("userAgent"));
+    }
+
+    @test
+    func customChecksCanNameTheField(): void {
+        dict<string, any> checks = {
+            "coupon": func(any request): any {
+                return {"target": "body", "field": "code", "value": "FREE100"};
+            },
+            "pin": func(any request): any {
+                return {"target": "body", "field": "password", "value": "1234"};
+            },
+            "plain": func(any request): any { return "why"; },
+            "broken": func(any request): any {
+                throw RuntimeError("boom");
+            },
+        };
+
+        this.query("a=1", {"customChecks": checks, "rules": ["coupon", "pin", "plain", "broken"]});
+
+        this.assertEquals("code|FREE100", this.seen("coupon"));
+        this.assertEquals("password|******", this.seen("pin"));
+        this.assertEquals("null|why", this.seen("plain"));
+        this.assertEquals("null|", this.seen("broken"));
+    }
+}

@@ -138,9 +138,10 @@ quota checkError
 ```
 
 **What a check returns.** A match is a string (the hit's `value`) or a dict with
-optional `target` and `value` keys, reported under the check's name. A string
+optional `target`, `field` and `value` keys, reported under the check's name. A string
 result is reported with target `custom`, as is a dict without a `target`. Values
-are truncated to 200 characters.
+are truncated to 200 characters. The hit's `match` is the value too, and is
+[hidden](27a-waf.md#trial-rules-and-collect-diagnostics) when `field` names a secret.
 
 **When checks run.** After the built-in checks and signatures, in declaration
 order. A match that blocks the request stops there, so later checks do not run;

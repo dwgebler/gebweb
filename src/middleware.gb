@@ -46,7 +46,6 @@ import http;
 import json;
 import log;
 import net;
-import re;
 import secrets;
 import store;
 import time;
@@ -264,12 +263,15 @@ export func securityHeaders(dict<string, any> opts): callable {
     };
 }
 
+/** The id requestContext gave a request, also when read from the caller's copy of it, else the one it would give. */
+export func requestIdOf(dict<string, any> request): string {
+    let holder = (request["_requestIdHolder"] ?? {}) as dict<string, any>;
+    return (request["_requestId"] ?? holder["id"] ?? inboundRequestId(reqmod.Request(request).header("X-Request-Id"))) as string;
+}
+
 /** An inbound id of 1-128 letters, digits, '.', '_' or '-', else a fresh one. */
 func inboundRequestId(any inbound): string {
-    if (inbound instanceof string && re.test("^[A-Za-z0-9._-]{1,128}$", inbound as string)) {
-        return inbound as string;
-    }
-    return secrets.randomHex(16);
+    return reqmod.isRequestId(inbound) ? inbound as string : secrets.randomHex(16);
 }
 
 /**
@@ -290,7 +292,11 @@ export func requestId(): callable {
  */
 export func requestContext(): callable {
     return func(any request): any {
-        request["_requestId"] = inboundRequestId(request.header("X-Request-Id"));
+        string id = inboundRequestId(request.header("X-Request-Id"));
+        request["_requestId"] = id;
+        if (request.contains("_requestIdHolder")) {
+            (request["_requestIdHolder"] as dict<string, any>)["id"] = id;
+        }
         return null;
     };
 }
@@ -612,7 +618,8 @@ export func sweepStaleBuckets(store.Store buckets, int now, int staleAfterMs): v
  *    with a custom keyFn, other entries are matched as exact keys.
  *  - "message" (string): the 403 detail text.
  *  - "logger" (callable): receives one line when a ban starts; none by default.
- *  - "onBan" (callable): called with the key string when a ban is applied.
+ *  - "onBan" (callable): called with the key when a ban starts, and with a
+ *    dict of path, count and seconds when it takes a second parameter.
  *  - "keyFn" (callable): receives the request, returns the identity key to ban
  *    on; default is the client IP. An empty key is never banned.
  *  - "blocklist" (net.IpSet): banned IPs are added for the ban duration, for
@@ -735,9 +742,18 @@ export func abuseGuardWithClock(dict<string, any> opts, callable clock): callabl
                     "[abuseGuard] ban ip=" + wafmod.logValue(key) + " path=" + wafmod.logValue(request.path()) + " probes=${(started as dict<string, any>)["hits"]} seconds=${banSeconds}"
                 );
             }
-            if (onBan != null) {
-                async.call(onBan as callable, key);
-            }
+            wafmod.notifyBan(
+                onBan,
+                key,
+                wafmod.banDetails(
+                    "abuseGuard",
+                    "probe",
+                    "offences",
+                    request.path(),
+                    (started as dict<string, any>)["hits"] as int,
+                    banSeconds
+                )
+            );
             rejection.reject(request, "abuseGuard", "ban_started", 403);
             return abuseForbidden(message);
         }

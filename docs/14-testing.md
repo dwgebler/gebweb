@@ -128,6 +128,7 @@ Use `request` for headers on GET or for a DELETE body.
 | Option | Type | Default | Effect |
 |--------|------|---------|--------|
 | `clientIp` | `string` | `127.0.0.1` | Request address, also used to construct `remoteAddr`. |
+| `viaTrustedProxy` | `bool` | `false` | Send requests as a trusted proxy would, so the headers in `server.trustedHeaders` are kept; see [Trusted headers](37-deployment.md#trusted-headers). |
 | `transaction` | `bool` | `false` | Run requests in a test transaction; see the reference below. |
 | `validateSchemas` | `bool` | `false` | Check every response against the OpenAPI contract; see [Contract tests](#contract-tests-against-openapi). |
 

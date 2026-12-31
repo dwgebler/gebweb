@@ -139,6 +139,20 @@ export type Wizard = wizardmod.Wizard;
 /** Where unfinished wizards are kept; implement it to keep them somewhere other than the session. */
 export type WizardStore = wizardmod.WizardStore;
 
+/**
+ * Sets the page for a request whose handler threw an unexpected error,
+ * outside the dev environment:
+ *
+ *     gebweb.useErrorPage(app, func(gebweb.Request request, Error error): any {
+ *         return gebweb.htmlView(app, request.toDict(), "error.html", {"id": request.requestId()});
+ *     });
+ *
+ * Return null for the plain 500.
+ */
+export func useErrorPage(appmod.GebwebApp app, callable page): appmod.GebwebApp {
+    return appmod.useErrorPage(app, page);
+}
+
 /** Sets where unfinished wizards are kept, and `ttl` and `maxBytes`. */
 export func useWizards(appmod.GebwebApp app, ?wizardmod.WizardStore store = null, dict<string, any> options = {}): appmod.GebwebApp {
     return appmod.useWizards(app, store, options);
@@ -175,6 +189,8 @@ export interface WafMatchHook extends hooksmod.WafMatchHook {}
 export interface ClientKey extends hooksmod.ClientKey {}
 
 export interface BanHook extends hooksmod.BanHook {}
+
+export interface BanDetailHook extends hooksmod.BanDetailHook {}
 
 export interface McpProvider extends mcpserver.McpProvider {}
 
@@ -1881,6 +1897,19 @@ export func enqueue(appmod.GebwebApp app, string name, dict<string, any> payload
         appmod.profileDispatched(app, "job", name, payload, {"id": id});
     }
     return id;
+}
+
+/**
+ * Cancel a waiting job, or ask a running one to stop. Returns false when the
+ * job is unknown or already finished. Inside a request transaction on the
+ * queue's connection the cancellation only happens if the request commits.
+ */
+export func cancelJob(appmod.GebwebApp app, string id): bool {
+    let cfg = appmod.jobs(app);
+    if (cfg == null) {
+        throw errorsmod.InternalServerError("no job queue registered; add a jobs section to config/services.yaml or call gebweb.useJobs(app)");
+    }
+    return jobsmod.cancel(cfg as jobsmod.JobConfig, id, appmod.currentTransaction(app));
 }
 
 /** Enqueue a job inside `tx`, which must be open on the job queue's connection. */

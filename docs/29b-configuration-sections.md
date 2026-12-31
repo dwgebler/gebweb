@@ -287,7 +287,7 @@ The tables below list every feature section, by what it is for.
 | `requestContext` | `useRequestContext(app)` | none; see [Middleware](09a-built-in-middleware.md#configuration) |
 | `etag` | `useEtag(app)` | `minBytes`, `maxBytes`, `weak` |
 | `serverTiming` | `useServerTiming(app)` | none |
-| `server` | read by `gebweb.cli`, `serve` and `listen`; `autoOptions` by the dispatcher | `autoOptions` (see [Routing](02-routing.md#head-and-options)), `trustedProxies`, `maxConcurrent`, `queueSize`, `onOverload`, `maxConnections`, `maxStreams`, `maxBodyValues`, the read, write and WebSocket timeouts, `webSocketAllowedOrigins`; code options override per key; see [Deployment](37-deployment.md#options-and-precedence) |
+| `server` | read by `gebweb.cli`, `serve` and `listen`; `autoOptions` by the dispatcher | `autoOptions` (see [Routing](02-routing.md#head-and-options)), `trustedProxies`, `trustedHeaders`, `maxConcurrent`, `queueSize`, `onOverload`, `maxConnections`, `maxStreams`, `maxBodyValues`, the read, write and WebSocket timeouts, `webSocketAllowedOrigins`; code options override per key; see [Deployment](37-deployment.md#options-and-precedence) |
 
 ### Endpoints
 
@@ -552,7 +552,7 @@ ada
 | `waf` | `checks` | a map of check name to `WafCheck` class | `check(Request request): any` (null passes) |
 | `waf` | `hooks.onBlock` | `WafMatchHook` | `onMatch(Request request, dict<string, any> hit): void` |
 | `waf`, `abuseGuard`, `rateLimit` | `hooks.keyFn` | `ClientKey` | `key(Request request): string` |
-| `abuseGuard` | `hooks.onBan` | `BanHook` | `onBan(string key): void` |
+| `waf`, `abuseGuard` | `hooks.onBan` | `BanDetailHook`, or `BanHook` for the key alone | `onBan(string key, dict<string, any> ban): void`, or `onBan(string key): void` |
 
 ### Hook section keys
 

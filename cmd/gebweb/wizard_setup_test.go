@@ -36,6 +36,14 @@ func TestRunNew_TrustedProxiesWriteTheServerSection(t *testing.T) {
 		if c.want != "" && !strings.Contains(services, c.want) {
 			t.Errorf("%v: services.yaml lacks %q:\n%s", c.args, c.want, services)
 		}
+		var config struct {
+			Server struct {
+				TrustedHeaders []string `yaml:"trustedHeaders"`
+			} `yaml:"server"`
+		}
+		if err := yaml.Unmarshal([]byte(services), &config); err != nil || len(config.Server.TrustedHeaders) != 1 || config.Server.TrustedHeaders[0] != "X-Request-Id" {
+			t.Errorf("%v: server.trustedHeaders %v, %v", c.args, config.Server.TrustedHeaders, err)
+		}
 		if !strings.Contains(readFile(t, "proj/.env.example"), "# GEBWEB_TRUSTED_PROXIES=private\n") {
 			t.Errorf("%v: .env.example does not document GEBWEB_TRUSTED_PROXIES", c.args)
 		}

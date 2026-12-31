@@ -31,6 +31,7 @@ import sys;
 import gebweb.inflight as inflight;
 import crypt;
 import secrets as secretstd;
+import re;
 import reflect;
 import mcp;
 import gebweb.mcpserver as mcpmod;
@@ -150,6 +151,7 @@ class GebwebApp {
     ?cachemod.CacheConfig cache;
     ?any idempotencyStore;
     ?wizardmod.WizardConfig wizards = null;
+    ?callable errorPage = null;
     int maxBodyBytes;
     int maxJsonBytes;
     bool quotedPrintableParts;
@@ -242,6 +244,7 @@ class GebwebApp {
     ?bansmod.BanRegistry banRegistry;
     syncmod.Mutex banLock;
     ?net.IpSet ipBlocklist;
+    ?net.IpSet servedBlocklist;
     dict<string, list<string>> wafRuleSets;
     dict<string, callable> wafChecks;
     set<string> guardsInstalled;
@@ -380,6 +383,7 @@ class GebwebApp {
         this.banRegistry = null;
         this.banLock = syncmod.Mutex();
         this.ipBlocklist = null;
+        this.servedBlocklist = null;
         this.wafRuleSets = {};
         this.wafChecks = {};
         this.guardsInstalled = [] as set<string>;
@@ -2957,7 +2961,7 @@ func mountMetrics(GebwebApp app, dict<string, any> opts): GebwebApp {
         return {
             "status": 200,
             "headers": {"Content-Type": "text/plain; version=0.0.4"},
-            "body": metricsmod.renderPrometheus(cfg),
+            "body": metricsmod.renderPrometheus(cfg, app.servedBlocklist),
         };
     });
     return app;
@@ -3077,6 +3081,16 @@ export func useRequestContext(GebwebApp app): GebwebApp {
     claimFeature(app, "requestContext", {}, true, "useRequestContext");
     before(app, mwmod.requestContext(), featureSlot(app, "requestContext"));
     use(app, mwmod.requestContextHeader(), featureSlot(app, "requestContext"));
+    return app;
+}
+
+/**
+ * Sets the response to a request whose handler threw an unexpected error,
+ * outside the dev environment. `page` takes the request and the error, and
+ * returns a response, or null for the plain 500. The error is logged.
+ */
+export func useErrorPage(GebwebApp app, callable page): GebwebApp {
+    app.errorPage = page;
     return app;
 }
 
@@ -3695,8 +3709,8 @@ func installGuard(GebwebApp app, string guard, dict<string, any> settings): void
 }
 
 const GUARD_HOOKS = {
-    "waf": {"onBlock": "WafMatchHook", "keyFn": "ClientKey"},
-    "abuseGuard": {"onBan": "BanHook", "keyFn": "ClientKey"},
+    "waf": {"onBlock": "WafMatchHook", "onBan": "BanHook or BanDetailHook", "keyFn": "ClientKey"},
+    "abuseGuard": {"onBan": "BanHook or BanDetailHook", "keyFn": "ClientKey"},
 };
 
 /* Hook classes become the factory callables; the app supplies what YAML cannot name. */
@@ -3729,6 +3743,11 @@ func guardOptions(GebwebApp app, string guard, dict<string, any> settings): dict
             let h = instance as hooks.WafMatchHook;
             opts["onBlock"] = func(any request, dict<string, any> hit): any {
                 return async.call(h.onMatch, request as reqmod.Request, hit);
+            };
+        } else if (hook == "onBan" && instance instanceof hooks.BanDetailHook) {
+            let h = instance as hooks.BanDetailHook;
+            opts["onBan"] = func(string key, dict<string, any> ban): any {
+                return async.call(h.onBan, key, ban);
             };
         } else if (hook == "onBan") {
             let h = instance as hooks.BanHook;
@@ -3818,7 +3837,7 @@ func guardHook(GebwebApp app, string where, any value, string iface): any {
     } else if (iface == "ClientKey") {
         ok = value instanceof hooks.ClientKey;
     } else {
-        ok = value instanceof hooks.BanHook;
+        ok = value instanceof hooks.BanHook || value instanceof hooks.BanDetailHook;
     }
     if (!ok) {
         throw ValueError(where + " must be a class name or an instance implementing " + iface);
@@ -6166,7 +6185,7 @@ func hookClass(string where, any name, string iface): any {
     if (cls == null) {
         throw ValueError("gebweb config: " + where + " names unknown class '" + (name as string) + "'; hook classes must be imported by the application");
     }
-    if (!iface.isEmpty() && !implementsInterface(cls, iface)) {
+    if (!iface.isEmpty() && !iface.split(" or ").any(func(string one): bool { return implementsInterface(cls, one); })) {
         throw ValueError("gebweb config: " + where + " names class '" + (name as string) + "', which does not implement " + iface);
     }
     return cls;
@@ -7596,6 +7615,9 @@ func dispatchInScope(GebwebApp app, dict<string, any> request): dict<string, any
     return inRequestScope(app, func(): dict<string, any> {
         ?dict<string, any> ticket = null;
         rejectionmod.begin(request);
+        if (app.errorPage != null) {
+            request["_requestIdHolder"] = {};
+        }
         if (app.auth != null) {
             request["_authentication"] = {};
         }
@@ -7642,6 +7664,10 @@ func dispatchInScope(GebwebApp app, dict<string, any> request): dict<string, any
             });
             if (configmod.isDevEnv()) {
                 return developmentErrorResponse(app, request, error);
+            }
+            let page = app.errorPage == null ? null : errorPageResponse(app, request, error);
+            if (page != null) {
+                return page as dict<string, any>;
             }
             throw error;
         } finally {
@@ -7818,6 +7844,55 @@ func finishCsrf(GebwebApp app, dict<string, any> request, dict<string, any> resp
         rotate = after != identity;
     }
     return csrfmod.rebindAfterSessionChange(cfg, request, response, rotate);
+}
+
+/* Null when the app's error page declines or fails, so the caller rethrows and the server logs the error. */
+func errorPageResponse(GebwebApp app, dict<string, any> request, Error error): ?dict<string, any> {
+    string id = mwmod.requestIdOf(request);
+    dict<string, any> scoped = request.copy();
+    scoped["_requestId"] = id;
+    if (!scoped.contains("_cspNonce")) {
+        scoped["_cspNonce"] = securitymod.mintNonce();
+    }
+    string method = (request["method"] ?? "") as string;
+    string path = (request["path"] ?? "") as string;
+    dict<string, any> fields = {"method": method, "path": path, "requestId": id};
+    dict<string, any> response = {};
+    try {
+        let page = async.call(app.errorPage as callable, reqmod.Request(scoped), error);
+        if (page == null) {
+            return null;
+        }
+        if (!(page instanceof http.Response) && !(page instanceof dict)) {
+            throw TypeError("useErrorPage: the function must return a response or null, got ${typeof(page)}");
+        }
+        response = normalizeDispatchResponse(page).copy();
+        if (((response["status"] ?? 200) as int) < 400) {
+            response["status"] = 500;
+        }
+        dict<string, any> headers = {};
+        for (name, value in (response["headers"] ?? {}) as dict<string, any>) {
+            if ((name as string).lower() != "x-request-id") {
+                headers[name as string] = value;
+            }
+        }
+        headers["X-Request-Id"] = id;
+        response["headers"] = headers;
+        if (app.securityHeaders != null) {
+            response = normalizeDispatchResponse((app.securityHeaders as callable)(scoped, response));
+        }
+    } catch (Error failure) {
+        fields["class"] = reflect.className(failure);
+        fields["error"] = failure.message;
+        logAt(app, "error", "the error page for ${method} ${path} failed: ${failure.message}", fields);
+        return null;
+    }
+    string className = reflect.className(error);
+    fields["class"] = className;
+    fields["error"] = error.message;
+    fields["trace"] = errors.hasStackTrace(error) ? errors.stackTrace(error).toString() : "";
+    logAt(app, "error", "unhandled ${className} on ${method} ${path} (request ${id}): ${error.message}", fields);
+    return response;
 }
 
 /* Exposes internals, so only the dev environment may call it. */
@@ -8049,6 +8124,9 @@ export func serverOpts(GebwebApp app, ?dict<string, any> opts): dict<string, any
     }
     if (!merged.contains("ipBlocklist") && app.ipBlocklist != null) {
         merged["ipBlocklist"] = app.ipBlocklist;
+    }
+    if (merged["ipBlocklist"] instanceof net.IpSet) {
+        app.servedBlocklist = merged["ipBlocklist"] as net.IpSet;
     }
     /* Share the dispatcher (and its application graph) across requests rather than deep-cloning it per request; the framework isolates per-request state via per-request DI. */
     if (!merged.contains("shareHandler")) {
@@ -8285,6 +8363,11 @@ func validateServerSection(GebwebApp app): void {
             net.ipSet([(entry as string).trim()]);
         } catch (ValueError e) {
             throw ValueError("gebweb config: the server section: trustedProxies entry \"" + (entry as string) + "\" is not an IP address, CIDR or private");
+        }
+    }
+    for (entry in (spec.get("trustedHeaders") ?? []) as list<any>) {
+        if (!(entry instanceof string) || !re.test("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$", entry as string) || (entry as string).lower() == "host") {
+            throw ValueError("gebweb config: the server section: trustedHeaders entry \"${entry}\" is not a header name a proxy can set");
         }
     }
     for (entry in (spec.get("webSocketAllowedOrigins") ?? []) as list<any>) {

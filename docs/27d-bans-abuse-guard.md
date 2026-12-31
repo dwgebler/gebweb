@@ -13,6 +13,7 @@ asks for. This page covers both, and how to list, lift and share bans.
 | Ban scanners that look for `/.env` or `/wp-admin` | [The abuse guard](#the-abuse-guard) |
 | Ban clients the WAF keeps blocking | [Bans](#bans) |
 | Ban attackers while the WAF only logs | [Burst bans](#burst-bans) |
+| Run code when a client is banned | [Reacting to a ban](#reacting-to-a-ban) |
 | List bans, lift one, or ban a client by hand | [Manage bans](#manage-bans) |
 | Make a ban count on every server | [Sharing bans between instances](#sharing-bans-between-instances) |
 | Refuse banned clients before they send a request | [Connection-level rejection](#connection-level-rejection) |
@@ -73,8 +74,8 @@ When a ban starts the guard writes one line to its `logger`, such as
 `[abuseGuard] ban ip=203.0.113.9 path=/.env probes=3 seconds=3600`; the section
 and `gebweb.useAbuseGuard` use the app logger at `warn`, and
 `gebweb.abuseGuard(opts)` logs nothing without a `logger`. Probes below the
-threshold are not logged; an `onBan` hook or the `gebweb.ban` event can react
-to bans in code.
+threshold are not logged. To run code when a ban starts, see
+[Reacting to a ban](#reacting-to-a-ban).
 
 ### What counts as a probe
 
@@ -126,7 +127,7 @@ a third-party page that embeds a probe URL, such as
 | `allowIps` | `[]` | Addresses and CIDR ranges never banned. With a custom `keyFn`, other entries match keys exactly. |
 | `keyFn` | client IP | Identity to ban on; IPv6 is banned per /64. An empty key is never banned. |
 | `logger` | none; the app logger in a section or `useAbuseGuard` | `func(string line): void` receiving one line when a ban starts; its errors are ignored. |
-| `onBan` | none | `func(string key): void`, called when a client is banned. |
+| `onBan` | none | `func(string key, dict<string, any> ban): void`, or with only the key, called when a client is banned; see [Reacting to a ban](#reacting-to-a-ban). |
 | `blocklist` | none | A `net.IpSet` that bans are also added to. |
 | `bans` | private | The app: keep bans in its registry, shared with the WAF. |
 | `message` | `"forbidden"` | The 403 `detail`. |
@@ -251,6 +252,49 @@ io.println(client.get("/search?q=ordinary").status);
 `burst` can be the only key in `ban`, or sit beside `threshold` and
 `banSeconds`; when one request would start both bans, the longer one applies.
 
+### Reacting to a ban
+
+Both guards take `onBan`, which is called once when a request starts a ban:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import waf_app;
+
+let app = waf_app.build({
+    "ban": {"threshold": 2, "banSeconds": 900},
+    "onBan": func(string key, dict<string, any> ban): void {
+        io.println("${key} ${ban["rule"]} ${ban["path"]} ${ban["count"]} ${ban["seconds"]}");
+    },
+    "logger": func(string line): void {},
+});
+let client = gebweb.TestClient(app);
+client.get("/search?q=1+OR+1%3D1");
+client.get("/search?q=1+OR+1%3D1");
+```
+
+```text
+127.0.0.1 sqli /search 2 900
+```
+
+| Key of `ban` | Holds |
+|--------------|-------|
+| `guard` | `waf` or `abuseGuard`. |
+| `rule` | The WAF rule of the last match; `probe` for the abuse guard. |
+| `reason` | `offences`, or `burst` for a [burst ban](#burst-bans). |
+| `path` | The path of the request that started the ban. |
+| `count` | The matches or probes that led to it. |
+| `seconds` | How long the ban lasts. |
+
+- A callback with one parameter gets only the key.
+- The callback runs before the response, and an error in it fails the request; the
+  client stays banned.
+- In configuration, `hooks.onBan` names a class that implements
+  `gebweb.BanDetailHook`, or `gebweb.BanHook` for the key alone.
+- A ban added with `gebweb.bans(app).ban` or `gebweb bans ban` does not call it. The
+  `gebweb.ban` [event](#manage-bans) reports those too.
+
 ### Connection-level rejection
 
 A banned client still connects and sends a request before it gets its 403. To
@@ -274,6 +318,9 @@ gebweb.cli(app, {"name": "support", "server": {"ipBlocklist": blocklist}});
 Keys that are not valid IPs/CIDRs cannot enter that blocklist. The server's
 blocklist operates before WAF middleware: a WAF allowlist cannot override an
 address already rejected by the server.
+
+With [metrics](32-health-checks.md#metrics) on, `gebweb_connections_dropped_total`
+counts what the server refused this way.
 
 ## Manage bans
 

@@ -1,0 +1,121 @@
+/**
+ * @title Cancelling background jobs
+ * @summary gebweb.cancelJob cancels waiting jobs, asks running ones to stop,
+ * and joins the request's transaction.
+ */
+import test;
+import async;
+import async.channel as channel;
+import db;
+import gebweb;
+import gebweb.jobs as jobsmod;
+
+class CancelHandler {
+    channel.Channel<bool> started = channel.Channel<bool>(1);
+    int runs = 0;
+
+    @Job("long")
+    func long(gebweb.Job job): void {
+        this.runs = this.runs + 1;
+        this.started.send(true);
+        while (true) {
+            job.throwIfCancelled();
+            async.await(async.sleep(1));
+        }
+    }
+}
+
+@Controller("/jobs")
+class CancelController extends gebweb.Controller {
+    gebweb.GebwebApp owner;
+
+    func CancelController(gebweb.GebwebApp owner) {
+        this.owner = owner;
+    }
+
+    @Post("/{id}/cancel")
+    @Transactional
+    func cancel(string id, @QueryParam int status): gebweb.Response {
+        return this.json({"cancelled": gebweb.cancelJob(this.owner, id)}, status);
+    }
+}
+
+class JobsCancelTest extends test.Test {
+    ?db.Connection opened = null;
+    ?gebweb.GebwebApp built = null;
+    CancelHandler handler = CancelHandler();
+
+    func setup(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        let app = gebweb.app([CancelController], {"docs": false});
+        gebweb.useTransactions(app, conn);
+        gebweb.useJobs(app, conn, {"reclaimAfterMs": 2000});
+        this.handler = CancelHandler();
+        gebweb.registerJobHandlers(app, [this.handler]);
+        this.opened = conn;
+        this.built = app;
+    }
+
+    func teardown(): void {
+        (this.opened as db.Connection).close();
+    }
+
+    func app(): gebweb.GebwebApp {
+        return this.built as gebweb.GebwebApp;
+    }
+
+    func status(string id): string {
+        let row = jobsmod.get(this.app().jobConfig as jobsmod.JobConfig, id) as dict<string, any>;
+        return row["status"] as string;
+    }
+
+    @test
+    func aWaitingJobNeverRuns(): void {
+        string id = gebweb.enqueue(this.app(), "long", {});
+
+        this.assertTrue(gebweb.cancelJob(this.app(), id));
+        gebweb.runWorker(this.app(), {"drainOnce": true});
+
+        this.assertEquals("cancelled", this.status(id));
+        this.assertEquals(0, this.handler.runs);
+        this.assertFalse(gebweb.cancelJob(this.app(), id));
+        this.assertFalse(gebweb.cancelJob(this.app(), "missing"));
+    }
+
+    @test
+    func aRunningJobIsAskedToStop(): void {
+        string id = gebweb.enqueue(this.app(), "long", {});
+        let app = this.app();
+        let worker = async.run(func(): void {
+            gebweb.runWorker(app, {"drainOnce": true});
+        });
+        this.handler.started.recv();
+
+        this.assertTrue(gebweb.cancelJob(app, id));
+        async.await(worker);
+
+        this.assertEquals("cancelled", this.status(id));
+        this.assertEquals(1, this.handler.runs);
+    }
+
+    @test
+    func itFollowsTheRequestTransaction(): void {
+        string id = gebweb.enqueue(this.app(), "long", {});
+        let client = gebweb.TestClient(this.app());
+
+        let refused = client.post("/jobs/" + id + "/cancel?status=409", {});
+        this.assertEquals(409, refused.status);
+        this.assertEquals("pending", this.status(id));
+
+        let accepted = client.post("/jobs/" + id + "/cancel?status=200", {});
+        this.assertEquals(true, accepted.json()["cancelled"]);
+        this.assertEquals("cancelled", this.status(id));
+    }
+
+    @test
+    func anAppWithoutAQueueSaysSo(): void {
+        this.assertThrows(func(): void {
+            gebweb.cancelJob(gebweb.app([], {"docs": false}), "1");
+        }, "no job queue registered");
+    }
+}

@@ -183,7 +183,9 @@ headers.
 
 `gebweb.requestId()` echoes an incoming `X-Request-ID`, or generates one, on
 every response. An incoming id is used only if it is 1 to 128 letters, digits, `.`,
-`_` or `-`; any other value is replaced with a generated one.
+`_` or `-`; any other value is replaced with a generated one. To accept ids only
+from your proxy, list `X-Request-Id` in the
+[trusted headers](37-deployment.md#trusted-headers), as new projects do.
 
 A `requestContext` section goes further: the id is also available to handlers
 and attached to their log entries:
@@ -468,7 +470,8 @@ server options name one.
 The server also checks each request on a kept-alive connection, so a client
 banned mid-connection is cut off at its next request. Behind a load balancer,
 list it in `trustedProxies` so the forwarded client address is checked. Bans
-leave the set after `banSeconds`.
+leave the set after `banSeconds`. The `gebweb_connections_dropped_total`
+[metric](32-health-checks.md#metrics) counts what was dropped.
 
 ## Reference
 

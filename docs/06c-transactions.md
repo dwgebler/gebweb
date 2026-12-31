@@ -197,7 +197,9 @@ transaction when the job queue uses the same connection, so the job exists
 only if the request commits. A job enqueued by a rolled-back request is never
 run. Outbound webhooks and queued mail, which are enqueued the same way, join
 too. `gebweb.enqueueIn(app, tx, name, payload)` enqueues in a transaction you
-pass explicitly; it must belong to the job queue's connection.
+pass explicitly; it must belong to the job queue's connection. `gebweb.cancelJob`
+joins the request's transaction in the same way, so a rolled-back request cancels
+nothing.
 
 A job queue on a different connection keeps its own transactions, so its jobs
 are enqueued even when the request later rolls back.

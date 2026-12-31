@@ -252,6 +252,11 @@ views:
 staticAssets:
   dir: build/assets
 
+server:
+  ## Headers only a trusted proxy may set; they are removed from other requests.
+  trustedHeaders:
+    - "X-Request-Id"
+
 ## Request guards (standard profile); see the WAF chapter of the manual.
 abuseGuard: {}
 rateLimit:

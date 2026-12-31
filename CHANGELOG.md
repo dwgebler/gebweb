@@ -1,5 +1,40 @@
 # Gebweb changelog
 
+## 1.21.0
+
+Requires Geblang 1.58.0 or later.
+
+### Added
+
+- The WAF tells `onBlock` and `gebweb.WafMatchHook` which `field` matched and, in
+  `match`, the text around the match. The text of cookies and of fields with names
+  such as `password` or `token` is hidden, and `mask` adds names. See
+  [the hit](docs/27a-waf.md#trial-rules-and-collect-diagnostics).
+- `onBan` for the WAF, as an option and as `hooks.onBan` in the `waf` section. On
+  both the WAF and the abuse guard it can take a second parameter with the rule,
+  the reason, the path, the count and the ban's length. A `gebweb.BanDetailHook`
+  class does the same. Callbacks that take only the key work as before. See
+  [Reacting to a ban](docs/27d-bans-abuse-guard.md#reacting-to-a-ban).
+- `gebweb.cancelJob(app, id)` cancels a job that is waiting, and asks a running one to
+  stop. In a request transaction it only takes effect if the request commits. See
+  [Cancelling a job](docs/18-background-jobs.md#cancelling-a-job).
+- `gebweb.useErrorPage(app, page)` replaces the plain "Internal Server Error" for a
+  handler that threw an unexpected error. The function gets the request, with its id,
+  and the error. See [A page for unexpected errors](docs/04-responses.md#a-page-for-unexpected-errors).
+- `trustedHeaders` in the `server` section lists headers that only a trusted proxy may
+  set, such as `X-Forwarded-User` or `X-Request-Id`. They are removed from any other
+  request. `request.viaTrustedProxy()` and the `TestClient` option of the same name go
+  with it, and `gebweb new` lists `X-Request-Id`. See
+  [Trusted headers](docs/37-deployment.md#trusted-headers).
+- The `gebweb_connections_dropped_total` metric counts the connections and requests
+  the server refused because of a connection blocklist.
+
+### Changed
+
+- `request.requestId()` returns `""` for an `X-Request-Id` header with characters other
+  than letters, digits, `.`, `_` and `-`, or longer than 128, when no `requestContext`
+  has given the request an id. It used to return the header as sent.
+
 ## 1.20.0
 
 Requires Geblang 1.57.0 or later.

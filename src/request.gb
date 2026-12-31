@@ -23,6 +23,11 @@ import gebweb.types as types;
 import re;
 import web;
 
+/** Whether an inbound request id is 1-128 letters, digits, '.', '_' or '-'. */
+export func isRequestId(any id): bool {
+    return id instanceof string && re.test("^[A-Za-z0-9._-]{1,128}$", id as string);
+}
+
 export class Request {
     dict<string, any> data;
 
@@ -107,13 +112,18 @@ export class Request {
         return this.data["_clientCert"] as dict<string, any>;
     }
 
-    /* The request's correlation id (gebweb.useRequestContext), or the
-     * inbound X-Request-Id header, or "". */
+    /** True when the connection came from an address in the server's `trustedProxies`; the server decides, so a client cannot fake it. */
+    func viaTrustedProxy(): bool {
+        return this.data["viaTrustedProxy"] == true;
+    }
+
+    /** The request's correlation id (gebweb.useRequestContext), or a well-formed inbound X-Request-Id header, or "". */
     func requestId(): string {
         if (this.data.contains("_requestId")) {
             return this.data["_requestId"] as string;
         }
-        return (this.header("X-Request-Id") ?? "") as string;
+        let inbound = this.header("X-Request-Id");
+        return isRequestId(inbound) ? inbound as string : "";
     }
 
     /* Case-insensitive header lookup; returns the first value or null. */

@@ -365,6 +365,70 @@ internal state stay on the server. The type, title and status are unchanged.
 In the dev environment the detail is sent as written. Responses for 4xx
 `HttpException`s are the same in every environment.
 
+### A page for unexpected errors
+
+A handler that throws anything other than an `HttpException` gets the plain text
+`Internal Server Error` outside the dev environment. `gebweb.useErrorPage` sets
+what is sent instead:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import http;
+import io;
+import sys;
+
+@Controller("/orders")
+class OrderController {
+    @Get("/{id}")
+    func show(int id): dict<string, any> {
+        throw RuntimeError("database password rejected");
+    }
+}
+
+func errorPage(gebweb.Request request, Error error): any {
+    if ((request.header("Accept") ?? "").contains("text/html")) {
+        return gebweb.html(
+            "<h1>Something went wrong</h1><p>Quote ${request.requestId()} when you contact us.</p>"
+        );
+    }
+    return http.jsonResponse({"error": "unexpected", "requestId": request.requestId()}, 500);
+}
+
+sys.setenv("GEBWEB_ENV", "prod");
+let app = gebweb.app();
+gebweb.useErrorPage(app, errorPage);
+let client = gebweb.TestClient(app);
+let page = client.request("GET", "/orders/7", null, {
+    "Accept": "text/html",
+    "X-Request-Id": "trace-abc",
+});
+io.println("${page.status} ${page.text()}");
+let data = client.request("GET", "/orders/7", null, {"X-Request-Id": "trace-abc"});
+io.println("${data.status} ${data.text()}");
+```
+
+Output:
+
+```text
+500 <h1>Something went wrong</h1><p>Quote trace-abc when you contact us.</p>
+500 {"error":"unexpected","requestId":"trace-abc"}
+```
+
+- `request.requestId()` always has a value here. It is the id that
+  [`requestContext`](09a-built-in-middleware.md#request-ids-and-correlation) gave
+  the request, or a new one. It is sent as `X-Request-Id`, and logged with the
+  error's class, message and stack trace.
+- `gebweb.htmlView(app, request.toDict(), "error.html", {...})` renders a template.
+- A response with a status below 400 is sent as `500`.
+- Return `null` to send the plain `500`. It is also sent when the function itself
+  throws, and both errors are logged.
+- The function does not run in the dev environment, which has its own error page,
+  or for an `HttpException`.
+- The [security headers](27-security-overview.md) are added, but other response
+  middleware does not run, and changes to the session or cookies are not sent.
+- `error.message` can hold internal details, so do not put it on the page.
+
 ## HTML
 
 `this.html(body, status, headers)` and `gebweb.html(body, status, headers)` send

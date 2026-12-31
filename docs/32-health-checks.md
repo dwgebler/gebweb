@@ -331,6 +331,7 @@ true
 | `gebweb_http_request_duration_milliseconds_sum` / `_count` | Adapter duration totals/counts per method and route. |
 | `gebweb_http_requests_in_flight` | Controller adapters currently executing. |
 | `gebweb_rejections_total{source,code}` | Refused requests by [source and code](09-middleware.md#finding-out-why-a-request-was-refused), one per request; absent until the first. After 200 different pairs, new ones count as `other`. |
+| `gebweb_connections_dropped_total` | Connections and requests the server dropped because of its [connection blocklist](09a-built-in-middleware.md#connection-blocklist); absent when it has none. |
 
 These counters belong to one app instance/process and reset with it. They are
 not a count of every incoming connection/request: unknown routes, static

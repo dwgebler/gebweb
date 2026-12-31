@@ -627,7 +627,11 @@ func servicesContent(opts newOptions) string {
 		for _, p := range opts.proxies {
 			fmt.Fprintf(&b, "    - %q\n", p)
 		}
+	} else {
+		b.WriteString("\nserver:\n")
 	}
+	b.WriteString("  ## Headers only a trusted proxy may set; they are removed from other requests.\n")
+	b.WriteString("  trustedHeaders:\n    - \"X-Request-Id\"\n")
 	b.WriteString(guardSections(opts.security, opts.services.on("redis")))
 	b.WriteString(serviceSections(opts))
 	b.WriteString(commentedExamples(opts))

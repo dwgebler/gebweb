@@ -17,6 +17,18 @@ class Who {
     }
 }
 
+class Proxied {
+    @Get("/user")
+    func user(gebweb.Request request): http.Response {
+        return http.response("${request.viaTrustedProxy()} ${request.header("X-Forwarded-User")}");
+    }
+
+    @Get("/id")
+    func id(gebweb.Request request): http.Response {
+        return http.response(request.requestId());
+    }
+}
+
 class Greeter {
     @Get("/greet")
     @WebSocket
@@ -38,7 +50,7 @@ class ServerSectionTest extends test.Test {
 
     func configured(string yaml): gebweb.GebwebApp {
         io.writeText(this.dir + "/services.yaml", yaml);
-        let app = gebweb.app([Who, Greeter], {"docs": false});
+        let app = gebweb.app([Who, Greeter, Proxied], {"docs": false});
         gebweb.loadConfig(app, this.dir + "/services.yaml");
         return app;
     }
@@ -126,6 +138,61 @@ class ServerSectionTest extends test.Test {
         this.assertEquals("refused", other);
     }
 
+    func forwardedUser(http.ServerHandle server): string {
+        return http.request("http://" + http.serverAddr(server) + "/user").withHeader("X-Forwarded-User", "ann").send().text();
+    }
+
+    @test
+    func onlyATrustedProxySetsATrustedHeader(): void {
+        string headers = "  trustedHeaders: [x-forwarded-user]\n";
+        let trusting = gebweb.listen(
+            this.configured("server:\n  trustedProxies: [\"127.0.0.1\"]\n" + headers),
+            "127.0.0.1:0"
+        );
+        defer http.shutdown(trusting, 2000);
+        let direct = gebweb.listen(this.configured("server:\n" + headers), "127.0.0.1:0");
+        defer http.shutdown(direct, 2000);
+
+        this.assertEquals("true ann", this.forwardedUser(trusting));
+        this.assertEquals("false null", this.forwardedUser(direct));
+    }
+
+    @test
+    func theTestClientFollowsTheTrustedHeaders(): void {
+        let app = this.configured("server:\n  trustedHeaders: [X-Forwarded-User]\n");
+        dict<string, any> headers = {"x-forwarded-user": "ann"};
+
+        let direct = gebweb.TestClient(app).request("GET", "/user", null, headers);
+        let proxied = gebweb.TestClient(app, {"viaTrustedProxy": true}).request(
+            "GET",
+            "/user",
+            null,
+            headers
+        );
+
+        this.assertEquals("false null", direct.text());
+        this.assertEquals("true ann", proxied.text());
+        this.assertEquals("ann", headers["x-forwarded-user"]);
+    }
+
+    @test
+    func aTrustedRequestIdIsReplacedForADirectClient(): void {
+        let app = this.configured("requestContext: {}\nserver:\n  trustedHeaders: [X-Request-Id]\n");
+        dict<string, any> headers = {"X-Request-Id": "trace-abc"};
+
+        let direct = gebweb.TestClient(app).request("GET", "/id", null, headers);
+        let proxied = gebweb.TestClient(app, {"viaTrustedProxy": true}).request(
+            "GET",
+            "/id",
+            null,
+            headers
+        );
+
+        this.assertEquals(32, direct.text().length());
+        this.assertEquals(direct.text(), direct.header("X-Request-Id"));
+        this.assertEquals("trace-abc", proxied.text());
+    }
+
     @test
     func invalidValuesFailAtLoad(): void {
         let negative = this.loadError("server:\n  idleTimeoutMs: -1\n");
@@ -143,6 +210,13 @@ class ServerSectionTest extends test.Test {
         this.assertTrue(proxy.contains("trustedProxies entry \"10.0.0.0/33\""));
         this.assertTrue(unknown.contains("port"));
         this.assertEquals("loaded", privateRange);
+        for (bad in ["X User", "", "Host"]) {
+            let message = this.loadError("server:\n  trustedHeaders: [\"" + bad + "\"]\n");
+            this.assertContains(
+                message,
+                "trustedHeaders entry \"" + bad + "\" is not a header name"
+            );
+        }
         for (bad in ["app.example.com", "https://app.example.com/chat", "ftp://files.example.com", "https://user@app.example.com", "42"]) {
             let message = this.loadError("server:\n  webSocketAllowedOrigins: [\"" + bad + "\"]\n");
             this.assertTrue(

@@ -170,7 +170,8 @@ rejectsABlankNote passed
   `cookieJar()`), so browser flows with sessions, CSRF and redirects work.
 - Options: `{"transaction": true}` runs the requests in one transaction that
   `client.rollback()` discards; `{"validateSchemas": true}` checks every
-  response against the app's OpenAPI document; `{"clientIp": ...}`.
+  response against the app's OpenAPI document; `{"clientIp": ...}`;
+  `{"viaTrustedProxy": true}` keeps the headers in `server.trustedHeaders`.
 - Replace collaborators before creating the client: `registerInstance` for a
   class, `di.registerInterfaceInstance(app.container, "mod.Iface", fake)` for
   an interface. Creating the client starts the app.
@@ -200,7 +201,8 @@ Manual: [testing](https://geblang.com/gebweb/docs/testing.html).
 - Flags win over the environment, which wins over `opts`. `server` passes
   `http.listen` options (`maxConcurrent`, `queueSize`, `onOverload`). The
   `server:` section of services.yaml sets the same listener options
-  (`trustedProxies`, timeouts); code options override it per key.
+  (`trustedProxies`, `trustedHeaders`, timeouts); code options override it per
+  key. A header in `trustedHeaders` is removed unless a trusted proxy sent it.
 - On SIGINT/SIGTERM it stops accepting, drains in-flight requests, then runs
   `gebweb.onShutdown` hooks and closes configured resources. Readiness
   reports draining (`gebweb.isDraining(app)`).

@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.57.0 or later with Gebweb 1.20.0.
+Use Geblang 1.58.0 or later with Gebweb 1.21.0.
 
 Most applications with password sign-in need the same account flows. Gebweb's
 auth flows kit supplies them as services over your own user store:

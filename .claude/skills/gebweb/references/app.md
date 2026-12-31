@@ -316,7 +316,7 @@ io.println("${bad.status} ${client.get("/search/books").status}");
 A value that does not convert, a missing required value or a malformed body is
 a 400; a body that fails validation is a 422. `gebweb.Request` offers
 `method()`, `path()`, `host()`, `scheme()`, `isSecure()`, `clientIp()`,
-`header(n)`, `cookie(n)`, `query(n)`, `queryInt(n)`, `queryBool(n)`,
+`viaTrustedProxy()`, `header(n)`, `cookie(n)`, `query(n)`, `queryInt(n)`, `queryBool(n)`,
 `queryAll(n)`, `isJson()`, `text()` and `json()`.
 
 Manual: [parameter-binding](https://geblang.com/gebweb/docs/parameter-binding.html).

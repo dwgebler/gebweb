@@ -504,6 +504,7 @@ are checked when the file loads.
 | Key | Effect |
 |-----|--------|
 | `trustedProxies` | Addresses, CIDRs or `private`; see [Trusted proxies](#trusted-proxies). |
+| `trustedHeaders` | Headers only a trusted proxy may set; see [Trusted headers](#trusted-headers). |
 | `maxConcurrent`, `queueSize` | Requests handled at once, and requests waiting. |
 | `onOverload` | What happens when both are full: `reject`, `wait` or `drop`. |
 | `maxConnections` | Open TCP connections. A client over the cap waits to be accepted until one closes. |
@@ -526,7 +527,35 @@ address. Set the trusted proxies in the `server` section, or with
 `--trusted-proxies` or `GEBWEB_TRUSTED_PROXIES`, which replace
 `server.trustedProxies`. Only then does `request.clientIp()`, and so the rate
 limiter, audit logs and anything keyed on the client, see the real client address
-instead of the proxy's.
+instead of the proxy's. `request.viaTrustedProxy()` tells whether a request came
+from one of these addresses.
+
+### Trusted headers
+
+A proxy can add headers of its own, such as the signed-in user, a country code or
+a request id. A client can send the same headers, so list the ones that only your
+proxy may set:
+
+<!-- doctest:skip configuration fragment -->
+```yaml
+server:
+  trustedProxies: ["10.0.0.0/8"]
+  trustedHeaders: ["X-Request-Id", "X-Forwarded-User"]
+```
+
+A listed header is removed from every request that did not come through a trusted
+proxy, before middleware and handlers run. `request.header("X-Forwarded-User")` is
+then either what the proxy sent or `null`. Without `trustedProxies`, listed headers
+are always removed.
+
+- **The proxy must replace the header.** Many proxies pass on what the client sent.
+  In nginx, `proxy_set_header X-Request-Id $request_id;` replaces it, and
+  `proxy_set_header X-Forwarded-User "";` removes it.
+- **Request ids.** With `X-Request-Id` listed, a request from anywhere else gets a
+  new id. `gebweb new` lists it. Services that call each other directly must be in
+  `trustedProxies` for their ids to be kept.
+- **Tests.** `TestClient` removes the listed headers of the `server` section too,
+  unless it is made with `{"viaTrustedProxy": true}`.
 
 ## HTTPS modes
 

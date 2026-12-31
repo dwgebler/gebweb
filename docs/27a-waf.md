@@ -491,9 +491,51 @@ When a match starts a ban, one more line records it, such as
 `[waf] ban ip=203.0.113.9 rule=sqli offences=5 seconds=900`; requests refused
 during the ban are not logged.
 
-**The hit** contains `rule`, `target`, `value` and `action`. Signature values
-are truncated to 200 characters, but can still contain credentials or personal
-data, so record only what your diagnostic policy allows.
+**The hit** is a dict:
+
+| Key | Holds |
+|-----|-------|
+| `rule`, `action` | The rule's name, and `block`, `log` or `count`. |
+| `target` | The part of the request, such as `query` or `body`. |
+| `field` | The query parameter, form field, header or cookie, or the path to a JSON value such as `customer.note`. `null` when the match is in no single one, as in a plain text body. |
+| `match` | The matched text with up to 40 characters on each side, at most 200 in all, and `...` where it was cut. Empty for a rule that matches no text, such as `bodySize`. |
+| `value` | The first 200 characters of what was scanned, which can be the whole query string or body. |
+
+This hook records which field matched, and why:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import waf_app;
+
+let app = waf_app.build({
+    "mode": "log",
+    "mask": ["iban"],
+    "onBlock": func(any request, dict<string, any> hit): void {
+        io.println("${hit["rule"]} in ${hit["field"]}: ${hit["match"]}");
+    },
+    "logger": func(string line): void {},
+});
+let client = gebweb.TestClient(app);
+client.get("/search?page=2&q=chairs+%3Cscript%3E");
+client.get("/search?q=chairs&token=%3Cscript%3E");
+client.get("/search?q=chairs&iban=%3Cscript%3E");
+```
+
+```text
+xss in q: chairs <script>
+xss in token: ******
+xss in iban: ******
+```
+
+`match` is `******` for every cookie, and for a field or header whose name
+suggests a secret, such as `password`, `token`, `api_key` or `Authorization`.
+`mask` adds names of your own, in any letter case. It is also hidden when the
+field's text gives such a name a value, as in `next=/callback?token=...`, and, for a
+match in no single field, when the text mentions such a name. `value` is never masked, and
+`match` can still hold personal data, so record only what your diagnostic policy
+allows.
 
 **Hooks:**
 
@@ -562,8 +604,8 @@ true
 
 **Code from YAML.** Options that are code have YAML equivalents: `checks` maps a
 check name to a class implementing `gebweb.WafCheck`, and `hooks` names a class
-for `onBlock` (`gebweb.WafMatchHook`), `keyFn` (`gebweb.ClientKey`) or, for the
-abuse guard, `onBan` (`gebweb.BanHook`). DI builds each class at startup, so its
+for `onBlock` (`gebweb.WafMatchHook`), `keyFn` (`gebweb.ClientKey`) or, for either
+guard, `onBan` (`gebweb.BanDetailHook` or `gebweb.BanHook`). DI builds each class at startup, so its
 constructor can take services.
 
 **Refusing at connection level.** `blocklist: true` bans into the app's
@@ -623,6 +665,8 @@ the `waf` section.
 | `message` | `"forbidden"` | The 403 Problem Details `detail`. |
 | `logger` | Stdout; the app logger in a section or `useWaf` | `func(string line): void` receiving a formatted line for each `block` or `log` match, each check failure and each ban it starts; its errors are ignored. A field holding spaces, quotes, control or non-ASCII characters is quoted with those bytes written as `\xNN`, so a request cannot forge a log line. |
 | `onBlock` | None | `func(any request, dict<string, any> hit): void`, called on every match whatever its action. |
+| `mask` | `[]` | More field, header and cookie names whose text is hidden in a hit's `match`; see [the hit](#trial-rules-and-collect-diagnostics). |
+| `onBan` | None | `func(string key, dict<string, any> ban): void`, or with only the key, called when a match starts a ban; see [Reacting to a ban](27d-bans-abuse-guard.md#reacting-to-a-ban). |
 | `ban` | None | `{"threshold": n, "banSeconds": s, "windowSeconds": w}`: ban after `n` blocked requests within `w` seconds (default 600). `threshold` and `banSeconds` are required unless `burst` is the only key; all three must be positive ints. |
 | `ban.burst` | None | `{"threshold": 20, "windowSeconds": 60, "banSeconds": [900, 3600, 86400], "rules": [...]}`, every key optional: see [Burst bans](27d-bans-abuse-guard.md#burst-bans). |
 | `bans` | Private | The app, to keep bans in its [ban registry](27d-bans-abuse-guard.md#manage-bans) and refuse keys banned by other guards. |
@@ -651,7 +695,7 @@ for part of the application with a scope's `skip`.
 | both | `hooks.keyFn` | A `gebweb.ClientKey` class: `key(Request request): string`. |
 | `waf` | `hooks.onBlock` | A `gebweb.WafMatchHook` class: `onMatch(Request request, dict<string, any> hit): void`. |
 | `waf` | `checks` | Check name to a `gebweb.WafCheck` class: `check(Request request): any`. |
-| `abuseGuard` | `hooks.onBan` | A `gebweb.BanHook` class: `onBan(string key): void`. |
+| both | `hooks.onBan` | A `gebweb.BanDetailHook` class: `onBan(string key, dict<string, any> ban): void`, or a `gebweb.BanHook` class: `onBan(string key): void`. |
 
 `gebweb.waf(opts)` and `gebweb.abuseGuard(opts)` return the middleware for
 `gebweb.before`; the `gebweb.waf` module also exposes `ipInCidr`,

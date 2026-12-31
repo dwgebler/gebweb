@@ -1,0 +1,200 @@
+/**
+ * @title Error page hook
+ * @summary Outside dev, gebweb.useErrorPage answers a request whose handler
+ * threw an unexpected error; a page that declines or fails leaves the plain 500.
+ */
+import test;
+import sys;
+import io;
+import http;
+import log;
+import streams;
+import gebweb;
+
+string seenId = "";
+
+@Controller("/shop")
+class ShopController {
+    @Get("/boom")
+    func boom(gebweb.Request request): string {
+        seenId = request.requestId();
+        throw RuntimeError("secret detail");
+    }
+
+    @Get("/missing")
+    func missing(): string {
+        throw gebweb.notFound("no such item");
+    }
+
+    @Get("/fine")
+    func fine(): string {
+        return "ok";
+    }
+}
+
+class ErrorPageHookTest extends test.Test {
+    ?string savedEnv = null;
+    any logged = null;
+
+    func setUp(): void {
+        this.savedEnv = sys.getenv("GEBWEB_ENV");
+        sys.setenv("GEBWEB_ENV", "prod");
+        this.logged = streams.memory();
+        seenId = "";
+    }
+
+    func tearDown(): void {
+        if (this.savedEnv == null) {
+            sys.unsetenv("GEBWEB_ENV");
+        } else {
+            sys.setenv("GEBWEB_ENV", this.savedEnv as string);
+        }
+    }
+
+    func appWith(callable page): gebweb.GebwebApp {
+        let app = gebweb.app([ShopController()], {"docs": false});
+        gebweb.useLogger(app, log.toStream(this.logged));
+        return gebweb.useErrorPage(app, page);
+    }
+
+    func send(gebweb.GebwebApp app, string path, dict<string, any> headers = {}): dict<string, any> {
+        return gebweb.dispatcher(app)({"method": "GET", "path": path, "query": "", "headers": headers, "body": ""}) as dict<string, any>;
+    }
+
+    func logText(): string {
+        return this.logged.toString() as string;
+    }
+
+    @test
+    func thePageShowsTheIdTheHandlerAndLogHave(): void {
+        let app = this.appWith(func(gebweb.Request request, Error error): any {
+            return gebweb.html("id " + request.requestId());
+        });
+        gebweb.useRequestContext(app);
+
+        let response = this.send(app, "/shop/boom");
+
+        this.assertEquals(500, response["status"]);
+        this.assertEquals(32, seenId.length());
+        this.assertEquals("id " + seenId, response["body"]);
+        this.assertEquals(seenId, response["headers"]["X-Request-Id"]);
+        this.assertContains(
+            this.logText(),
+            "unhandled RuntimeError on GET /shop/boom (request ${seenId}): secret detail"
+        );
+    }
+
+    @test
+    func anIdIsMadeWithoutRequestContext(): void {
+        let app = this.appWith(
+            func(gebweb.Request request, Error error): any {
+                return gebweb.html(request.requestId());
+            }
+        );
+
+        let made = this.send(app, "/shop/boom");
+        let sent = this.send(app, "/shop/boom", {"X-Request-Id": "trace-abc"});
+        let hostile = this.send(app, "/shop/boom", {"X-Request-Id": "<script>"});
+
+        this.assertEquals(32, (made["body"] as string).length());
+        this.assertEquals("trace-abc", sent["body"]);
+        this.assertEquals(32, (hostile["body"] as string).length());
+    }
+
+    @test
+    func theFunctionGetsTheErrorAndMayReturnAResponseObject(): void {
+        let app = this.appWith(func(gebweb.Request request, Error error): any {
+            return http.response("${error instanceof RuntimeError} ${request.path()}", 503).withHeader(
+                "Retry-After",
+                "9"
+            );
+        });
+
+        let response = this.send(app, "/shop/boom");
+
+        this.assertEquals(503, response["status"]);
+        this.assertEquals("true /shop/boom", response["body"]);
+        this.assertEquals("9", response["headers"]["Retry-After"]);
+    }
+
+    @test
+    func aTemplateUsesTheNonceOfThePolicySent(): void {
+        string dir = io.tempDir("gebweb-error-page-*");
+        io.writeText(dir + "/error.html", "<p nonce=\"{{ cspNonce }}\">{{ id }}</p>");
+        gebweb.GebwebApp app = gebweb.app([ShopController()], {"docs": false});
+        gebweb.useLogger(app, log.toStream(this.logged));
+        gebweb.useViews(app, dir);
+        gebweb.useSecurity(app, {"csp": {"scriptSrc": ["'nonce'"]}});
+        gebweb.useErrorPage(app, func(gebweb.Request request, Error error): any {
+            return gebweb.htmlView(
+                app,
+                request.toDict(),
+                "error.html",
+                {"id": request.requestId()},
+                500
+            );
+        });
+
+        let response = this.send(app, "/shop/boom", {"X-Request-Id": "trace-abc"});
+        io.remove(dir + "/error.html");
+        io.remove(dir);
+
+        string body = response["body"] as string;
+        string nonce = body.split("\"")[1];
+        this.assertFalse(nonce.isEmpty());
+        this.assertContains(body, "trace-abc");
+        this.assertContains(
+            response["headers"]["Content-Security-Policy"] as string,
+            "'nonce-${nonce}'"
+        );
+    }
+
+    @test
+    func nullLeavesThePlainError(): void {
+        let app = this.appWith(func(gebweb.Request request, Error error): any { return null; });
+
+        this.assertThrows(func(): void {
+            this.send(app, "/shop/boom");
+        }, "secret detail");
+    }
+
+    @test
+    func aPageThatFailsLeavesThePlainErrorAndIsLogged(): void {
+        for (page in [
+            func(gebweb.Request request, Error error): any {
+                throw ValueError("page broke");
+            },
+            func(gebweb.Request request, Error error): any { return "text"; },
+        ]) {
+            let app = this.appWith(page as callable);
+
+            this.assertThrows(func(): void {
+                this.send(app, "/shop/boom");
+            }, "secret detail");
+        }
+        this.assertContains(this.logText(), "the error page for GET /shop/boom failed: page broke");
+        this.assertContains(this.logText(), "must return a response or null, got string");
+    }
+
+    @test
+    func httpErrorsAndGoodResponsesAreUntouched(): void {
+        let app = this.appWith(
+            func(gebweb.Request request, Error error): any { return gebweb.html("page"); }
+        );
+
+        this.assertEquals(404, this.send(app, "/shop/missing")["status"]);
+        this.assertEquals("\"ok\"", this.send(app, "/shop/fine")["body"]);
+    }
+
+    @test
+    func devKeepsItsOwnPage(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        let app = this.appWith(
+            func(gebweb.Request request, Error error): any { return gebweb.html("page"); }
+        );
+
+        let response = this.send(app, "/shop/boom");
+
+        this.assertContains(response["body"] as string, "secret detail");
+    }
+}

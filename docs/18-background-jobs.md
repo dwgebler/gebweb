@@ -355,6 +355,45 @@ its slot and renews the lease until the handler stops. Long loops should poll
 when hard termination is required. A normal return after a shutdown cancellation
 request can still be recorded as completed.
 
+## Cancelling a job
+
+`gebweb.cancelJob(app, id)` cancels a job by the id `gebweb.enqueue` returned:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import gebweb.jobs as jobsmod;
+import io;
+
+let app = gebweb.app([], {"connections": {"default": "sqlite::memory:"}});
+string id = gebweb.enqueue(app, "report", {"month": "2026-12"});
+
+io.println(gebweb.cancelJob(app, id));
+let row = jobsmod.get(app.jobConfig as jobsmod.JobConfig, id) as dict<string, any>;
+io.println(row["status"]);
+io.println(gebweb.cancelJob(app, id));
+```
+
+```text
+true
+cancelled
+false
+```
+
+A waiting job, including one waiting for a retry, is cancelled at once and never
+runs. A running job is asked to stop: `isCancellationRequested()` returns true in
+its handler within about 10 seconds, or a quarter of `reclaimAfterMs` when that is
+shorter. If the handler throws after that, for example through `throwIfCancelled()`,
+the job ends as `cancelled` and is not retried. If it returns normally, the job is
+`completed`.
+
+It returns false for a job that is unknown or already finished. The id is not
+checked against the signed-in user, so check that the job is theirs before passing
+on an id from a request.
+
+In a [request transaction](06c-transactions.md#background-jobs) on the queue's
+connection, the job is only cancelled if the request commits.
+
 ## Running a worker
 
 Use a module entry that constructs the same app and returns
@@ -642,7 +681,8 @@ gebweb worker --entry welcome_worker dlq purge --all
 ```
 
 Retry resets a failed job for another attempt cycle. Purge deletes terminal
-failed jobs; it is not a cancellation command for pending or running work.
+failed jobs. To stop pending or running work, use
+[`gebweb.cancelJob`](#cancelling-a-job).
 The legacy `gebweb worker dlq` form without a module entry reads `DATABASE_URL`
 directly instead of loading the app, and warns about that mode on stderr.
 
@@ -726,6 +766,7 @@ have been checked.
 | `gebweb.useJobs(app, conn = null, opts = {})` | The `jobs` section in code, on `conn`, `opts.connection` or the default connection. |
 | `gebweb.registerJobHandlers(app, instances)` | Register decorated methods on supplied instances. |
 | `gebweb.enqueue(app, name, payload, opts = {})` | Enqueue work or return an active deduplicated ID. |
+| `gebweb.cancelJob(app, id)` | Cancel a waiting job or ask a running one to stop; false when it is unknown or finished. |
 | `gebweb.runWorker(app, opts = {})` | Run a worker; finite options are useful in tests. |
 | `gebweb.workerCli(app, args)` | Worker/operator command surface; returns an exit code. |
 | `gebweb.Job` | Handler context, attempt number and cancellation access. |
