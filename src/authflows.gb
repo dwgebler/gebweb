@@ -18,6 +18,7 @@ import gebweb.authentication as authentication;
 import gebweb.bans as bansmod;
 import gebweb.csrf as csrfmod;
 import gebweb.forms as formsmod;
+import gebweb.keptcookies as keptcookies;
 import gebweb.mailing as mailingmod;
 import gebweb.request as reqmod;
 import gebweb.transactions as txmod;
@@ -124,6 +125,8 @@ export class AuthFlowMail extends mailingmod.Mailable {
 
 let SESSION_USER = "userId";
 let SESSION_EPOCH = "authEpoch";
+/* Exact in a JSON number of any reader. */
+const MAX_EPOCH = 9007199254740991;
 let SESSION_PENDING = "authFlowsPendingUser";
 let SESSION_PENDING_AT = "authFlowsPendingAt";
 let SESSION_PENDING_REMEMBER = "authFlowsPendingRemember";
@@ -323,40 +326,21 @@ func cookieHeader(string name, string value, int maxAge, dict<string, any> reque
     return header;
 }
 
-/** Appends a Set-Cookie header, keeping any already on the response. */
-export func appendCookie(dict<string, any> response, string header): dict<string, any> {
-    if (!response.contains("headers")) {
-        response["headers"] = {};
-    }
-    let headers = response["headers"] as dict<string, any>;
-    list<string> cookies = [];
-    for (key in headers.keys()) {
-        if ((key as string).lower() == "set-cookie") {
-            let existing = headers[key as string];
-            for (v in existing instanceof list ? existing as list<any> : [existing]) {
-                cookies.push(v as string);
-            }
-            headers.delete(key as string);
-        }
-    }
-    cookies.push(header);
-    headers["Set-Cookie"] = cookies;
-    response["headers"] = headers;
-    return response;
+func withoutEpoch(dict<string, any> data): dict<string, any> {
+    let out = data.copy();
+    out.remove(SESSION_EPOCH);
+    return out;
 }
 
+/* Random, so a session saved with a value that then rolls back never becomes valid. */
 func bumpEpoch(txmod.StoreConnection sql, string userId): void {
-    let bumped = sql.exec(
-        "UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?",
-        userId
-    );
-    if ((bumped["rowsAffected"] as int) == 0) {
-        if (!sql.tryExec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES (?, 1)", userId)) {
-            sql.exec(
-                "UPDATE gebweb_auth_state SET session_epoch = session_epoch + 1 WHERE user_id = ?",
-                userId
-            );
-        }
+    string update = "UPDATE gebweb_auth_state SET session_epoch = ? WHERE user_id = ?";
+    int epoch = secrets.randomInt(1, MAX_EPOCH);
+    if ((sql.exec(update, epoch, userId)["rowsAffected"] as int) > 0) {
+        return;
+    }
+    if (!sql.tryExec("INSERT INTO gebweb_auth_state (user_id, session_epoch) VALUES (?, ?)", userId, epoch)) {
+        sql.exec(update, epoch, userId);
     }
 }
 
@@ -765,6 +749,7 @@ export class AuthFlows {
     func settle(dict<string, any> request, ?any user): bool {
         request.remove(REQUEST_REMEMBERED);
         request.remove(REQUEST_FORGET);
+        this.dropKept(request, user);
         request[REQUEST_SETTLED] = {"user": user};
         request.remove("_authentication");
         request["_user"] = user;
@@ -776,8 +761,50 @@ export class AuthFlows {
         return true;
     }
 
+    /* A later sign-in or sign-out replaces whatever the request issued before it. */
+    func dropKept(dict<string, any> request, ?any user): void {
+        let kept = keptcookies.state(request);
+        this.revokeIssued(request);
+        kept["cookies"] = {};
+        kept.remove("remembered");
+        if (user == null) {
+            kept.remove("signedIn");
+        }
+    }
+
+    /** Revokes the remember-me token this request issued. */
+    func revokeIssued(dict<string, any> request): void {
+        let kept = keptcookies.state(request);
+        let issued = kept["issued"] ?? null;
+        if (issued != null) {
+            this.revokeRememberToken(issued as string);
+            kept.remove("issued");
+        }
+    }
+
+    func rememberTokenStands(string token): bool {
+        let row = this.tokenRow("remember", token);
+        return row != null && (row as dict<string, any>)["validatorMatches"] == true;
+    }
+
+    /** True when `data` is a valid session that gives the browser no more than the sign-in this request came with. */
+    func continuesSignIn(dict<string, any> request, dict<string, any> data): bool {
+        let before = keptcookies.state(request)["signedIn"] ?? null;
+        if (before == null) {
+            return false;
+        }
+        let renewed = withoutEpoch(data);
+        dict<string, any> shared = {};
+        for (name, value in before as dict<string, any>) {
+            if (renewed.contains(name)) {
+                shared[name] = value;
+            }
+        }
+        return appmod.csrfIdentity(renewed) == appmod.csrfIdentity(shared) && this.userFromSession(data) != null;
+    }
+
     func clearRememberCookie(dict<string, any> request, dict<string, any> response): dict<string, any> {
-        return appendCookie(
+        return keptcookies.appendCookie(
             response,
             cookieHeader(this.rememberCookie, "", 0, request, this.app.sessionCookieOptions)
         );
@@ -832,11 +859,13 @@ export class AuthFlows {
             out = this.clearRememberCookie(request, out);
         }
         if (remember) {
-            out = appendCookie(
+            string token = this.issueRememberToken(id);
+            keptcookies.state(request)["issued"] = token;
+            out = keptcookies.appendCookie(
                 out,
                 cookieHeader(
                     this.rememberCookie,
-                    this.issueRememberToken(id),
+                    token,
                     this.rememberTtl,
                     request,
                     this.app.sessionCookieOptions
@@ -1050,7 +1079,11 @@ export class AuthFlows {
             let data = authentication.loadSession(store, request.toDict());
             if (data.contains(SESSION_USER)) {
                 let user = this.userFromSession(data);
-                return user == null ? authentication.AuthResult("rejected") : authentication.AuthResult("authenticated", user);
+                if (user == null) {
+                    return authentication.AuthResult("rejected");
+                }
+                keptcookies.state(request.toDict())["signedIn"] = data;
+                return authentication.AuthResult("authenticated", user);
             }
         }
         let cookie = request.cookie(this.rememberCookie);
@@ -1060,10 +1093,14 @@ export class AuthFlows {
         let remembered = this.consumeRememberToken(cookie as string, request);
         if (remembered == null) {
             request[REQUEST_FORGET] = true;
+            keptcookies.state(request.toDict())["remembered"] = request.toDict();
             return authentication.AuthResult("rejected");
         }
         let r = remembered as dict<string, any>;
         request[REQUEST_REMEMBERED] = r;
+        let kept = keptcookies.state(request.toDict());
+        kept["remembered"] = request.toDict();
+        kept["signedIn"] = {"userId": this.users.idOf(r["user"])};
         return authentication.AuthResult("authenticated", r["user"]);
     }
 
@@ -1079,9 +1116,13 @@ export class AuthFlows {
         return this.app.sessionStore == null ? "geb_sid" : authentication.sessionCookieName(this.app.sessionStore);
     }
 
-    /** Writes the cookies a remember-me sign-in produced: a session and the rotated token. */
+    /** Writes the cookies a remember-me sign-in produced: a session and the rotated token, unless that token was revoked meanwhile. */
     func finishRequest(dict<string, any> request, dict<string, any> response): dict<string, any> {
         let out = response;
+        if (request.contains(REQUEST_REMEMBERED) && !this.rememberTokenStands((request[REQUEST_REMEMBERED] as dict<string, any>)["token"] as string)) {
+            keptcookies.state(request).remove("remembered");
+            return this.clearRememberCookie(request, out);
+        }
         if (request.contains(REQUEST_REMEMBERED)) {
             let r = request[REQUEST_REMEMBERED] as dict<string, any>;
             if (this.app.sessionStore != null) {
@@ -1092,7 +1133,7 @@ export class AuthFlows {
                     false
                 );
             }
-            out = appendCookie(
+            out = keptcookies.appendCookie(
                 out,
                 cookieHeader(
                     this.rememberCookie,
@@ -1105,6 +1146,9 @@ export class AuthFlows {
         } else if (request.contains(REQUEST_FORGET)) {
             out = this.clearRememberCookie(request, out);
         }
+        keptcookies.keep(request, out, this.sessionCookieName());
+        keptcookies.keep(request, out, this.rememberCookie);
+        keptcookies.state(request).remove("remembered");
         return out;
     }
 

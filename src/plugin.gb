@@ -1,5 +1,7 @@
 module gebweb.plugin;
 import async;
+import gebweb.decorators as deco;
+import reflect;
 
 /**
  * PluginContract is the interface a Gebweb plugin honours. Any
@@ -35,6 +37,19 @@ export class AwaitedPlugin implements PluginContract {
     }
 }
 
+/** What the plugin's `section()` returns, or null without one; a member of that name with another shape is the plugin's own. */
+export func declaredSection(PluginContract plugin): ?dict<string, any> {
+    if (!deco.instanceMethodNames(plugin).contains("section")) {
+        return null;
+    }
+    let method = reflect.method(plugin, "section");
+    string returns = (reflect.returnType(method) as string).replace("?", "").replace(" ", "");
+    if (returns != "dict<string,any>" || reflect.parameters(method).length() > 0) {
+        return null;
+    }
+    return async.call(method as callable) as ?dict<string, any>;
+}
+
 /**
  * Plugin is the convenience base class implementing PluginContract.
  * Subclass it and override `install`:
@@ -62,6 +77,17 @@ export class AwaitedPlugin implements PluginContract {
  * Plugins are the standard extension point for sibling Geblang
  * packages: they register middleware, mount routes, configure
  * authenticators, and so on through the existing public app API.
+ *
+ * A plugin with a `section()` method owns a section in
+ * `config/services.yaml`. It returns the section's `name`, and `keys` with
+ * the type of each key (`int`, `bool`, `string`, `list`, `dict`, `any`, or
+ * alternatives joined by `|`):
+ *
+ *     func section(): dict<string, any> {
+ *         return {"name": "my_plugin", "keys": {"key": "string", "days": "int"}};
+ *     }
+ *
+ * Read it with `gebweb.pluginSection(app, "my_plugin")`.
  */
 export class Plugin implements PluginContract {
     string _name;

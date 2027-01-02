@@ -41,6 +41,7 @@ import async;
 import errors;
 import gebweb.decorators as gwdec;
 import gebweb.errors as httperrors;
+import gebweb.transactions as txmod;
 import reflect;
 
 /** Per-app event bus configuration: the subscriber registry
@@ -50,8 +51,11 @@ export class EventConfig {
     dict<string, list<dict<string, any>>> subscribers;
     int nextId;
     bool frozen;
+    /* Mistakes in the decorators of registered handlers, for the startup log and doctor. */
+    list<string> warnings;
 
     func EventConfig() {
+        this.warnings = [];
         this.subscribers = {};
         this.nextId = 0;
         this.frozen = false;
@@ -95,13 +99,24 @@ export func registerSubscribers(EventConfig config, list<any> instances): void {
         for (name in gwdec.instanceMethodNames(instance)) {
             let methodName = name as string;
             let methodRef = reflect.method(instance, methodName);
-            for (eventName in onEventsOf(methodRef)) {
+            let eventNames = onEventsOf(methodRef);
+            if (eventNames.isEmpty()) {
+                continue;
+            }
+            string where = className + "." + methodName;
+            if (txmod.handlerDecision(instance, methodRef, where, config.warnings) == "Transactional") {
+                txmod.warn(
+                    config.warnings,
+                    "@Transactional has no effect on the event handler " + where + ", which runs in the publisher's transaction if there is one; remove it, or add @NoTransaction to the method when the decorator is on the class"
+                );
+            }
+            for (eventName in eventNames) {
                 addListener(
                     config,
                     eventName,
                     methodRef as callable,
                     0,
-                    className + "." + methodName,
+                    where,
                     instance
                 );
             }

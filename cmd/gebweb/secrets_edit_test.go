@@ -156,7 +156,11 @@ func TestSecretsEdit_Signal_StopsTheEditorAndRemovesTheTempFile(t *testing.T) {
 				t.Fatalf("edit exit: %v", err)
 			}
 			assertPrivateAndRemoved(t, tmp, rec)
-			if err := syscall.Kill(rec.pid, 0); !errors.Is(err, syscall.ESRCH) {
+			editor, err := os.FindProcess(rec.pid)
+			if err == nil {
+				err = editor.Signal(syscall.Signal(0))
+			}
+			if !errors.Is(err, os.ErrProcessDone) {
 				t.Errorf("editor %d still running: %v", rec.pid, err)
 			}
 			if got := legacyGet(t); got != "v1\n" {

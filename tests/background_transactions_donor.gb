@@ -1,0 +1,68 @@
+module background_transactions_donor;
+import async;
+import gebweb;
+
+export class Notes {
+    gebweb.Database database;
+
+    func Notes(gebweb.Database database) {
+        this.database = database;
+    }
+
+    func add(string body): void {
+        this.database.exec("insert into notes (body) values (?)", body);
+    }
+
+    func all(): string {
+        list<string> out = [];
+        for (row in this.database.query("select body from notes order by id").all()) {
+            out.push(row["body"] as string);
+        }
+        return out.join(",");
+    }
+}
+
+export class BaseJobs {
+    Notes notes;
+
+    func BaseJobs(Notes notes) {
+        this.notes = notes;
+    }
+
+    @Job("inherited", retry: {"maxAttempts": 1})
+    @Transactional
+    func inherited(gebweb.Job job): void {
+        this.notes.add("inherited");
+        throw RuntimeError("inherited fails");
+    }
+}
+
+@Transactional
+export class BaseTransactionalJobs {
+    Notes notes;
+
+    func BaseTransactionalJobs(Notes notes) {
+        this.notes = notes;
+    }
+}
+
+@Tag("job.handler")
+export class DiscoveredJobs {
+    gebweb.GebwebApp owner;
+
+    func DiscoveredJobs(gebweb.GebwebApp owner) {
+        this.owner = owner;
+    }
+
+    @Job("discovered-async", retry: {"maxAttempts": 1})
+    @Transactional
+    async func later(gebweb.Job job): void {
+        let notes = Notes(gebweb.database(this.owner));
+        notes.add("async");
+        await async.sleep(0);
+        notes.add("in transaction: ${notes.database.inTransaction()}");
+        if (job.payload["fail"] == true) {
+            throw RuntimeError("async fails");
+        }
+    }
+}

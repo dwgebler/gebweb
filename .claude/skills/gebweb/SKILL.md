@@ -203,7 +203,9 @@ served by `src/main.gb`; see the project layout in
 14. **Background handlers need a tag.** Job, event, scheduled and message
     handler classes are discovered only with `@Tag("job.handler")`,
     `@Tag("event.subscriber")`, `@Tag("scheduled")` or
-    `@Tag("message.handler")` on the class.
+    `@Tag("message.handler")` on the class. Any other tag is read only through
+    `gebweb.taggedServices`, which also needs `@Service`, or by a package that
+    called `gebweb.handlerTag`.
 15. **Close the app in tests**: `gebweb.shutdown(app)` in `tearDown` closes
     configured connections. With `GEBWEB_ENV=test`, `gebweb.app()` reads
     `.env.test` instead of `.env.local`.

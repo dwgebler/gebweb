@@ -117,20 +117,22 @@ export func envOrFile(string name): string {
  * if present. Each file comes from the working directory, else from the
  * built binary's embedded resources. Returns the combined dict.
  * `sources`, when given, receives the file that last set each section.
+ * An unknown section throws, unless `held` is given: then each one is added
+ * to it as `{name, file, value}`, for a plugin to claim.
  */
-export func loadConfigDict(string configPath = "config/services.yaml", ?dict<string, string> sources = null): dict<string, any> {
+export func loadConfigDict(string configPath = "config/services.yaml", ?dict<string, string> sources = null, ?list<dict<string, any>> held = null): dict<string, any> {
     dict<string, string> seen = sources ?? {};
     set<string> loaded = [] as set<string>;
     if (resolveConfigFile(configPath).isEmpty()) {
         throw RuntimeError("gebweb config: " + configPath + " not found in the working directory" + (sys.bundleDir().isEmpty() ? "" : " or the embedded resources"));
     }
-    dict<string, any> merged = loadFile(configPath, loaded, seen);
+    dict<string, any> merged = loadFile(configPath, loaded, seen, held);
     string overlayPath = overlayPathFor(configPath, overlayEnv());
     if (!resolveConfigFile(overlayPath).isEmpty()) {
         /* Overlay is a separate import root: a file legitimately
          * imported by both base and overlay is not a cycle. */
         loaded = [] as set<string>;
-        dict<string, any> overlay = loadFile(overlayPath, loaded, seen);
+        dict<string, any> overlay = loadFile(overlayPath, loaded, seen, held);
         merged = mergeDicts(merged, overlay);
     }
     return merged;
@@ -175,7 +177,36 @@ func overlayPathFor(string baseFile, string env): string {
     return natpath.join(dir, stem + "_" + env + ext);
 }
 
-func loadFile(string logicalPath, set<string> loaded, dict<string, string> sources): dict<string, any> {
+/** Every section Gebweb itself reads. */
+export func sectionNames(): list<string> {
+    list<string> names = [
+        "imports",
+        "parameters",
+        "services",
+        "bindings",
+        "httpClients",
+        "database",
+        "redis",
+        "messaging",
+        "securitySchemes",
+    ];
+    return names.concat(featureSectionSchemas().keys());
+}
+
+/** The error for a section nothing reads; `pluginSections` are known too. */
+export func unknownSection(string name, string filePath, list<string> pluginSections = []): Error {
+    let sections = sectionNames().concat(pluginSections);
+    return ValueError("gebweb config: unknown section '"
+        + name
+        + "' in "
+        + filePath
+        + suggestion(name, sections)
+        + "; use parameters for application-specific values (known: "
+        + sections.join(", ")
+        + ")");
+}
+
+func loadFile(string logicalPath, set<string> loaded, dict<string, string> sources, ?list<dict<string, any>> held): dict<string, any> {
     let abs = natpath.abs(logicalPath);
     if (loaded.contains(abs)) {
         throw RuntimeError("gebweb config: cyclic import detected at " + abs);
@@ -195,31 +226,14 @@ func loadFile(string logicalPath, set<string> loaded, dict<string, string> sourc
         throw ValueError("gebweb config: ${filePath} must be a mapping of sections at the top level (got ${typeof(document)})");
     }
     dict<string, any> parsed = (document ?? {}) as dict<string, any>;
-    list<string> sections = [
-        "imports",
-        "parameters",
-        "services",
-        "bindings",
-        "httpClients",
-        "database",
-        "redis",
-        "messaging",
-        "securitySchemes",
-    ];
+    let sections = sectionNames();
     let schemas = featureSectionSchemas();
-    for (name in schemas.keys()) {
-        sections.push(name as string);
-    }
     for (key in parsed.keys()) {
         if (!sections.contains(key)) {
-            throw ValueError("gebweb config: unknown section '"
-                + key
-                + "' in "
-                + filePath
-                + suggestion(key as string, sections)
-                + "; use parameters for application-specific values (known: "
-                + sections.join(", ")
-                + ")");
+            if (held == null) {
+                throw unknownSection(key as string, filePath);
+            }
+            held.push({"name": key, "file": filePath, "value": parsed[key]});
         }
         if (schemas.contains(key)) {
             validateFeatureSection(
@@ -276,7 +290,7 @@ func loadFile(string logicalPath, set<string> loaded, dict<string, string> sourc
                 }
                 throw RuntimeError("gebweb config: required import not found: " + importPath);
             }
-            let imported = loadFile(importPath, loaded, sources);
+            let imported = loadFile(importPath, loaded, sources, held);
             result = mergeDicts(result, imported);
         }
     }
@@ -898,7 +912,42 @@ export func featureSectionSchemas(): dict<string, dict<string, string>> {
     };
 }
 
-func validateFeatureSection(string name, any section, dict<string, string> schema, string filePath): void {
+const SECTION_KINDS = ["int", "bool", "string", "list", "dict", "any"];
+
+/** Checks what a plugin's `section()` returned and gives its `name` and `keys`. */
+export func pluginSectionSpec(string plugin, dict<string, any> declared): dict<string, any> {
+    string where = "gebweb plugin '" + plugin + "': section()";
+    for (key in declared.keys()) {
+        if (key != "name" && key != "keys") {
+            throw ValueError(where + " returned the unknown entry '" + key + "' (known: name, keys)");
+        }
+    }
+    let name = declared.get("name");
+    if (!(name instanceof string) || (name as string).trim().isEmpty()) {
+        throw ValueError(where + " needs 'name', the section's name");
+    }
+    let keys = declared.get("keys");
+    if (!(keys instanceof dict)) {
+        throw ValueError(where + " needs 'keys', a mapping of each key to its type");
+    }
+    dict<string, string> schema = {};
+    for (key, kind in keys as dict<string, any>) {
+        if (key == "enabled") {
+            throw ValueError(where + " must not list 'enabled'; every section accepts it");
+        }
+        if (!(kind instanceof string) || !(kind as string).split("|").all(func(string part): bool { return SECTION_KINDS.contains(part); })) {
+            throw ValueError(where + ": the type of '" + key + "' must be " + SECTION_KINDS.join(", ") + ", or several joined by |");
+        }
+        schema[key] = kind as string;
+    }
+    if (sectionNames().contains(name as string)) {
+        throw ValueError(where + ": '" + (name as string) + "' is a section of Gebweb");
+    }
+    return {"name": name, "keys": schema};
+}
+
+/** Checks a section against `schema`; a plugin gives its keys, `tls` included, their own meaning. */
+export func validateFeatureSection(string name, any section, dict<string, string> schema, string filePath, bool isPlugin = false): void {
     if (section == null) {
         return;
     }
@@ -917,7 +966,7 @@ func validateFeatureSection(string name, any section, dict<string, string> schem
         if (!valueHasKind(value, kind)) {
             throw ValueError("gebweb config: key '" + (key as string) + "' in section " + name + " of " + filePath + " must be " + kind.replace("|", " or "));
         }
-        if (key == "tls" && value instanceof dict) {
+        if (key == "tls" && value instanceof dict && !isPlugin) {
             try {
                 clientTlsOptions(value as dict<string, any>);
             } catch (ValueError error) {

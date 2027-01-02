@@ -1,0 +1,286 @@
+/**
+ * @title Handler tags of a package
+ * @summary `gebweb.handlerTag(app, tag, register)` makes discovery build
+ * every class with the tag and give the instances to `register` once,
+ * whether it is called before or after discovery and with the discovery
+ * cache. `gebweb.decoratedMethods` reads the decorators of their methods,
+ * and a tag that nothing reads is reported at startup.
+ */
+import db;
+import gebweb;
+import gebweb.discovery as discovery;
+import handler_tag_donor as donor;
+import io;
+import log;
+import test;
+
+class Ledger {
+    list<string> entries = [];
+}
+
+@Tag("stripe.handler")
+class LedgerPayments extends donor.PaymentBase {
+    Ledger ledger;
+
+    func LedgerPayments(Ledger ledger) {
+        this.ledger = ledger;
+    }
+
+    @gebweb.PaymentEvent("invoice.paid")
+    @PaymentEvent("invoice.voided")
+    func record(): string {
+        this.ledger.entries.push("recorded");
+        return "recorded";
+    }
+
+    func helper(): void {}
+}
+
+@Service("ledger.both")
+@Tag("stripe.handler")
+class ServicePayments {}
+
+@Tag("job.handler")
+class SeenJobs {
+    Ledger ledger;
+
+    func SeenJobs(Ledger ledger) {
+        this.ledger = ledger;
+    }
+
+    @Job("seen")
+    func run(gebweb.Job job): void {
+        this.ledger.entries.push("job");
+    }
+}
+
+class TagWarnings implements log.LogInterface {
+    list<string> levels;
+
+    func TagWarnings(list<string> levels) {
+        this.levels = levels;
+    }
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        if (message.contains("nothing reads the tag")) {
+            this.levels.push(level);
+        }
+    }
+}
+
+class HandlerTagTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-handler-tag-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func build(): gebweb.GebwebApp {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useJobs(app, db.connect("sqlite", ":memory:"), {"pollIntervalMs": 1});
+        return app;
+    }
+
+    func names(list<any> instances): string {
+        list<string> out = [];
+        for (instance in instances) {
+            out.push((typeof(instance) as string).split(".").last());
+        }
+        return out.sorted().join(",");
+    }
+
+    @test
+    func discoveryBuildsEveryTaggedClassOnce(): void {
+        let app = this.build();
+        list<any> received = [];
+        int calls = 0;
+        gebweb.handlerTag(app, "stripe.handler", func(list<any> instances): void {
+            calls += 1;
+            for (one in instances) {
+                received.push(one);
+            }
+        });
+        this.assertEquals(0, calls);
+
+        gebweb.TestClient(app);
+        gebweb.TestClient(app);
+
+        this.assertEquals(1, calls);
+        this.assertEquals("DonorPayments,LedgerPayments,ServicePayments", this.names(received));
+        let payments = received.filter(func(any one): bool { return one instanceof LedgerPayments; })[0];
+        this.assertTrue((payments as LedgerPayments).ledger is gebweb.resolve(app, Ledger));
+        this.assertTrue(
+            received.any(func(any one): bool { return one is gebweb.service(app, "ledger.both"); })
+        );
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aTagRegisteredAfterDiscoveryGetsItsClassesAtOnce(): void {
+        let app = this.build();
+        gebweb.discover(app);
+        list<string> received = [];
+
+        gebweb.handlerTag(app, "stripe.handler", func(list<any> instances): void {
+            received.push(this.names(instances));
+        });
+        gebweb.TestClient(app);
+
+        this.assertEquals(["DonorPayments,LedgerPayments,ServicePayments"], received);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func theDiscoveryCacheKeepsTheTaggedClasses(): void {
+        string cache = this.dir + "/discovery.json";
+        list<string> received = [];
+
+        for (round in ["scan", "cached", "cached, late"]) {
+            let app = this.build();
+            if (round == "cached, late") {
+                gebweb.discoverCached(app, cache);
+            }
+            gebweb.handlerTag(app, "stripe.handler", func(list<any> instances): void {
+                received.push(this.names(instances));
+            });
+            gebweb.discoverCached(app, cache);
+            gebweb.shutdown(app);
+        }
+
+        string all = "DonorPayments,LedgerPayments,ServicePayments";
+        this.assertEquals([all, all, all], received);
+    }
+
+    @test
+    func handlersArriveBeforeTheFirstJobInAWorker(): void {
+        let app = this.build();
+        let ledger = gebweb.resolve(app, Ledger) as Ledger;
+        gebweb.handlerTag(app, "stripe.handler", async func(list<any> instances): void {
+            ledger.entries.push("handlers");
+        });
+        gebweb.enqueue(app, "seen", {});
+
+        gebweb.runWorker(app, {"drainOnce": true});
+
+        this.assertEquals(["handlers", "job"], ledger.entries);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aTagWithoutClassesGivesAnEmptyList(): void {
+        let app = this.build();
+        list<int> sizes = [];
+
+        gebweb.handlerTag(app, "no.such.handler", func(list<any> instances): void {
+            sizes.push(instances.length());
+        });
+        gebweb.TestClient(app);
+
+        this.assertEquals([0], sizes);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aTagCanBeRegisteredWhileAnotherIsDelivered(): void {
+        let app = this.build();
+        list<string> received = [];
+        gebweb.handlerTag(app, "no.such.handler", func(list<any> instances): void {
+            gebweb.handlerTag(app, "stripe.handler", func(list<any> found): void {
+                received.push(this.names(found));
+            });
+        });
+
+        gebweb.discover(app);
+
+        this.assertEquals(["DonorPayments,LedgerPayments,ServicePayments"], received);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func gebwebsOwnTagsAndRepeatedOrEmptyTagsAreRefused(): void {
+        let app = this.build();
+        let ignore = func(list<any> instances): void {};
+        gebweb.handlerTag(app, "stripe.handler", ignore);
+
+        for (tag in ["event.subscriber", "job.handler", "message.handler", "scheduled"]) {
+            this.assertThrows(
+                func(): void {
+                    gebweb.handlerTag(app, tag, ignore);
+                },
+                "gebweb.handlerTag: the tag '" + tag + "' belongs to Gebweb"
+            );
+        }
+        this.assertThrows(
+            func(): void {
+                gebweb.handlerTag(app, "stripe.handler", ignore);
+            },
+            "gebweb.handlerTag: the tag 'stripe.handler' is already registered"
+        );
+        this.assertThrows(
+            func(): void {
+                gebweb.handlerTag(app, "", ignore);
+            },
+            "gebweb.handlerTag: the tag must not be empty"
+        );
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func decoratedMethodsListsInheritedQualifiedAndRepeatedUses(): void {
+        let app = this.build();
+        let payments = gebweb.resolve(app, LedgerPayments) as LedgerPayments;
+
+        list<string> uses = [];
+        for (used in gebweb.decoratedMethods(payments, "PaymentEvent")) {
+            uses.push("${used.name} ${used.args[0]} ${(used.method as callable)()}");
+        }
+
+        this.assertEquals(
+            [
+                "paid invoice.paid paid",
+                "record invoice.paid recorded",
+                "record invoice.voided recorded",
+            ],
+            uses.sorted()
+        );
+        this.assertEquals(
+            2,
+            gebweb.decoratedMethods(donor.DonorPayments, "stripe.PaymentEvent")[0].namedArgs["retries"]
+        );
+        this.assertEquals(0, gebweb.decoratedMethods(payments, "Missing").length());
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func onlyATagThatNothingReadsIsReported(): void {
+        let app = this.build();
+        gebweb.handlerTag(app, "stripe.handler", func(list<any> instances): void {});
+        gebweb.discover(app);
+
+        let warnings = discovery.unreadTagWarnings(app);
+
+        this.assertEquals(1, warnings.length());
+        this.assertContains(warnings[0], "@Tag(\"nobody.reads\") on");
+        this.assertContains(warnings[0], "ForgottenHandler has no effect: nothing reads the tag");
+        this.assertContains(warnings[0], "@Service");
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func startingTheAppLogsTheUnreadTagOnce(): void {
+        let app = this.build();
+        list<string> logged = [];
+        gebweb.useLogger(app, log.custom(TagWarnings(logged)));
+        gebweb.handlerTag(app, "stripe.handler", func(list<any> instances): void {});
+
+        gebweb.TestClient(app);
+        gebweb.runWorker(app, {"drainOnce": true});
+
+        this.assertEquals(["warn"], logged);
+        gebweb.shutdown(app);
+    }
+}

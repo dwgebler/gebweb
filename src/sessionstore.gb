@@ -9,8 +9,10 @@ module gebweb.sessionstore;
 import datetime;
 import web.http as http;
 import json;
+import reflect;
 import secrets;
 import web.session as sessmod;
+import gebweb.keptcookies as keptcookies;
 import gebweb.transactions as txmod;
 
 export class TransactionalSessionStore extends sessmod.DatabaseSessionStore {
@@ -73,12 +75,14 @@ export class TransactionalSessionStore extends sessmod.DatabaseSessionStore {
                 );
             }
         });
-        return http.withCookieOptions(
+        let out = http.withCookieOptions(
             response,
             this.cookieName,
             id,
             cookieOptions(options, this.ttl)
         );
+        keptcookies.noteSave(request, out, this.cookieName, data);
+        return out;
     }
 
     func regenerate(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
@@ -98,12 +102,14 @@ export class TransactionalSessionStore extends sessmod.DatabaseSessionStore {
                 expiresAt
             );
         });
-        return http.withCookieOptions(
+        let out = http.withCookieOptions(
             response,
             this.cookieName,
             id,
             cookieOptions(options, this.ttl)
         );
+        keptcookies.keep(request, out, this.cookieName);
+        return out;
     }
 
     func clear(dict<string, any> response, dict<string, any> request): dict<string, any> {
@@ -116,6 +122,61 @@ export class TransactionalSessionStore extends sessmod.DatabaseSessionStore {
         });
         return http.deleteCookie(response, this.cookieName);
     }
+}
+
+/* These record what a request saved, so a failed one can undo its own sign-in. */
+export class NotingRedisSessionStore extends sessmod.RedisSessionStore {
+    func NotingRedisSessionStore(sessmod.RedisSessionStore given) {
+        parent(given.client, given.prefix, given.ttl, given.cookieName);
+    }
+
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        let out = parent.save(response, data, options, request);
+        keptcookies.noteSave(request, out, this.cookieName, data);
+        return out;
+    }
+}
+
+export class NotingFileSessionStore extends sessmod.FileSessionStore {
+    func NotingFileSessionStore(sessmod.FileSessionStore given) {
+        parent(given.directory, given.ttl, given.cookieName);
+    }
+
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        let out = parent.save(response, data, options, request);
+        keptcookies.noteSave(request, out, this.cookieName, data);
+        return out;
+    }
+}
+
+export class NotingMemorySessionStore extends sessmod.MemorySessionStore {
+    func NotingMemorySessionStore(sessmod.MemorySessionStore given) {
+        parent(given.ttl, given.maxSessions, given.cookieName, given.sweepIntervalSeconds);
+        this.records = given.records;
+        this.order = given.order;
+        this.state = given.state;
+    }
+
+    func save(dict<string, any> response, dict<string, any> data, dict<string, any> options, dict<string, any> request = {}): dict<string, any> {
+        let out = parent.save(response, data, options, request);
+        keptcookies.noteSave(request, out, this.cookieName, data);
+        return out;
+    }
+}
+
+/** `store`, or for a built-in store an equal one that records saves. */
+export func noting(any store): any {
+    let kind = reflect.class(store);
+    if (kind == sessmod.RedisSessionStore) {
+        return NotingRedisSessionStore(store as sessmod.RedisSessionStore);
+    }
+    if (kind == sessmod.FileSessionStore) {
+        return NotingFileSessionStore(store as sessmod.FileSessionStore);
+    }
+    if (kind == sessmod.MemorySessionStore) {
+        return NotingMemorySessionStore(store as sessmod.MemorySessionStore);
+    }
+    return store;
 }
 
 func cookieOptions(dict<string, any> options, int ttl): dict<string, any> {

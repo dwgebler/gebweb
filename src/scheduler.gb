@@ -50,6 +50,7 @@ import secrets;
 import jobs as core;
 import gebweb.jobs as jobsmod;
 import gebweb.locks as locksmod;
+import gebweb.transactions as txmod;
 import async.sync as sync;
 
 /** Per-app scheduler configuration: the DB connection (used for
@@ -74,6 +75,10 @@ export class ScheduleConfig {
     callable logSink;
     /* Set by the app to publish a failure as an event. */
     callable notify;
+    /* Set by the app to give the transaction settings of `@Transactional` tasks. */
+    callable transactions;
+    /* Mistakes in the decorators of registered handlers, for the startup log and doctor. */
+    list<string> warnings;
     callable lockLookup;
     ?locksmod.Locks defaultLocks;
 
@@ -82,6 +87,8 @@ export class ScheduleConfig {
         this.defaultLocks = null;
         this.logSink = loggingmod.stderrSink();
         this.notify = func(string name, dict<string, any> payload): void {};
+        this.transactions = func(): any { return null; };
+        this.warnings = [];
         this.conn = conn;
         this.tickIntervalMs = 30000;
         this.leaseSec = 60;
@@ -190,12 +197,22 @@ export func registerTasks(ScheduleConfig config, list<any> instances): void {
                 }
             }
             string id = (named["id"] ?? (className + "." + methodName)) as string;
-            callable run = methodRef as callable;
+            string where = className + "." + methodName;
+            /* Only a queued run is given its job. */
+            callable run = func(any ... job): void {
+                async.call(methodRef);
+                for (queued in job) {
+                    jobsmod.rejectLateWork(queued as jobsmod.Job);
+                }
+            };
+            if (txmod.handlerDecision(instance, methodRef, where, config.warnings) == "Transactional") {
+                run = txmod.wrapHandlerTransaction(run, config.transactions, where);
+            }
             if (named["withoutOverlapping"] ?? false) {
                 run = withoutOverlapping(config, id, named["lockTtl"] ?? 3600, run);
             }
             let task = {
-                "name": className + "." + methodName,
+                "name": where,
                 "cron": parseCron(cronText),
                 "instance": instance,
                 "method": run,
@@ -213,7 +230,7 @@ export func registerTasks(ScheduleConfig config, list<any> instances): void {
                     "task": task["name"],
                     "instance": instance,
                     "method": func(jobsmod.Job job): void {
-                        async.call(dispatch);
+                        async.call(dispatch, job);
                     },
                     "priority": named["priority"] ?? "default",
                     "unique": null,
@@ -257,7 +274,7 @@ func withoutOverlapping(ScheduleConfig config, string id, any lockTtl, callable 
     }
     int ttl = lockTtl as int;
     string key = "scheduler:" + id;
-    return func(): void {
+    return func(any ... job): void {
         let locks = ((config.lockLookup)() ?? config.defaultLocks) as locksmod.Locks;
         let lock = locks.acquire(key, ttl);
         if (lock == null) {
@@ -269,7 +286,7 @@ func withoutOverlapping(ScheduleConfig config, string id, any lockTtl, callable 
             return;
         }
         try {
-            async.call(run);
+            async.call(run, ...job);
         } finally {
             (lock as locksmod.Lock).release();
         }

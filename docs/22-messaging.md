@@ -406,6 +406,12 @@ queue drivers, a failed dispatch is logged and the worker keeps running:
 the worker fails. Make each handler's effects idempotent because a retried
 delivery or a peer failure can repeat work that already succeeded.
 
+`@Transactional` on a handler, or on its class, runs each delivery in a database
+transaction that rolls back when that handler throws. Each handler of a message has
+its own. The transaction does not cover the broker: messages published by the handler
+stay published. See
+[Transactions outside a request](06c-transactions.md#transactions-outside-a-request).
+
 ## Running a module worker
 
 Use a module exporting `main(list<string> args): int` that builds the app and

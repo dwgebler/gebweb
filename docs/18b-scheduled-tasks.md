@@ -222,6 +222,13 @@ the `locks` section when the app has one, and otherwise from a database store
 on the scheduler's connection. The `id` argument, when given, replaces
 `Class.method` in the lock name in both modes.
 
+## Tasks in a transaction
+
+`@Transactional` on a scheduled method, or on its class, runs each run in a database
+transaction that rolls back when the task throws. With `withoutOverlapping`, the lock
+is held until the transaction has ended. See
+[Transactions outside a request](06c-transactions.md#transactions-outside-a-request).
+
 ## Scheduler options
 
 ```yaml

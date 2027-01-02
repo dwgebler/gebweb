@@ -174,7 +174,10 @@ commit or roll back together. Use `@Transactional` with transaction-aware
 transaction, enqueue commits independently. A different queue connection or an
 external broker cannot join it; use an outbox for those boundaries, or
 `enqueueIn` with an explicit transaction on the queue's connection. See
-[Request transactions](06c-transactions.md).
+[Transactions](06c-transactions.md).
+
+Outside a request, `gebweb.transaction(app, work)` gives `enqueue` a transaction
+to join.
 
 <a id="configuration"></a>
 
@@ -279,6 +282,10 @@ Constructor injection keeps required dependencies explicit, as in
 [instance])` registers an already-constructed instance; do not also discover
 that same handler through a job-handler tag.
 
+Add `@Transactional` to run each attempt in a database transaction that rolls back
+when the handler throws; the queue still records the failure and retries. See
+[Jobs, scheduled tasks and message handlers](06c-transactions.md#jobs-scheduled-tasks-and-message-handlers).
+
 ### Unique jobs
 
 A key is scoped to the namespace and job name. While a matching job is pending
@@ -353,7 +360,8 @@ completed
 its slot and renews the lease until the handler stops. Long loops should poll
 `isCancellationRequested()` or call `throwIfCancelled()`. Use a supervised process
 when hard termination is required. A normal return after a shutdown cancellation
-request can still be recorded as completed.
+request can still be recorded as completed. A `@Transactional` handler that ends
+after its `timeoutMs` rolls back.
 
 ## Cancelling a job
 
@@ -767,6 +775,7 @@ have been checked.
 | `gebweb.registerJobHandlers(app, instances)` | Register decorated methods on supplied instances. |
 | `gebweb.enqueue(app, name, payload, opts = {})` | Enqueue work or return an active deduplicated ID. |
 | `gebweb.cancelJob(app, id)` | Cancel a waiting job or ask a running one to stop; false when it is unknown or finished. |
+| `gebweb.hasJobs(app)` | Whether the app has a job queue, from the `jobs` section or `useJobs`. |
 | `gebweb.runWorker(app, opts = {})` | Run a worker; finite options are useful in tests. |
 | `gebweb.workerCli(app, args)` | Worker/operator command surface; returns an exit code. |
 | `gebweb.Job` | Handler context, attempt number and cancellation access. |

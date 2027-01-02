@@ -64,7 +64,7 @@ first
 
 In an application, inject `gebweb.Database` rather than building one, so the
 queries use the configured connection and join the request's transaction; see
-[Request transactions](06c-transactions.md). The rest of this chapter does
+[Transactions](06c-transactions.md). The rest of this chapter does
 that, with a throwaway in-memory database declared in
 `config/services.yaml`:
 

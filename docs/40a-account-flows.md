@@ -2,7 +2,7 @@
 
 <!-- doctest:strict -->
 
-Use Geblang 1.58.0 or later with Gebweb 1.21.0.
+Use Geblang 1.58.0 or later with Gebweb 1.22.0.
 
 Most applications with password sign-in need the same account flows. Gebweb's
 auth flows kit supplies them as services over your own user store:
@@ -451,8 +451,8 @@ message, or null, for form validation.
 
 A completed sign-in writes `userId` and `authEpoch` into a fresh session.
 Every user has a session epoch in `gebweb_auth_state`;
-`flows.invalidateSessions(userId)` increments it, and the authenticator rejects
-any session carrying an older epoch. This ends sessions in every store,
+`flows.invalidateSessions(userId)` changes it, and the authenticator rejects
+any session carrying another epoch. This ends sessions in every store,
 including the encrypted cookie store, whose sessions the server cannot delete.
 
 With `remember` set, sign-in also issues a `geb_remember` cookie (HttpOnly,
@@ -461,6 +461,11 @@ SameSite=Lax, Secure over HTTPS, the `useSession` cookie overrides apply) for
 stores the selector and a hash of the validator. When a request has no signed-in
 session but has the cookie, the authenticator checks it, starts a new session,
 and replaces the validator. The selector and the original expiry stay the same.
+The new cookies are also sent when the request fails: with an error status, an
+exception or a failed COMMIT. So is a new session id from `flows.renewSession`,
+if it signs in the user who was already signed in and holds no other data than the
+old one. A new sign-in, such as one with `completeLogin`, is not sent when the request
+then fails: its session is deleted and its remember-me token revoked.
 
 If a known selector arrives with the wrong validator, someone is using a copy
 of an older cookie. Gebweb then revokes all of that user's remember-me tokens

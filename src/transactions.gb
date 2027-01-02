@@ -14,6 +14,7 @@ import db;
 import async.sync as sync;
 import gebweb.decorators as deco;
 import gebweb.routepattern as routepattern;
+import reflect;
 import sys;
 
 /* The routes gebweb mounted, in order, and which of them carry `@NoTransaction`. */
@@ -41,7 +42,9 @@ export class TransactionRoutes {
             return false;
         }
         let served = first(this.mounted, method, path);
-        return this.exempt.any(func(routepattern.RoutePattern route): bool { return route is served; });
+        return this.exempt.any(
+            func(routepattern.RoutePattern route): bool { return route is served; }
+        );
     }
 }
 
@@ -68,6 +71,39 @@ func decisionOn(any target, string name): string {
         throw RuntimeError(name + " has both @Transactional and @NoTransaction; keep one");
     }
     return joins ? "Transactional" : (optsOut ? "NoTransaction" : "");
+}
+
+/** `routeDecision` for a background handler; a class without a decorator takes it from the nearest class it extends. Both decorators on one target mean no transaction and add to `warnings`. */
+export func handlerDecision(any instance, any handler, string where, list<string> warnings): string {
+    any target = handler;
+    string name = where;
+    any cls = reflect.class(instance);
+    while (target != null) {
+        bool joins = deco.hasDecorator(target, "Transactional");
+        bool optsOut = deco.hasDecorator(target, "NoTransaction");
+        if (joins && optsOut) {
+            warn(
+                warnings,
+                name + " has both @Transactional and @NoTransaction, so its handlers run without a transaction; keep one"
+            );
+        }
+        if (joins || optsOut) {
+            return optsOut ? "NoTransaction" : "Transactional";
+        }
+        target = cls;
+        if (cls != null) {
+            name = reflect.className(cls) as string;
+            cls = reflect.parentClass(cls);
+        }
+    }
+    return "";
+}
+
+/** Adds `warning` unless an earlier handler gave the same one. */
+export func warn(list<string> warnings, string warning): void {
+    if (!warnings.contains(warning)) {
+        warnings.push(warning);
+    }
 }
 
 /* Frames are keyed by goroutine id: one request runs on one goroutine. */
@@ -347,17 +383,28 @@ export func runInTransaction(TransactionConfig cfg, callable run): dict<string, 
         response = run() as dict<string, any>;
     } catch (Error e) {
         cfg.context.pop();
-        tx.rollback();
+        rollbackUnlessEnded(tx);
         redoAfterFailure(pushed, e);
     }
     cfg.context.pop();
     if (responseStatus(response) < 400) {
-        tx.commit();
+        try {
+            tx.commit();
+        } catch (Error e) {
+            redoAfterFailure(pushed, e);
+        }
     } else {
-        tx.rollback();
+        rollbackUnlessEnded(tx);
         redo(pushed);
     }
     return response;
+}
+
+/* A transaction past its deadline is already rolled back. */
+func rollbackUnlessEnded(db.Transaction tx): void {
+    try {
+        tx.rollback();
+    } catch (Error ended) {}
 }
 
 func redo(dict<string, any> frame): void {
@@ -398,23 +445,31 @@ func runInSavepoint(TransactionConfig cfg, db.Transaction tx, callable run): dic
     return response;
 }
 
-/** Runs `work()` in one transaction that commits unless it throws; inside an open transaction it joins it. */
-export func runWork(TransactionConfig cfg, callable work): void {
-    if (cfg.context.current() != null) {
-        async.call(work);
-        return;
-    }
-    let tx = cfg.begin();
-    let pushed = cfg.context.push(tx, "request");
-    try {
-        async.call(work);
-    } catch (Error e) {
-        cfg.context.pop();
-        tx.rollback();
-        redoAfterFailure(pushed, e);
-    }
-    cfg.context.pop();
-    tx.commit();
+/** Runs `work()` in one transaction that commits unless it throws and returns its value; inside an open transaction it joins it. */
+export func runWork(TransactionConfig cfg, callable work): any {
+    any result = null;
+    runInTransaction(cfg, func(): dict<string, any> {
+        result = async.call(work);
+        return {};
+    });
+    return result;
+}
+
+func missingDatabase(string where): Error {
+    return RuntimeError(
+        "@Transactional on " + where + " needs a database; add a database section to config/services.yaml, or register a db.Connection with gebweb.registerInstance"
+    );
+}
+
+/** Wraps a background handler so each call runs in a transaction of its own. */
+export func wrapHandlerTransaction(callable handler, callable lookup, string where): callable {
+    return func(any ... args): void {
+        let cfg = lookup();
+        if (cfg == null) {
+            throw missingDatabase(where);
+        }
+        runWork(cfg as TransactionConfig, func(): any { return async.call(handler, ...args); });
+    };
 }
 
 /** Wraps a route adapter so each request runs in the request transaction. */
@@ -422,7 +477,7 @@ export func wrapRouteTransaction(callable adapter, callable lookup, string route
     return func(dict<string, any> request): dict<string, any> {
         let cfg = lookup();
         if (cfg == null) {
-            throw RuntimeError("@Transactional on " + routeName + " needs a database; add a database section to config/services.yaml, or register a db.Connection with gebweb.registerInstance");
+            throw missingDatabase(routeName);
         }
         return runInTransaction(
             cfg as TransactionConfig,

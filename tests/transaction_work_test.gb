@@ -1,0 +1,255 @@
+/**
+ * @title gebweb.transaction
+ * @summary Runs work outside a request in one transaction that
+ * `gebweb.Database`, repositories and `enqueue` join: it commits when the
+ * work returns, rolls back and rethrows when it throws, and joins an open
+ * transaction.
+ */
+import async;
+import background_transactions_donor as donor;
+import db;
+import gebweb;
+import gebweb.jobs as jobsmod;
+import test;
+
+class NoteMissing extends RuntimeError {
+    func NoteMissing(string message) {
+        parent(message);
+    }
+}
+
+class ReceiptJob {
+    @Job("receipt")
+    func send(gebweb.Job job): void {}
+}
+
+@Controller("/notes")
+class NoteController extends gebweb.Controller {
+    gebweb.GebwebApp owner;
+    donor.Notes notes;
+
+    func NoteController(gebweb.GebwebApp owner, donor.Notes notes) {
+        this.owner = owner;
+        this.notes = notes;
+    }
+
+    @Post("")
+    @Transactional
+    func add(): gebweb.Response {
+        gebweb.transaction(this.owner, func(): void {
+            this.notes.add("joined");
+        });
+        return this.json({}, 422);
+    }
+}
+
+class TransactionWorkTest extends test.Test {
+    ?db.Connection conn = null;
+    ?gebweb.GebwebApp app = null;
+
+    func setUp(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        conn.exec("create table notes (id integer primary key, body text not null)");
+        this.conn = conn;
+        this.app = this.build(conn);
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.app as gebweb.GebwebApp);
+        (this.conn as db.Connection).close();
+    }
+
+    func build(db.Connection conn): gebweb.GebwebApp {
+        let app = gebweb.app([NoteController], {"docs": false});
+        gebweb.registerInstance(app, db.Connection, conn);
+        return app;
+    }
+
+    func notes(): donor.Notes {
+        return gebweb.resolve(this.app as gebweb.GebwebApp, donor.Notes) as donor.Notes;
+    }
+
+    func pending(): int {
+        return jobsmod.stats((this.app as gebweb.GebwebApp).jobConfig as jobsmod.JobConfig)["pending"];
+    }
+
+    @test
+    func workThatReturnsCommitsAndGivesItsValue(): void {
+        let app = this.app as gebweb.GebwebApp;
+        let notes = this.notes();
+
+        let result = gebweb.transaction(app, func(): string {
+            notes.add("kept");
+            return "in transaction: ${gebweb.database(app).inTransaction()}";
+        });
+
+        this.assertEquals("in transaction: true", result);
+        this.assertFalse(gebweb.database(app).inTransaction());
+        this.assertEquals("kept", notes.all());
+    }
+
+    @test
+    func workThatThrowsRollsBackAndRethrowsTheSameError(): void {
+        let notes = this.notes();
+        let failure = NoteMissing("no such note");
+        ?Error caught = null;
+
+        try {
+            gebweb.transaction(this.app as gebweb.GebwebApp, func(): void {
+                notes.add("lost");
+                throw failure;
+            });
+        } catch (NoteMissing error) {
+            caught = error;
+        }
+
+        this.assertTrue(caught is failure);
+        this.assertEquals("", notes.all());
+    }
+
+    @test
+    func asyncWorkFinishesInsideTheTransaction(): void {
+        let notes = this.notes();
+        let work = async func(): int {
+            notes.add("first");
+            await async.sleep(0);
+            notes.add("inside: ${notes.database.inTransaction()}");
+            return 7;
+        };
+
+        let result = gebweb.transaction(this.app as gebweb.GebwebApp, work);
+
+        this.assertEquals(7, result);
+        this.assertEquals("first,inside: true", notes.all());
+    }
+
+    @test
+    func nestedWorkJoinsTheOuterTransaction(): void {
+        let app = this.app as gebweb.GebwebApp;
+        let notes = this.notes();
+
+        this.assertThrows(func(): void {
+            gebweb.transaction(app, func(): void {
+                gebweb.transaction(app, func(): void {
+                    notes.add("inner");
+                });
+                throw RuntimeError("outer fails");
+            });
+        }, "outer fails");
+
+        this.assertEquals("", notes.all());
+    }
+
+    @test
+    func workInATransactionalRouteRollsBackWithTheRequest(): void {
+        gebweb.useJobs(this.app as gebweb.GebwebApp, this.conn);
+        let client = gebweb.TestClient(this.app as gebweb.GebwebApp);
+
+        client.post("/notes", {}).assertStatus(422);
+
+        this.assertEquals("", this.notes().all());
+    }
+
+    @test
+    func failingWorkInATestTransactionUndoesOnlyItself(): void {
+        gebweb.useJobs(this.app as gebweb.GebwebApp, this.conn);
+        let app = this.app as gebweb.GebwebApp;
+        let client = gebweb.TestClient(app, {"transaction": true});
+        let notes = this.notes();
+        notes.add("fixture");
+
+        this.assertThrows(func(): void {
+            gebweb.transaction(app, func(): void {
+                notes.add("lost");
+                throw RuntimeError("work fails");
+            });
+        }, "work fails");
+
+        this.assertEquals("fixture", notes.all());
+        client.rollback();
+        this.assertEquals("", notes.all());
+    }
+
+    @test
+    func aJobIsOnlyQueuedWhenTheWorkCommits(): void {
+        let app = this.app as gebweb.GebwebApp;
+        gebweb.useJobs(app, this.conn);
+
+        gebweb.transaction(app, func(): string { return gebweb.enqueue(app, "receipt", {}); });
+        this.assertThrows(func(): void {
+            gebweb.transaction(app, func(): void {
+                gebweb.enqueue(app, "receipt", {});
+                throw RuntimeError("work fails");
+            });
+        }, "work fails");
+
+        this.assertEquals(1, this.pending());
+    }
+
+    @test
+    func aQueueOnAnotherDatabaseKeepsTheJobOfFailedWork(): void {
+        let app = this.app as gebweb.GebwebApp;
+        let other = db.Connection("sqlite", ":memory:");
+        defer other.close();
+        gebweb.useJobs(app, other);
+
+        this.assertThrows(func(): void {
+            gebweb.transaction(app, func(): void {
+                gebweb.enqueue(app, "receipt", {});
+                throw RuntimeError("work fails");
+            });
+        }, "work fails");
+
+        this.assertEquals(1, this.pending());
+    }
+
+    @test
+    func aFailedCommitThrowsWritesNothingAndLeavesTheDatabaseUsable(): void {
+        let conn = this.conn as db.Connection;
+        conn.exec("pragma foreign_keys = on");
+        conn.exec(
+            "create table replies (note integer references notes (id) deferrable initially deferred)"
+        );
+        let app = this.app as gebweb.GebwebApp;
+        let notes = this.notes();
+
+        this.assertThrows(func(): void {
+            gebweb.transaction(app, func(): void {
+                notes.add("lost");
+                notes.database.exec("insert into replies (note) values (99)");
+            });
+        }, "FOREIGN KEY");
+        gebweb.transaction(app, func(): void {
+            notes.add("next");
+        });
+
+        this.assertEquals("next", notes.all());
+    }
+
+    @test
+    func theWorksErrorOutranksATransactionThatAlreadyEnded(): void {
+        let app = this.app as gebweb.GebwebApp;
+        let notes = this.notes();
+
+        this.assertThrows(func(): void {
+            gebweb.transaction(app, func(): void {
+                notes.add("lost");
+                (gebweb.currentTransaction(app) as db.Transaction).rollback();
+                throw RuntimeError("work fails");
+            });
+        }, "work fails");
+
+        this.assertEquals("", notes.all());
+    }
+
+    @test
+    func anAppWithoutADatabaseIsRefused(): void {
+        let app = gebweb.app([], {"docs": false});
+
+        this.assertThrows(func(): void {
+            gebweb.transaction(app, func(): void {});
+        }, "gebweb.transaction: no database; add a database section to config/services.yaml");
+
+        gebweb.shutdown(app);
+    }
+}

@@ -281,6 +281,8 @@ unchanged. Later listeners do not run, even if an earlier ordinary error was
 collected. `stopPropagation` also prevents later listeners from running. Do not
 promise that every listener runs regardless of rejection or propagation control.
 
+`@Transactional` has no effect on an `@On` method, and the app warns about it; see
+[Transactions](06c-transactions.md#jobs-scheduled-tasks-and-message-handlers).
 Publishing is not transactional. A successful listener's database write or
 external call remains performed when a later listener fails. Retrying the whole
 publish can repeat those effects. Catch failures at the application's intended
@@ -293,6 +295,7 @@ same bus. Register them during application or plugin setup.
 
 | Event | Payload | Timing |
 |-------|---------|--------|
+| `app.ready` | Empty | Once in every process (web server, job worker, message worker, scheduler, `TestClient`), after configuration, connections and discovery and before the first request or job. See [Startup in every process](#startup-in-every-process). |
 | `app.start` | `address` | Before binding the first listener; normally once per app. A listener failure prevents binding and allows a later startup attempt to emit it again. Under `geblang serve`, `address` is empty, since the server binds after the entry loads. `TestClient` emits it too, with an empty `address`. |
 | `app.stopping` | Empty | After marking the app as draining, before stopping listeners; once per app. |
 | `app.stopped` | Empty | After the shutdown drain attempt and shutdown hooks; once per app. |
@@ -324,6 +327,52 @@ crashed on its last attempt is marked failed without an event.
 There is no event for a request refused by CSRF checks, the firewall, a rate
 limit, a ban or a missing role. Read the reason in a `request.finish` listener
 with `request.rejection()`, which is null when nothing refused the request.
+
+### Startup in every process
+
+`app.start` is only for a process that serves requests. Use `app.ready` for work
+that a worker needs as well, such as checking settings or loading data that both
+requests and jobs read. With a job queue in `config/services.yaml`:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+jobs: {}
+events: {}
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+
+let app = gebweb.app();
+gebweb.on(app, "app.ready", func(gebweb.Event event): void {
+    io.println("ready");
+});
+gebweb.on(app, "app.start", func(gebweb.Event event): void {
+    io.println("start");
+});
+gebweb.runWorker(app, {"drainOnce": true});
+io.println("worker finished");
+gebweb.TestClient(app);
+```
+
+```text
+ready
+worker finished
+start
+```
+
+- It is sent once per app. A server with an in-process worker, or a test that runs a
+  worker and then a client as above, sends it once.
+- It comes before `app.start`, and after the functions of
+  [`gebweb.handlerTag`](16-plugins.md#handler-classes-for-a-plugin) have run.
+- A listener may use the app: its database, services and job queue are ready.
+- Commands that only look at the app, its database or its job queue, such as
+  `gebweb routes`, `gebweb doctor`, `gebweb db seed`, and a worker program's `stats`,
+  `dlq` and `--help`, do not send it.
 
 ### Request order and response changes
 
@@ -423,6 +472,7 @@ cleanup
 | Listener group | Failure policy |
 |----------------|----------------|
 | Domain events | Aggregate ordinary errors; `HttpException` aborts immediately. |
+| `app.ready` | Propagate failure and stop the start. A later attempt sends the event again. |
 | `app.start` | Propagate failure and prevent listener binding. |
 | `request.start`, `request.response` | Ordinary errors aggregate and enter normal dispatcher error handling; `HttpException` rejects immediately. |
 | `auth.*`, `job.failed`, `schedule.failed`, `message.dead_lettered` | Observer failures, including `HttpException`, are logged and do not change the outcome. |

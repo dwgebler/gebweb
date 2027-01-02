@@ -9,7 +9,7 @@ and focused API references.
 
 ## Status
 
-This manual documents Gebweb 1.21.0 with Geblang 1.58.0 or later. Consult the
+This manual documents Gebweb 1.22.0 with Geblang 1.58.0 or later. Consult the
 framework's `CHANGELOG.md` for release changes. The framework CLI and the package
 imported by an application are separate installations.
 
@@ -95,7 +95,7 @@ Each chapter starts with a concrete flow, followed by its contract and API detai
 |---------|--------|
 | [Repositories and `@ApiResource`](06-repositories.md) | Repository contracts, generated CRUD routes and pagination. |
 | [Database connections and concurrency](06b-database-connections.md) | Pool ownership, sizing, admission limits, workers, multiple databases and shutdown. |
-| [Request transactions](06c-transactions.md) | `@Transactional`, commit and rollback rules, joining repositories and jobs, test rollback. |
+| [Transactions](06c-transactions.md) | `@Transactional` on routes and background handlers, `gebweb.transaction`, commit and rollback rules, test rollback. |
 | [Entities and repositories](06d-entities.md) | Raw SQL mapped to classes, `@Entity`, `SqlRepository<T>`, criteria, paging, relations, transactions and `@ApiResource`. |
 | [Factories and seeders](06e-factories-and-seeders.md) | `Factory<T>` definitions, states, sequences and related rows, seeders, `gebweb db seed` and test rollback. |
 | [Full-text search](06f-full-text-search.md) | `@Searchable` entities, ranked `search`, SQLite FTS5 and PostgreSQL indexes, `gebweb search reindex`. |

@@ -11,6 +11,7 @@ import gebweb.logging as loggingmod;
 import crypt;
 import reflect;
 import gebweb.decorators as gwdec;
+import gebweb.transactions as txmod;
 import async.sync as sync;
 
 func optionInt(dict<string, any> opts, string key, int fallback, int minimum = 0): int {
@@ -45,6 +46,10 @@ export class JobConfig {
     callable logSink;
     /* Set by the app to publish a failure as an event. */
     callable notify;
+    /* Set by the app to give the transaction settings of `@Transactional` handlers. */
+    callable transactions;
+    /* Mistakes in the decorators of registered handlers, for the startup log and doctor. */
+    list<string> warnings;
     callable connect;
     string namespace;
     dict<string, any> queueOptions;
@@ -54,6 +59,8 @@ export class JobConfig {
     func JobConfig(callable connect, dict<string, any> opts = {}) {
         this.logSink = loggingmod.stderrSink();
         this.notify = func(string name, dict<string, any> payload): void {};
+        this.transactions = func(): any { return null; };
+        this.warnings = [];
         this.connect = connect;
         this.conn = null;
         this.engine = null;
@@ -238,15 +245,34 @@ export func registerHandlers(JobConfig config, list<any> instances): void {
             if (named["retry"] instanceof dict) {
                 retryDelayMs(named["retry"], config, 1);
             }
+            string where = (reflect.typeOf(instance) as string) + "." + (name as string);
+            callable run = func(Job job): void {
+                async.call(method, job);
+                rejectLateWork(job);
+            };
+            if (txmod.handlerDecision(instance, method, where, config.warnings) == "Transactional") {
+                run = txmod.wrapHandlerTransaction(run, config.transactions, where);
+            }
             config.handlers[jobName] = {
                 "instance": instance,
-                "method": method,
+                "method": run,
                 "priority": named["priority"] ?? "default",
                 "unique": named["unique"],
                 "retry": named["retry"],
                 "timeoutMs": named["timeoutMs"] ?? 0,
             };
         }
+    }
+}
+
+/** Throws when the queue has given up on this attempt and will repeat it, so a transaction around the work rolls back. */
+export func rejectLateWork(Job job): void {
+    if (job._context == null) {
+        return;
+    }
+    let state = (job._context as core.Job)._state;
+    if (state.get("timedOut") == true || state.get("lost") == true) {
+        throw TimeoutError("job " + job.name + " finished after the queue gave up on it");
     }
 }
 
@@ -441,9 +467,13 @@ export func runWorker(any app, JobConfig config, dict<string, any> opts): void {
             int interval = (opts["schedulerIntervalMs"] ?? config.pollIntervalMs) as int;
             let stopped = async.run(func(): any { return stopping.recv(); });
             scheduler = async.run(func(): void {
-                runTicks(app, callback, interval, func(): bool { return state.get("stop") == true; }, [
-                    stopped,
-                ]);
+                runTicks(
+                    app,
+                    callback,
+                    interval,
+                    func(): bool { return state.get("stop") == true; },
+                    [stopped]
+                );
             });
         }
     }

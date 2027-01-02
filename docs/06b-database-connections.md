@@ -19,7 +19,7 @@ concurrency".
 | Size the pool | [One pool per process](#one-pool-per-process), [Choosing the numbers](#choosing-the-numbers) |
 | Use the connection in a repository | [Giving the pool to the app](#giving-the-pool-to-the-app) |
 | Open the pool yourself | [Opening the pool in code](#opening-the-pool-in-code) |
-| Run several statements as one unit | [Transactions](#transactions), [Request transactions](06c-transactions.md) |
+| Run several statements as one unit | [Transactions](#transactions), [Transactions that repositories join](06c-transactions.md) |
 | Decide what happens under too much load | [Requests, connections and queues](#requests-connections-and-queues) |
 | Count connections across apps and workers | [Workers and the connection budget](#workers-and-the-connection-budget) |
 | Use a second database | [Multiple databases](#multiple-databases) |

@@ -351,6 +351,9 @@ control); later runs reuse it while the set of loaded classes is unchanged. A
 change only to a class's decorators does not invalidate it, so delete the file
 after one. `gebweb.discoverCached(app, path)` runs the cached sweep directly.
 
+A package can have discovery build its own kind of handler class with
+[`gebweb.handlerTag`](16-plugins.md#handler-classes-for-a-plugin).
+
 ## Errors
 
 | Message | Cause |

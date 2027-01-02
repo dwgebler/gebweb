@@ -1,0 +1,402 @@
+/**
+ * @title Configuration sections of plugins
+ * @summary A plugin with a `section()` method owns a section of
+ * `config/services.yaml`, checked as Gebweb's own sections are and read with
+ * `gebweb.pluginSection`. A section that nothing claims stops the app.
+ */
+import gebweb;
+import io;
+import sys;
+import test;
+
+class PayPlugin extends gebweb.Plugin {
+    string sectionName;
+    ?dict<string, any> options = null;
+
+    func PayPlugin(string sectionName = "gebweb_pay") {
+        parent("pay");
+        this.sectionName = sectionName;
+    }
+
+    func section(): ?dict<string, any> {
+        return {
+            "name": this.sectionName,
+            "keys": {"key": "string", "webhookSecret": "string|list", "keepDays": "int"},
+        };
+    }
+
+    func install(any app): void {
+        this.options = gebweb.pluginSection(app as gebweb.GebwebApp, this.sectionName);
+    }
+}
+
+class PayPluginSubclass extends PayPlugin {
+    func PayPluginSubclass() {
+        parent();
+    }
+}
+
+class DeclaringPlugin extends gebweb.Plugin {
+    dict<string, any> declared;
+
+    func DeclaringPlugin(dict<string, any> declared) {
+        parent("declaring");
+        this.declared = declared;
+    }
+
+    func section(): ?dict<string, any> {
+        return this.declared;
+    }
+}
+
+/* Plugins written before sections existed, with a `section` of their own. */
+class FieldPlugin extends gebweb.Plugin {
+    string section = "sidebar";
+    bool installed = false;
+
+    func FieldPlugin() {
+        parent("field");
+    }
+
+    func install(any app): void {
+        this.installed = true;
+    }
+}
+
+class OwnMethodPlugin extends gebweb.Plugin {
+    bool installed = false;
+
+    func OwnMethodPlugin() {
+        parent("method");
+    }
+
+    func section(): string {
+        return "sidebar";
+    }
+
+    func install(any app): void {
+        this.installed = true;
+    }
+}
+
+class ArgumentPlugin extends gebweb.Plugin {
+    bool installed = false;
+
+    func ArgumentPlugin() {
+        parent("argument");
+    }
+
+    func section(string name): dict<string, any> {
+        return {name: true};
+    }
+
+    func install(any app): void {
+        this.installed = true;
+    }
+}
+
+class ContractPlugin implements gebweb.PluginContract {
+    func name(): string {
+        return "contract";
+    }
+
+    async func section(): dict<string, any> {
+        return {"name": "contract", "keys": {"key": "string"}};
+    }
+
+    func install(any app): void {}
+}
+
+class BarePlugin implements gebweb.PluginContract {
+    int installs = 0;
+
+    func name(): string {
+        return "bare";
+    }
+
+    func install(any app): void {
+        this.installs += 1;
+    }
+}
+
+class PluginSectionsTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-plugin-section-");
+        string root = this.dir;
+        test.mock("sys", {"bundleDir": func(): string { return root; }});
+        io.mkdir(root + "/config", 493);
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+        sys.setenv("GEBWEB_ENV", "");
+        sys.setenv("PAY_KEY", "");
+    }
+
+    /* The app as `gebweb.app()` builds it from its config/services.yaml. */
+    func build(string yaml): gebweb.GebwebApp {
+        this.write("services.yaml", yaml);
+        return gebweb.app([], {"docs": false});
+    }
+
+    func write(string name, string yaml): void {
+        io.writeText(this.dir + "/config/" + name, yaml);
+    }
+
+    func installed(string yaml): dict<string, any> {
+        let plugin = PayPlugin();
+        gebweb.plugin(this.build(yaml), plugin);
+        return plugin.options as dict<string, any>;
+    }
+
+    @test
+    func aPluginReadsItsSectionWhenItIsInstalled(): void {
+        sys.setenv("PAY_KEY", "sk_test_1");
+
+        let options = this.installed(
+            "parameters:\n  days: 30\ngebweb_pay:\n  key: \"%secret(PAY_KEY)%\"\n  keepDays: \"%days%\"\n"
+        );
+
+        this.assertEquals({"key": "sk_test_1", "keepDays": 30, "enabled": true}, options);
+    }
+
+    @test
+    func overlaysAndImportsReachTheSection(): void {
+        sys.setenv("GEBWEB_ENV", "dev");
+        this.write("pay.yaml", "gebweb_pay:\n  key: imported\n  keepDays: 7\n");
+        this.write("services_dev.yaml", "gebweb_pay:\n  enabled: false\n  keepDays: 1\n");
+
+        let options = this.installed("imports: [pay.yaml]\n");
+
+        this.assertEquals({"key": "imported", "keepDays": 1, "enabled": false}, options);
+    }
+
+    @test
+    func aMissingSectionReadsAsNullAndAnEmptyOneHasNoOptions(): void {
+        let plugin = PayPlugin();
+
+        gebweb.plugin(this.build("parameters: {}\n"), plugin);
+
+        this.assertNull(plugin.options);
+        this.assertEquals({"enabled": true}, this.installed("gebweb_pay:\n"));
+    }
+
+    @test
+    func aSubclassInheritsTheSection(): void {
+        let plugin = PayPluginSubclass();
+
+        gebweb.plugin(this.build("gebweb_pay:\n  key: k\n"), plugin);
+
+        this.assertEquals("k", (plugin.options as dict<string, any>)["key"]);
+    }
+
+    @test
+    func keysAndTypesAreCheckedInTheFileThatHasThem(): void {
+        this.write("pay.yaml", "gebweb_pay:\n  keepDays: many\n");
+
+        this.assertThrows(func(): void {
+            this.installed("gebweb_pay:\n  kee: k\n");
+        }, "unknown key 'kee' in section gebweb_pay of embedded config/services.yaml; did you mean 'key'? (known: enabled, key, webhookSecret, keepDays)");
+        this.assertThrows(func(): void {
+            this.installed("imports: [pay.yaml]\ngebweb_pay:\n  key: k\n");
+        }, "key 'keepDays' in section gebweb_pay of embedded config/pay.yaml must be int");
+        this.assertThrows(func(): void {
+            this.installed("gebweb_pay: on\n");
+        }, "the gebweb_pay section must be a mapping");
+    }
+
+    @test
+    func aMarkerThatResolvesToTheWrongTypeIsRefused(): void {
+        sys.setenv("PAY_KEY", "many");
+
+        this.assertThrows(func(): void {
+            this.installed("gebweb_pay:\n  keepDays: \"%env(PAY_KEY)%\"\n");
+        }, "key 'keepDays' in section gebweb_pay");
+    }
+
+    @test
+    func aSectionNobodyClaimsStopsEveryKindOfProcess(): void {
+        let starts = {
+            "client": func(gebweb.GebwebApp app): void {
+                gebweb.TestClient(app);
+            },
+            "server": func(gebweb.GebwebApp app): void {
+                gebweb.listen(app, "127.0.0.1:0");
+            },
+            "jobs": func(gebweb.GebwebApp app): void {
+                gebweb.runWorker(app, {"drainOnce": true});
+            },
+            "messages": func(gebweb.GebwebApp app): void {
+                gebweb.runMessageWorker(app);
+            },
+            "scheduler": func(gebweb.GebwebApp app): void {
+                gebweb.tickScheduler(app);
+            },
+        };
+
+        for (kind, start in starts) {
+            let app = this.build("veiws:\n  dir: t\n");
+            this.assertThrows(func(): void {
+                start(app);
+            }, "gebweb config: unknown section 'veiws' in embedded config/services.yaml; did you mean 'views'?; use parameters for application-specific values (known: imports, parameters, ");
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func aMisspelledPluginSectionSuggestsThePlugins(): void {
+        let app = this.build("gebweb_pya:\n  key: k\n");
+        gebweb.plugin(app, PayPlugin());
+
+        this.assertThrows(func(): void {
+            gebweb.TestClient(app);
+        }, "unknown section 'gebweb_pya' in embedded config/services.yaml; did you mean 'gebweb_pay'?");
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func anAppWithAClaimedSectionStarts(): void {
+        let app = this.build("gebweb_pay:\n  key: k\n");
+        gebweb.plugin(app, PayPlugin());
+
+        gebweb.TestClient(app).get("/absent").assertStatus(404);
+
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aFileLoadedAfterThePluginIsCheckedAndRead(): void {
+        let app = this.build("parameters: {}\n");
+        gebweb.plugin(app, PayPlugin());
+        this.write("extra.yaml", "gebweb_pay:\n  key: later\n");
+        this.write("wrong.yaml", "gebweb_pay:\n  days: 1\n");
+
+        gebweb.loadConfig(app, "config/extra.yaml");
+
+        this.assertEquals(
+            "later",
+            (gebweb.pluginSection(app, "gebweb_pay") as dict<string, any>)["key"]
+        );
+        this.assertThrows(
+            func(): void {
+                gebweb.loadConfig(app, "config/wrong.yaml");
+            },
+            "unknown key 'days' in section gebweb_pay"
+        );
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aNameInUseIsRefused(): void {
+        let app = this.build("parameters: {}\n");
+        let first = PayPlugin();
+        gebweb.plugin(app, first);
+        gebweb.plugin(app, first);
+
+        this.assertThrows(
+            func(): void {
+                gebweb.plugin(app, PayPlugin());
+            },
+            "the section 'gebweb_pay' already belongs to the plugin 'pay'"
+        );
+        for (name in ["views", "parameters", "database"]) {
+            this.assertThrows(
+                func(): void {
+                    gebweb.plugin(app, PayPlugin(name));
+                },
+                "gebweb plugin 'pay': section(): '" + name + "' is a section of Gebweb"
+            );
+        }
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aMistakeInTheDeclarationIsNamed(): void {
+        let app = this.build("parameters: {}\n");
+        let mistakes = {
+            "needs 'name'": {"keys": {"a": "int"}},
+            "needs 'keys'": {"name": "x_section"},
+            "the type of 'a' must be int, bool, string, list, dict, any": {
+                "name": "x_section",
+                "keys": {"a": "number"},
+            },
+            "must not list 'enabled'": {"name": "x_section", "keys": {"enabled": "bool"}},
+            "the unknown entry 'kyes'": {"name": "x_section", "kyes": {}},
+        };
+
+        for (message, declared in mistakes) {
+            this.assertThrows(
+                func(): void {
+                    gebweb.plugin(app, DeclaringPlugin(declared));
+                },
+                message
+            );
+        }
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aPluginMayGiveTlsItsOwnMeaning(): void {
+        let app = this.build("x_section:\n  tls:\n    anything: 1\n");
+        let plugin = DeclaringPlugin({"name": "x_section", "keys": {"tls": "dict"}});
+
+        gebweb.plugin(app, plugin);
+
+        this.assertEquals(
+            {"tls": {"anything": 1}, "enabled": true},
+            gebweb.pluginSection(app, "x_section")
+        );
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func onlyAnInstalledPluginsSectionCanBeRead(): void {
+        let app = this.build("views:\n  dir: t\n");
+
+        this.assertThrows(
+            func(): void {
+                gebweb.pluginSection(app, "views");
+            },
+            "gebweb.pluginSection: no installed plugin has a section named 'views'"
+        );
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func anUnrelatedSectionMemberIsLeftAlone(): void {
+        let app = this.build("parameters: {}\n");
+        let field = FieldPlugin();
+        let method = OwnMethodPlugin();
+        let argument = ArgumentPlugin();
+
+        gebweb.plugin(app, field);
+        gebweb.plugin(app, method);
+        gebweb.plugin(app, argument);
+
+        this.assertTrue(field.installed && method.installed && argument.installed);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aPluginOfTheContractMayDeclareASection(): void {
+        let app = this.build("contract:\n  key: k\n");
+
+        gebweb.plugin(app, ContractPlugin());
+
+        this.assertEquals({"key": "k", "enabled": true}, gebweb.pluginSection(app, "contract"));
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aPluginWithoutASectionStillInstalls(): void {
+        let app = this.build("parameters: {}\n");
+        let plugin = BarePlugin();
+
+        gebweb.plugin(app, plugin);
+
+        this.assertEquals(1, plugin.installs);
+        gebweb.shutdown(app);
+    }
+}

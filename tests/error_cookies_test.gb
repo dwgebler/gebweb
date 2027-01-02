@@ -1,0 +1,718 @@
+/**
+ * @title Sign-in cookies on a failed request
+ * @summary A remember-me sign-in rotates its token and a renewed session gets
+ * a new id. When the request then fails, by an exception, a failed COMMIT or
+ * an error status, the error response still sends those cookies, so the next
+ * request is signed in and the token does not look stolen.
+ */
+import authflows_tx_donor as flows;
+import gebweb;
+import gebweb.errors as errors;
+import http;
+import io;
+import test;
+import web.session as session;
+
+list<string> reused = [];
+
+@Controller("/failing")
+class FailingController extends gebweb.Controller {
+    gebweb.GebwebApp owner;
+    gebweb.Database database;
+
+    func FailingController(gebweb.GebwebApp owner, gebweb.Database database) {
+        this.owner = owner;
+        this.database = database;
+    }
+
+    func fail(string how): gebweb.Response {
+        if (how == "commit") {
+            /* The reply has no parent note, which SQLite only checks at COMMIT. */
+            this.database.exec("insert into replies (note) values (99)");
+            return this.json({});
+        }
+        if (how == "http") {
+            throw errors.ConflictError("taken");
+        }
+        if (how == "error") {
+            throw RuntimeError("handler failed");
+        }
+        return this.json({}, how as int);
+    }
+
+    @Post("/plain/{how}")
+    @Auth
+    func plain(string how): gebweb.Response {
+        return this.fail(how);
+    }
+
+    @Post("/transactional/{how}")
+    @Auth
+    @Transactional
+    func transactional(string how): gebweb.Response {
+        return this.fail(how);
+    }
+
+    @Post("/public/{how}")
+    func open(string how): gebweb.Response {
+        return this.fail(how);
+    }
+
+    @Post("/renew/{how}")
+    @Auth
+    func renew(flows.Member user, gebweb.Request request, string how): gebweb.Response {
+        gebweb.authFlows(this.owner).renewSession(request.toDict(), {"status": 200}, user, false);
+        return this.fail(how);
+    }
+
+    @Post("/regenerate/{how}")
+    @Auth
+    func regenerate(gebweb.Request request, string how): gebweb.Response {
+        let raw = request.toDict();
+        session.regenerate(
+            this.owner.sessionStore,
+            {"status": 200},
+            this.owner.sessionStore.load(raw),
+            gebweb.sessionCookieOptions(this.owner, raw),
+            raw
+        );
+        return this.fail(how);
+    }
+
+    @Post("/sign-in/{how}")
+    func signIn(gebweb.Request request, string how): gebweb.Response {
+        let accounts = gebweb.authFlows(this.owner);
+        accounts.completeLogin(
+            request.toDict(),
+            {"status": 200},
+            accounts.users.findById("ada"),
+            true
+        );
+        return this.fail(how);
+    }
+
+    /* Signs in, turns the account away and signs out again. */
+    @Post("/turned-away/{how}")
+    func turnedAway(gebweb.Request request, string how): gebweb.Response {
+        let accounts = gebweb.authFlows(this.owner);
+        let raw = request.toDict();
+        let signedIn = accounts.completeLogin(
+            raw,
+            {"status": 200},
+            accounts.users.findById("ada"),
+            true
+        );
+        accounts.logout(raw, signedIn);
+        return this.fail(how);
+    }
+
+    @Post("/switch/{how}")
+    @Auth
+    func switchUser(gebweb.Request request, string how): gebweb.Response {
+        let accounts = gebweb.authFlows(this.owner);
+        accounts.completeLogin(
+            request.toDict(),
+            {"status": 200},
+            accounts.users.findById("bob"),
+            true
+        );
+        return this.fail(how);
+    }
+
+    /* A second check adds to what the session may do. */
+    @Post("/elevate/{how}")
+    @Auth
+    func elevate(gebweb.Request request, string how): gebweb.Response {
+        let raw = request.toDict();
+        let data = this.owner.sessionStore.load(raw);
+        data["admin"] = true;
+        session.regenerate(this.owner.sessionStore, {"status": 200}, data, {}, raw);
+        return this.fail(how);
+    }
+
+    @Post("/close-account/{how}")
+    @Auth
+    func closeAccount(flows.Member user, string how): gebweb.Response {
+        let accounts = gebweb.authFlows(this.owner);
+        accounts.revokeRememberTokens(user.id);
+        accounts.invalidateSessions(user.id);
+        return this.fail(how);
+    }
+
+    @Post("/change-password/{how}")
+    @Auth
+    @Transactional
+    func changePassword(flows.Member user, gebweb.Request request, string how): gebweb.Response {
+        let accounts = gebweb.authFlows(this.owner);
+        accounts.changePassword(user, "correct horse", "battery staple nine");
+        accounts.renewSession(request.toDict(), {"status": 200}, user, false);
+        return this.fail(how);
+    }
+
+    @Post("/cart")
+    func cart(gebweb.Request request): dict<string, any> {
+        return this.owner.sessionStore.save({"status": 200}, {"cart": 1}, {}, request.toDict());
+    }
+
+    /* An app's own sign-in, which keeps the session id. */
+    @Post("/own-sign-in/{id}/{how}")
+    func ownSignIn(gebweb.Request request, string id, string how): any {
+        let raw = request.toDict();
+        let data = this.owner.sessionStore.load(raw);
+        data["user"] = id;
+        let saved = this.owner.sessionStore.save({"status": 200}, data, {}, raw);
+        return how == "sent" ? saved : this.fail(how);
+    }
+
+    /* Signs in under the same id from a second request while this one is still running. */
+    @Post("/overtaken/{how}")
+    func overtaken(gebweb.Request request, string how): gebweb.Response {
+        let other = {"headers": {"Cookie": request.header("Cookie")}};
+        this.owner.sessionStore.save({"status": 200}, {"user": "ada"}, {}, other);
+        return this.fail(how);
+    }
+
+    @Post("/flash-and-sign-in")
+    func flashAndSignIn(gebweb.Request request): gebweb.Response {
+        let raw = request.toDict();
+        let data = this.owner.sessionStore.load(raw);
+        data["user"] = "ada";
+        this.owner.sessionStore.save({"status": 200}, data, {}, raw);
+        return this.view(request, "flash.html", {}, 422);
+    }
+
+    @Post("/leave-flash")
+    func leaveFlash(gebweb.Request request): dict<string, any> {
+        return this.redirectWithFlash(request, "/", "success", "Saved!");
+    }
+
+    @Post("/own-sign-out/{how}")
+    func ownSignOut(gebweb.Request request, string how): gebweb.Response {
+        this.owner.sessionStore.save({"status": 200}, {"cart": 1}, {}, request.toDict());
+        return this.fail(how);
+    }
+
+    @Get("/session")
+    func session(gebweb.Request request): dict<string, any> {
+        return this.owner.sessionStore.load(request.toDict());
+    }
+
+    @Post("/add-to-cart")
+    func addToCart(gebweb.Request request): dict<string, any> {
+        let raw = request.toDict();
+        let data = this.owner.sessionStore.load(raw);
+        data["cart"] = 1;
+        return this.owner.sessionStore.save({"status": 200}, data, {}, raw);
+    }
+
+    @Get("/me")
+    @Auth
+    func me(flows.Member user): string {
+        return user.id;
+    }
+}
+
+class ErrorCookiesTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-error-cookies-");
+        reused.clear();
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func application(string extra = "", string driver = "database\n  install: true", string url = "sqlite::memory:"): gebweb.GebwebApp {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"" + url + "\"\nsession:\n  driver: " + driver + "\nauth:\n  user: Member\nauth_flows:\n  provider: Members\n  secret: " + flows.TX_SECRET + "\n" + extra
+        );
+        let app = gebweb.app([FailingController], {"docs": false, "env": false});
+        gebweb.loadConfig(app, file);
+        gebweb.on(app, "auth.remember_token_reused", func(gebweb.Event event): void {
+            reused.push("reused");
+        });
+        (gebweb.authFlows(app).provider as flows.Members).add(
+            "ada",
+            "ada@example.test",
+            "correct horse"
+        );
+        let conn = gebweb.connection(app);
+        conn.exec("pragma foreign_keys = on");
+        conn.exec("create table notes (id integer primary key)");
+        conn.exec(
+            "create table replies (note integer references notes (id) deferrable initially deferred)"
+        );
+        return app;
+    }
+
+    func client(string extra = "", string driver = "database\n  install: true"): gebweb.TestClient {
+        return gebweb.TestClient(this.application(extra, driver), {"cookieJar": true});
+    }
+
+    func login(gebweb.TestClient client, bool remember): void {
+        dict<string, any> form = {"email": "ada@example.test", "password": "correct horse"};
+        if (remember) {
+            form["remember"] = true;
+        }
+        this.assertEquals(200, client.post("/auth/login", form).status);
+    }
+
+    func dropSession(gebweb.TestClient client): void {
+        client.cookieJar().setCookies("http://localhost/", [
+            {"name": "geb_sid", "value": "", "path": "/"},
+        ]);
+    }
+
+    /* A TestClient passes an unhandled exception on to the test. */
+    func send(gebweb.TestClient client, string path): string {
+        try {
+            return client.post(path, {}).status as string;
+        } catch (Error error) {
+            return error.message;
+        }
+    }
+
+    func rememberedAfter(string path, string outcome, string extra = ""): void {
+        let client = this.client(extra);
+        this.login(client, true);
+        this.dropSession(client);
+
+        string got = this.send(client, path);
+
+        this.assertTrue(got.contains(outcome), path + " gave " + got);
+        let next = client.get("/failing/me");
+        this.assertEquals(200, next.status, path);
+        this.dropSession(client);
+        this.assertEquals(200, client.get("/failing/me").status, path);
+        this.assertEquals([], reused, path);
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func aRememberedSignInSurvivesAnException(): void {
+        this.rememberedAfter("/failing/plain/error", "handler failed");
+        this.rememberedAfter("/failing/transactional/error", "handler failed");
+        this.rememberedAfter(
+            "/failing/plain/error",
+            "handler failed",
+            "transactions:\n  all: true\n"
+        );
+    }
+
+    @test
+    func aRememberedSignInSurvivesAFailedCommit(): void {
+        this.rememberedAfter("/failing/transactional/commit", "FOREIGN KEY");
+        this.rememberedAfter("/failing/plain/commit", "FOREIGN KEY", "transactions:\n  all: true\n");
+    }
+
+    @test
+    func aRememberedSignInSurvivesAnErrorStatus(): void {
+        for (extra in ["", "transactions:\n  all: true\n"]) {
+            for (path in ["plain", "transactional"]) {
+                this.rememberedAfter("/failing/" + path + "/422", "422", extra);
+                this.rememberedAfter("/failing/" + path + "/500", "500", extra);
+                this.rememberedAfter("/failing/" + path + "/http", "409", extra);
+            }
+        }
+    }
+
+    @test
+    func anErrorPageSendsTheCookies(): void {
+        let client = this.client();
+        gebweb.useErrorPage(
+            client.app,
+            func(any request, any error): any { return gebweb.html("sorry", 500); }
+        );
+        this.login(client, true);
+        this.dropSession(client);
+
+        let response = client.post("/failing/plain/error", {});
+
+        this.assertEquals("sorry", response.body);
+        this.assertEquals(200, client.get("/failing/me").status);
+        this.assertEquals([], reused);
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func aServerSendsThemWithItsOwn500(): void {
+        let app = this.application();
+        let issued = gebweb.TestClient(app, {"cookieJar": true});
+        this.login(issued, true);
+        string remembered = "geb_remember=" + (issued.cookie("geb_remember") as string);
+        let server = gebweb.listen(app, "127.0.0.1:0");
+        string base = "http://" + http.serverAddr(server);
+
+        let failed = http.post(base + "/failing/plain/error", "{}", {"Cookie": remembered});
+
+        this.assertEquals(500, failed["status"]);
+        this.assertFalse((failed["body"] as string).contains("handler failed"));
+        string cookies = "${failed["headers"]}";
+        this.assertTrue(cookies.contains("geb_remember="), cookies);
+        this.assertTrue(cookies.contains("geb_sid="), cookies);
+        http.shutdown(server, 1000);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aRenewedSessionSurvivesAFailedRequest(): void {
+        for (path in ["renew", "regenerate"]) {
+            for (how, outcome in {"error": "handler failed", "http": "409", "422": "422", "500": "500"}) {
+                let client = this.client();
+                this.login(client, false);
+                let before = client.cookie("geb_sid");
+
+                string got = this.send(client, "/failing/" + path + "/" + how);
+
+                this.assertTrue(got.contains(outcome), path + " gave " + got);
+                this.assertNotEquals(before, client.cookie("geb_sid"));
+                this.assertEquals(200, client.get("/failing/me").status, path + " " + how);
+                gebweb.shutdown(client.app);
+            }
+        }
+    }
+
+    @test
+    func aRenewedSessionSurvivesWhenTheOldOneHeldOtherData(): void {
+        for (how in ["error", "422"]) {
+            let client = this.client();
+            this.login(client, false);
+            this.send(client, "/failing/add-to-cart");
+
+            this.send(client, "/failing/renew/" + how);
+
+            this.assertEquals(200, client.get("/failing/me").status, how);
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    @test
+    func aRenewedSessionSurvivesInAMemoryStore(): void {
+        let client = this.client("", "memory");
+        this.login(client, false);
+
+        string got = this.send(client, "/failing/renew/error");
+
+        this.assertEquals("handler failed", got);
+        this.assertEquals(200, client.get("/failing/me").status);
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func aFileDatabaseKeepsTheSignInToo(): void {
+        for (how in ["error", "commit"]) {
+            let client = gebweb.TestClient(
+                this.application(
+                    "",
+                    "database\n  install: true",
+                    "sqlite:" + this.dir + "/" + how + ".db"
+                ),
+                {"cookieJar": true}
+            );
+            this.login(client, true);
+            this.dropSession(client);
+
+            this.send(client, "/failing/transactional/" + how);
+
+            this.assertEquals(200, client.get("/failing/me").status, how);
+            this.assertEquals([], reused);
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    @test
+    func theCsrfTokenFollowsTheNewSession(): void {
+        let client = this.client("csrf:\n  secret: csrf-secret-0123456789abcdef0123456789\n");
+        let signedIn = client.submitForm(
+            "/auth/login",
+            {"email": "ada@example.test", "password": "correct horse", "remember": true}
+        );
+
+        this.assertThrows(func(): void {
+            client.submitForm("/failing/renew/error", {});
+        }, "handler failed");
+        let next = client.submitForm("/failing/plain/422", {});
+
+        this.assertEquals(303, signedIn.status);
+        this.assertEquals(422, next.status);
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func aSignInByTheFailedRequestIsNotSent(): void {
+        for (how in ["error", "http", "422"]) {
+            let client = this.client();
+
+            this.send(client, "/failing/sign-in/" + how);
+
+            this.assertNull(client.cookie("geb_sid"));
+            this.assertNull(client.cookie("geb_remember"));
+            this.assertEquals(401, client.get("/failing/me").status);
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    func count(gebweb.TestClient client, string table): int {
+        return gebweb.database(client.app).queryOne("select count(*) as n from " + table)["n"] as int;
+    }
+
+    func notSignedInAfter(gebweb.TestClient client, string path): void {
+        let before = client.cookie("geb_sid");
+
+        this.send(client, path);
+
+        this.assertEquals(before, client.cookie("geb_sid"), path);
+        this.assertNull(client.cookie("geb_remember"), path);
+        this.assertEquals(401, client.get("/failing/me").status, path);
+        this.assertEquals(0, this.count(client, "gebweb_auth_tokens"), path);
+    }
+
+    @test
+    func aVisitorWithASessionCookieIsNotSignedIn(): void {
+        for (extra in ["", "  identityKeys: [accountId, tenant]\n"]) {
+            for (visitor in ["anonymous", "expired"]) {
+                for (path in ["turned-away", "sign-in"]) {
+                    for (how in ["error", "http", "422"]) {
+                        let client = this.client(
+                            "",
+                            "database\n  install: true" + (extra.isEmpty() ? "" : "\n" + extra.trimEnd())
+                        );
+                        client.post("/failing/cart", {});
+                        if (visitor == "expired") {
+                            gebweb.connection(client.app).exec("update sessions set expires_at = 1");
+                        }
+
+                        this.notSignedInAfter(client, "/failing/" + path + "/" + how);
+
+                        gebweb.shutdown(client.app);
+                    }
+                }
+            }
+        }
+    }
+
+    @test
+    func anotherUserIsNotSignedIn(): void {
+        for (driver in ["database\n  install: true", "database\n  install: true\n  identityKeys: [tenant]"]) {
+            let client = this.client("", driver);
+            (gebweb.authFlows(client.app).provider as flows.Members).add(
+                "bob",
+                "bob@example.test",
+                "correct horse"
+            );
+            this.login(client, false);
+
+            this.notSignedInAfter(client, "/failing/switch/error");
+
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    func storedSession(gebweb.TestClient client): dict<string, any> {
+        return client.get("/failing/session").json() as dict<string, any>;
+    }
+
+    @test
+    func anAppsOwnSignInEndsWithTheFailedRequest(): void {
+        for (driver in ["database\n  install: true", "memory", "file\n  directory: " + this.dir + "/sessions"]) {
+            for (how in ["error", "http", "422"]) {
+                let client = this.client("", driver);
+                client.post("/failing/cart", {});
+
+                this.send(client, "/failing/own-sign-in/ada/" + how);
+
+                this.assertEquals({}, this.storedSession(client), driver + " " + how);
+                gebweb.shutdown(client.app);
+            }
+        }
+    }
+
+    @test
+    func aSignInByAnotherRequestIsKept(): void {
+        for (driver in ["database\n  install: true", "memory"]) {
+            let client = this.client("", driver);
+            client.post("/failing/cart", {});
+
+            this.send(client, "/failing/overtaken/error");
+
+            this.assertEquals({"user": "ada"}, this.storedSession(client), driver);
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    @test
+    func shownFlashMessagesDoNotKeepTheFailedSignIn(): void {
+        let client = this.client();
+        gebweb.useViews(client.app, "tests/fixtures/views");
+        client.post("/failing/cart", {});
+        client.post("/failing/leave-flash", {});
+
+        let failed = client.post("/failing/flash-and-sign-in", {});
+
+        this.assertEquals(422, failed.status);
+        this.assertTrue((failed.body as string).contains("Saved!"));
+        this.assertEquals({}, this.storedSession(client));
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func theFirstOfTwoSessionCookiesIsTheOneChecked(): void {
+        let app = this.application();
+        let client = gebweb.TestClient(app);
+        client.get("/failing/session");
+        let store = app.sessionStore;
+        string first = this.savedId(store, {"cart": 1});
+        string second = this.savedId(store, {"user": "bob"});
+        client.request("POST", "/failing/own-sign-in/ada/422", "", {
+            "Cookie": "geb_sid=" + first + "; geb_sid=" + second,
+        });
+
+        this.assertEquals({}, store.load({"headers": {"Cookie": "geb_sid=" + first}}));
+        this.assertEquals({"user": "bob"}, store.load({"headers": {"Cookie": "geb_sid=" + second}}));
+        gebweb.shutdown(app);
+    }
+
+    func savedId(any store, dict<string, any> data): string {
+        let response = store.save({"status": 200}, data, {}, {});
+        return (("${response["headers"]}").split("geb_sid=")[1]).split(";")[0];
+    }
+
+    @test
+    func anAppsOwnSwitchOfUserEndsTheSession(): void {
+        let client = this.client();
+        client.post("/failing/cart", {});
+        client.post("/failing/own-sign-in/ada/sent", {});
+        this.assertEquals({"cart": 1, "user": "ada"}, this.storedSession(client));
+
+        this.send(client, "/failing/own-sign-in/bob/error");
+
+        this.assertEquals({}, this.storedSession(client));
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func aRolledBackOwnSignInIsNotKept(): void {
+        let client = this.client("transactions:\n  all: true\n");
+        client.post("/failing/cart", {});
+
+        this.send(client, "/failing/own-sign-in/ada/commit");
+
+        this.assertEquals({}, this.storedSession(client));
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func otherSessionChangesSurviveAFailedRequest(): void {
+        let client = this.client();
+        client.post("/failing/cart", {});
+        client.post("/failing/own-sign-in/ada/sent", {});
+
+        this.send(client, "/failing/own-sign-in/ada/error");
+        this.assertEquals({"cart": 1, "user": "ada"}, this.storedSession(client));
+        this.send(client, "/failing/own-sign-out/error");
+
+        this.assertEquals({"cart": 1}, this.storedSession(client));
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func anEndedSessionDoesNotCountAsSignedIn(): void {
+        let client = this.client();
+        this.login(client, false);
+        gebweb.authFlows(client.app).invalidateSessions("ada");
+
+        this.notSignedInAfter(client, "/failing/sign-in/error");
+
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func aSessionThatGainedRightsIsNotSent(): void {
+        let client = this.client();
+        this.login(client, false);
+
+        this.notSignedInAfter(client, "/failing/elevate/error");
+
+        this.assertEquals(0, this.count(client, "sessions"));
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func aRevokedRememberMeSignInIsNotSent(): void {
+        for (how in ["error", "422", "200"]) {
+            let client = this.client();
+            this.login(client, true);
+            this.dropSession(client);
+
+            this.send(client, "/failing/close-account/" + how);
+
+            this.assertEquals(401, client.get("/failing/me").status, how);
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    @test
+    func aPasswordChangeWhoseCommitFailsLeavesNoSession(): void {
+        for (how in ["commit", "422"]) {
+            let client = this.client();
+            let accounts = gebweb.authFlows(client.app);
+            this.login(client, false);
+
+            this.send(client, "/failing/change-password/" + how);
+            let kept = gebweb.database(client.app).query("select data from sessions").all();
+            accounts.changePassword(
+                accounts.users.findById("ada"),
+                "correct horse",
+                "battery staple ten"
+            );
+
+            this.assertEquals([], kept, how);
+            this.assertEquals(401, client.get("/failing/me").status, how);
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    @test
+    func anEpochFromARolledBackChangeNeverComesBack(): void {
+        let client = this.client();
+        let accounts = gebweb.authFlows(client.app);
+        dict<string, any> stale = {};
+
+        this.assertThrows(func(): void {
+            gebweb.transaction(client.app, func(): void {
+                accounts.invalidateSessions("ada");
+                let data = accounts.sessionData("ada");
+                for (name, value in data) {
+                    stale[name] = value;
+                }
+                throw RuntimeError("rolled back");
+            });
+        }, "rolled back");
+        accounts.invalidateSessions("ada");
+
+        this.assertNull(accounts.userFromSession(stale));
+        gebweb.shutdown(client.app);
+    }
+
+    @test
+    func otherFailuresSetNoCookies(): void {
+        let client = this.client();
+        gebweb.useErrorPage(
+            client.app,
+            func(any request, any error): any { return gebweb.html("sorry", 500); }
+        );
+        this.login(client, true);
+
+        for (path in ["/failing/plain/", "/failing/public/"]) {
+            for (how in ["error", "http", "422"]) {
+                let response = client.post(path + how, {});
+                this.assertNull(response.header("Set-Cookie"), path + how);
+            }
+        }
+        gebweb.shutdown(client.app);
+    }
+}

@@ -92,7 +92,10 @@ Each top-level section is optional:
 - **Unknown sections fail.** An unknown top-level section stops configuration
   loading, and the error names the file and the permitted sections. A
   misspelled feature section must not silently disable its configuration, so
-  put application-specific keys under `parameters`.
+  put application-specific keys under `parameters`. A
+  [plugin](16-plugins.md#a-configuration-section-of-its-own) can add a section. In the
+  file that `gebweb.app()` loads, a section that no installed plugin has stops the app
+  when it starts.
 - **Classes must be imported.** A class named in YAML must already be loaded
   through your program's imports. YAML names do not import source modules or
   scan directories.
@@ -559,6 +562,13 @@ Collection preserves registration order and resolves each service normally,
 including transient scope. `@Tag` on an `@Service` class also registers tags.
 Framework-reserved tags such as `event.subscriber`, `job.handler`,
 `message.handler` and `scheduled` belong to their dedicated registrars.
+
+`taggedServices` only finds services. A class with `@Tag` but without `@Service` is
+not one, so Gebweb logs a warning at startup, and `gebweb doctor` prints it, when
+nothing reads the tag of such a class. Controllers are left out, because their tags
+name groups in the API docs. A package can claim a tag with
+[`gebweb.handlerTag`](16-plugins.md#handler-classes-for-a-plugin); its classes need no
+`@Service`.
 
 ## Per-environment overlays
 

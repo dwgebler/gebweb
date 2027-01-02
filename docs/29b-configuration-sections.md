@@ -608,6 +608,7 @@ section. In addition:
 | `parameter(app, key, value)` / `getParameter(app, key)` | Store a value / read with marker resolution. |
 | `service(app, id)` / `hasService(app, id)` | Resolve a service / check registration. |
 | `serviceIds(app)` | Registered service IDs, excluding aliases. |
+| `pluginSection(app, name)` | The options of a [plugin's section](16-plugins.md#a-configuration-section-of-its-own), markers resolved; `null` without one. |
 | `taggedServices(app, tag)` / `taggedServiceIds(app, tag)` | Tagged instances / IDs in registration order. |
 | `tagsForService(app, id)` | Tags for one service. |
 | `interfaceBindings(app)` | Interface-name to service-ID bindings. |

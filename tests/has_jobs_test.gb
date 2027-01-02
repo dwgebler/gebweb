@@ -1,0 +1,48 @@
+/**
+ * @title gebweb.hasJobs
+ * @summary Tells whether the app has a job queue, from the `jobs` section or
+ * `useJobs`, without opening the queue.
+ */
+import db;
+import gebweb;
+import io;
+import test;
+
+class HasJobsTest extends test.Test {
+    func build(string yaml): gebweb.GebwebApp {
+        let dir = io.tempDir("gebweb-has-jobs-");
+        defer io.remove(dir);
+        io.writeText(dir + "/services.yaml", yaml);
+        let app = gebweb.app([], {"docs": false});
+        return gebweb.loadConfig(app, dir + "/services.yaml");
+    }
+
+    @test
+    func anEnabledSectionCountsWithoutOpeningTheQueue(): void {
+        let app = this.build("database:\n  url: \"sqlite::memory:\"\njobs:\n  maxAttempts: 2\n");
+
+        this.assertTrue(gebweb.hasJobs(app));
+
+        this.assertNull(app.jobConfig);
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func noSectionOrADisabledOneDoesNotCount(): void {
+        for (yaml in ["parameters: {}\n", "jobs:\n  enabled: false\n"]) {
+            let app = this.build(yaml);
+            this.assertFalse(gebweb.hasJobs(app));
+            gebweb.shutdown(app);
+        }
+    }
+
+    @test
+    func useJobsCounts(): void {
+        let app = gebweb.app([], {"docs": false});
+
+        gebweb.useJobs(app, db.connect("sqlite", ":memory:"));
+
+        this.assertTrue(gebweb.hasJobs(app));
+        gebweb.shutdown(app);
+    }
+}

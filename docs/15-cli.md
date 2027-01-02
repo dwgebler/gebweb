@@ -42,21 +42,21 @@ Choose another with `--entry PATH`. `build` takes the same option and writes
 
 ## Install
 
-Gebweb 1.21.0 requires Geblang 1.58.0 or later. Install the Geblang toolchain
+Gebweb 1.22.0 requires Geblang 1.58.0 or later. Install the Geblang toolchain
 first, then download a `gebweb` CLI archive for
 your platform from the [Gebweb releases](https://github.com/dwgebler/gebweb/releases/latest).
 Extract the binary and put it on your `PATH`. With Go installed, you can install
 the CLI from its module instead:
 
 ```sh
-go install github.com/dwgebler/gebweb/cmd/gebweb@v1.21.0
+go install github.com/dwgebler/gebweb/cmd/gebweb@v1.22.0
 ```
 
 The CLI and the framework package install separately. `gebweb` shells out to
 `geblang`, so keep both binaries on your `PATH`. `gebweb new myapp` declares the
 framework package in the generated `geblang.yaml`, pinned to the CLI's own
 version; run `geblang install` inside `myapp` to fetch it so `import gebweb;`
-resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.21.0`
+resolves. In an existing project, `geblang install github.com/dwgebler/gebweb@v1.22.0`
 adds and fetches it. See [Getting started](01-getting-started.md#install-gebweb)
 for the full sequence.
 
@@ -255,6 +255,18 @@ whichever should not apply:
 ```text
 warning: session section in config/services.yaml is ignored: useSession(app, ...) in code configures session
 ```
+
+### Tags that nothing reads
+
+Doctor warns about a class whose `@Tag` has no effect: it is not a `@Service`, has no
+routes, and no package claimed the tag. See
+[Tags and taggedServices](29-services-yaml.md#tags-and-taggedservices).
+
+### Transaction decorators without effect
+
+Doctor warns about `@Transactional` on an `@On` event handler, and about a job,
+scheduled task or message handler that has both `@Transactional` and `@NoTransaction`.
+See [Transactions](06c-transactions.md#jobs-scheduled-tasks-and-message-handlers).
 
 ### Secrets in the project
 

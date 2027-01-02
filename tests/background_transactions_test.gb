@@ -1,0 +1,534 @@
+/**
+ * @title @Transactional on background handlers
+ * @summary A `@Transactional` job, scheduled task or message handler runs in
+ * a transaction of its own that rolls back when it throws, on every retry,
+ * while the queue still records the failure. On an `@On` method it has no
+ * effect, and the app warns about it.
+ */
+import async;
+import background_transactions_donor as donor;
+import db;
+import gebweb;
+import gebweb.jobs as jobsmod;
+import log;
+import test;
+
+class RetryJobs extends donor.BaseJobs {
+    func RetryJobs(donor.Notes notes) {
+        parent(notes);
+    }
+
+    @Job("flaky", retry: {"maxAttempts": 3, "backoff": "fixed", "baseMs": 0})
+    @Transactional
+    func flaky(gebweb.Job job): void {
+        this.notes.add("attempt ${job.attempts}");
+        if (job.attempts < 3) {
+            throw RuntimeError("attempt ${job.attempts} fails");
+        }
+    }
+
+    @Job("open", retry: {"maxAttempts": 1})
+    func open(gebweb.Job job): void {
+        this.notes.add("open");
+        throw RuntimeError("open fails");
+    }
+
+    @Job("follow-up", retry: {"maxAttempts": 1})
+    @Transactional
+    func followUp(gebweb.Job job): void {
+        gebweb.enqueue(job.app as gebweb.GebwebApp, "never", {});
+        throw RuntimeError("follow-up fails");
+    }
+
+    @Job("late", timeoutMs: 5, retry: {"maxAttempts": 1})
+    @Transactional
+    func late(gebweb.Job job): void {
+        this.notes.add("late");
+        while (!job.isCancellationRequested()) {
+            async.await(async.sleep(1));
+        }
+    }
+}
+
+@Transactional
+class ClassJobs {
+    donor.Notes notes;
+
+    func ClassJobs(donor.Notes notes) {
+        this.notes = notes;
+    }
+
+    @Job("covered", retry: {"maxAttempts": 1})
+    func covered(gebweb.Job job): void {
+        this.notes.add("covered");
+        throw RuntimeError("covered fails");
+    }
+
+    @Job("exempt", retry: {"maxAttempts": 1})
+    @NoTransaction
+    func exempt(gebweb.Job job): void {
+        this.notes.add("exempt");
+        throw RuntimeError("exempt fails");
+    }
+}
+
+class SubclassJobs extends donor.BaseTransactionalJobs {
+    func SubclassJobs(donor.Notes notes) {
+        parent(notes);
+    }
+
+    @Job("sub", retry: {"maxAttempts": 1})
+    func sub(gebweb.Job job): void {
+        this.notes.add("sub");
+        throw RuntimeError("sub fails");
+    }
+}
+
+class UndecidedJobs {
+    donor.Notes notes;
+
+    func UndecidedJobs(donor.Notes notes) {
+        this.notes = notes;
+    }
+
+    @Job("undecided", retry: {"maxAttempts": 1})
+    @Transactional
+    @NoTransaction
+    func run(gebweb.Job job): void {
+        this.notes.add("undecided");
+        throw RuntimeError("undecided fails");
+    }
+}
+
+class UndecidedTask {
+    @Scheduled("* * * * *")
+    @Transactional
+    @NoTransaction
+    func run(): void {}
+}
+
+class UndecidedMessages {
+    @OnMessage("orders")
+    @Transactional
+    @NoTransaction
+    func handle(dict<string, any> message): void {}
+}
+
+@Transactional
+@NoTransaction
+class UndecidedClass {
+    donor.Notes notes;
+
+    func UndecidedClass(donor.Notes notes) {
+        this.notes = notes;
+    }
+
+    @Job("undecided-class", retry: {"maxAttempts": 1})
+    func run(gebweb.Job job): void {
+        this.notes.add("in transaction: ${this.notes.database.inTransaction()}");
+    }
+
+    @Job("undecided-other")
+    func other(gebweb.Job job): void {}
+}
+
+class Tasks {
+    donor.Notes notes;
+    bool fail;
+
+    func Tasks(donor.Notes notes, bool fail) {
+        this.notes = notes;
+        this.fail = fail;
+    }
+
+    @Scheduled("* * * * *", withoutOverlapping: true)
+    @Transactional
+    func sweep(): void {
+        this.notes.add("sweep in transaction: ${this.notes.database.inTransaction()}");
+        if (this.fail) {
+            throw RuntimeError("sweep fails");
+        }
+    }
+}
+
+class QueuedTasks {
+    donor.Notes notes;
+
+    func QueuedTasks(donor.Notes notes) {
+        this.notes = notes;
+    }
+
+    @Scheduled("* * * * *", id: "queued", retry: {"maxAttempts": 2, "backoff": "fixed", "baseMs": 0})
+    @Transactional
+    func run(): void {
+        this.notes.add("queued");
+        throw RuntimeError("queued fails");
+    }
+}
+
+class Messages {
+    donor.Notes notes;
+
+    func Messages(donor.Notes notes) {
+        this.notes = notes;
+    }
+
+    @OnMessage("orders")
+    @Transactional
+    func first(dict<string, any> message): void {
+        this.notes.add("first ${message["body"]}");
+        if (message["body"] == "bad") {
+            throw RuntimeError("first fails");
+        }
+    }
+
+    @OnMessage("orders")
+    @Transactional
+    func second(dict<string, any> message): void {
+        this.notes.add("second ${message["body"]}");
+    }
+}
+
+class ListQueue {
+    list<string> bodies;
+
+    func ListQueue(list<string> bodies) {
+        this.bodies = bodies;
+    }
+
+    func publish(any payload): void {}
+
+    func consume(callable handler): void {
+        for (body in this.bodies) {
+            handler({"body": body, "id": body, "handle": body});
+        }
+    }
+
+    func close(): void {}
+}
+
+class TransactionalListener {
+    donor.Notes notes;
+
+    func TransactionalListener(donor.Notes notes) {
+        this.notes = notes;
+    }
+
+    @On("order.placed")
+    @Transactional
+    func placed(gebweb.Event event): void {
+        this.notes.add("in transaction: ${this.notes.database.inTransaction()}");
+    }
+}
+
+@Transactional
+class TransactionalListeners {
+    @On("order.placed")
+    func placed(gebweb.Event event): void {}
+}
+
+@Transactional
+class MixedHandlers {
+    donor.Notes notes;
+
+    func MixedHandlers(donor.Notes notes) {
+        this.notes = notes;
+    }
+
+    @On("order.placed")
+    @NoTransaction
+    func placed(gebweb.Event event): void {
+        this.notes.add("heard");
+    }
+}
+
+class TransactionWarnings implements log.LogInterface {
+    list<string> lines;
+
+    func TransactionWarnings(list<string> lines) {
+        this.lines = lines;
+    }
+
+    func handle(string level, string message, dict<string, any> fields): void {
+        if (level == "warn" && message.contains("@Transactional")) {
+            this.lines.push(message);
+        }
+    }
+}
+
+class BackgroundTransactionsTest extends test.Test {
+    ?db.Connection conn = null;
+    ?gebweb.GebwebApp app = null;
+
+    func setUp(): void {
+        let conn = db.Connection("sqlite", ":memory:");
+        conn.exec("create table notes (id integer primary key, body text not null)");
+        let app = gebweb.app([], {"docs": false});
+        gebweb.registerInstance(app, db.Connection, conn);
+        gebweb.useJobs(app, conn, {"pollIntervalMs": 1});
+        this.conn = conn;
+        this.app = app;
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.app as gebweb.GebwebApp);
+        (this.conn as db.Connection).close();
+    }
+
+    func notes(): donor.Notes {
+        return gebweb.resolve(this.app as gebweb.GebwebApp, donor.Notes) as donor.Notes;
+    }
+
+    func warnings(): list<string> {
+        list<string> lines = [];
+        gebweb.useLogger(this.app as gebweb.GebwebApp, log.custom(TransactionWarnings(lines)));
+        return lines;
+    }
+
+    /* Runs the job to its end and returns "status attempts error". */
+    func finish(string name, dict<string, any> payload = {}): string {
+        let app = this.app as gebweb.GebwebApp;
+        string id = gebweb.enqueue(app, name, payload);
+        gebweb.runWorker(app, {"drainOnce": true, "names": [name]});
+        let row = jobsmod.get(app.jobConfig as jobsmod.JobConfig, id) as dict<string, any>;
+        return "${row["status"]} ${row["attempts"]} ${row["last_error"] ?? ""}".trim();
+    }
+
+    @test
+    func eachFailedAttemptRollsBackAndIsStillRetried(): void {
+        gebweb.registerJobHandlers(this.app as gebweb.GebwebApp, [RetryJobs(this.notes())]);
+
+        string outcome = this.finish("flaky");
+
+        this.assertTrue(outcome.startsWith("completed 3"));
+        this.assertEquals("attempt 3", this.notes().all());
+    }
+
+    @test
+    func aJobWithoutTheDecoratorKeepsItsWrites(): void {
+        gebweb.registerJobHandlers(this.app as gebweb.GebwebApp, [RetryJobs(this.notes())]);
+
+        this.assertEquals("failed 1 open fails", this.finish("open"));
+
+        this.assertEquals("open", this.notes().all());
+    }
+
+    @test
+    func anInheritedMethodKeepsItsTransaction(): void {
+        gebweb.registerJobHandlers(this.app as gebweb.GebwebApp, [RetryJobs(this.notes())]);
+
+        this.assertEquals("failed 1 inherited fails", this.finish("inherited"));
+
+        this.assertEquals("", this.notes().all());
+    }
+
+    @test
+    func aClassCoversItsJobsExceptThoseThatOptOut(): void {
+        gebweb.registerJobHandlers(this.app as gebweb.GebwebApp, [ClassJobs(this.notes())]);
+
+        this.assertEquals("failed 1 covered fails", this.finish("covered"));
+        this.assertEquals("failed 1 exempt fails", this.finish("exempt"));
+
+        this.assertEquals("exempt", this.notes().all());
+    }
+
+    @test
+    func aSubclassTakesTheDecoratorOfAClassInAnotherModule(): void {
+        gebweb.registerJobHandlers(this.app as gebweb.GebwebApp, [SubclassJobs(this.notes())]);
+
+        this.assertEquals("failed 1 sub fails", this.finish("sub"));
+
+        this.assertEquals("", this.notes().all());
+    }
+
+    @test
+    func discoveredAsyncHandlersRunInTheTransaction(): void {
+        this.assertEquals(
+            "failed 1 async fails",
+            this.finish("discovered-async", {"fail": true})
+        );
+        this.assertEquals("", this.notes().all());
+
+        this.assertEquals("completed 1", this.finish("discovered-async"));
+        this.assertEquals("async,in transaction: true", this.notes().all());
+    }
+
+    @test
+    func aJobEnqueuedByAFailedHandlerIsNotQueued(): void {
+        let app = this.app as gebweb.GebwebApp;
+        gebweb.registerJobHandlers(app, [RetryJobs(this.notes())]);
+
+        this.finish("follow-up");
+
+        this.assertEquals(0, jobsmod.stats(app.jobConfig as jobsmod.JobConfig)["pending"]);
+    }
+
+    @test
+    func workThatEndsAfterItsTimeoutRollsBack(): void {
+        gebweb.registerJobHandlers(this.app as gebweb.GebwebApp, [RetryJobs(this.notes())]);
+
+        this.assertContains(this.finish("late"), "failed 1 jobs: execution cancelled after timeout");
+
+        this.assertEquals("", this.notes().all());
+    }
+
+    @test
+    func bothDecoratorsOnOneHandlerLeaveItWithoutATransactionAndWarn(): void {
+        let app = this.app as gebweb.GebwebApp;
+        let logged = this.warnings();
+        gebweb.useScheduler(app);
+        gebweb.useMessageQueue(app, "orders", ListQueue([]));
+        gebweb.registerJobHandlers(app, [UndecidedJobs(this.notes()), UndecidedClass(this.notes())]);
+        gebweb.registerScheduledTasks(app, [UndecidedTask()]);
+        gebweb.registerMessageHandlers(app, [UndecidedMessages()]);
+
+        string outcome = this.finish("undecided");
+        this.finish("undecided-class");
+
+        this.assertEquals("failed 1 undecided fails", outcome);
+        this.assertEquals("undecided,in transaction: false", this.notes().all());
+        this.assertEquals(
+            [
+                "UndecidedClass",
+                "UndecidedJobs.run",
+                "UndecidedMessages.handle",
+                "UndecidedTask.run",
+            ],
+            logged.map(func(string line): string {
+                this.assertContains(
+                    line,
+                    " has both @Transactional and @NoTransaction, so its handlers run without a transaction; keep one"
+                );
+                return line.split(" ")[0].split("/").last();
+            }).sorted()
+        );
+    }
+
+    @test
+    func aJobWithoutAnAppDatabaseFailsNamingTheHandler(): void {
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useJobs(app, this.conn, {"pollIntervalMs": 1});
+        gebweb.registerJobHandlers(app, [ClassJobs(this.notes())]);
+        string id = gebweb.enqueue(app, "covered", {});
+
+        gebweb.runWorker(app, {"drainOnce": true, "names": ["covered"]});
+
+        let row = jobsmod.get(app.jobConfig as jobsmod.JobConfig, id) as dict<string, any>;
+        this.assertEquals("failed", row["status"]);
+        this.assertContains(
+            row["last_error"] as string,
+            "@Transactional on ClassJobs.covered needs a database; add a database section to config/services.yaml"
+        );
+        gebweb.shutdown(app);
+    }
+
+    @test
+    func aScheduledTaskCommitsWhenItReturns(): void {
+        let app = this.app as gebweb.GebwebApp;
+        gebweb.useScheduler(app);
+        gebweb.registerScheduledTasks(app, [Tasks(this.notes(), false)]);
+
+        gebweb.tickScheduler(app);
+
+        this.assertEquals("sweep in transaction: true", this.notes().all());
+    }
+
+    @test
+    func aFailedScheduledTaskRollsBackAndIsReported(): void {
+        let app = this.app as gebweb.GebwebApp;
+        gebweb.useScheduler(app);
+        gebweb.registerScheduledTasks(app, [Tasks(this.notes(), true)]);
+        list<string> failures = [];
+        gebweb.on(app, "schedule.failed", func(gebweb.Event event): void {
+            failures.push(event.payload["error"] as string);
+        });
+
+        gebweb.tickScheduler(app);
+
+        this.assertEquals(["sweep fails"], failures);
+        this.assertEquals("", this.notes().all());
+    }
+
+    @test
+    func aQueuedTaskRollsBackEveryAttempt(): void {
+        let app = this.app as gebweb.GebwebApp;
+        gebweb.useScheduler(app, {"execution": "queued"});
+        gebweb.registerScheduledTasks(app, [QueuedTasks(this.notes())]);
+        let jobs = app.jobConfig as jobsmod.JobConfig;
+        string job = jobs.handlers.keys().filter(func(string name): bool { return name.startsWith("scheduled:"); })[0];
+
+        string outcome = this.finish(job);
+
+        this.assertEquals("failed 2 queued fails", outcome);
+        this.assertEquals("", this.notes().all());
+    }
+
+    @test
+    func eachMessageHandlerHasItsOwnTransaction(): void {
+        let app = this.app as gebweb.GebwebApp;
+        gebweb.useMessageQueue(app, "orders", ListQueue(["good"]));
+        gebweb.registerMessageHandlers(app, [Messages(this.notes())]);
+
+        gebweb.runMessageWorker(app);
+
+        this.assertEquals("first good,second good", this.notes().all());
+    }
+
+    @test
+    func aFailedMessageHandlerRollsBackAlone(): void {
+        let app = this.app as gebweb.GebwebApp;
+        gebweb.useMessageQueue(app, "orders", ListQueue(["bad"]));
+        gebweb.registerMessageHandlers(app, [Messages(this.notes())]);
+
+        this.assertThrows(func(): void {
+            gebweb.runMessageWorker(app);
+        }, "first fails");
+
+        this.assertEquals("second bad", this.notes().all());
+    }
+
+    @test
+    func transactionalOnAnEventHandlerOnlyWarns(): void {
+        let app = this.app as gebweb.GebwebApp;
+        let logged = this.warnings();
+        gebweb.useEvents(app);
+        gebweb.registerEventSubscribers(
+            app,
+            [
+                TransactionalListener(this.notes()),
+                TransactionalListeners(),
+                MixedHandlers(this.notes()),
+            ]
+        );
+        gebweb.TestClient(app);
+
+        gebweb.publish(app, "order.placed", {});
+
+        this.assertEquals("in transaction: false,heard", this.notes().all());
+        this.assertEquals(2, logged.length());
+        this.assertContains(
+            logged[0],
+            "@Transactional has no effect on the event handler TransactionalListener.placed"
+        );
+        this.assertContains(
+            logged[1],
+            "@Transactional has no effect on the event handler TransactionalListeners.placed"
+        );
+    }
+
+    @test
+    func anEventHandlerRollsBackWithItsPublisher(): void {
+        let app = this.app as gebweb.GebwebApp;
+        gebweb.useEvents(app);
+        gebweb.registerEventSubscribers(app, [TransactionalListener(this.notes())]);
+
+        this.assertThrows(func(): void {
+            gebweb.transaction(app, func(): void {
+                gebweb.publish(app, "order.placed", {});
+                throw RuntimeError("publisher fails");
+            });
+        }, "publisher fails");
+
+        this.assertEquals("", this.notes().all());
+    }
+}

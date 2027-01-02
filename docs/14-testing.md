@@ -170,8 +170,8 @@ configuration. Do not rely on a previous case's app or execution order.
 
 Register fakes before constructing `TestClient`: creating the client starts the
 app, which runs discovery, builds the controllers, listed or discovered, and
-emits `app.start` if nothing has started the app yet. Register `app.start`
-listeners before the client too.
+emits `app.ready` and `app.start` if nothing has started the app yet. Register
+their listeners before the client too.
 
 For an interface dependency, register its implementation with
 `di.registerInterfaceInstance`. Here the fake holds seeded objects and returns
@@ -778,7 +778,7 @@ for connection examples.
 - `gebweb.TestClient(app, opts = {}): TestClient`, where `opts.clientIp`
   defaults to `127.0.0.1` and `opts.transaction: true` runs the client's
   requests in a test transaction that `client.rollback()` discards (see
-  [Request transactions](06c-transactions.md#testing-with-rollback)), and
+  [Transactions](06c-transactions.md#testing-with-rollback)), and
   `opts.validateSchemas: true` checks every response against the app's OpenAPI
   document. Build test rows with factories and seeders; see
   [Factories and seeders](06e-factories-and-seeders.md).

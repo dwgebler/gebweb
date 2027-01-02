@@ -1,4 +1,4 @@
-# Request transactions
+# Transactions
 
 <!-- doctest:strict -->
 
@@ -11,6 +11,10 @@ Transactions are opt-in. Mark a controller method or a whole controller with
 section (`all: true`) in `config/services.yaml`. Code that should join the
 transaction reaches the database through `gebweb.Database`. A `database`
 section is the only setup a `@Transactional` route needs.
+
+Jobs, scheduled tasks and message handlers take `@Transactional` too, and
+`gebweb.transaction` runs any other code in a transaction. See
+[Transactions outside a request](#transactions-outside-a-request).
 
 ## A complete example
 
@@ -36,7 +40,7 @@ class OrderInput {
     int quantity;
 }
 
-class OrderRepository {
+export class OrderRepository {
     gebweb.Database database;
 
     func OrderRepository(gebweb.Database database) {
@@ -122,7 +126,9 @@ io.println(client.get("/orders/count").json()["orders"]);
 
 The commit happens after the handler returns and before the response is sent.
 If the commit itself fails, for example because the transaction's deadline
-passed, the request fails with the commit error and nothing is written.
+passed, the request fails with the commit error and its data is not written. The
+writes of [framework stores](#framework-stores) that are kept on a rollback are kept
+then too.
 
 ## Choosing the connection
 
@@ -163,7 +169,7 @@ Inject `gebweb.Database` into repositories and services, or get it with
 | `query(sql, args...)` | The same, returning `db.Rows`. |
 | `queryOne(sql, args...)` | The first row or `null`. |
 | `transaction()` | The current `db.Transaction`, or `null`. |
-| `inTransaction()` | Whether a request or test transaction is open. |
+| `inTransaction()` | Whether a transaction is open. |
 | `connection()` | The underlying `db.Connection`. |
 
 `gebweb.currentTransaction(app)` returns the same transaction for code that
@@ -203,6 +209,135 @@ nothing.
 
 A job queue on a different connection keeps its own transactions, so its jobs
 are enqueued even when the request later rolls back.
+
+## Transactions outside a request
+
+### `gebweb.transaction`
+
+`gebweb.transaction(app, work)` runs a function in one transaction. Everything
+that [joins a request's transaction](#joining-the-transaction) joins this one:
+`gebweb.Database`, repositories, `gebweb.enqueue` and the framework stores.
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import orders_app;
+
+let app = orders_app.build();
+let orders = gebweb.resolve(app, orders_app.OrderRepository) as orders_app.OrderRepository;
+let stored = gebweb.transaction(app, func(): int {
+    orders.add("lamp", 2);
+    orders.add("desk", 1);
+    return orders.count();
+});
+io.println(stored);
+try {
+    gebweb.transaction(app, func(): void {
+        orders.add("chair", 4);
+        throw RuntimeError("out of stock");
+    });
+} catch (RuntimeError error) {
+    io.println(error.message);
+}
+io.println(orders.count());
+```
+
+```text
+2
+out of stock
+2
+```
+
+- It commits when `work` returns and gives back its value. When `work` throws, it
+  rolls back and the same error continues. When the commit fails, the work's data is
+  not written and the commit's error is thrown.
+- `work` may be `async`; the call waits for it.
+- Inside an open transaction, such as a `@Transactional` route, it joins that one:
+  nothing is committed until the outer one ends. Catching an error of the inner
+  `work` does not undo what it wrote, unless the outer transaction rolls back.
+- It uses the connection, `timeoutMs` and `isolation` of the
+  [transactions section](#choosing-the-connection). Without a database it throws
+  an error that says so.
+- A queue on a different connection does not join: a job enqueued in `work` stays
+  queued when `work` fails.
+
+### Jobs, scheduled tasks and message handlers
+
+`@Transactional` on a `@Job`, `@Scheduled` or `@OnMessage` method runs each call in
+a transaction of its own, which rolls back when the handler throws. With a `jobs`
+section added:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+database:
+  url: "sqlite::memory:"
+jobs: {}
+```
+
+the failed first attempt of this job leaves nothing behind:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import orders_app;
+
+class RestockJobs {
+    orders_app.OrderRepository orders;
+
+    func RestockJobs(orders_app.OrderRepository orders) {
+        this.orders = orders;
+    }
+
+    @Job("restock", retry: {"maxAttempts": 2, "backoff": "fixed", "baseMs": 0})
+    @Transactional
+    func restock(gebweb.Job job): void {
+        this.orders.add("attempt ${job.attempts}", 1);
+        if (job.attempts == 1) {
+            throw RuntimeError("supplier unavailable");
+        }
+    }
+}
+
+let app = orders_app.build();
+let orders = gebweb.resolve(app, orders_app.OrderRepository) as orders_app.OrderRepository;
+gebweb.registerJobHandlers(app, [RestockJobs(orders)]);
+gebweb.enqueue(app, "restock", {});
+gebweb.runWorker(app, {"drainOnce": true});
+io.println(gebweb.database(app).queryOne("select item from orders")["item"]);
+io.println(orders.count());
+```
+
+```text
+attempt 2
+1
+```
+
+- The decorator works on the method or on the class. A subclass takes it from the
+  class it extends, and `@NoTransaction` on a method takes that method out. With both on
+  one method, or on one class, the handler runs without a transaction and the app logs a
+  warning.
+- A failed job is still recorded as failed or retried. Each attempt has a new
+  transaction, and a job the failed attempt enqueued on the same connection is not
+  queued.
+- A job that ends after its `timeoutMs` rolls back, even when it returns normally.
+- The job is marked completed after its transaction commits. A worker that stops
+  between the two runs the job again, so keep handlers
+  [safe to repeat](18-background-jobs.md).
+- A message with several handlers gives each its own transaction. When one fails,
+  the others stay committed and the redelivered message runs all of them again.
+- A scheduled task is not retried unless it is
+  [queued](18b-scheduled-tasks.md#queued-scheduled-handlers).
+- Without a database the handler fails each time it runs, with an error naming it.
+- Keep these handlers short. On SQLite, which has one connection, requests and the
+  job queue wait until the handler's transaction ends.
+
+**It has no effect on event handlers.** An `@On` method runs in the publisher's
+transaction when there is one, and in none otherwise. `@Transactional` on it, or on its
+class, does not change that: the app logs a warning naming the handler at startup, and
+`gebweb doctor` prints it. In a `@Transactional` class that also has jobs, put
+`@NoTransaction` on the `@On` method to say so and avoid the warning.
 
 ## Nesting
 

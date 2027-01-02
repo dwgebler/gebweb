@@ -1,0 +1,230 @@
+/**
+ * @title The app.ready event
+ * @summary `app.ready` is sent once in every process, whichever way the app
+ * starts, after discovery and before the first request or job. An error
+ * stops the start and a later attempt sends it again.
+ */
+import async;
+import db;
+import gebweb;
+import test;
+
+list<string> seen = [];
+
+@Tag("event.subscriber")
+class ReadySubscriber {
+    @On("app.ready")
+    func ready(gebweb.Event event): void {
+        seen.push("ready");
+    }
+}
+
+@Tag("job.handler")
+class ReadyJob {
+    @Job("ready-job")
+    func run(gebweb.Job job): void {
+        seen.push("job");
+    }
+}
+
+@Tag("scheduled")
+class ReadyTask {
+    @Scheduled("* * * * *")
+    func tick(): void {
+        seen.push("task");
+    }
+}
+
+@Tag("message.handler")
+class ReadyMessages {
+    @OnMessage("audit")
+    func handle(dict<string, any> message): void {
+        seen.push("message");
+    }
+}
+
+class OneMessage {
+    func publish(any payload): void {}
+
+    func consume(callable handler): void {
+        handler({"body": "one", "id": "1", "handle": "1"});
+    }
+
+    func close(): void {}
+}
+
+@Controller("/ready")
+class ReadyController {
+    @Get("")
+    func show(): string {
+        seen.push("request");
+        return "ok";
+    }
+}
+
+class AppReadyTest extends test.Test {
+    ?gebweb.GebwebApp app = null;
+
+    func setUp(): void {
+        seen.clear();
+        let app = gebweb.app([], {"docs": false});
+        gebweb.useEvents(app);
+        gebweb.useJobs(app, db.connect("sqlite", ":memory:"), {"pollIntervalMs": 1});
+        gebweb.useScheduler(app);
+        gebweb.useMessageQueue(app, "audit", OneMessage());
+        gebweb.on(app, "app.start", func(gebweb.Event event): void {
+            seen.push("start");
+        });
+        this.app = app;
+    }
+
+    func tearDown(): void {
+        gebweb.shutdown(this.app as gebweb.GebwebApp);
+    }
+
+    func application(): gebweb.GebwebApp {
+        return this.app as gebweb.GebwebApp;
+    }
+
+    @test
+    func aTestClientSendsItBeforeAppStartAndTheFirstRequest(): void {
+        let client = gebweb.TestClient(this.application());
+        gebweb.TestClient(this.application());
+
+        client.get("/ready");
+
+        this.assertEquals(["ready", "start", "request"], seen);
+    }
+
+    @test
+    func aJobWorkerSendsItBeforeTheFirstJobAndNoAppStart(): void {
+        gebweb.enqueue(this.application(), "ready-job", {});
+
+        gebweb.runWorker(this.application(), {
+            "drainOnce": true,
+            "names": ["ready-job"],
+            "schedulerTick": func(): void {},
+        });
+        gebweb.runWorker(this.application(), {"drainOnce": true, "schedulerTick": func(): void {}});
+
+        this.assertEquals(["ready", "job"], seen);
+    }
+
+    @test
+    func theWorkerCommandSendsIt(): void {
+        gebweb.workerCli(this.application(), ["--jobs-only", "--once"]);
+
+        this.assertEquals("ready", seen[0]);
+        this.assertEquals(
+            1,
+            seen.filter(func(string one): bool { return one == "ready"; }).length()
+        );
+    }
+
+    @test
+    func workerCommandsThatStartNoWorkerDoNotSendIt(): void {
+        for (args in [["stats"], ["stats", "--format", "json"], ["dlq", "list", "--limit", "5"], ["dlq", "retry", "--all"], ["dlq", "purge", "--all"], ["--jobs-only", "stats"], ["--help"], ["--queue", "mail", "-h"]]) {
+            this.assertEquals(0, gebweb.workerCli(this.application(), args as list<string>));
+        }
+        this.assertEquals(2, gebweb.workerCli(this.application(), ["--messaging-only", "stats"]));
+
+        this.assertEquals([], seen);
+    }
+
+    @test
+    func aWorkerOptionNamedLikeACommandStillSendsIt(): void {
+        gebweb.workerCli(this.application(), ["--queue", "stats", "--once"]);
+
+        this.assertTrue(seen.contains("ready"));
+    }
+
+    @test
+    func aMessageWorkerSendsItBeforeTheFirstMessage(): void {
+        gebweb.runMessageWorker(this.application());
+
+        this.assertEquals(["ready", "message"], seen);
+    }
+
+    @test
+    func theSchedulerSendsItBeforeTheFirstTask(): void {
+        gebweb.tickScheduler(this.application());
+
+        this.assertEquals(["ready", "task"], seen);
+    }
+
+    @test
+    func aServerSendsItBeforeAppStart(): void {
+        gebweb.listen(this.application(), "127.0.0.1:0");
+
+        this.assertEquals(["ready", "start"], seen);
+    }
+
+    @test
+    func aDispatcherSendsIt(): void {
+        gebweb.dispatcher(this.application());
+
+        this.assertEquals(["ready"], seen);
+    }
+
+    @test
+    func listingRoutesDoesNotSendIt(): void {
+        gebweb.routes(this.application());
+
+        this.assertEquals([] as list<string>, seen);
+    }
+
+    @test
+    func workersThatStartTogetherSendItOnceAndWaitForIt(): void {
+        let app = this.application();
+        gebweb.on(app, "app.ready", func(gebweb.Event event): void {
+            async.await(async.sleep(0));
+            seen.push("prepared");
+        });
+        gebweb.enqueue(app, "ready-job", {});
+        let work = func(): void {
+            gebweb.runWorker(app, {"drainOnce": true, "schedulerTick": func(): void {}});
+        };
+
+        for (task in [async.run(work), async.run(work)]) {
+            async.await(task);
+        }
+
+        this.assertEquals(["prepared", "ready", "job"], seen);
+    }
+
+    @test
+    func anErrorStopsTheStartAndALaterAttemptSendsItAgain(): void {
+        let app = this.application();
+        list<int> attempts = [];
+        gebweb.on(app, "app.ready", func(gebweb.Event event): void {
+            attempts.push(1);
+            if (attempts.length() == 1) {
+                throw RuntimeError("settings are wrong");
+            }
+        });
+        gebweb.enqueue(app, "ready-job", {});
+        let work = func(): void {
+            gebweb.runWorker(app, {"drainOnce": true, "schedulerTick": func(): void {}});
+        };
+
+        this.assertThrows(work, "settings are wrong");
+        this.assertFalse(seen.contains("job"));
+        work();
+
+        this.assertEquals(2, attempts.length());
+        this.assertTrue(seen.contains("job"));
+    }
+
+    @test
+    func aListenerMayUseTheApp(): void {
+        let app = this.application();
+        list<int> statuses = [];
+        gebweb.on(app, "app.ready", func(gebweb.Event event): void {
+            statuses.push(gebweb.TestClient(app).get("/ready").status);
+        });
+
+        gebweb.TestClient(app);
+
+        this.assertEquals([200], statuses);
+    }
+}

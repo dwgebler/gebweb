@@ -57,6 +57,7 @@ import gebweb.idempotency as idemmod;
 import gebweb.cli as climod;
 import gebweb.config as configmod;
 import gebweb.controller as controllermod;
+import gebweb.decorators as decoratorsmod;
 import gebweb.discovery as discoverymod;
 import gebweb.errors as errorsmod;
 import gebweb.events as eventsmod;
@@ -336,6 +337,7 @@ export func currentEnv(): string {
  *   @Tag("job.handler")      -> registered as a job handler
  *   @Tag("message.handler")  -> registered as a message handler
  *   @Tag("scheduled")        -> registered as a scheduled task
+ *   @Tag(<a handlerTag>)     -> given to the function of `handlerTag`
  *
  * This runs automatically (once) the first time the app starts
  * handling requests via serve / listen / TestClient / dispatcher, so
@@ -357,6 +359,23 @@ export func discover(appmod.GebwebApp app): discoverymod.DiscoveryReport {
  */
 export func discoverCached(appmod.GebwebApp app, string cachePath): discoverymod.DiscoveryReport {
     return ensureDiscovered(app, cachePath);
+}
+
+/* Everything between startup and the first request or job. */
+func makeReady(appmod.GebwebApp app, string cachePath = ""): discoverymod.DiscoveryReport {
+    let report = ensureDiscovered(app, cachePath);
+    appmod.emitReady(app);
+    if (app.opsStore.compareAndSet("decoratorWarnings", null, true)) {
+        for (warning in decoratorWarnings(app)) {
+            appmod.logAt(app, "warn", warning);
+        }
+    }
+    return report;
+}
+
+/* Decorators without effect, known once every handler is registered. */
+func decoratorWarnings(appmod.GebwebApp app): list<string> {
+    return discoverymod.unreadTagWarnings(app).concat(appmod.handlerWarnings(app));
 }
 
 /* Runs the component sweep at most once per app and caches the report.
@@ -515,7 +534,7 @@ export func cli(appmod.GebwebApp app, dict<string, any> opts = {}): void {
             server instanceof dict ? server as dict<string, any> : null
         );
         appmod.startup(app);
-        logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
+        logDiscoverySummary(app, makeReady(app, discoveryCachePath(opts)));
         climod.serve(app, opts);
     } catch (Error error) {
         try {
@@ -539,12 +558,13 @@ export func serve(appmod.GebwebApp app, string address, ?dict<string, any> opts 
     }
     appmod.noteListenAutoOptions(app, opts);
     appmod.startup(app);
-    logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
+    logDiscoverySummary(app, makeReady(app, discoveryCachePath(opts)));
     appmod.serve(app, address, opts);
 }
 
 /* CLI commands set these variables; intercepting here means the app needs no cooperation. */
 func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
+    appmod.refuseUnclaimedSections(app);
     let schemaOut = sys.getenv("GEBWEB_ENTITY_SCHEMA");
     if (schemaOut != null && !(schemaOut as string).isEmpty()) {
         io.writeText(schemaOut as string, json.stringify(entitySchema()));
@@ -608,6 +628,9 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
         for (warning in appmod.configurationWarnings(app)) {
             io.print("gebweb-doctor-warning: " + (warning as string) + "\n");
         }
+        for (warning in decoratorWarnings(app)) {
+            io.print("gebweb-doctor-warning: " + warning + "\n");
+        }
         for (note in appmod.configurationNotes(app)) {
             io.print("gebweb-doctor-note: " + (note as string) + "\n");
         }
@@ -626,7 +649,7 @@ func cliCommandInstead(appmod.GebwebApp app, ?dict<string, any> opts): bool {
 export func listen(appmod.GebwebApp app, string address, ?dict<string, any> opts = null): http.ServerHandle {
     appmod.noteListenAutoOptions(app, opts);
     appmod.startup(app);
-    logDiscoverySummary(app, ensureDiscovered(app, discoveryCachePath(opts)));
+    logDiscoverySummary(app, makeReady(app, discoveryCachePath(opts)));
     return appmod.listen(app, address, opts);
 }
 
@@ -669,7 +692,7 @@ export func dispatcher(appmod.GebwebApp app, ?int maxBodyValues = null): callabl
         throw ValueError("gebweb dispatcher: maxBodyValues must be a non-negative int");
     }
     appmod.startup(app);
-    ensureDiscovered(app, "");
+    makeReady(app);
     return appmod.dispatcher(app, maxBodyValues);
 }
 
@@ -709,7 +732,7 @@ export func serveHandler(appmod.GebwebApp app): callable {
     }
     try {
         appmod.startup(app);
-        logDiscoverySummary(app, ensureDiscovered(app, ""));
+        logDiscoverySummary(app, makeReady(app, ""));
         /* geblang serve binds the listener after the entry loads, so the address is not known here. */
         appmod.emitStart(app, "");
         let handler = appmod.dispatcher(app);
@@ -791,7 +814,7 @@ func padRouteCol(string s, int width): string {
 /** Build an in-process TestClient for the given Gebweb app. */
 export func TestClient(appmod.GebwebApp app, dict<string, any> opts = {}): testclientmod.TestClient {
     appmod.startup(app);
-    ensureDiscovered(app, "");
+    makeReady(app);
     return testclientmod.TestClient(app, opts);
 }
 
@@ -962,6 +985,16 @@ export func onRequestEnd(appmod.GebwebApp app, callable cleanup): appmod.GebwebA
  */
 export func plugin(appmod.GebwebApp app, pluginmod.PluginContract pluginInstance): appmod.GebwebApp {
     return appmod.plugin(app, pluginInstance);
+}
+
+/**
+ * The options of the `config/services.yaml` section that an installed
+ * plugin declared with `section()`, or null when the file has no such
+ * section. `%env()%`, `%secret()%` and parameter markers are resolved, and
+ * `enabled` is always set; what `false` means is up to the plugin.
+ */
+export func pluginSection(appmod.GebwebApp app, string name): ?dict<string, any> {
+    return appmod.pluginSection(app, name);
 }
 
 /** Find a registered plugin by name. Returns null when absent. */
@@ -1413,6 +1446,17 @@ export func connection(appmod.GebwebApp app, string name = "default"): db.Connec
     return appmod.connection(app, name);
 }
 
+/**
+ * Run `work()` in one database transaction and return its value. It commits
+ * when `work` returns; when `work` throws it rolls back and the same error is
+ * thrown. `gebweb.Database`, repositories, framework stores and `enqueue` on
+ * that connection join it. Inside an open transaction `work` joins that one,
+ * so nothing commits or rolls back until the outer one ends.
+ */
+export func transaction(appmod.GebwebApp app, callable work): any {
+    return appmod.transaction(app, work);
+}
+
 /** The request (or test) transaction open on this task, or null. */
 export func currentTransaction(appmod.GebwebApp app): ?db.Transaction {
     return appmod.currentTransaction(app);
@@ -1814,6 +1858,7 @@ export func workerCli(appmod.GebwebApp app, list<string> args): int {
             i += 1;
             handles.push(args[i]);
         }
+        makeReady(app);
         try {
             runMessageWorker(app, {"handles": handles, "signals": true, "requireManaged": true});
             return 0;
@@ -1825,6 +1870,9 @@ export func workerCli(appmod.GebwebApp app, list<string> args): int {
     let configured = appmod.jobs(app);
     if (configured == null) {
         throw ValueError("gebweb: configure jobs before workerCli");
+    }
+    if (startsWorker(args)) {
+        makeReady(app);
     }
     let config = configured as jobsmod.JobConfig;
     jobsmod.open(config);
@@ -1858,12 +1906,34 @@ export func workerCli(appmod.GebwebApp app, list<string> args): int {
     return code;
 }
 
+/* Mirrors `jobs.cli`: help, or a command such as `stats` or `dlq`, runs no worker. */
+func startsWorker(list<string> args): bool {
+    bool isValue = false;
+    for (arg in args) {
+        if (isValue) {
+            isValue = false;
+        } else if (arg == "-h" || arg == "--help" || !arg.startsWith("--")) {
+            return false;
+        } else {
+            isValue = ["--queue", "--job", "--concurrency", "--max-jobs", "--format", "--limit"].contains(
+                arg
+            );
+        }
+    }
+    return true;
+}
+
 /* A worker given its own check still stops when the app shuts down. */
 func drainCheck(appmod.GebwebApp app, dict<string, any> opts): callable {
     let own = opts["drainCheck"] as ?callable;
     return func(): bool {
         return appmod.isDraining(app) || (own != null && (async.call(own as callable) as bool));
     };
+}
+
+/** True when the app has a job queue, from the `jobs:` section or `useJobs`; attaches and opens nothing. */
+export func hasJobs(appmod.GebwebApp app): bool {
+    return appmod.hasJobs(app);
 }
 
 /** Register a set of @Job handler instances. */
@@ -1947,7 +2017,7 @@ export func runWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
         [...jobsmod.WORKER_OPTIONS, "drainCheck"]
     );
     appmod.awaitStartup(app);
-    ensureDiscovered(app, "");
+    makeReady(app);
     let cfg = appmod.jobs(app);
     if (cfg == null) {
         throw errorsmod.InternalServerError("no job queue registered; add a jobs section to config/services.yaml or call gebweb.useJobs(app)");
@@ -2100,7 +2170,7 @@ export func registerScheduledTasks(appmod.GebwebApp app, list<any> instances): a
  *  worker loop calls this automatically. */
 export func tickScheduler(appmod.GebwebApp app): void {
     appmod.startup(app);
-    ensureDiscovered(app, "");
+    makeReady(app);
     let cfg = appmod.scheduler(app);
     if (cfg == null) {
         throw errorsmod.InternalServerError("no scheduler registered; add a scheduler section to config/services.yaml or call gebweb.useScheduler(app)");
@@ -2210,7 +2280,7 @@ export func registerMessageHandlers(appmod.GebwebApp app, list<any> instances): 
 export func runMessageWorker(appmod.GebwebApp app, dict<string, any> opts = {}): void {
     wafmod.rejectUnknownOptions("gebweb.runMessageWorker", opts, messagingmod.WORKER_OPTIONS);
     appmod.awaitStartup(app);
-    ensureDiscovered(app, "");
+    makeReady(app);
     let cfg = appmod.messaging(app);
     if (cfg == null) {
         throw appmod.messagingMissing(app, "run the message worker");
@@ -2339,6 +2409,29 @@ export func interfaceBindings(appmod.GebwebApp app): dict<string, string> {
  *  shared/transient policy still holds. */
 export func taggedServices(appmod.GebwebApp app, string tag): list<any> {
     return appmod.taggedServices(app, tag);
+}
+
+/**
+ * Makes `tag` a kind of handler class, as `job.handler` is: every loaded
+ * class with `@Tag(tag)` is built through dependency injection, and
+ * `register` gets the list of instances once, before the first request or
+ * job. The list is empty when no class has the tag.
+ */
+export func handlerTag(appmod.GebwebApp app, string tag, callable register): appmod.GebwebApp {
+    discoverymod.handlerTag(app, tag, register);
+    return app;
+}
+
+/** One use of a decorator on a method: `name`, `method`, `args` and `namedArgs`. */
+export type DecoratedMethod = decoratorsmod.DecoratedMethod;
+
+/**
+ * Every use of `@<decorator>` on the methods of `target`, an instance or a
+ * class, inherited methods included. A method that has the decorator twice
+ * is listed twice. Read an instance to get methods that can be called.
+ */
+export func decoratedMethods(any target, string decorator): list<decoratorsmod.DecoratedMethod> {
+    return decoratorsmod.decoratedMethods(target, decorator);
 }
 
 /** Service ids carrying `tag`, without resolving instances. */

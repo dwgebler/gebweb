@@ -254,6 +254,13 @@ The rules:
 - A response that already set a different id (from `regenerate`, `clear` or a
   first save) is left alone, and so is a request without a session cookie,
   because its first save issues a fresh id anyway.
+- When the request fails, with an exception, a failed COMMIT or an error status,
+  and its response does not send the session cookie, a sign-in or switch of user
+  that it saved under the existing id is undone by deleting that session. Other
+  changes, a sign-out included, are kept. This applies to stores from the
+  `session` section, except `cookie`, which has nothing to undo, and to database
+  stores passed to `useSession`, when `save` gets the request as its fourth
+  argument.
 - The check loads the session once more per request that sends a session
   cookie, and once more after a save that kept the id.
 - Encrypted cookie sessions get a new cookie value on every save, so they never

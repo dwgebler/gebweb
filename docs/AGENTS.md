@@ -3,7 +3,7 @@
 <!-- doctest:strict -->
 
 This is a framework cheatsheet for editing Gebweb applications. Use Geblang
-1.58.0 or later with Gebweb 1.21.0. Consult the language manual for syntax and
+1.58.0 or later with Gebweb 1.22.0. Consult the language manual for syntax and
 runtime primitives, and the linked chapters for complete framework contracts.
 Ground APIs in the installed version rather than borrowing conventions from
 another language or framework.
@@ -305,6 +305,18 @@ an `HttpException` stops dispatch and propagates. Observe the distinction
 between application events and framework lifecycle hooks.
 See [events](19-events.md).
 
+## Handler classes of a package
+
+`gebweb.handlerTag(app, tag, register)` gives a package the instances of every
+loaded class with `@Tag(tag)`, built by DI, before the first request or job.
+`gebweb.decoratedMethods(instance, "Name")` reads its method decorators,
+inherited ones included. `@Tag` on a class that is neither a `@Service`, a
+controller nor claimed this way does nothing, and startup warns about it.
+See [plugins](16-plugins.md#handler-classes-for-a-plugin).
+
+A plugin with a method `section(): dict<string, any>` owns a section of
+`config/services.yaml`, read with `gebweb.pluginSection(app, name)`.
+
 ## Repositories
 
 `@ApiResource` generates CRUD routes from the documented repository contract.
@@ -328,7 +340,9 @@ never `{"mode": "raw"}`. See [full-text search](06f-full-text-search.md).
 For one transaction per request, declare the `database` section, mark routes
 `@Transactional` and inject `gebweb.Database` into repositories instead of
 `db.Connection` (a `transactions` section is only for another connection or
-options); `gebweb.enqueue` joins the same transaction. See [request transactions](06c-transactions.md).
+options); `gebweb.enqueue` joins the same transaction. `@Transactional` also works on
+`@Job`, `@Scheduled` and `@OnMessage` methods, not on `@On`; other code uses
+`gebweb.transaction(app, work)`. See [transactions](06c-transactions.md).
 
 ## Templates
 
@@ -455,7 +469,8 @@ See [logging](37a-logging.md), [deployment](37-deployment.md) and [health/ops](3
 `on(app, name, listener, priority = 0)` returns an id for `off`. Configure before
 serving; higher priorities run first. Request start/response listeners can
 reject with an `HttpException`. Auth listeners are observers, and finish/error
-observers cannot skip finalizers. Preserve response status when adding headers
+observers cannot skip finalizers. `app.ready` fires once in every process, workers
+included; `app.start` only where requests are served. Preserve response status when adding headers
 to WebSocket upgrades or streams. See [lifecycle events](19-events.md#framework-lifecycle-events).
 
 ## Reference

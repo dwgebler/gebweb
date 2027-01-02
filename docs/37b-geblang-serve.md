@@ -60,14 +60,14 @@ database-backed notes app this way.
 **`gebweb.serveHandler(app)`** starts the app and returns the dispatcher, the
 function that answers requests.
 
-- It wires discovery as `gebweb.cli` does, emits `app.start`, and starts the
+- It wires discovery as `gebweb.cli` does, emits `app.ready` and `app.start`, and starts the
   in-process job worker when the `jobs` section enables it. The worker starts when
   `geblang serve` imports the entry, before it binds its listener.
 - Every request shares the one app, its controllers, its singleton services and
   its database connections, as under `gebweb.cli`; see
   [Coming from Laravel or Symfony](35-concurrency.md#coming-from-laravel-or-symfony)
   for where per-request state belongs.
-- When startup or an `app.start` listener fails, it shuts the app down and throws,
+- When startup or a listener of either event fails, it shuts the app down and throws,
   so `geblang serve` exits with status 1 without listening.
 
 **`gebweb.serveOptions(app)`** returns the listen options: the `server` section of

@@ -148,6 +148,95 @@ true
 before using the typed facade helpers. Keep this signature when implementing
 the contract or overriding the base method.
 
+## Handler classes for a plugin
+
+A plugin can have its own kind of handler class, as Gebweb has for jobs and
+events. `gebweb.handlerTag(app, tag, register)` makes
+[discovery](06a-dependency-injection.md#discovery-and-its-cache) build every loaded
+class with `@Tag(tag)` through dependency injection and give the list of instances
+to `register`. `gebweb.decoratedMethods(instance, name)` then finds the methods with
+the plugin's decorator.
+
+Put this in `src/payment_events.gb`:
+
+<!-- doctest:file payment_events.gb -->
+```gb
+module payment_events;
+import async;
+import gebweb;
+
+export class PaymentEventsPlugin extends gebweb.Plugin {
+    dict<string, callable> handlers;
+
+    func PaymentEventsPlugin() {
+        parent("payment-events");
+        this.handlers = {};
+    }
+
+    func install(any application): void {
+        gebweb.handlerTag(application as gebweb.GebwebApp, "payment.handler", this.register);
+    }
+
+    func register(list<any> instances): void {
+        for (instance in instances) {
+            for (used in gebweb.decoratedMethods(instance, "PaymentEvent")) {
+                this.handlers[used.args[0] as string] = used.method as callable;
+            }
+        }
+    }
+
+    func receive(string event): any {
+        return async.call(this.handlers[event]);
+    }
+}
+```
+
+An application marks its class with the tag and its methods with the decorator:
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import io;
+import payment_events;
+
+@Tag("payment.handler")
+class Receipts {
+    @PaymentEvent("invoice.paid")
+    func paid(): string {
+        return "receipt sent";
+    }
+}
+
+let app = gebweb.app();
+let payments = payment_events.PaymentEventsPlugin();
+gebweb.plugin(app, payments);
+let client = gebweb.TestClient(app);
+io.println(payments.receive("invoice.paid"));
+```
+
+```text
+receipt sent
+```
+
+- `register` is called once per app, before the first request or job, in the web
+  server, every worker and `TestClient`. Commands that run discovery, such as
+  `gebweb routes`, call it too.
+- It gets an empty list when no class has the tag.
+- Called after discovery has run, `handlerTag` calls `register` at once.
+- An error in `register` stops the app.
+- A class that is also a `@Service` is the same instance that the container gives
+  everyone else.
+- The tag must be on the class itself: a subclass does not inherit it, and `tags:` in
+  `config/services.yaml` does not count.
+- Gebweb's own tags (`event.subscriber`, `job.handler`, `message.handler`,
+  `scheduled`) and a tag registered twice are refused.
+
+`gebweb.decoratedMethods` takes an instance or a class. It gives one
+`gebweb.DecoratedMethod` for each use of the decorator, inherited methods included,
+with the method's `name`, the `method`, and the decorator's `args` and `namedArgs`.
+A decorator written with a module name, such as `@payments.PaymentEvent`, matches by
+its last part. Read an instance when you want to call the methods.
+
 ## Registration and lookup
 
 `gebweb.plugin(app, instance)` appends the instance to the app's plugin list,
@@ -199,6 +288,91 @@ when you need its extra API. Prefer passing a dependency explicitly when you
 can; name lookup is useful for optional integration, not a substitute for a
 plugin's required constructor arguments.
 
+## A configuration section of its own
+
+A plugin can read its options from its own section of `config/services.yaml`. Add a
+method `section()` that returns the section's `name` and its `keys`, each with its type. Put
+this in `src/invoicing.gb`:
+
+<!-- doctest:file invoicing.gb -->
+```gb
+module invoicing;
+import gebweb;
+
+export class InvoicingPlugin extends gebweb.Plugin {
+    string currency = "EUR";
+    int keepDays = 365;
+
+    func InvoicingPlugin() {
+        parent("invoicing");
+    }
+
+    func section(): dict<string, any> {
+        return {
+            "name": "invoicing",
+            "keys": {"currency": "string", "keepDays": "int", "recipients": "string|list"},
+        };
+    }
+
+    func install(any application): void {
+        let options = gebweb.pluginSection(application as gebweb.GebwebApp, "invoicing") ?? {};
+        this.currency = options.get("currency") ?? "EUR";
+        this.keepDays = options.get("keepDays") ?? 365;
+    }
+}
+```
+
+The application writes the section as it writes Gebweb's own:
+
+<!-- doctest:file config/services.yaml -->
+```yaml
+parameters:
+  invoices.days: 90
+invoicing:
+  currency: GBP
+  keepDays: "%invoices.days%"
+```
+
+<!-- doctest:run -->
+```gb
+import gebweb;
+import invoicing;
+import io;
+
+let app = gebweb.app();
+let plugin = invoicing.InvoicingPlugin();
+gebweb.plugin(app, plugin);
+io.println("${plugin.currency} ${plugin.keepDays}");
+io.println(gebweb.pluginSection(app, "invoicing"));
+```
+
+```text
+GBP 90
+{"currency": "GBP", "keepDays": 90, "enabled": true}
+```
+
+- **Types.** `int`, `bool`, `string`, `list`, `dict` or `any`; join alternatives with
+  `|`. A value may be a marker such as `"%secret(PAY_KEY)%"` whatever the key's type is.
+- **Checks.** An unknown key or a wrong type stops the app when the plugin is installed,
+  with the file, the section and the key in the message. The type of a marker's value is
+  checked when the section is read.
+- **Reading.** `gebweb.pluginSection(app, name)` returns the options with their markers
+  resolved, merged from [imports](29-services-yaml.md#imports) and the
+  [environment's overlay](29-services-yaml.md#per-environment-overlays). It returns `null`
+  when the file has no such section, and works from `install` on. A name that no
+  installed plugin declared is an error.
+- **`enabled`.** Every section accepts it, so do not list it. It is always set when you
+  read the section, and is `true` by default. What `false` means is up to the plugin.
+- **Names.** A name that Gebweb or another plugin uses is refused. Choose one that
+  starts with the plugin's own name.
+- **Without the plugin.** When no installed plugin has the section, the app stops at
+  startup with the error for a misspelled section. Install the plugin before the app
+  starts.
+
+The method must take no arguments and declare the return type `dict<string, any>` or
+`?dict<string, any>`; return `null` for no section. Any other method or field named
+`section` is left alone.
+
 ## Setup order and resource ownership
 
 Install plugins in the application's `build` factory, alongside any code
@@ -240,10 +414,14 @@ functions; not every optional framework facility is a `Plugin` subclass.
 | `gebweb.PluginContract` | Interface requiring `name(): string` and `install(any app): void`. |
 | `gebweb.plugin(app, instance)` | Append and immediately install a plugin; return the app. |
 | `gebweb.findPlugin(app, name)` | Return the first matching registered plugin or `null`. |
+| `section(): dict<string, any>` | Optional method of a plugin: the `name` and `keys` of its configuration section. |
+| `gebweb.pluginSection(app, name)` | The options of an installed plugin's section, or `null` without one. |
+| `gebweb.handlerTag(app, tag, register)` | Have discovery build the classes with `@Tag(tag)` and pass them to `register`; return the app. |
+| `gebweb.decoratedMethods(target, decorator)` | Each use of a decorator on the methods of an instance or a class, as `gebweb.DecoratedMethod`. |
 
-The plugin mechanism has no options dictionary. Plugin constructors define
-and validate their own configuration; the first example's `headerValue` is a
-required string and has no default.
+A plugin takes its configuration from its constructor, as the first example's
+`headerValue`, or from its own
+[section](#a-configuration-section-of-its-own).
 
 Related chapters: [Dependency injection](06a-dependency-injection.md),
 [Middleware](09-middleware.md), [Testing](14-testing.md),

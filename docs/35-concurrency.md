@@ -196,7 +196,7 @@ Data shared by every request, such as counters or a cache, goes in a
 operation is atomic, but several of them, even when each is safe on its own, do
 not form a transaction; see
 [Atomic operations and snapshots](#atomic-operations-and-snapshots) and
-[Request transactions](06c-transactions.md).
+[Transactions](06c-transactions.md).
 
 The same rules hold however the app is started. `gebweb.cli`,
 `gebweb.serve` and `gebweb.listen` share one app across requests, and so does

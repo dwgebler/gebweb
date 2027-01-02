@@ -112,8 +112,12 @@ their methods. Their constructors are injected like controllers.
 - `gebweb.enqueue` inside a `@Transactional` request on the queue's
   connection joins the transaction. Handlers must tolerate running twice:
   make their effect idempotent (a unique key, `INSERT OR IGNORE`).
+- `@Transactional` on a job, scheduled task or message handler rolls back its
+  database work when it throws. `gebweb.hasJobs(app)` tells whether a queue is set up.
 - `retry` takes a dict (`maxAttempts`, `backoff`: `fixed` / `linear` /
   `exponential`, `baseMs`) or a function `(int attempt) => delayMs`.
+- `app.ready` is sent once in every process, workers included; `app.start` only
+  where requests are served.
 - Events are synchronous and in-process; use a job for work that must
   survive a crash or run elsewhere.
 - Worker entry: a module exporting `main(list<string> args): int` that
@@ -134,7 +138,7 @@ their methods. Their constructors are injected like controllers.
 | Logging | `logger:` (`level`, `format`, `sinks`) | `gebweb.logger(app)`, `gebweb.requestLogger(req)` | [deployment](https://geblang.com/gebweb/docs/deployment.html) |
 | Shutdown hooks | in code | `gebweb.onShutdown(app, name, hook, opts)`, `gebweb.shutdown(app)` | [deployment](https://geblang.com/gebweb/docs/deployment.html) |
 | Dev profiler | `profiler:` (`enabled`, `bar`, `keep`, `allowIps`, `token`, `mask`) | on in dev, or `enabled: true` outside prod (enabled + prod/unset `GEBWEB_ENV` refuses to start); per-request profiles (db, http, views, logs, events, cache, mail, security, config) at `/_profiler` for loopback/allowIps/token (in dev a profile's own `/_profiler/TOKEN` link opens it from any address; outside dev the bar and `X-Debug-Token-Link` only go to those clients), `X-Debug-Token` header, bar on full HTML pages with popups listing entries; static asset and public-file responses not profiled; `response.profile()` in tests; `gebweb.measureTiming` | [profiler-bar](https://geblang.com/gebweb/docs/profiler-bar.html) |
-| Plugins | in code | a `gebweb.Plugin` subclass with `name()` and `install(app)`, `gebweb.plugin(app, p)`, `gebweb.findPlugin` | [plugins](https://geblang.com/gebweb/docs/plugins.html) |
+| Plugins | in code | a `gebweb.Plugin` subclass with `name()` and `install(app)`, `gebweb.plugin(app, p)`, `gebweb.findPlugin`; `gebweb.handlerTag(app, tag, register)` for handler classes of its own, `section()` with `gebweb.pluginSection(app, name)` for its own configuration section, `gebweb.decoratedMethods(instance, "Name")` | [plugins](https://geblang.com/gebweb/docs/plugins.html) |
 
 ## Tutorials
 

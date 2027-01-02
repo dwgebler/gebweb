@@ -1,0 +1,78 @@
+module gebweb.keptcookies;
+
+/**
+ * The sign-in cookies a request has issued, kept on the request so a response
+ * that replaces the handler's can send them too.
+ */
+
+const KEY = "_keptCookies";
+
+/* The router copies the request dict; the nested dict stays shared with the copy. */
+export func begin(dict<string, any> request): void {
+    request[KEY] = {"cookies": {}};
+}
+
+export func state(dict<string, any> request): dict<string, any> {
+    return (request[KEY] ?? {"cookies": {}}) as dict<string, any>;
+}
+
+/** Remembers the last `name` cookie `response` sets. */
+export func keep(dict<string, any> request, dict<string, any> response, string name): void {
+    let entries = cookieEntries(response, name);
+    if (!entries.isEmpty()) {
+        (state(request)["cookies"] as dict<string, any>)[name] = entries[entries.length() - 1];
+    }
+}
+
+/** Remembers the session data this request saved and the id `response` gives it. */
+export func noteSave(dict<string, any> request, dict<string, any> response, string name, dict<string, any> data): void {
+    let entries = cookieEntries(response, name);
+    state(request)["saved"] = {
+        "id": cookieValue(entries[entries.length() - 1]),
+        "data": data.copy(),
+    };
+}
+
+/** The value a `Set-Cookie` entry gives its cookie. */
+export func cookieValue(string entry): string {
+    string pair = entry.split(";")[0];
+    return pair.substring(pair.indexOf("=") + 1);
+}
+
+/** The `Set-Cookie` values of `response` for the cookie `name`. */
+export func cookieEntries(dict<string, any> response, string name): list<string> {
+    list<string> out = [];
+    for (key, value in (response["headers"] ?? {}) as dict<string, any>) {
+        if (key.lower() != "set-cookie") {
+            continue;
+        }
+        for (v in value instanceof list ? value as list<any> : [value]) {
+            if ((v as string).trim().startsWith(name + "=")) {
+                out.push(v as string);
+            }
+        }
+    }
+    return out;
+}
+
+/** Appends a Set-Cookie header, keeping any already on the response. */
+export func appendCookie(dict<string, any> response, string header): dict<string, any> {
+    if (!response.contains("headers")) {
+        response["headers"] = {};
+    }
+    let headers = response["headers"] as dict<string, any>;
+    list<string> cookies = [];
+    for (key in headers.keys()) {
+        if ((key as string).lower() == "set-cookie") {
+            let existing = headers[key as string];
+            for (v in existing instanceof list ? existing as list<any> : [existing]) {
+                cookies.push(v as string);
+            }
+            headers.delete(key as string);
+        }
+    }
+    cookies.push(header);
+    headers["Set-Cookie"] = cookies;
+    response["headers"] = headers;
+    return response;
+}

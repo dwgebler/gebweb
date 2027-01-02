@@ -1,5 +1,69 @@
 # Gebweb changelog
 
+## 1.22.0
+
+Requires Geblang 1.58.0 or later.
+
+### Added
+
+- `gebweb.transaction(app, work)` runs a function in one transaction outside a request.
+  `gebweb.Database`, repositories and `gebweb.enqueue` join it. It commits when the
+  function returns, and rolls back and rethrows when it throws. See
+  [Transactions outside a request](docs/06c-transactions.md#transactions-outside-a-request).
+- `gebweb.hasJobs(app)` tells whether the app has a job queue.
+- `gebweb.handlerTag(app, tag, register)` lets a package have handler classes of its
+  own, as jobs and events have: discovery builds every class with the tag and passes the
+  instances to `register` before the first request or job. `gebweb.decoratedMethods`
+  reads the decorators of their methods, inherited ones included. See
+  [Handler classes for a plugin](docs/16-plugins.md#handler-classes-for-a-plugin).
+- The `app.ready` event is sent once in every process, workers and the scheduler
+  included, before the first request or job. `app.start` is unchanged. See
+  [Startup in every process](docs/19-events.md#startup-in-every-process).
+- A plugin can have its own section in `config/services.yaml`: add a method
+  `section(): dict<string, any>` and read it with `gebweb.pluginSection(app, name)`. See
+  [A configuration section of its own](docs/16-plugins.md#a-configuration-section-of-its-own).
+- A warning, at startup and in `gebweb doctor`, for a class whose `@Tag` nothing reads,
+  such as one that is missing `@Service`.
+
+### Changed
+
+- `@Transactional` on a job, a scheduled task or a message handler, or on its class, now
+  takes effect. It had none before. Each run has its own transaction, which rolls back
+  when the handler throws; the failure is still recorded and retried. A job that ends
+  after its `timeoutMs` rolls back.
+- An unknown section in the `config/services.yaml` that `gebweb.app()` loads is reported
+  when the app starts, not in `gebweb.app()`, because a plugin may claim it. The message is the
+  same.
+- A warning, at startup and in `gebweb doctor`, for `@Transactional` on an `@On` event
+  handler or its class, where it has no effect because the handler runs in the
+  publisher's transaction, and for a job, task or message handler with both
+  `@Transactional` and `@NoTransaction`, which runs without a transaction.
+
+### Fixed
+
+- When the COMMIT of a request transaction failed, writes that are meant to survive a
+  rollback were lost: session changes, failed sign-in counts, rotated remember-me tokens
+  and spent two-factor codes. They are now kept, as on any other rollback.
+- When a request signed in by a remember-me cookie failed with an unexpected exception,
+  the browser did not get its new cookie. Its next request then counted as a copied token,
+  which ended all of the user's sessions and sent `auth.remember_token_reused`. The error
+  response now sends the sign-in cookies, also when the COMMIT fails. A session renewed for
+  the same user by a request that then fails is kept in the same way.
+- A session saved during a password change that rolled back could become valid after the
+  user's next password change or sign-out everywhere.
+- A request signed in by a remember-me cookie that was revoked meanwhile, for example by
+  the handler or by a password reset on another device, no longer gets a new session.
+- When an app's own sign-in code saved a new user into the existing session and the
+  request then failed, the browser was signed in anyway. That session now ends. See
+  [Session stores](docs/24a-session-stores.md#rotation-when-the-signed-in-user-changes).
+- When a browser sent two session cookies with the same name, the change to a new session
+  id at sign-in looked at the second one, while the session stores use the first.
+- Signing out in the request that signed the user in now also revokes the remember-me
+  token that request issued.
+- When a request answered with an error status after its transaction's `timeoutMs`, the
+  client got a 500 instead of that answer, and session changes and failed sign-in counts
+  were lost.
+
 ## 1.21.0
 
 Requires Geblang 1.58.0 or later.

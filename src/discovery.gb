@@ -1,4 +1,5 @@
 module gebweb.discovery;
+import async;
 import reflect;
 import crypt;
 import json;
@@ -18,6 +19,9 @@ import gebweb.di as di;
  *   @Tag("message.handler") / @Tag("scheduled") ->
  *     instance is built via the container and passed to the
  *     matching gebweb registration helper.
+ *
+ *   @Tag with a tag given to handlerTag -> instances are built via the
+ *                         container and passed to its function
  *
  * Classes without any marker are skipped, so stdlib classes do not
  * get auto-registered.
@@ -52,6 +56,7 @@ class DiscoveryPlan {
     list<any> scheduled;
     list<any> middleware;
     dict<string, list<string>> taggedByTag;
+    dict<string, list<any>> tagged;
 
     func DiscoveryPlan() {
         this.controllers = [];
@@ -63,7 +68,64 @@ class DiscoveryPlan {
         this.scheduled = [];
         this.middleware = [];
         this.taggedByTag = {};
+        this.tagged = {};
     }
+}
+
+/**
+ * Has discovery build every class tagged `@Tag(tag)` and give the instances
+ * to `register`, once; at once when discovery already ran.
+ */
+export func handlerTag(appmod.GebwebApp app, string tag, callable register): void {
+    if (tag.isEmpty()) {
+        throw ValueError("gebweb.handlerTag: the tag must not be empty");
+    }
+    if (isFrameworkReservedTag(tag)) {
+        throw ValueError("gebweb.handlerTag: the tag '" + tag + "' belongs to Gebweb");
+    }
+    if (app.handlerTags.contains(tag)) {
+        throw ValueError("gebweb.handlerTag: the tag '" + tag + "' is already registered");
+    }
+    app.handlerTags[tag] = register;
+    if (app.taggedClasses != null) {
+        deliverHandlers(app, tag);
+    }
+}
+
+func deliverHandlers(appmod.GebwebApp app, string tag): void {
+    let tagged = app.taggedClasses as dict<string, list<any>>;
+    async.call(app.handlerTags[tag], resolveAll(app, tagged.get(tag) ?? []));
+}
+
+/** Warnings for discovered classes whose `@Tag` neither a service lookup nor `handlerTag` reads; a controller's tag names its group in the API docs. */
+export func unreadTagWarnings(appmod.GebwebApp app): list<string> {
+    list<string> out = [];
+    for (tag, classes in app.taggedClasses ?? {}) {
+        if (isFrameworkReservedTag(tag) || app.handlerTags.contains(tag)) {
+            continue;
+        }
+        let services = di.taggedServiceIds(app.container, tag).map(
+            func(string id): any { return app.container.serviceIds[id]; }
+        );
+        for (cls in classes) {
+            if (services.any(func(any service): bool { return service == cls; }) || hasRoutes(cls)) {
+                continue;
+            }
+            out.push(
+                "@Tag(\"" + tag + "\") on " + classNameOf(cls) + " has no effect: nothing reads the tag. gebweb.taggedServices only finds classes that also have @Service, and a package's handler tag needs the package to be set up"
+            );
+        }
+    }
+    return out;
+}
+
+func hasRoutes(any cls): bool {
+    if (deco.nearestClassWith(cls, "Controller") != null || deco.hasDecorator(cls, "ApiResource")) {
+        return true;
+    }
+    return deco.instanceMethodNames(cls).any(func(string name): bool {
+        return deco.decoratorsOf(reflect.method(cls, name)).any(deco.isRouteDecorator);
+    });
 }
 
 export func discover(appmod.GebwebApp app, callable eventSubscriberRegistrar, callable jobHandlerRegistrar, callable messageHandlerRegistrar, callable scheduledTaskRegistrar, callable policyRegistrar, bool mountControllers): DiscoveryReport {
@@ -159,8 +221,10 @@ func buildPlan(bool mountControllers): DiscoveryPlan {
             string tag = t as string;
             if (!plan.taggedByTag.contains(tag)) {
                 plan.taggedByTag[tag] = [];
+                plan.tagged[tag] = [];
             }
             plan.taggedByTag[tag] = (plan.taggedByTag[tag] as list<string>).push(nameStr);
+            plan.tagged[tag].push(cls);
             if (tag == "event.subscriber") {
                 plan.event = plan.event.push(cls);
             } else if (tag == "job.handler") {
@@ -229,6 +293,10 @@ func executePlan(appmod.GebwebApp app, DiscoveryPlan plan, callable eventReg, ca
     }
 
     di.detectInterfaceConflicts(app.container);
+    app.taggedClasses = plan.tagged;
+    for (tag in app.handlerTags.keys()) {
+        deliverHandlers(app, tag);
+    }
     return report;
 }
 
@@ -291,6 +359,9 @@ func planFromManifest(dict<string, any> manifest): DiscoveryPlan {
     plan.scheduled = resolveClasses(manifest["scheduled"] as list<any>);
     plan.middleware = resolveClasses(manifest["middleware"] as list<any>);
     plan.taggedByTag = manifest["taggedByTag"] as dict<string, list<string>>;
+    for (tag, names in plan.taggedByTag) {
+        plan.tagged[tag] = resolveClasses(names);
+    }
     return plan;
 }
 

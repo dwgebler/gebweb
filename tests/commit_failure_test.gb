@@ -1,0 +1,150 @@
+/**
+ * @title A request whose COMMIT fails
+ * @summary When a deferred constraint makes the COMMIT fail, the request's
+ * data is lost but the writes that outlive a rollback are kept: the session
+ * rows, and failed sign-ins, which still lock the account. An error response
+ * returned after the transaction's deadline keeps them too.
+ */
+import authflows_tx_donor as flows;
+import gebweb;
+import io;
+import test;
+
+class Credentials {
+    string password;
+}
+
+@Controller("/orphans")
+class OrphanController extends gebweb.Controller {
+    gebweb.GebwebApp owner;
+    gebweb.Database database;
+
+    func OrphanController(gebweb.GebwebApp owner, gebweb.Database database) {
+        this.owner = owner;
+        this.database = database;
+    }
+
+    /* The reply has no parent note, which SQLite only checks at COMMIT. */
+    func orphan(): void {
+        this.database.exec("insert into replies (note) values (99)");
+    }
+
+    @Post("/session")
+    @Transactional
+    func session(gebweb.Request request): dict<string, any> {
+        this.orphan();
+        return this.redirectWithFlash(request, "/orphans", "success", "saved");
+    }
+
+    @Post("/sign-in")
+    @Transactional
+    func signIn(Credentials body): gebweb.Response {
+        gebweb.authFlows(this.owner).attempt("ada@example.test", body.password, "10.0.0.9");
+        this.orphan();
+        return this.json({});
+    }
+
+    @Post("/expired")
+    @Transactional
+    func expired(gebweb.Request request): dict<string, any> {
+        let response = this.redirectWithFlash(request, "/orphans", "error", "too slow");
+        this.waitForDeadline();
+        response["status"] = 422;
+        return response;
+    }
+
+    func waitForDeadline(): void {
+        try {
+            while (true) {
+                this.database.queryOne("select 1 as one");
+            }
+        } catch (Error ended) {}
+    }
+}
+
+class CommitFailureTest extends test.Test {
+    string dir = "";
+
+    func setUp(): void {
+        this.dir = io.tempDir("gebweb-commit-failure-");
+    }
+
+    func tearDown(): void {
+        io.remove(this.dir);
+    }
+
+    func databases(): list<string> {
+        return ["sqlite::memory:", "sqlite:" + this.dir + "/app.db"];
+    }
+
+    func started(string url, string extra = ""): gebweb.TestClient {
+        string file = this.dir + "/services.yaml";
+        io.writeText(
+            file,
+            "database:\n  url: \"" + url + "\"\nsession:\n  driver: database\n  install: true\nauth:\n  user: Member\nauth_flows:\n  provider: Members\n  secret: " + flows.TX_SECRET + "\n" + extra
+        );
+        let app = gebweb.app([OrphanController], {"docs": false, "env": false});
+        gebweb.loadConfig(app, file);
+        let client = gebweb.TestClient(app);
+        let conn = gebweb.connection(app);
+        conn.exec("pragma foreign_keys = on");
+        conn.exec("create table notes (id integer primary key)");
+        conn.exec(
+            "create table replies (note integer references notes (id) deferrable initially deferred)"
+        );
+        return client;
+    }
+
+    func count(gebweb.TestClient client, string table): int {
+        return gebweb.database(client.app).queryOne("select count(*) as n from " + table)["n"] as int;
+    }
+
+    @test
+    func theSessionRowIsKept(): void {
+        for (url in this.databases()) {
+            let client = this.started(url);
+
+            this.assertThrows(func(): void {
+                client.post("/orphans/session", {});
+            }, "FOREIGN KEY");
+
+            this.assertEquals(1, this.count(client, "sessions"));
+            this.assertEquals(0, this.count(client, "replies"));
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    @test
+    func failedSignInsStillLockTheAccount(): void {
+        for (url in this.databases()) {
+            let client = this.started(url);
+            let accounts = gebweb.authFlows(client.app);
+            (accounts.provider as flows.Members).add("ada", "ada@example.test", "correct horse");
+
+            for (attempt in range(1, 5)) {
+                this.assertThrows(func(): void {
+                    client.post("/orphans/sign-in", {"password": "wrong"});
+                }, "FOREIGN KEY");
+            }
+
+            this.assertEquals(
+                "locked",
+                accounts.attempt("ada@example.test", "correct horse", "10.0.0.9").status
+            );
+            gebweb.shutdown(client.app);
+        }
+    }
+
+    @test
+    func anErrorResponseSentAfterTheDeadlineIsKept(): void {
+        for (url in this.databases()) {
+            let client = this.started(url, "transactions:\n  timeoutMs: 500\n");
+
+            let response = client.post("/orphans/expired", {});
+
+            this.assertEquals(422, response.status);
+            this.assertEquals(1, this.count(client, "sessions"));
+            gebweb.shutdown(client.app);
+        }
+    }
+}

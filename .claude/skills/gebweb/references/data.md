@@ -191,6 +191,12 @@ starts itself does not. `async.call(fn, ...)` runs an `async` method inside it.
 With `all: true`, `@NoTransaction` on a handler or controller opts out; use it for
 routes that wait for another service. A method decorator beats the class one.
 
+`@Transactional` also works on `@Job`, `@Scheduled` and `@OnMessage` methods or
+their class: each run has its own transaction and a throw rolls it back. On an
+`@On` method it has no effect and logs a warning. Anywhere else,
+`gebweb.transaction(app, func(): any { ... })` commits on return, rolls back and
+rethrows on a throw, and joins an open transaction.
+
 <!-- doctest:run -->
 ```gb
 import gebweb;

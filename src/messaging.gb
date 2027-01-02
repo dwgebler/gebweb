@@ -52,6 +52,7 @@ import gebweb.logging as loggingmod;
 import messaging.contract as contract;
 import messaging.managed as managed;
 import gebweb.decorators as gwdec;
+import gebweb.transactions as txmod;
 import errors;
 
 /* The longest wait before a loop looks again at whether the app is shutting down. */
@@ -73,10 +74,16 @@ export class MessagingConfig {
     callable logSink;
     /* Set by the app to publish a failure as an event. */
     callable notify;
+    /* Set by the app to give the transaction settings of `@Transactional` handlers. */
+    callable transactions;
+    /* Mistakes in the decorators of registered handlers, for the startup log and doctor. */
+    list<string> warnings;
 
     func MessagingConfig() {
         this.logSink = loggingmod.stderrSink();
         this.notify = func(string name, dict<string, any> payload): void {};
+        this.transactions = func(): any { return null; };
+        this.warnings = [];
         this.handles = {};
         this.handlers = {};
         this.started = false;
@@ -127,11 +134,20 @@ export func registerHandlers(MessagingConfig config, list<any> instances): void 
         for (name in gwdec.instanceMethodNames(instance)) {
             let methodName = name as string;
             let methodRef = reflect.method(instance, methodName);
-            for (handleName in onMessageHandlesOf(methodRef)) {
+            let handleNames = onMessageHandlesOf(methodRef);
+            if (handleNames.isEmpty()) {
+                continue;
+            }
+            string where = className + "." + methodName;
+            callable run = methodRef as callable;
+            if (txmod.handlerDecision(instance, methodRef, where, config.warnings) == "Transactional") {
+                run = txmod.wrapHandlerTransaction(run, config.transactions, where);
+            }
+            for (handleName in handleNames) {
                 let entry = {
                     "instance":    instance,
-                    "method":      methodRef,
-                    "handlerName": className + "." + methodName,
+                    "method":      run,
+                    "handlerName": where,
                 };
                 if (!config.handlers.contains(handleName as string)) {
                     config.handlers[handleName as string] = [];
@@ -298,7 +314,11 @@ func consumeAll(any app, MessagingConfig config, dict<string, any> opts, list<di
                         int deadline = time.monotonic() + delay;
                         while (state.get("stop") != true && time.monotonic() < deadline) {
                             int left = deadline - time.monotonic();
-                            async.await(async.sleep(left > IDLE_CHECK_MS ? IDLE_CHECK_MS : (left < 1 ? 1 : left)));
+                            async.await(
+                                async.sleep(
+                                    left > IDLE_CHECK_MS ? IDLE_CHECK_MS : (left < 1 ? 1 : left)
+                                )
+                            );
                         }
                         if (state.get("stop") == true) {
                             return;
